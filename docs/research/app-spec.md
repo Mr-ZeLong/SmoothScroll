@@ -7,7 +7,11 @@ Author: `spec-analyst2` (builds on the crashed agent's `.research/` artifacts; n
 > v1.41 reference. The native build has since removed the preset grid, the
 > profile preset picker, and the preset-based onboarding branches in favour of
 > one built-in default feel (`144 px / 260 ms / Physics / Fine / accel 4`);
-> old preset configs and the first Legacy-based default are migrated once. See
+> old preset configs and the first Legacy-based default are migrated once. The
+> upstream Tauri web landing page (`landing/`) was also removed from this fork
+> — this project is only the desktop tool; `landing/...` paths cited below are
+> historical research sources from the original author's site, not files or a
+> deploy target in this repository. See
 > [xiaomi-feel.md](xiaomi-feel.md) for the new default and its rationale.
 
 This document specifies **what the product does and what the UI must offer**, with exact labels (en + zh), settings schema, routing precedence, backend command surface, and an acceptance checklist. Engine math (easing/physics/pacing formulas) is out of scope; where the UI implies an engine contract it is marked as such.

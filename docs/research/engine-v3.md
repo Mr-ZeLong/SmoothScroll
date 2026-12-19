@@ -246,7 +246,7 @@ The WASM treats `max_speed_px_s` as a cap on output **units per second** (1 unit
 
 ## 10. Oracle API and exact vectors
 
-Oracle: `research/engine/oracle.js` (ESM; repo `package.json` has `"type":"module"`):
+Oracle: `research/engine/oracle.js` (ESM; `research/engine/package.json` has `"type":"module"`):
 ```js
 import { Engine, run, DT120 } from './research/engine/oracle.js';
 const e = await Engine.create(settings);   // settings = object passed to wasmengine_new

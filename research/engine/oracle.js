@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /*
- * SmoothScroll Engine V3 oracle (ESM; repo package.json has "type":"module").
+ * SmoothScroll Engine V3 oracle (ESM; research/engine/package.json has "type":"module").
  * Wraps the real smoothscroll_core WASM (extracted from the installed app) and
  * exposes a small synchronous API for black-box testing / vector generation.
  *

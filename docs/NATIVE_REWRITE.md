@@ -663,7 +663,8 @@ settings save (atomic merge/close correctness; failure-path only) and
 per-call-site font-size consolidation (measured <1 MB and not visually
 verifiable while locked).
 
-Idle-wheel fix (2026-12-20): the previous idle liveness probe injected a
+Idle-wheel fix (included in the v2.0.0 tag, 2026-12-20): the previous idle
+liveness probe injected a
 net-zero `+1`/`-1` marker wheel pair after 5 s of no hook events and every
 30 s thereafter (`SendInput` + `WHEEL_MARKER`). Full-screen video players
 that map the wheel to volume — e.g. Bilibili full screen — acted on each

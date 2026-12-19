@@ -295,7 +295,7 @@ with exact total). Tiny same-frame micro-delta middle-row timing remains the
 only documented engine approximation (totals/first rows exact, ≥30-unit deltas
 row-exact).
 
-> Post-2.0.0 note (2026-12-20): the Round-3 idle liveness probe below is
+> 2.0.0 note (2026-12-20): the Round-3 idle liveness probe below is
 > superseded. Its net-zero `+1`/`-1` wheel pair was observed by full-screen
 > video players (Bilibili volume OSD) while the mouse was idle, and synthetic
 > input reset the Windows idle timer. The runtime now compares physical Raw

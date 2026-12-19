@@ -128,7 +128,7 @@ the Engine V3 motion engine is preserved.
   Assign/Excluded running-app lists onto the background cache, batches log
   writes on a background logger thread with exit flushes, and closes the
   Hindi/Devanagari + `↻`/`🎮` glyph gaps with OFL subsets (font coverage
-  script: 1,471 unique non-ASCII codepoints, 0 missing). Post-2.0.0 fix
+  script: 1,471 unique non-ASCII codepoints, 0 missing). Final 2.0.0 fix
   (2026-12-20): the idle hook liveness probe used to inject a net-zero
   `+1`/`-1` wheel pair every 30 s while the mouse was idle; full-screen video
   players that map the wheel to volume (e.g. Bilibili full screen) reacted

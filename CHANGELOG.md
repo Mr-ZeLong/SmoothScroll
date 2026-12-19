@@ -7,21 +7,7 @@ Versioning: [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
-### Fixed
-- Idle hook-liveness probe auto-triggered wheel events: while the mouse was
-  idle (≥5 s), the runtime injected a net-zero `+1`/`-1` marker wheel pair
-  every 30 s. Full-screen video players that map the wheel to volume (e.g.
-  Bilibili full screen) reacted with repeated volume OSD/volume adjustments
-  with no user input, and any `SendInput` probe reset the Windows idle timer.
-  Liveness now compares physical mouse Raw Input activity
-  (`raw_mouse_activity_count`, which excludes injected input) with
-  `hook_event_count`; a Raw-only tick is confirmed on the next tick before
-  reinstalling, and nothing is injected while idle. The diagnostic
-  `probe_mouse_hook_alive` (probe/test only; no longer called by the runtime)
-  now injects a hook-swallowed same-position marker move and emits no wheel.
-  Platform 24 tests (9 pure also on Linux), app 118 tests; full probe 54/54.
-
-## [2.0.0] - 2026-12-19
+## [2.0.0] - 2026-12-20
 
 Native Rust rewrite of the Windows app: no WebView2/Tauri, no permanent
 background browser family. Earlier entries (1.36.0 and below) are the upstream
@@ -38,7 +24,7 @@ Tauri history.
   per-app/device/monitor profiles and game/zoom/quick/precise routing.
 - Windows platform layer: idle-gated compositor/timer pacer with fallback
   retry, cookie-gated tray messages with random icon id and per-config-dir
-  tray class, low-level mouse hook watchdog/liveness probe/slow-callback
+  tray class, low-level mouse hook watchdog/liveness detection/slow-callback
   telemetry, event-driven display/session/power refresh, global hotkey,
   UWP/foreground target resolution, `platform_probe` (54 checks).
 - Cross-process settings safety: Win32 mutex + `LockFileEx` fallback, JSON
@@ -51,9 +37,10 @@ Tauri history.
   `scripts/uninstall.ps1` (backup-first, `-WhatIf`), `scripts/run-on-windows.sh`
   scratch deploy/report harness, `scripts/win-capture.ps1`.
 - Local verification baseline (`cargo fmt --check`, core 101 tests + 174
-  vectors + clippy, platform 23 tests (9 pure also on Linux), app 117 tests,
+  vectors + clippy, platform 24 tests (9 pure also on Linux), app 118 tests,
   54-check platform probe)
-  and a local `v2.0.0` tag. No GitHub CI / release automation is used.
+  and a `v2.0.0` tag (pushed to origin). No GitHub CI / release automation is
+  used.
 - Windows PE resources via `crates/smoothscroll-app/build.rs` (windres for
   GNU, auto-detected `rc.exe` for MSVC): multi-size app icon (`app.ico`,
   generated from the RGBA assets by `scripts/gen-app-ico.py`), VERSIONINFO
@@ -123,6 +110,17 @@ Tauri history.
   `ui-request.json` cleanup (no replay on reopen), hook silent-drop recovery,
   elevation/UIPI false positives, tray message spoofing, display/session
   refresh changes, stats reset from the UI child.
+- Idle hook-liveness probe auto-triggered wheel events: while the mouse was
+  idle (≥5 s), the runtime injected a net-zero `+1`/`-1` marker wheel pair
+  every 30 s. Full-screen video players that map the wheel to volume (e.g.
+  Bilibili full screen) reacted with repeated volume OSD/volume adjustments
+  with no user input, and any `SendInput` probe reset the Windows idle timer.
+  Liveness now compares physical mouse Raw Input activity
+  (`raw_mouse_activity_count`, which excludes injected input) with
+  `hook_event_count`; a Raw-only tick is confirmed on the next tick before
+  reinstalling, and nothing is injected while idle. The diagnostic
+  `probe_mouse_hook_alive` (probe/test only; no longer called by the runtime)
+  now injects a hook-swallowed same-position marker move and emits no wheel.
 
 ### Removed
 - Legacy Tauri app/WebView2 data, registry keys, old `softscroll.*` logs and

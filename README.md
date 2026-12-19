@@ -100,7 +100,15 @@ the Engine V3 motion engine is preserved.
   wrappers (the probe now only tests the cookie+instance API, 54 checks),
   deleted the dead `touchpad_acceleration_factor` / `profile_switches`
   fields (old configs are migrated once at startup), and dropped the unused
-  touchpad-acceleration locale strings. Remaining
+  touchpad-acceleration locale strings. A performance pass (batch A) removed
+  the Advanced tab's per-frame A/B JSON serialization and `SimResult` clones
+  (cached-input equality, 80 ms drag coalescing, immediate Play repaint),
+  made runtime settings/stats saves wake the UI child (idle fallback poll
+  220 ms → 1 s; measured idle UI CPU 0.78% → 0.31% of a core, hotkey toggle →
+  UI reload ~245 ms incl. chord), and trimmed the hook hot path (AppTarget
+  move instead of clone, 3 modifier keys, `RID_HEADER` raw-input fast path
+  with 4 KiB fallback, 1 s day-check throttle, cached stats keys, `motion
+  done` moved under `SMOOTHSCROLL_TRACE=1`). Remaining
   known risks are documented
   in
   [docs/research/audit-2026-12-19.md](docs/research/audit-2026-12-19.md).
@@ -171,10 +179,10 @@ Cross-build from WSL2 (Ubuntu) with the bundled toolchain (see
 ```bash
 source scripts/windows-env.sh
 scripts/build-windows.sh   # release build -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256 printed)
-# 95 unit tests + 174 golden vectors (Linux host):
+# 96 unit tests + 174 golden vectors (Linux host):
 env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked
 cargo test -p smoothscroll-platform --lib --locked            # 16 platform tests (Windows; 9 pure also on Linux)
-cargo test -p smoothscroll-app --locked                       # 85 app unit tests (run on Windows)
+cargo test -p smoothscroll-app --locked                       # 93 app unit tests (run on Windows)
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
 ```
 
@@ -194,7 +202,7 @@ No GitHub CI/release workflow is used. Local verification:
 `cargo fmt --all -- --check`; `env -u CARGO_BUILD_TARGET cargo test -p
 smoothscroll-core --locked`; `cargo test -p smoothscroll-platform --lib
 --locked` (16; `env -u CARGO_BUILD_TARGET` runs the 9 pure tests on the host);
-`cargo test -p smoothscroll-app --locked` (85); `cargo clippy -p
+`cargo test -p smoothscroll-app --locked` (93); `cargo clippy -p
 smoothscroll-core --all-targets --locked -- -D warnings`. The platform probe
 (`cargo run --release -p smoothscroll-probe --bin platform_probe`) and the
 scripts in `scripts/` are manual gates: they need an unlocked desktop / running

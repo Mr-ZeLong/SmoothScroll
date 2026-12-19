@@ -17,7 +17,7 @@ Tauri history.
 - Tray runtime + on-demand egui/glow settings UI child process (same exe,
   `--ui-child`), single-instance activation, tray panel, 14 embedded locales
   and bundled Noto Sans SC fonts.
-- Pure `smoothscroll-core` engine/routing/settings/stats crate, pinned to 95
+- Pure `smoothscroll-core` engine/routing/settings/stats crate, pinned to 96
   unit tests + 174 row-exact oracle vectors from the v1.41 WASM; Physics
   default feel `144 px / 260 ms / accel 4`, whole-notch compatibility output,
   per-app/device/monitor profiles and game/zoom/quick/precise routing.
@@ -35,8 +35,8 @@ Tauri history.
   `Authenticated Users: Modify`), HKCU Run autostart, path-scoped
   `scripts/uninstall.ps1` (backup-first, `-WhatIf`), `scripts/run-on-windows.sh`
   scratch deploy/report harness, `scripts/win-capture.ps1`.
-- Local verification baseline (`cargo fmt --check`, core 95 tests + 174
-  vectors + clippy, platform 16 tests (9 pure also on Linux), app 85 tests,
+- Local verification baseline (`cargo fmt --check`, core 96 tests + 174
+  vectors + clippy, platform 16 tests (9 pure also on Linux), app 93 tests,
   54-check platform probe)
   and a local `v2.0.0` tag. No GitHub CI / release automation is used.
 - Windows PE resources via `crates/smoothscroll-app/build.rs` (windres for
@@ -134,6 +134,19 @@ Tauri history.
   old files once at runtime startup (skipped for `--ui-only`/UI child and
   write-locked settings); the 14 locale files lose the unused touchpad
   acceleration strings.
+- Batch-A performance pass: Advanced-tab A/B comparison uses cached-input
+  equality instead of serializing all settings to JSON every frame, clones
+  `SimResult` no longer per frame, coalesces rapid slider edits (~80 ms),
+  flushes pending edits/repaints immediately on Play; runtime settings save,
+  settings reload, stats save and stats reset now wake the open UI child via
+  its named event, and the idle fallback moved from 220 ms to 1 s (idle UI
+  measured 0.047 s/6 s → 0.031 s/10 s CPU; hotkey toggle → UI reload ~245 ms
+  incl. the 60 ms chord); hook hot path moves `AppTarget` instead of
+  cloning it, queries 3 modifier keys instead of 5, reads only the Raw Input
+  header (`RID_HEADER`) with a 4 KiB fallback, throttles the local-day check
+  to 1 s, caches the canonical stats key per axis (`record_distance_key`),
+  and moves `motion done` under `SMOOTHSCROLL_TRACE=1` (no engine-thread
+  file I/O at burst end in normal mode).
 
 ### Known limitations
 - WeChat 公众号 list rendering is WeChat's own behaviour.

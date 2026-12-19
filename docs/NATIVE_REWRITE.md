@@ -75,10 +75,13 @@ smoothscroll-app.exe --ui-child …  (on-demand UI, ~78–103 MB WS, exits on cl
   posts a new `TRAY_QUIT_MESSAGE` (`WM_APP+0x54`) to the tray host, and the
   runtime shuts down cleanly.
 * **Runtime → UI:** the runtime publishes `ui-runtime.json` (current app
-  process/display name, hook/hotkey status, pacer mode, OS reduce-motion) at
-  most every 200 ms while a child is alive. The child polls it every 220 ms.
-  Tray left-click / global-hotkey toggles are saved to `settings.json` by the
-  runtime; the child reloads it on the next poll. Both directions are verified
+  process/display name, hook/hotkey status, pacer mode, OS reduce-motion) when
+  it changes (checked at most every 150 ms while a child is alive). Tray
+  left-click / global-hotkey toggles are saved to `settings.json` by the
+  runtime; batch A also signals the UI child on settings save, settings
+  reload, stats save and stats reset, so the child updates immediately via its
+  wake event while its idle fallback poll is 1 s (checks still gated at
+  220 ms on frames that run for other reasons). Both directions are verified
   end-to-end (§8).
 * **Event wake (batch 4):** two named auto-reset events per config dir —
   `Local\SmoothScrollMainWake_<instance>` (runtime blocks on it; tray/hotkey
@@ -89,8 +92,8 @@ smoothscroll-app.exe --ui-child …  (on-demand UI, ~78–103 MB WS, exits on cl
   due timer (150 ms with a UI child; up to 1000 ms tray-only; dirty-retry
   deadline; clamped 1–1000 ms), so idle tray-only is ~1 wake/s and
   tray/hotkey/second-launch/UI-save wake immediately. The 150 ms file poll
-  and 220 ms UI poll remain as fallbacks; files/channels stay the payload and
-  events are wake-only/coalescible.
+  remains as the runtime fallback, and the UI idle fallback is 1 s; files and
+  channels stay the payload and events are wake-only/coalescible.
 * **Single instance:** a named mutex (`SmoothScrollNative`); a second normal
   launch posts `TRAY_SHOW_SETTINGS_MESSAGE` to the running tray host and exits.
 * **Tray panel geometry:** the runtime passes the right-click cursor position,
@@ -447,9 +450,9 @@ and `scripts/windows-env.sh`.
 ```bash
 source scripts/windows-env.sh
 scripts/build-windows.sh             # release -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256)
-env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 95 unit tests + 174 vectors, Linux host
+env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 96 unit tests + 174 vectors, Linux host
 cargo test -p smoothscroll-platform --lib   # 16 platform tests (Windows; 9 pure also run on Linux host)
-cargo test -p smoothscroll-app       # 85 app unit tests (Windows)
+cargo test -p smoothscroll-app       # 93 app unit tests (Windows)
 cargo build --release -p smoothscroll-probe  # -> target/x86_64-pc-windows-gnu/release/platform_probe.exe
 # deploy/run helper (copies to E:\SmoothScrollTest\<name>, screenshots, memory, stops exact PID):
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
@@ -497,7 +500,7 @@ the same SHA-256). `scripts/build-windows.sh` copies the app to
 
 ## 8. Verification performed
 
-**Core tests — 95 unit tests + oracle vector suite pass:** settings
+**Core tests — 96 unit tests + oracle vector suite pass:** settings
 defaults/sanitize/hotkeys, profile resolution & assignments, input
 classification, V3 gating, easing curves vs frontend values, default-style
 migration (old presets, v1 default, v3 WeChat pass-through revert custom/stock, custom), stats, Legacy/Pulse single & multi
@@ -560,7 +563,7 @@ signal/wait/timeout, main-wake install/signal). Platform modules
 `text`/`classify`/`device_key` are always compiled; `apps.rs` split into
 `apps/{mod,window_process,monitor,uwp,running_apps}`; unused platform
 `serde`/`serde_json` deps removed.
-**App unit tests — 85/85 pass** on Windows: settings load/save/merge/lock
+**App unit tests — 93/93 pass** on Windows: settings load/save/merge/lock
 (including short-timeout WouldBlock), poll two-tick corrupt handling,
 write-lock/migration, i18n, runtime PID helpers, plus 35 UI logic tests
 (tray placement, theme, accelerator keys, formatting, sync state machine,
@@ -584,6 +587,22 @@ rewrites old `settings.json`/`stats.json` once at runtime startup (no-op for
 `--ui-only`/UI child/write-locked settings; live-verified log line and
 cleaned files). Core adds one sanitize/migration test (95); app adds one
 migration test (85). Final deployed hash `f1e5d6fc…` (see audit §11).
+
+Batch-A performance pass: (a) Advanced A/B uses cached-input equality, an
+80 ms slider coalesce, borrowed `SimResult`s and immediate Play repaint
+(+5 `ab_state_*` tests); (b) runtime settings save/reload, stats save/reset
+signal the UI wake event, idle fallback poll 220 ms → 1 s with relaxed
+Stats/About/Settings/tray schedules (toasts/onboarding stay 250 ms, A/B
+playback 16 ms); measured idle UI CPU 0.047 s/6 s → 0.031 s/10 s, hotkey
+toggle → UI reload ~245 ms incl. 60 ms chord, UI visible 54 ms, forward
+136 ms; (c) hook path moves `AppTarget` instead of cloning, `read_modifiers`
+queries 3 keys, `note_raw_input` tries `RID_HEADER` then falls back to the
+4 KiB `RID_INPUT` buffer, `day_check` runs ≤1/s, `last_process`/stats keys
+are reused (`record_distance_key` + `Shared::record_output_key`), and
+`motion done` is trace-only (normal mode has no engine-thread file I/O at
+burst end). Core adds one stats-key test (96); app adds 5 A/B + 2 wake-gate +
+1 stats-key tests (93). Probe 54/54 + pacer 5/5; final deployed hash
+`36828179…` (see audit §12).
 
 The app crate has no `windows` dependency or raw Win32 FFI: settings lock,
 `process_alive`, `allow_any_foreground` and window activation call the

@@ -71,6 +71,19 @@ signing/auto-update remain absent. Tests: core 95 + 174/174, platform 16/9,
 app 85, probe 54/54 + pacer 5/5, node oracle 70/70. See
 `audit-2026-12-19.md` §11.
 
+**Performance Batch A status (2026-12-20):** implemented the low-risk
+high-value set from the perf audit — A/B cached-input sync + 80 ms coalesce +
+borrowed results + immediate Play repaint; runtime settings/stats wake the UI
+child with a 1 s idle fallback (idle UI CPU ≈0.78% → 0.31% of a core; hotkey
+toggle → UI reload 245 ms); hook `AppTarget` move, 3-key modifier read,
+`RID_HEADER` fast path with 4 KiB fallback, 1 s day-check, cached stats keys,
+trace-only `motion done`. Still open (Batch B/C): `RwLock<Arc<AppSettings>>`,
+hook-lite/Arc target & thread-local device caches, async logger / atomic-save
+offload, runtime ≤150 ms UI-open loop + foreground/display caches, ring
+`segments` pruning, `t_ref`/font scale, Hindi Devanagari subset. Tests: core
+96 + 174/174, platform 16/9, app 93, probe 54/54 + pacer 5/5. See
+`audit-2026-12-19.md` §12.
+
 ## Verdict
 
 The architecture is right for the product. No rewrite, framework change or

@@ -7,8 +7,9 @@
 
 pub use crate::mode::{Axis, EffectiveConfig, EngineMode, InputSource, OutputPolicy};
 use crate::settings::{
-    canonical_process_key, AppSettings, QuickScrollModifier, RespectReduceMotion, ScrollProfile,
-    ShiftWheelBehavior, WheelOutputMode, PROFILE_DISABLED,
+    canonical_process_key, canonical_process_key_cow, canonical_process_key_ref, AppSettings,
+    QuickScrollModifier, RespectReduceMotion, ScrollProfile, ShiftWheelBehavior, WheelOutputMode,
+    PROFILE_DISABLED,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,7 +118,6 @@ pub struct RouteDecision {
     /// Signed input delta handed to the engine (direction already resolved and
     /// touchpad pixel multiplier applied). Magnitude remains in wheel units.
     pub delta: f64,
-    pub process_name: String,
     pub source: InputSource,
     pub effective: EffectiveConfig,
     pub flags: RouteFlags,
@@ -134,7 +134,6 @@ impl RouteDecision {
             pass: Some(reason),
             axis: input.axis,
             delta: input.delta as f64,
-            process_name: input.process_name.to_owned(),
             source: input.source,
             effective,
             flags: RouteFlags::default(),
@@ -149,14 +148,15 @@ pub fn resolve_profile_choice<'a>(
     process_name: &str,
     monitor_device_name: &str,
 ) -> ProfileChoice<'a> {
-    let wanted = canonical_process_key(process_name);
+    let wanted = canonical_process_key_cow(process_name);
 
     // 1. App + monitor binding. An unknown/deleted profile ID falls through to
     // the next precedence level instead of jumping straight to Global.
     // `sanitize()` canonicalises `process_name`; compare directly.
     if !wanted.is_empty() && !monitor_device_name.is_empty() {
         if let Some(binding) = settings.app_monitor_profiles.iter().find(|p| {
-            p.process_name == wanted && p.device_name.eq_ignore_ascii_case(monitor_device_name)
+            p.process_name.as_str() == &*wanted
+                && p.device_name.eq_ignore_ascii_case(monitor_device_name)
         }) {
             if let Some(choice) = choice_from_id(settings, &binding.profile_id) {
                 return choice;
@@ -170,13 +170,13 @@ pub fn resolve_profile_choice<'a>(
     if !wanted.is_empty() {
         if let Some(value) = settings
             .app_profiles
-            .get(&wanted)
+            .get(&*wanted)
             .map(String::as_str)
             .or_else(|| {
                 settings
                     .app_profiles
                     .iter()
-                    .find(|(k, _)| canonical_process_key(k) == wanted)
+                    .find(|(k, _)| canonical_process_key_ref(k).eq_ignore_ascii_case(&wanted))
                     .map(|(_, v)| v.as_str())
             })
         {
@@ -499,7 +499,6 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
         pass: None,
         axis,
         delta,
-        process_name: input.process_name.to_owned(),
         source: input.source,
         effective,
         flags,

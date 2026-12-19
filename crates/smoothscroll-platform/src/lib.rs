@@ -62,10 +62,11 @@ pub use pacer::PacerWake;
 pub use wake::{set_main_wake, signal_main_wake, WakeEvent};
 
 use smoothscroll_core::routing::{Axis, Modifiers};
+use std::sync::Arc;
 #[cfg(windows)]
 use std::{
     path::Path,
-    sync::{atomic::AtomicBool, mpsc::Receiver, Arc, Mutex},
+    sync::{atomic::AtomicBool, mpsc::Receiver, Mutex},
     thread::JoinHandle,
 };
 
@@ -155,11 +156,14 @@ pub struct RawWheelEvent {
     pub extra_info: usize,
     /// Window/app under the cursor at event time. `None` for our own
     /// `WHEEL_MARKER` injected frames (the hook fast path skips target
-    /// resolution for them).
-    pub target: Option<AppTarget>,
+    /// resolution for them). Shared from the hook thread's cached target so a
+    /// physical wheel event does not clone the target's strings; consumers
+    /// that need owned metadata clone what they keep.
+    pub target: Option<Arc<AppTarget>>,
     /// Raw Input device key for the device that last generated input.
-    /// `None` for our own `WHEEL_MARKER` injected frames.
-    pub device_key: Option<String>,
+    /// `None` for our own `WHEEL_MARKER` injected frames. Shared from the
+    /// thread-local last-device state (no per-event allocation).
+    pub device_key: Option<Arc<str>>,
     /// True when that device is a precision touchpad / digitizer. `false` for
     /// our own `WHEEL_MARKER` injected frames.
     pub touchpad_device: bool,
@@ -285,6 +289,23 @@ pub fn app_under_cursor() -> Option<AppTarget> {
 /// Resolve the current foreground window/app.
 pub fn foreground_app() -> Option<AppTarget> {
     apps::foreground_app()
+}
+
+#[cfg(windows)]
+/// Raw HWND of the current foreground window (`0` when there is none, e.g.
+/// the locked desktop). Cheap identity check for runtime short-circuits that
+/// only need to know whether the foreground window changed; resolve full app
+/// metadata with [`foreground_app`] only when it did.
+pub fn foreground_window_hwnd() -> isize {
+    apps::foreground_window_hwnd()
+}
+
+#[cfg(windows)]
+/// Resolve the app/window at a screen point on the hook-thread fast path
+/// (lazy metadata, no `Arc` sharing). See [`app_under_cursor`] for the
+/// full-resolution variant.
+pub fn app_under_point(x: i32, y: i32) -> Option<AppTarget> {
+    apps::app_under_point(x, y)
 }
 
 #[cfg(windows)]

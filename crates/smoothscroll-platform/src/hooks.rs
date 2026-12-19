@@ -179,9 +179,10 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         (None, None, false, Modifiers::default())
     } else {
         // Resolve the window/app under the event's screen coordinates. The
-        // target cache in `apps` keeps repeat events cheap; the hook path is
-        // lazy (see `apps::app_under_point`).
-        let target = crate::apps::app_under_point(x, y);
+        // target cache in `apps` keeps repeat events cheap (an `Arc` clone with
+        // no string allocation on a hit); the hook path is lazy (see
+        // `apps::app_under_point_arc`).
+        let target = crate::apps::app_under_point_arc(x, y);
         let (device_key, touchpad_device) = crate::input::last_device();
         (target, device_key, touchpad_device, read_modifiers())
     };

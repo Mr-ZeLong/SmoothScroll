@@ -22,11 +22,12 @@
 //! * A touchpad is identified by its HID digitizer collection; its companion
 //!   mouse collection is matched by hardware-id prefix (`HID#<id>&ColNN`).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM};
 use windows::Win32::UI::Input::{
@@ -48,32 +49,34 @@ const USAGE_DIGITIZER_TOUCHPAD: u16 = 0x05;
 /// Last Raw Input device that generated input (read by the hook callback).
 #[derive(Clone, Default)]
 struct LastDevice {
-    key: Option<String>,
+    key: Option<Arc<str>>,
     touchpad: bool,
 }
-
-static LAST_DEVICE: Mutex<LastDevice> = Mutex::new(LastDevice {
-    key: None,
-    touchpad: false,
-});
 
 /// Cache of device handle -> (key, touchpad?), so high-rate mouse movement does
 /// not re-query the device path on every `WM_INPUT`.
 #[derive(Clone)]
 struct CachedDevice {
-    key: Option<String>,
+    key: Option<Arc<str>>,
     touchpad: bool,
 }
 
 const HANDLE_CACHE_LIMIT: usize = 128;
-static HANDLE_CACHE: Mutex<Option<HashMap<isize, CachedDevice>>> = Mutex::new(None);
+
+// Both caches are touched only by the hook thread (`WM_INPUT` handler and the
+// low-level hook callback that reads `last_device`), so they are thread-local
+// instead of process-wide mutexes: no lock acquire/release per input event.
+thread_local! {
+    static LAST_DEVICE: RefCell<LastDevice> = RefCell::new(LastDevice::default());
+    static HANDLE_CACHE: RefCell<Option<HashMap<isize, CachedDevice>>> = const { RefCell::new(None) };
+}
 
 /// A precision-touchpad identity: its device key (used in `InputDevice.id` and
 /// `RawWheelEvent.device_key`) and the hardware-id prefix shared with its
 /// companion mouse collection.
 #[derive(Clone)]
 struct TouchpadIdentity {
-    key: String,
+    key: Arc<str>,
     prefix: Option<String>,
 }
 
@@ -243,7 +246,10 @@ fn touchpad_identity(path: &str, info: Option<&RID_DEVICE_INFO>) -> TouchpadIden
         Some(p) if !p.is_empty() => format!("hid_{}", sanitize_key_part(p)),
         _ => "hid_touchpad".to_owned(),
     });
-    TouchpadIdentity { key, prefix }
+    TouchpadIdentity {
+        key: Arc::from(key),
+        prefix,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -289,25 +295,25 @@ fn add_touchpad_identity(identity: &TouchpadIdentity) {
         list.push(identity.clone());
         // Mouse-handle cache entries may have cached a non-touchpad result for
         // the companion collection before the HID digitizer was seen.
-        *lock(&HANDLE_CACHE) = None;
+        HANDLE_CACHE.with(|cache| *cache.borrow_mut() = None);
     }
 }
 
 /// If `key`/`path` belongs to a precision touchpad (either the digitizer
 /// collection itself or a sibling mouse collection of the same hardware),
 /// return the touchpad's canonical device key.
-fn match_touchpad(key: Option<&str>, path: &str) -> Option<String> {
+fn match_touchpad(key: Option<&str>, path: &str) -> Option<Arc<str>> {
     let prefix = hardware_prefix(path);
     let identities = touchpad_identities();
     for identity in &identities {
         if let Some(k) = key {
-            if k == identity.key {
-                return Some(identity.key.clone());
+            if k == identity.key.as_ref() {
+                return Some(Arc::clone(&identity.key));
             }
         }
         if let (Some(p), Some(ip)) = (prefix.as_deref(), identity.prefix.as_deref()) {
             if p == ip {
-                return Some(identity.key.clone());
+                return Some(Arc::clone(&identity.key));
             }
         }
     }
@@ -318,60 +324,72 @@ fn match_touchpad(key: Option<&str>, path: &str) -> Option<String> {
 // Last-device tracking (called from the hook thread's WM_INPUT)
 // ---------------------------------------------------------------------------
 
-fn set_last(key: Option<String>, touchpad: bool) {
-    let mut last = lock(&LAST_DEVICE);
-    last.key = key;
-    last.touchpad = touchpad;
+fn set_last(key: Option<Arc<str>>, touchpad: bool) {
+    LAST_DEVICE.with(|cell| {
+        let mut last = cell.borrow_mut();
+        last.key = key;
+        last.touchpad = touchpad;
+    });
 }
 
-fn cached_mouse_device(hdevice: HANDLE) -> (Option<String>, bool) {
+fn cached_mouse_device(hdevice: HANDLE) -> (Option<Arc<str>>, bool) {
     let handle_key = hdevice.0 as isize;
-    {
-        let guard = lock(&HANDLE_CACHE);
-        if let Some(map) = guard.as_ref() {
-            if let Some(cached) = map.get(&handle_key) {
-                return (cached.key.clone(), cached.touchpad);
-            }
-        }
+    let cached = HANDLE_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .and_then(|map| map.get(&handle_key))
+            .map(|cached| (cached.key.clone(), cached.touchpad))
+    });
+    if let Some(cached) = cached {
+        return cached;
     }
     let path = query_device_name(hdevice);
     let info = query_device_info(hdevice);
     let raw_key = key_for_device(&path, info.as_ref());
-    let (key, touchpad) = match match_touchpad(raw_key.as_deref(), &path) {
+    let (key, touchpad): (Option<Arc<str>>, bool) = match match_touchpad(raw_key.as_deref(), &path)
+    {
         Some(tp_key) => (Some(tp_key), true),
-        None => (raw_key, false),
+        None => (raw_key.map(Arc::from), false),
     };
-    let mut guard = lock(&HANDLE_CACHE);
-    let map = guard.get_or_insert_with(HashMap::new);
-    if map.len() >= HANDLE_CACHE_LIMIT {
-        map.clear();
-    }
-    map.insert(
-        handle_key,
-        CachedDevice {
-            key: key.clone(),
-            touchpad,
-        },
-    );
+    HANDLE_CACHE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() >= HANDLE_CACHE_LIMIT {
+            map.clear();
+        }
+        map.insert(
+            handle_key,
+            CachedDevice {
+                key: key.clone(),
+                touchpad,
+            },
+        );
+    });
     (key, touchpad)
 }
 
 /// Cached HID-collection classification: `Some(touchpad_key)` when `hdevice` is
 /// a digitizer touchpad, `None` otherwise. Cached per handle because touchpad
 /// contact reports arrive at a high rate while fingers are down.
-fn cached_hid_touchpad(hdevice: HANDLE) -> Option<String> {
+fn cached_hid_touchpad(hdevice: HANDLE) -> Option<Arc<str>> {
     let handle_key = hdevice.0 as isize;
-    {
-        let guard = lock(&HANDLE_CACHE);
-        if let Some(map) = guard.as_ref() {
-            if let Some(cached) = map.get(&handle_key) {
-                return if cached.touchpad {
+    // `Some(None)` = cached non-touchpad; `None` = cache miss.
+    let cached = HANDLE_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .and_then(|map| map.get(&handle_key))
+            .map(|cached| {
+                if cached.touchpad {
                     cached.key.clone()
                 } else {
                     None
-                };
-            }
-        }
+                }
+            })
+    });
+    if let Some(entry) = cached {
+        return entry;
     }
     let path = query_device_name(hdevice);
     let info = query_device_info(hdevice);
@@ -379,27 +397,25 @@ fn cached_hid_touchpad(hdevice: HANDLE) -> Option<String> {
     let (key, touchpad) = if is_touchpad {
         let identity = touchpad_identity(&path, info.as_ref());
         add_touchpad_identity(&identity);
-        (Some(identity.key), true)
+        (Some(Arc::clone(&identity.key)), true)
     } else {
         (None, false)
     };
-    let mut guard = lock(&HANDLE_CACHE);
-    let map = guard.get_or_insert_with(HashMap::new);
-    if map.len() >= HANDLE_CACHE_LIMIT {
-        map.clear();
-    }
-    map.insert(
-        handle_key,
-        CachedDevice {
-            key: key.clone(),
-            touchpad,
-        },
-    );
-    if touchpad {
-        key
-    } else {
-        None
-    }
+    HANDLE_CACHE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() >= HANDLE_CACHE_LIMIT {
+            map.clear();
+        }
+        map.insert(
+            handle_key,
+            CachedDevice {
+                key: key.clone(),
+                touchpad,
+            },
+        );
+    });
+    key
 }
 
 /// Aligned scratch buffer for the `RID_INPUT` fallback on the hook thread.
@@ -501,9 +517,11 @@ pub(crate) fn note_raw_input(lparam: LPARAM) {
 }
 
 /// `(device_key, touchpad)` for the most recent Raw Input event.
-pub(crate) fn last_device() -> (Option<String>, bool) {
-    let last = lock(&LAST_DEVICE);
-    (last.key.clone(), last.touchpad)
+pub(crate) fn last_device() -> (Option<Arc<str>>, bool) {
+    LAST_DEVICE.with(|cell| {
+        let last = cell.borrow();
+        (last.key.clone(), last.touchpad)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -648,7 +666,7 @@ pub fn list_input_devices() -> Vec<InputDevice> {
         push_unique(
             &mut out,
             InputDevice {
-                id: identity.key.clone(),
+                id: identity.key.to_string(),
                 name: format!("Touchpad ({label})"),
                 transport: dev.transport.to_owned(),
             },
@@ -666,12 +684,13 @@ pub fn list_input_devices() -> Vec<InputDevice> {
             .clone()
             .unwrap_or_else(|| mouse_fallback_key(dev.mouse_id, &dev.path));
         if let Some(tp_key) = match_touchpad(Some(&raw_key), &dev.path) {
-            if !out.iter().any(|d| d.id == tp_key) {
+            let tp_key_ref: &str = &tp_key;
+            if !out.iter().any(|d| d.id == tp_key_ref) {
                 let label = tp_key.replace('&', ":");
                 push_unique(
                     &mut out,
                     InputDevice {
-                        id: tp_key,
+                        id: tp_key_ref.to_owned(),
                         name: format!("Touchpad ({label})"),
                         transport: dev.transport.to_owned(),
                     },

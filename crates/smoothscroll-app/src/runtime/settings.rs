@@ -105,10 +105,7 @@ impl Runtime {
             return;
         }
         self.paths.log("settings reloaded from disk");
-        {
-            let mut routing = self.routing.write().unwrap_or_else(|p| p.into_inner());
-            *routing = settings.clone();
-        }
+        self.publish_routing(settings.clone());
         self.apply_hotkey(&settings);
         self.update_tray_tooltip();
         if settings.compositor_pacing != self.pacer_compositor && self.wheel_tx.is_some() {
@@ -146,10 +143,7 @@ impl Runtime {
                     inner.settings = settings.clone();
                     inner.write_lock = None;
                 }
-                {
-                    let mut routing = self.routing.write().unwrap_or_else(|p| p.into_inner());
-                    *routing = settings;
-                }
+                self.publish_routing(settings);
                 self.update_tray_tooltip();
                 self.settings_mtime = mtime;
                 self.pending_enabled = None;
@@ -172,10 +166,7 @@ impl Runtime {
                     inner.settings = settings.clone();
                     inner.write_lock = write_lock;
                 }
-                {
-                    let mut routing = self.routing.write().unwrap_or_else(|p| p.into_inner());
-                    *routing = settings;
-                }
+                self.publish_routing(settings);
                 self.update_tray_tooltip();
                 self.pending_enabled = None;
                 self.dirty = false;
@@ -195,10 +186,7 @@ impl Runtime {
                     let mut inner = self.shared.lock();
                     inner.settings = settings.clone();
                 }
-                {
-                    let mut routing = self.routing.write().unwrap_or_else(|p| p.into_inner());
-                    *routing = settings;
-                }
+                self.publish_routing(settings);
                 self.update_tray_tooltip();
                 self.save_failures = self.save_failures.saturating_add(1);
                 let backoff = config::save_retry_backoff(self.save_failures);
@@ -224,13 +212,22 @@ impl Runtime {
         }
     }
 
+    /// Publish a new routing snapshot for the mouse-hook callback. The
+    /// replacement `Arc` is built before the write lock; the lock only swaps
+    /// the pointer, so hook callbacks cloning the inner `Arc` under a short
+    /// read lock never wait on a settings clone.
+    pub(super) fn publish_routing(&self, settings: smoothscroll_core::settings::AppSettings) {
+        publish_routing_snapshot(&self.routing, settings);
+    }
+
+    /// Persist `stats.json` when the in-memory stats revision changed since
+    /// the last successful write (or startup). Unchanged ticks do no clone, no
+    /// serialization and no file I/O.
     pub(super) fn save_stats(&mut self) {
-        let snapshot = self.shared.stats();
-        if snapshot == self.last_stats_saved {
-            return;
-        }
-        if config::write_stats(&self.paths.stats, &snapshot).is_ok() {
-            self.last_stats_saved = snapshot;
+        if let Some(rev) =
+            persist_stats_if_changed(&self.shared, &self.paths.stats, self.last_stats_rev)
+        {
+            self.last_stats_rev = rev;
             // Persisted stats are visible in the UI child's Stats tab: wake it
             // so the new totals render immediately instead of on its idle poll.
             self.signal_ui_wake();
@@ -251,9 +248,9 @@ impl Runtime {
         let age_ms = now_unix_ms().saturating_sub(requested_ms);
         if requested_ms > 0 && age_ms <= STATS_RESET_REQUEST_MAX_AGE_MS {
             self.shared.reset_stats();
-            let snapshot = self.shared.stats();
+            let (rev, snapshot) = self.shared.stats_with_rev();
             if config::write_stats(&self.paths.stats, &snapshot).is_ok() {
-                self.last_stats_saved = snapshot;
+                self.last_stats_rev = rev;
                 self.paths
                     .log("stats reset requested by UI; cleared and saved");
                 // The persisted zero is the canonical reset state: wake the UI
@@ -270,6 +267,35 @@ impl Runtime {
             ));
         }
     }
+}
+
+/// Replace the hot-path routing snapshot: build the new `Arc` before taking
+/// the write lock, which only swaps the pointer. Hook callbacks cloning the
+/// inner `Arc` under a short read lock therefore never wait on a settings
+/// clone, and readers that already cloned the old `Arc` keep a consistent
+/// snapshot.
+pub(super) fn publish_routing_snapshot(
+    routing: &RwLock<Arc<smoothscroll_core::settings::AppSettings>>,
+    settings: smoothscroll_core::settings::AppSettings,
+) {
+    let settings = Arc::new(settings);
+    let mut guard = routing.write().unwrap_or_else(|p| p.into_inner());
+    *guard = settings;
+}
+
+/// Persist stats when the shared revision differs from `last_rev`, returning
+/// the written revision (`Some`) on success. An unchanged revision returns
+/// `None` before cloning `DailyStats`, serializing JSON or touching the file;
+/// a failed write also returns `None`, leaving `last_rev` unchanged so the next
+/// tick retries.
+pub(super) fn persist_stats_if_changed(shared: &Shared, path: &Path, last_rev: u64) -> Option<u64> {
+    // Cheap revision check first: an unchanged tick returns without cloning
+    // `DailyStats`, serializing or touching the filesystem.
+    if shared.stats_rev() == last_rev {
+        return None;
+    }
+    let (rev, snapshot) = shared.stats_with_rev();
+    config::write_stats(path, &snapshot).ok().map(|()| rev)
 }
 
 fn now_unix_ms() -> i64 {

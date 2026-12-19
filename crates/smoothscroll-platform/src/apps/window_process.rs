@@ -3,7 +3,7 @@
 //! (`app_under_cursor`, `app_under_point`, `app_from_hwnd`, `foreground_app`,
 //! `cursor_position`).
 
-use super::monitor::{monitor_for_point, monitor_for_window, primary_refresh_hz};
+use super::monitor::{monitor_for_hm, monitor_for_point, monitor_for_window, primary_refresh_hz};
 use super::uwp::{
     find_core_window_child, find_uwp_core_window, lookup_uwp_target, record_uwp_target,
 };
@@ -15,6 +15,7 @@ use crate::{AppTarget, MonitorInfo};
 use std::{collections::HashMap, ffi::c_void, mem::size_of, ptr, sync::Arc, sync::Mutex};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, POINT};
+use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -80,6 +81,9 @@ pub(super) struct AppCore {
 
 struct CachedCore {
     root: isize,
+    /// PID owning `root` when the entry was built; validated on lookup so a
+    /// reused HWND cannot inherit another process's metadata.
+    root_pid: u32,
     at_ms: u64,
     core: AppCore,
     display_resolved: bool,
@@ -89,6 +93,27 @@ struct CachedCore {
 }
 
 static CORE_CACHE: Mutex<Option<CachedCore>> = Mutex::new(None);
+
+/// Hook-path target snapshot: `resolve_core` + monitor identity wrapped in an
+/// `Arc` and reused while the cursor stays on the same root window/monitor of
+/// the same process. On a hit the hook thread only pays `WindowFromPoint`,
+/// `GetAncestor`, `MonitorFromPoint` and `GetWindowThreadProcessId` — no
+/// string allocation, process lookup or monitor query.
+const TARGET_CACHE_TTL_MS: u64 = 800;
+
+struct CachedTarget {
+    /// Root window HWND the target was resolved from.
+    root: isize,
+    /// Monitor HMONITOR under the event point.
+    mon: isize,
+    /// PID owning `root` (validated on hit so a reused HWND cannot inherit a
+    /// stale target; for UWP this is the frame-host PID, not the hosted app).
+    pid: u32,
+    at_ms: u64,
+    target: Arc<AppTarget>,
+}
+
+static TARGET_CACHE: Mutex<Option<CachedTarget>> = Mutex::new(None);
 
 // ---------------------------------------------------------------------------
 // UTF-16 / window helpers
@@ -479,8 +504,10 @@ fn process_meta(pid: u32, resolve_display: bool) -> Option<Arc<ProcessMeta>> {
 pub(super) fn resolve_core(root: HWND, need_display: bool, allow_top_uwp: bool) -> Option<AppCore> {
     let root_key = root.0 as isize;
     let now = crate::monotonic_ms();
+    let root_pid = window_pid(root);
     if let Some(cached) = lock(&CORE_CACHE).as_ref() {
         if cached.root == root_key
+            && cached.root_pid == root_pid
             && now.saturating_sub(cached.at_ms) < CORE_CACHE_TTL_MS
             && (cached.display_resolved || !need_display)
             && (cached.uwp_resolved || !allow_top_uwp)
@@ -490,7 +517,6 @@ pub(super) fn resolve_core(root: HWND, need_display: bool, allow_top_uwp: bool) 
     }
 
     let root_class = class_name(root);
-    let root_pid = window_pid(root);
     if root_pid == 0 {
         return None;
     }
@@ -563,6 +589,7 @@ pub(super) fn resolve_core(root: HWND, need_display: bool, allow_top_uwp: bool) 
 
     *lock(&CORE_CACHE) = Some(CachedCore {
         root: root_key,
+        root_pid,
         at_ms: now,
         core: core.clone(),
         display_resolved: meta.display_resolved,
@@ -625,8 +652,58 @@ pub fn cursor_position() -> (i32, i32) {
 /// cheap default, the top-level UWP `EnumWindows` scan is skipped (a cached
 /// mapping or the cheap child scan is used instead), and the monitor cache entry
 /// carries identity/geometry only. Full-resolution callers upgrade all three.
+///
+/// The hook callback itself uses [`app_under_point_arc`] so repeat events can
+/// share one cached `Arc<AppTarget>`; this wrapper returns an owned target.
 pub(crate) fn app_under_point(x: i32, y: i32) -> Option<AppTarget> {
     app_under_point_impl(x, y, false)
+}
+
+/// Hook-thread target resolution returning the shared cached target.
+///
+/// Same lazy semantics as [`app_under_point`] on a miss, but the resolved
+/// `AppTarget` is cached behind `Arc` while the cursor stays on the same root
+/// window, monitor and process (TTL [`TARGET_CACHE_TTL_MS`]). Repeat physical
+/// wheel events therefore return an `Arc::clone` with no String allocations.
+pub(crate) fn app_under_point_arc(x: i32, y: i32) -> Option<Arc<AppTarget>> {
+    init_dpi_awareness();
+    // SAFETY: plain point query; the returned window is only inspected.
+    let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let root = root_of(hwnd);
+    let root_key = root.0 as isize;
+    let root_pid = window_pid(root);
+    // SAFETY: plain coordinate query; a null HMONITOR only means no cache hit.
+    let hmon = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    let mon_key = hmon.0 as isize;
+    let now = crate::monotonic_ms();
+
+    {
+        let guard = lock(&TARGET_CACHE);
+        if let Some(cached) = guard.as_ref() {
+            if cached.root == root_key
+                && cached.mon == mon_key
+                && now.saturating_sub(cached.at_ms) < TARGET_CACHE_TTL_MS
+                && root_pid == cached.pid
+            {
+                return Some(Arc::clone(&cached.target));
+            }
+        }
+    }
+
+    let core = resolve_core(root, false, false)?;
+    let mon = monitor_for_hm(hmon, false).or_else(|| monitor_for_window(root, false));
+    let target = Arc::new(attach_monitor(core, mon));
+    *lock(&TARGET_CACHE) = Some(CachedTarget {
+        root: root_key,
+        mon: mon_key,
+        pid: root_pid,
+        at_ms: now,
+        target: Arc::clone(&target),
+    });
+    Some(target)
 }
 
 fn app_under_point_impl(x: i32, y: i32, full: bool) -> Option<AppTarget> {
@@ -666,12 +743,25 @@ pub fn app_from_hwnd(hwnd: isize) -> Option<AppTarget> {
 /// Resolve the current foreground window/app.
 pub fn foreground_app() -> Option<AppTarget> {
     init_dpi_awareness();
-    // SAFETY: plain query; null means no foreground window (e.g. locked desktop).
-    let fg = unsafe { GetForegroundWindow() };
-    if fg.0.is_null() {
+    let fg = foreground_window_hwnd();
+    if fg == 0 {
         return None;
     }
-    app_from_hwnd(fg.0 as isize)
+    app_from_hwnd(fg)
+}
+
+/// Raw HWND of the current foreground window (`0` when there is none, e.g.
+/// the locked desktop).
+pub fn foreground_window_hwnd() -> isize {
+    // SAFETY: plain query; null means no foreground window (e.g. locked desktop).
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            0
+        } else {
+            fg.0 as isize
+        }
+    }
 }
 
 /// Refresh rate of the monitor under the cursor (fallback: primary, then 60).

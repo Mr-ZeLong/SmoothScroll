@@ -1689,7 +1689,7 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
             extra_info: ev.extra_info,
             target_pid: ev.target.as_ref().map(|t| t.pid),
             target_process: ev.target.as_ref().map(|t| t.process_name.clone()),
-            device_key: ev.device_key.clone(),
+            device_key: ev.device_key.as_deref().map(str::to_owned),
             touchpad: ev.touchpad_device,
             time_ms: ev.time_ms,
         };

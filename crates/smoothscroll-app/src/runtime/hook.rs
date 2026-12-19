@@ -83,7 +83,7 @@ impl Runtime {
 /// physical event unless it is explicitly captured.
 fn hook_callback(
     event: RawWheelEvent,
-    routing: &Arc<RwLock<smoothscroll_core::settings::AppSettings>>,
+    routing: &Arc<RwLock<Arc<smoothscroll_core::settings::AppSettings>>>,
     os_reduce: &Arc<AtomicBool>,
     allow_injected: bool,
     own_pid: u32,
@@ -100,12 +100,13 @@ fn hook_callback(
     }
     // `--allow-injected` lets tests drive the full pipeline with SendInput;
     // injected events do not carry a resolved target, so resolve under cursor.
-    // Move the target out of the event instead of cloning it: the remaining
-    // `event.*` fields read below are Copy or borrowed, so no clone is needed.
-    let target = match event.target {
+    // Move the shared target out of the event instead of cloning it: the
+    // remaining `event.*` fields read below are Copy or borrowed, so no clone
+    // is needed (and the target's strings are never copied on the hook thread).
+    let target: Arc<platform::AppTarget> = match event.target {
         Some(target) => target,
         None if event.injected && allow_injected => match platform::app_under_cursor() {
-            Some(target) => target,
+            Some(target) => Arc::new(target),
             None => return false,
         },
         None => return false,
@@ -118,7 +119,10 @@ fn hook_callback(
     let own_window = is_own_window_pid(target.pid, own_pid, ui_pid);
     let os_reduce_motion = os_reduce.load(Ordering::Relaxed);
     let decision: RouteDecision = {
-        let settings = routing.read().unwrap_or_else(|p| p.into_inner());
+        // Clone the settings Arc under a short read lock; routing runs on the
+        // snapshot without holding the lock, so a concurrent settings write
+        // (UI save / hotkey toggle) never blocks the hook thread.
+        let settings = routing.read().unwrap_or_else(|p| p.into_inner()).clone();
         let input = RouteInput {
             process_name: &target.process_name,
             monitor_device_name: &target.monitor_device,
@@ -142,10 +146,7 @@ fn hook_callback(
                 event.delta,
                 decision.pass,
                 target.process_name,
-                {
-                    let s = routing.read().unwrap_or_else(|p| p.into_inner());
-                    s.enabled
-                }
+                { routing.read().unwrap_or_else(|p| p.into_inner()).enabled }
             ));
         }
         return false;
@@ -153,6 +154,7 @@ fn hook_callback(
     wheel_tx
         .send(EngineMsg::Wheel(WheelJob {
             decision,
+            target,
             at_ms: event.time_ms as f64,
             raw_delta: event.delta,
             source,

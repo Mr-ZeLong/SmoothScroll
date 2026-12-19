@@ -157,7 +157,7 @@ fn monitor_info_from_hm(hmon: HMONITOR, index: usize, full: bool) -> Option<Moni
     })
 }
 
-fn monitor_for_hm(hmon: HMONITOR, full: bool) -> Option<MonitorInfo> {
+pub(super) fn monitor_for_hm(hmon: HMONITOR, full: bool) -> Option<MonitorInfo> {
     if hmon.0.is_null() {
         return None;
     }

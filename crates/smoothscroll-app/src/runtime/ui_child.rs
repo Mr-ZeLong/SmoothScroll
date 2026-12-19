@@ -84,7 +84,7 @@ pub(super) fn run_ui_child(args: Args) -> i32 {
     let main_wake =
         platform::WakeEvent::open_or_create(&config::main_wake_event_name(&paths.config_dir));
     if main_wake.is_none() {
-        paths.log("ui child: main wake event unavailable; runtime relies on 150 ms file poll");
+        paths.log("ui child: main wake event unavailable; runtime relies on 300 ms file poll");
     }
     platform::set_main_wake(main_wake);
     let (shared, _loaded) = load_shared(&paths, &args);

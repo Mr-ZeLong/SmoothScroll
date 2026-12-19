@@ -1091,3 +1091,91 @@ fn resolved_config_matches_direct_settings_resolution() {
         assert_eq!(direct.v3_active(), routed.v3_active());
     }
 }
+
+#[test]
+fn canonical_process_key_cow_fast_paths_and_exact_equivalence() {
+    use crate::settings::{canonical_process_key, canonical_process_key_cow};
+    use std::borrow::Cow;
+
+    // Already-lowercase names (including trims/quotes/paths/`.exe`) borrow
+    // from the input: no allocation on the common hook path.
+    let borrowed: &[(&str, &str)] = &[
+        ("chrome", "chrome"),
+        ("chrome.exe", "chrome"),
+        ("  chrome.exe  ", "chrome"),
+        ("msedge", "msedge"),
+        (
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "chrome",
+        ),
+        (r"D:\Apps\notes", "notes"),
+        ("\"chrome\"", "chrome"),
+        ("foo.exe.EXE", "foo.exe"),
+        ("", ""),
+        ("   ", ""),
+        ("\"\"", ""),
+        ("C:\\", ""),
+    ];
+    for &(name, expected) in borrowed {
+        let key = canonical_process_key_cow(name);
+        assert!(
+            matches!(key, Cow::Borrowed(_)),
+            "{name:?} should borrow, got {key:?}"
+        );
+        assert_eq!(key, expected, "{name:?}");
+        assert_eq!(canonical_process_key(name), expected, "{name:?}");
+    }
+
+    // Uppercase inputs allocate the lowercased key; result still matches the
+    // owned canonical form exactly.
+    let owned: &[(&str, &str)] = &[
+        ("CHROME.EXE", "chrome"),
+        ("Chrome", "chrome"),
+        ("\"Chrome.EXE\"", "chrome"),
+        (
+            r"C:\Program Files\Google\Chrome\Application\Chrome.EXE",
+            "chrome",
+        ),
+        ("MSEDGE", "msedge"),
+        ("Foo.Exe", "foo"),
+        ("Foo.exe.EXE", "foo.exe"),
+    ];
+    for &(name, expected) in owned {
+        let key = canonical_process_key_cow(name);
+        assert!(
+            matches!(key, Cow::Owned(_)),
+            "{name:?} should lowercase into an owned key, got {key:?}"
+        );
+        assert_eq!(key, expected, "{name:?}");
+        assert_eq!(canonical_process_key(name), expected, "{name:?}");
+    }
+}
+
+#[test]
+fn resolve_profile_choice_keeps_legacy_unsanitized_app_key_fallback() {
+    let mut s = settings_with_v3();
+    let mut p_app = ScrollProfile::default();
+    p_app.id = "p_app".into();
+    p_app.name = "App".into();
+    p_app.step_size_px = 200.0;
+    s.profiles = vec![p_app];
+    // Unsanitized legacy config: uppercase/path/`.exe` key that `sanitize()`
+    // would normally have canonicalized.
+    s.app_profiles
+        .insert("Chrome.EXE".to_owned(), "p_app".to_owned());
+
+    for process in [
+        "chrome",
+        "chrome.exe",
+        "CHROME.EXE",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    ] {
+        match resolve_profile_choice(&s, process, r"\\.\DISPLAY1") {
+            ProfileChoice::Profile(p) => {
+                assert_eq!(p.id, "p_app", "process {process:?}");
+                assert_eq!(p.step_size_px, 200.0, "process {process:?}");
+            }
+            other => panic!("process {process:?} resolved to {other:?}"),
+        }
+    }
+}

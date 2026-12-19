@@ -13,6 +13,9 @@ use crate::shared::Shared;
 #[derive(Clone, Debug)]
 pub struct WheelJob {
     pub decision: RouteDecision,
+    /// Shared target resolved by the hook. Carries the process name used for
+    /// trace lines and stats keys without cloning it into `RouteDecision`.
+    pub target: Arc<platform::AppTarget>,
     pub at_ms: f64,
     pub raw_delta: i32,
     pub source: InputSource,
@@ -77,14 +80,17 @@ fn run(
         match msg {
             EngineMsg::Wheel(job) => {
                 let idx = axis_idx(job.decision.axis);
-                let process = job.decision.process_name.as_str();
+                let process = job.target.process_name.as_str();
                 // Only touch the reused process buffer when the routed app
                 // actually changes; `clear`+`push_str` keeps its capacity.
                 if last_process[idx] != process {
                     last_process[idx].clear();
                     last_process[idx].push_str(process);
-                    last_stats_key[idx] =
-                        smoothscroll_core::settings::canonical_process_key(process);
+                    // Canonical stats key: borrows when the process name is
+                    // already canonical lowercase; copy into the reused buffer.
+                    let key = smoothscroll_core::settings::canonical_process_key_cow(process);
+                    last_stats_key[idx].clear();
+                    last_stats_key[idx].push_str(&key);
                 }
                 engine.on_wheel(
                     job.decision.axis,
@@ -113,7 +119,7 @@ fn run(
                         job.source,
                         job.decision.capture,
                         job.decision.pass,
-                        job.decision.process_name,
+                        job.target.process_name,
                         job.at_ms,
                         job.decision.effective.step_size_px,
                         job.decision.effective.quantum,

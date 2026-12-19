@@ -8,7 +8,7 @@ use super::*;
 pub(super) struct LoopWaitInputs {
     pub(super) now: Instant,
     /// A live UI child: wait is capped at [`UI_LOOP_MAX_WAIT_MS`] so the
-    /// 150 ms file fallback / snapshot / child reaping stay responsive.
+    /// 300 ms file fallback / snapshot / child reaping stay responsive.
     pub(super) ui_child: bool,
     /// Next due time of the 1 s hook-health check.
     pub(super) health_due: Instant,
@@ -18,11 +18,11 @@ pub(super) struct LoopWaitInputs {
     pub(super) stats_due: Instant,
     /// Next due time of the foreground / reduce-motion poll.
     pub(super) foreground_due: Instant,
-    /// Next due time of the runtime file fallback poll (150 ms); only drives
+    /// Next due time of the runtime file fallback poll (300 ms); only drives
     /// the wait while a UI child is alive (tray-only the 1 s idle wait is the
     /// fallback for external settings edits).
     pub(super) file_due: Instant,
-    /// Next due time of the runtime snapshot publish (150 ms); only drives
+    /// Next due time of the runtime snapshot publish (300 ms); only drives
     /// the wait while a UI child is alive.
     pub(super) ui_due: Instant,
     /// Deadline of a failed-toggle retry (`None` when clean).
@@ -35,8 +35,8 @@ pub(super) struct LoopWaitInputs {
 /// * Tray-only: `min(1000, next due check)` — idle max 1000 ms; a pending
 ///   dirty-toggle retry due sooner (e.g. the 500 ms first backoff) shortens
 ///   the wait to that exact deadline.
-/// * UI child alive: capped at 150 ms (file poll / snapshot / child reaping),
-///   with the same deadline checks (foreground poll every 150 ms).
+/// * UI child alive: capped at 300 ms (file poll / snapshot / child reaping),
+///   with the same deadline checks (foreground poll every 300 ms).
 /// * A deadline already due yields 1 ms (never 0: the caller re-runs the due
 ///   checks first, so an overdue deadline cannot busy-spin at 0 ms).
 /// * Always clamped to `1..=1000` ms; the 1000 ms cap is also the tray-only
@@ -81,7 +81,7 @@ impl Runtime {
             display_due: self.last_display_check + DISPLAY_REFRESH_INTERVAL,
             stats_due: self.last_stats_check + STATS_SAVE_INTERVAL,
             foreground_due: self.last_foreground_poll + self.foreground_poll_interval(),
-            file_due: self.last_file_poll + FILE_POLL_INTERVAL,
+            file_due: self.last_file_poll + FILE_POLL_INTERVAL_UI,
             ui_due: self.last_runtime_write + RUNTIME_SNAPSHOT_INTERVAL,
             retry_due: if self.dirty { self.dirty_since } else { None },
         })

@@ -10,9 +10,8 @@
 //! (settings reload, toggle save/retry, hotkey/tooltip, stats) and
 //! [`ui_child`] (on-demand UI child spawn/forward/watchdog and preview).
 
-use smoothscroll_core::stats::DailyStats;
 use smoothscroll_platform as platform;
-use smoothscroll_platform::TrayEvent;
+use smoothscroll_platform::{AppTarget, TrayEvent};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -22,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{self, AppPaths, SettingsSaveOutcome};
 use crate::engine_worker::{spawn_engine_worker, EngineMsg};
-use crate::shared::Shared;
+use crate::shared::{RuntimeFile, Shared};
 
 mod health;
 mod hook;
@@ -88,27 +87,33 @@ const TOGGLE_SAVE_LOCK_TIMEOUT: Duration = Duration::from_millis(300);
 /// event and computes its timeout from the next due deadline
 /// ([`wake::next_loop_wait_ms`]); these gates still run whenever the loop wakes or a
 /// deadline is due, so a missed event degrades to the old polling latency.
-/// The 150 ms file poll is the fallback for a UI child save / stats-reset
+/// The 300 ms file poll is the fallback for a UI child save / stats-reset
 /// request when the event is unavailable; while a UI child is alive the loop
-/// wakes at least every 150 ms so it stays effective. Tray-only the loop wakes
-/// at most every 1 s (event wake covers tray/hotkey; the 150 ms file gate only
+/// wakes at least every 300 ms so it stays effective. Tray-only the loop wakes
+/// at most every 1 s (event wake covers tray/hotkey; the 300 ms file gate only
 /// runs on those wakeups, so an external settings edit converges within ~1 s).
-const FILE_POLL_INTERVAL: Duration = Duration::from_millis(150);
-/// UI-child foreground/current-app poll (previously 250 ms).
-const FOREGROUND_POLL_INTERVAL_UI: Duration = Duration::from_millis(150);
+const FILE_POLL_INTERVAL_UI: Duration = Duration::from_millis(300);
+/// UI-child foreground/current-app poll (previously 150 ms).
+const FOREGROUND_POLL_INTERVAL_UI: Duration = Duration::from_millis(300);
+/// Reuse the last foreground resolution while the foreground window HWND is
+/// unchanged for up to this long: skips the HWND -> PID -> exe/title/UWP
+/// resolution on the UI-open 300 ms poll and the 1 s health check. A change of
+/// foreground window (including the lock screen), an unknown HWND (0) or an
+/// expired entry forces a full resolve.
+const FOREGROUND_CACHE_TTL: Duration = Duration::from_secs(5);
 /// Tray-only OS reduce-motion poll: 1 s matches the idle wake cadence instead
 /// of waking the loop 4x/s.
 const REDUCE_MOTION_POLL_INTERVAL_IDLE: Duration = Duration::from_millis(1000);
 /// `ui-runtime.json` publish cadence while a UI child is alive; matched to the
-/// 150 ms UI loop wake so a changed snapshot is written (and the UI woken) on
+/// 300 ms UI loop wake so a changed snapshot is written (and the UI woken) on
 /// the same wakeup that observed the change.
-const RUNTIME_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(150);
+const RUNTIME_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(300);
 /// Stats save cadence.
 const STATS_SAVE_INTERVAL: Duration = Duration::from_millis(1000);
-/// Main-loop wait bounds (see [`wake::next_loop_wait_ms`]): max 150 ms while a UI
+/// Main-loop wait bounds (see [`wake::next_loop_wait_ms`]): max 300 ms while a UI
 /// child is alive (file poll / snapshot / child reap fallbacks), max 1000 ms
 /// tray-only, always at least 1 ms so an overdue deadline never busy-spins.
-const UI_LOOP_MAX_WAIT_MS: u32 = 150;
+const UI_LOOP_MAX_WAIT_MS: u32 = 300;
 const IDLE_LOOP_MAX_WAIT_MS: u32 = 1000;
 const MIN_LOOP_WAIT_MS: u32 = 1;
 const MAX_LOOP_WAIT_MS: u32 = 1000;
@@ -194,7 +199,7 @@ pub fn run(args: Args) -> i32 {
         }
     }
 
-    let routing = Arc::new(RwLock::new(loaded.settings.clone()));
+    let routing = Arc::new(RwLock::new(Arc::new(loaded.settings.clone())));
     let os_reduce = Arc::new(AtomicBool::new(platform::is_os_reduce_motion()));
     let active = Arc::new(AtomicBool::new(false));
     // UI child PID shared with the mouse-hook callback and foreground polling:
@@ -245,13 +250,18 @@ pub fn run(args: Args) -> i32 {
         hook_last_install: Instant::now() - HOOK_MISSING_RETRY,
         session_locked: false,
         last_display_check: Instant::now(),
-        last_stats_saved: shared.stats(),
+        last_stats_rev: shared.stats_rev(),
         last_stats_check: Instant::now(),
         last_foreground_poll: Instant::now() - Duration::from_secs(10),
+        last_foreground_hwnd: 0,
+        last_foreground_resolve: Instant::now() - FOREGROUND_CACHE_TTL,
+        foreground_locked: false,
+        foreground_elevated: false,
+        foreground_app: None,
         settings_mtime,
         last_file_poll: Instant::now(),
         last_runtime_write: Instant::now() - Duration::from_secs(10),
-        last_runtime_json: String::new(),
+        last_runtime_file: None,
     };
 
     runtime.start_runtime();
@@ -298,7 +308,10 @@ struct Runtime {
     args: Args,
     paths: AppPaths,
     shared: Arc<Shared>,
-    routing: Arc<RwLock<smoothscroll_core::settings::AppSettings>>,
+    /// Hot-path routing snapshot read by the mouse-hook callback: the inner
+    /// `Arc<AppSettings>` is replaced by pointer swap under a short write lock,
+    /// so hook callbacks only clone a pointer under a read lock.
+    routing: Arc<RwLock<Arc<smoothscroll_core::settings::AppSettings>>>,
     os_reduce: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
     wake: Option<platform::PacerWake>,
@@ -349,13 +362,22 @@ struct Runtime {
     hook_last_install: Instant,
     session_locked: bool,
     last_display_check: Instant,
-    last_stats_saved: DailyStats,
+    /// Stats revision last persisted to `stats.json` (or observed at startup).
+    last_stats_rev: u64,
     last_stats_check: Instant,
     last_foreground_poll: Instant,
+    /// Foreground-window cache: full `foreground_app()` resolution only runs
+    /// when the HWND changed, is unknown (0), or the cached result is older
+    /// than [`FOREGROUND_CACHE_TTL`].
+    last_foreground_hwnd: isize,
+    last_foreground_resolve: Instant,
+    foreground_locked: bool,
+    foreground_elevated: bool,
+    foreground_app: Option<AppTarget>,
     settings_mtime: Option<SystemTime>,
     last_file_poll: Instant,
     last_runtime_write: Instant,
-    last_runtime_json: String,
+    last_runtime_file: Option<RuntimeFile>,
 }
 
 impl Runtime {
@@ -377,7 +399,7 @@ impl Runtime {
             None => {
                 platform::set_main_wake(None);
                 self.paths.log(
-                    "main wake event unavailable; runtime loop relies on timed waits (150/1000 ms)",
+                    "main wake event unavailable; runtime loop relies on timed waits (300/1000 ms)",
                 );
             }
         }

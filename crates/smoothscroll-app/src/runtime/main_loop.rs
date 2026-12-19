@@ -24,7 +24,7 @@ impl Runtime {
         // wake event (tray/hotkey/UI save/reset/quit) rather than a timeout.
         // The first pass is treated as woken so startup file/state checks run
         // immediately. An event wake forces an immediate settings-file mtime
-        // check even if the 150 ms gate has not elapsed, so a UI child save is
+        // check even if the 300 ms gate has not elapsed, so a UI child save is
         // reloaded in milliseconds instead of waiting for the next idle tick.
         let mut woken = true;
         while !quit {
@@ -91,7 +91,7 @@ impl Runtime {
 
             // --- foreground/monitor polling --------------------------------
             // A live UI child needs the current-app/monitor snapshot at the
-            // UI wake cadence (150 ms); tray-only only needs the OS
+            // UI wake cadence (300 ms); tray-only only needs the OS
             // reduce-motion preference, polled at the 1 s idle cadence.
             if self.last_foreground_poll.elapsed() >= self.foreground_poll_interval() {
                 self.last_foreground_poll = Instant::now();
@@ -108,11 +108,11 @@ impl Runtime {
 
             // --- pick up settings written by the UI child -------------------
             // A `woken` event (UI save / stats reset request / quit / tray or
-            // hotkey signal) forces an immediate mtime check; the 150 ms gate
+            // hotkey signal) forces an immediate mtime check; the 300 ms gate
             // stays as the fallback when the event is unavailable. Tray-only
             // idle wakes at most every 1 s, so an external settings edit
             // converges within ~1 s there.
-            if woken || self.last_file_poll.elapsed() >= FILE_POLL_INTERVAL {
+            if woken || self.last_file_poll.elapsed() >= FILE_POLL_INTERVAL_UI {
                 self.last_file_poll = Instant::now();
                 self.poll_settings_reload();
                 self.poll_stats_reset_request();
@@ -139,7 +139,7 @@ impl Runtime {
             }
 
             // Block on the named main wake event until the next due deadline:
-            // at most 150 ms with a live UI child (file poll / snapshot / child
+            // at most 300 ms with a live UI child (file poll / snapshot / child
             // reap fallback), at most 1000 ms tray-only, or sooner when a
             // dirty retry or health/stats/display deadline is due. Tray and
             // hotkey threads and the UI child signal the event after queueing

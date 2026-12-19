@@ -1,9 +1,14 @@
 //! Unit tests for the runtime module (moved from the former inline test module).
 
-use super::health::is_own_window_pid;
+use super::health::{foreground_cache_fresh, is_own_window_pid};
+use super::settings::{persist_stats_if_changed, publish_routing_snapshot};
+use super::snapshot::snapshot_unchanged;
 use super::wake::{next_loop_wait_ms, LoopWaitInputs};
 use super::*;
 use crate::config;
+use crate::shared::{RuntimeFile, Shared};
+use smoothscroll_core::settings::AppSettings;
+use smoothscroll_core::stats::DailyStats;
 
 #[test]
 fn own_window_pid_covers_runtime_and_ui_child() {
@@ -53,21 +58,21 @@ fn idle_tray_only_wait_is_capped_at_one_second() {
     fg.foreground_due = now + Duration::from_millis(400);
     assert_eq!(next_loop_wait_ms(&fg), 400);
     // File/snapshot deadlines are UI-child-only fallbacks: tray-only they
-    // never pull the idle wait down to the 150 ms poll gate.
+    // never pull the idle wait down to the 300 ms poll gate.
     let mut file = wait_inputs(now, false);
-    file.file_due = now + Duration::from_millis(150);
-    file.ui_due = now + Duration::from_millis(150);
+    file.file_due = now + Duration::from_millis(300);
+    file.ui_due = now + Duration::from_millis(300);
     assert_eq!(next_loop_wait_ms(&file), 1000);
 }
 
 #[test]
-fn ui_child_wait_stays_in_100_to_250_ms_window() {
+fn ui_child_wait_stays_in_250_to_400_ms_window() {
     let now = Instant::now();
-    // UI child open: wait is capped at 150 ms (inside the 100-250 ms UI
+    // UI child open: wait is capped at 300 ms (inside the 250-400 ms UI
     // responsiveness window) even when all deadlines are far away.
-    assert_eq!(next_loop_wait_ms(&wait_inputs(now, true)), 150);
+    assert_eq!(next_loop_wait_ms(&wait_inputs(now, true)), 300);
     // The file-poll fallback and snapshot publish drive the wait when they
-    // are due sooner than the 150 ms cap.
+    // are due sooner than the 300 ms cap.
     let mut file = wait_inputs(now, true);
     file.file_due = now + Duration::from_millis(40);
     assert_eq!(next_loop_wait_ms(&file), 40);
@@ -80,7 +85,11 @@ fn ui_child_wait_stays_in_100_to_250_ms_window() {
     // Longer health/stats deadlines cannot extend the wait past the cap.
     let mut health = wait_inputs(now, true);
     health.health_due = now + Duration::from_millis(500);
-    assert_eq!(next_loop_wait_ms(&health), 150);
+    assert_eq!(next_loop_wait_ms(&health), 300);
+    // The UI foreground poll itself (300 ms) is the cap when nothing is sooner.
+    let mut fg_far = wait_inputs(now, true);
+    fg_far.foreground_due = now + Duration::from_millis(350);
+    assert_eq!(next_loop_wait_ms(&fg_far), 300);
 }
 
 #[test]
@@ -95,17 +104,31 @@ fn dirty_retry_deadline_shortens_wait_and_is_clamped() {
     // retry on the first wake at/after the deadline.
     input.retry_due = Some(now + Duration::from_millis(8000));
     assert_eq!(next_loop_wait_ms(&input), 1000);
-    // A dirty UI child keeps the 150 ms UI cap, which wins over a 500 ms
+    // A dirty UI child keeps the 300 ms UI cap, which wins over a 500 ms
     // retry backoff ...
     let mut ui = wait_inputs(now, true);
     ui.retry_due = Some(now + Duration::from_millis(500));
-    assert_eq!(next_loop_wait_ms(&ui), 150);
+    assert_eq!(next_loop_wait_ms(&ui), 300);
     // ... unless the retry deadline is due sooner than the cap.
     ui.retry_due = Some(now + Duration::from_millis(120));
     assert_eq!(next_loop_wait_ms(&ui), 120);
     // An already-overdue retry yields 1 ms (never 0 = busy spin).
     input.retry_due = Some(now - Duration::from_millis(5));
     assert_eq!(next_loop_wait_ms(&input), 1);
+}
+
+#[test]
+fn ui_open_cadence_constants_are_300ms_and_idle_stays_1s() {
+    assert_eq!(FILE_POLL_INTERVAL_UI, Duration::from_millis(300));
+    assert_eq!(FOREGROUND_POLL_INTERVAL_UI, Duration::from_millis(300));
+    assert_eq!(RUNTIME_SNAPSHOT_INTERVAL, Duration::from_millis(300));
+    assert_eq!(UI_LOOP_MAX_WAIT_MS, 300);
+    assert_eq!(IDLE_LOOP_MAX_WAIT_MS, 1000);
+    assert_eq!(
+        REDUCE_MOTION_POLL_INTERVAL_IDLE,
+        Duration::from_millis(1000)
+    );
+    assert_eq!(STATS_SAVE_INTERVAL, Duration::from_millis(1000));
 }
 
 #[test]
@@ -128,6 +151,134 @@ fn wait_is_never_zero_and_tracks_stats_deadline() {
     assert_eq!(next_loop_wait_ms(&sub), 1);
     sub.health_due = now + Duration::from_micros(1400);
     assert_eq!(next_loop_wait_ms(&sub), 2);
+    // UI child: overdue deadlines and sub-millisecond remainders still clamp
+    // to 1 ms, never 0 (no busy spin).
+    let mut ui = wait_inputs(now, true);
+    ui.file_due = now;
+    ui.ui_due = now;
+    ui.foreground_due = now;
+    ui.health_due = now;
+    assert_eq!(next_loop_wait_ms(&ui), 1);
+    let mut ui_sub = wait_inputs(now, true);
+    ui_sub.file_due = now + Duration::from_micros(400);
+    assert_eq!(next_loop_wait_ms(&ui_sub), 1);
+}
+
+#[test]
+fn foreground_cache_reuses_only_unchanged_nonzero_hwnd_within_ttl() {
+    let hwnd = 0x1234;
+    assert!(foreground_cache_fresh(hwnd, hwnd, Duration::from_millis(0)));
+    assert!(foreground_cache_fresh(
+        hwnd,
+        hwnd,
+        FOREGROUND_CACHE_TTL - Duration::from_millis(1)
+    ));
+    // Expired: resolve again.
+    assert!(!foreground_cache_fresh(hwnd, hwnd, FOREGROUND_CACHE_TTL));
+    assert!(!foreground_cache_fresh(
+        hwnd,
+        hwnd,
+        FOREGROUND_CACHE_TTL + Duration::from_millis(1)
+    ));
+    // App switch / lock screen / secure desktop: HWND changes -> full resolve.
+    assert!(!foreground_cache_fresh(
+        0x5678,
+        hwnd,
+        Duration::from_millis(10)
+    ));
+    // Unknown foreground window: never cached.
+    assert!(!foreground_cache_fresh(0, 0, Duration::from_millis(10)));
+    assert!(!foreground_cache_fresh(0, hwnd, Duration::from_millis(10)));
+}
+
+#[test]
+fn runtime_snapshot_skips_unchanged_and_rewrites_missing_or_changed() {
+    let rf = RuntimeFile {
+        app_process: "chrome.exe".to_owned(),
+        app_display: "Chrome".to_owned(),
+        hook_ok: true,
+        pacer_label: "High-resolution timer · 160 Hz".to_owned(),
+        ..RuntimeFile::default()
+    };
+    // First snapshot always writes; a missing/tampered file is rewritten even
+    // when the state is unchanged.
+    assert!(!snapshot_unchanged(None, &rf, true));
+    assert!(!snapshot_unchanged(None, &rf, false));
+    assert!(!snapshot_unchanged(Some(&rf), &rf, false));
+    // Same structured snapshot + existing file: skip serialization and write.
+    assert!(snapshot_unchanged(Some(&rf), &rf, true));
+    // Any field change rewrites.
+    let mut changed = rf.clone();
+    changed.app_process = "feishu.exe".to_owned();
+    assert!(!snapshot_unchanged(Some(&rf), &changed, true));
+    let mut changed = rf.clone();
+    changed.hook_ok = false;
+    assert!(!snapshot_unchanged(Some(&rf), &changed, true));
+    let mut changed = rf.clone();
+    changed.os_reduce_motion = true;
+    assert!(!snapshot_unchanged(Some(&rf), &changed, true));
+    let mut changed = rf.clone();
+    changed.pacer_label = "Compositor / VSync · 60 Hz".to_owned();
+    assert!(!snapshot_unchanged(Some(&rf), &changed, true));
+}
+
+#[test]
+fn routing_snapshot_publish_swaps_arc_without_mutating_old_readers() {
+    let slot = RwLock::new(Arc::new(AppSettings::default()));
+    let old_reader = slot.read().unwrap().clone();
+    let mut next = AppSettings::default();
+    next.enabled = !old_reader.enabled;
+    let expected_enabled = next.enabled;
+    publish_routing_snapshot(&slot, next);
+    let published = slot.read().unwrap().clone();
+    assert_eq!(published.enabled, expected_enabled);
+    // A reader that already cloned the old Arc keeps its consistent snapshot.
+    assert_eq!(old_reader.enabled, !expected_enabled);
+    assert!(!Arc::ptr_eq(&old_reader, &published));
+}
+
+#[test]
+fn stats_save_runs_only_on_revision_change_and_writes_exact_json() {
+    let dir = std::env::temp_dir().join(format!("smoothscroll-stats-rev-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("stats.json");
+    let shared = Shared::new(
+        AppSettings::default(),
+        DailyStats::new("2026-12-19"),
+        None,
+        dir.clone(),
+        dir.join("runtime.log"),
+    );
+    let mut last_rev = shared.stats_rev();
+
+    // Unchanged revision: no write, even if a foreign file sits at the path.
+    std::fs::write(&path, b"sentinel").unwrap();
+    assert_eq!(persist_stats_if_changed(&shared, &path, last_rev), None);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "sentinel");
+
+    // A mutation bumps the revision and persists exact pretty JSON.
+    shared.record_output_key("chrome", 120, 500.0, 8.0);
+    let rev = persist_stats_if_changed(&shared, &path, last_rev).expect("changed rev writes");
+    assert_eq!(rev, last_rev + 1);
+    last_rev = rev;
+    let expected = serde_json::to_string_pretty(&shared.stats()).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+
+    // Same revision again: early return, file untouched.
+    std::fs::write(&path, b"sentinel-2").unwrap();
+    assert_eq!(persist_stats_if_changed(&shared, &path, last_rev), None);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "sentinel-2");
+
+    // Further mutations write again with the new exact content.
+    shared.record_notch(2);
+    let rev2 = persist_stats_if_changed(&shared, &path, last_rev).expect("second change writes");
+    assert_eq!(rev2, last_rev + 1);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        serde_json::to_string_pretty(&shared.stats()).unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

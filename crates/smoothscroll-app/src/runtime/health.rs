@@ -27,6 +27,15 @@ fn is_lock_screen_process(process_name: &str) -> bool {
     )
 }
 
+/// Whether the cached foreground resolution may be reused: the foreground
+/// HWND is non-zero, unchanged, and the cached resolution is younger than
+/// [`FOREGROUND_CACHE_TTL`]. An unknown HWND (0) or a changed HWND (app switch,
+/// lock screen, UAC/secure desktop) always forces a full `foreground_app()`
+/// resolution.
+pub(super) fn foreground_cache_fresh(hwnd: isize, last_hwnd: isize, elapsed: Duration) -> bool {
+    hwnd != 0 && hwnd == last_hwnd && elapsed < FOREGROUND_CACHE_TTL
+}
+
 /// True when `target_pid` belongs to this runtime or to the on-demand UI child
 /// that runs the same executable in a separate process. A zero `ui_child_pid`
 /// means "no live UI child" and never matches anything.
@@ -35,15 +44,40 @@ pub(super) fn is_own_window_pid(target_pid: u32, own_pid: u32, ui_child_pid: u32
 }
 
 impl Runtime {
-    /// Foreground/current-app poll cadence: 150 ms while a UI child is alive
+    /// Foreground/current-app poll cadence: 300 ms while a UI child is alive
     /// (its current-app row follows the foreground), 1 s tray-only (only the
-    /// OS reduce-motion preference matters then).
+    /// OS reduce-motion preference matters then). With no UI child the 1 s
+    /// health watchdog is the only foreground consumer; its resolution is
+    /// cached across unchanged HWNDs by [`Runtime::refresh_foreground_if_stale`].
     pub(super) fn foreground_poll_interval(&self) -> Duration {
         if self.ui_child.is_some() {
             FOREGROUND_POLL_INTERVAL_UI
         } else {
             REDUCE_MOTION_POLL_INTERVAL_IDLE
         }
+    }
+
+    /// Refresh the cached foreground resolution unless it is still fresh.
+    /// Full `foreground_app()` (HWND -> PID -> exe/title/UWP) only runs when
+    /// the foreground window changed, is unknown (0), or the cache expired;
+    /// otherwise the cached app and lock-screen/elevated flags are reused.
+    /// Shared by [`Self::poll_foreground_app`] and the 1 Hz health watchdog so
+    /// tray-only does not resolve the foreground every second.
+    fn refresh_foreground_if_stale(&mut self) {
+        let hwnd = platform::foreground_window_hwnd();
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_foreground_resolve);
+        if foreground_cache_fresh(hwnd, self.last_foreground_hwnd, elapsed) {
+            return;
+        }
+        let app = platform::foreground_app();
+        self.last_foreground_hwnd = hwnd;
+        self.last_foreground_resolve = now;
+        self.foreground_locked = app
+            .as_ref()
+            .is_some_and(|app| is_lock_screen_process(&app.process_name));
+        self.foreground_elevated = app.as_ref().is_some_and(|app| app.is_elevated);
+        self.foreground_app = app;
     }
 
     /// Once-per-second hook health / session-lock watchdog.
@@ -56,11 +90,13 @@ impl Runtime {
     /// reach our hook, so stall detection is paused; on unlock both hook and
     /// pacer are refreshed.
     pub(super) fn check_hook_and_session_health(&mut self) {
-        let fg = platform::foreground_app();
-        let locked = fg
-            .as_ref()
-            .is_some_and(|app| is_lock_screen_process(&app.process_name));
-        let fg_elevated = fg.as_ref().is_some_and(|app| app.is_elevated);
+        // Cached foreground resolution: reuses the last app while the
+        // foreground HWND is unchanged, so tray-only does not pay the full
+        // version/UWP resolution every second. A lock screen / secure desktop
+        // changes the foreground HWND (or yields 0) and resolves immediately.
+        self.refresh_foreground_if_stale();
+        let locked = self.foreground_locked;
+        let fg_elevated = self.foreground_elevated;
         if locked != self.session_locked {
             self.session_locked = locked;
             if locked {
@@ -209,10 +245,11 @@ impl Runtime {
 
     /// Resolve the foreground app + monitor into the shared snapshot. Only
     /// needed while a UI child is alive or about to be opened.
-    pub(super) fn poll_foreground_app(&self) {
+    pub(super) fn poll_foreground_app(&mut self) {
+        self.refresh_foreground_if_stale();
         let own_pid = std::process::id();
         let ui_pid = self.ui_child_pid.load(Ordering::Acquire);
-        if let Some(app) = platform::foreground_app() {
+        if let Some(app) = self.foreground_app.as_ref() {
             let own_window = is_own_window_pid(app.pid, own_pid, ui_pid);
             if !own_window && !is_shell_process(&app.process_name) {
                 let mut inner = self.shared.lock();
@@ -222,7 +259,7 @@ impl Runtime {
                     .map(|a| a.pid != app.pid || a.process_name != app.process_name)
                     .unwrap_or(true);
                 if changed {
-                    inner.current_app = Some(app);
+                    inner.current_app = Some(app.clone());
                 }
             }
         }

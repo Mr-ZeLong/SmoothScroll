@@ -147,7 +147,7 @@ impl SmoothApp {
                     settings.enabled
                 ));
                 // Wake the tray runtime immediately so it reloads routing from
-                // the settings file we just wrote; the 150 ms file poll stays
+                // the settings file we just wrote; the 300 ms file poll stays
                 // as a fallback if the event is unavailable.
                 platform::signal_main_wake();
             }
@@ -265,7 +265,7 @@ impl SmoothApp {
                     let today = platform::local_date_string();
                     let stats = normalize_daily_stats(stats, &today);
                     self.last_stats_mtime = stats_mtime;
-                    self.shared.lock().stats = stats;
+                    self.shared.replace_stats(stats);
                     ctx.request_repaint();
                 }
             }
@@ -285,7 +285,7 @@ impl SmoothApp {
         match crate::config::write_file_atomic(&path, now.to_string().as_bytes()) {
             Ok(()) => {
                 // Ask the runtime to consume the request right away (it owns
-                // stats.json); the 150 ms file poll is the fallback.
+                // stats.json); the 300 ms file poll is the fallback.
                 platform::signal_main_wake();
                 self.shared.log("ui child requested stats reset");
                 true

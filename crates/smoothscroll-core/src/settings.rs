@@ -993,7 +993,20 @@ fn dedup_keys(values: &mut Vec<String>) {
 /// lowercase basename with `.exe` stripped. "Chrome.EXE", "chrome" and
 /// `C:\Program Files\...\chrome.exe` all become "chrome".
 pub fn canonical_process_key(name: &str) -> String {
-    canonical_process_key_ref(name).to_ascii_lowercase()
+    canonical_process_key_cow(name).into_owned()
+}
+
+/// Borrowing form of [`canonical_process_key`]: returns a borrowed slice when
+/// the canonical key is already lowercase (the common hook-path case, no
+/// allocation) and only allocates to lowercase names that contain ASCII
+/// uppercase. Semantics are identical to [`canonical_process_key`].
+pub fn canonical_process_key_cow(name: &str) -> std::borrow::Cow<'_, str> {
+    let key = canonical_process_key_ref(name);
+    if key.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(key.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(key)
+    }
 }
 
 /// Check whether a process name appears in a persisted app list without
@@ -1011,7 +1024,7 @@ fn process_list_contains(list: &[String], process_name: &str) -> bool {
 /// Borrowing form of [`canonical_process_key`] for allocation-free matching.
 /// The returned slice is the trimmed basename with one trailing `.exe`
 /// stripped (in any ASCII case), still in its original case.
-fn canonical_process_key_ref(name: &str) -> &str {
+pub(crate) fn canonical_process_key_ref(name: &str) -> &str {
     let trimmed = name.trim().trim_matches('"');
     let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
     const EXE_SUFFIX: &str = ".exe";

@@ -3,9 +3,7 @@
 //! separate, on-demand thread (see `ui::run`) so background memory stays low
 //! while only the tray is active.
 
-use smoothscroll_core::routing::{
-    classify_input_source, resolve_route, RouteDecision, RouteInput,
-};
+use smoothscroll_core::routing::{classify_input_source, resolve_route, RouteDecision, RouteInput};
 use smoothscroll_core::stats::DailyStats;
 use smoothscroll_platform as platform;
 use smoothscroll_platform::{PacerMode, RawWheelEvent, TrayEvent};
@@ -224,8 +222,7 @@ fn load_shared(paths: &AppPaths, args: &Args) -> (Arc<Shared>, config::LoadedSet
         // Preview (`--ui-only`) never persists settings, so it must not touch
         // the registry either; the real runtime/UI child may reconcile only
         // for the default config directory.
-        inner.autostart_allowed =
-            !args.ui_only && !config::is_custom_config_dir(&paths.config_dir);
+        inner.autostart_allowed = !args.ui_only && !config::is_custom_config_dir(&paths.config_dir);
         if let Some(tab) = &args.tab {
             inner.active_tab = crate::shared::Tab::parse(tab);
         }
@@ -292,10 +289,17 @@ fn run_ui_only(args: Args) -> i32 {
             .or_else(|| monitors.iter().find(|m| m.is_primary))
             .cloned();
         let (work, dpi) = match mon {
-            Some(m) => ((m.work_x, m.work_y, m.work_width_px, m.work_height_px), m.dpi.max(96)),
+            Some(m) => (
+                (m.work_x, m.work_y, m.work_width_px, m.work_height_px),
+                m.dpi.max(96),
+            ),
             None => ((0, 0, 1920, 1040), 96),
         };
-        UiRequest::ShowTray { cursor: (cx, cy), work, dpi }
+        UiRequest::ShowTray {
+            cursor: (cx, cy),
+            work,
+            dpi,
+        }
     } else {
         UiRequest::ShowSettings
     };
@@ -471,9 +475,8 @@ impl Runtime {
         // DwmFlush continuously from the background.
         let wake = platform::PacerWake::new();
         if wake.is_none() {
-            self.paths.log(
-                "pacer wake event unavailable; idle gate falls back to 25 ms active polling",
-            );
+            self.paths
+                .log("pacer wake event unavailable; idle gate falls back to 25 ms active polling");
         }
         self.wake = wake.clone();
         self.engine_thread = Some(spawn_engine_worker(
@@ -577,12 +580,14 @@ impl Runtime {
                     self.paths.log("mouse hook installed");
                 } else {
                     self.hook_last_reinstall = Instant::now();
-                    self.paths.log(&format!("mouse hook reinstalled ({reason})"));
+                    self.paths
+                        .log(&format!("mouse hook reinstalled ({reason})"));
                 }
             }
             Err(err) => {
                 self.hook = None;
-                self.paths.log(&format!("mouse hook failed ({reason}): {err}"));
+                self.paths
+                    .log(&format!("mouse hook failed ({reason}): {err}"));
                 self.shared.set_runtime(|r| {
                     r.hook_ok = false;
                     r.hook_error = Some(err);
@@ -627,7 +632,8 @@ impl Runtime {
             }
         });
         if !pacer.is_running() {
-            self.paths.log("pacer failed to start; smooth motion will not advance");
+            self.paths
+                .log("pacer failed to start; smooth motion will not advance");
         }
         self.pacer = Some(pacer);
         self.pacer_compositor = compositor;
@@ -658,7 +664,9 @@ impl Runtime {
             // invalid-accelerator error after unregistering, which is fine.
             match hotkey.set("") {
                 Ok(()) => Ok(()),
-                Err(err) if err.contains("invalid hotkey") || err.contains("expected e.g.") => Ok(()),
+                Err(err) if err.contains("invalid hotkey") || err.contains("expected e.g.") => {
+                    Ok(())
+                }
                 Err(err) => Err(err),
             }
         };
@@ -679,7 +687,8 @@ impl Runtime {
                 });
             }
             Err(err) => {
-                self.paths.log(&format!("hotkey registration failed: {err}"));
+                self.paths
+                    .log(&format!("hotkey registration failed: {err}"));
                 self.shared.set_runtime(|r| {
                     r.hotkey_ok = false;
                     r.hotkey_error = Some(err);
@@ -699,13 +708,11 @@ impl Runtime {
         // Seed the current-app snapshot before any UI opens so a tray-panel
         // launch immediately knows what was in the foreground.
         self.poll_foreground();
-        self.poll_foreground();
         let settings = self.shared.settings();
         let should_open = self.args.tray_panel
             || self.args.show_settings
             || (!self.args.minimized
-                && (!settings.start_minimized
-                    || settings.onboarding_completed_at.is_none()));
+                && (!settings.start_minimized || settings.onboarding_completed_at.is_none()));
         if self.args.tray_panel {
             self.open_tray_panel(None);
         } else if should_open {
@@ -734,7 +741,8 @@ impl Runtime {
                         quit = true;
                     }
                     TrayEvent::DisplayChanged => {
-                        self.paths.log("display change notification; refreshing pacer");
+                        self.paths
+                            .log("display change notification; refreshing pacer");
                         if self.wheel_tx.is_some() {
                             let compositor = self.pacer_compositor;
                             self.start_pacer(compositor);
@@ -777,7 +785,15 @@ impl Runtime {
             // --- foreground/monitor polling --------------------------------
             if self.last_foreground_poll.elapsed() >= Duration::from_millis(250) {
                 self.last_foreground_poll = Instant::now();
-                self.poll_foreground();
+                // Reduced-motion can change while tray-only and affects the
+                // engine's routing, so it is polled continuously; resolving the
+                // foreground app + monitor (HWND -> PID -> exe/title/monitor)
+                // is only needed while a UI child is alive (and when opening
+                // one, see `open_ui`).
+                self.poll_reduce_motion();
+                if self.ui_child.is_some() {
+                    self.poll_foreground_app();
+                }
             }
 
             // --- pick up settings written by the UI child -------------------
@@ -807,7 +823,15 @@ impl Runtime {
                 self.save_stats();
             }
 
-            std::thread::sleep(Duration::from_millis(15));
+            // Idle at ~20 Hz; while a UI child is alive (or a toggle save is
+            // pending) keep the faster 15 ms cadence so IPC and retries stay
+            // responsive. Tray/hotkey events wait at most one idle tick (~50 ms).
+            let sleep_ms = if self.ui_child.is_some() || self.dirty {
+                15
+            } else {
+                50
+            };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
         }
         self.cleanup();
         0
@@ -872,8 +896,7 @@ impl Runtime {
         }
         let changed = {
             let mut inner = self.shared.lock();
-            let changed =
-                inner.settings != settings || inner.write_lock != write_lock;
+            let changed = inner.settings != settings || inner.write_lock != write_lock;
             inner.settings = settings.clone();
             inner.write_lock = write_lock;
             changed
@@ -1052,7 +1075,8 @@ impl Runtime {
         }
         if self.hook.is_none() {
             if self.hook_last_install.elapsed() >= HOOK_MISSING_RETRY {
-                self.paths.log("hook health: hook missing; retrying install");
+                self.paths
+                    .log("hook health: hook missing; retrying install");
                 self.install_hook("retry");
             }
             return;
@@ -1090,9 +1114,8 @@ impl Runtime {
         let max_ms = platform::hook_max_callback_ms();
         if max_ms > self.last_hook_max_callback_ms {
             self.last_hook_max_callback_ms = max_ms;
-            self.paths.log(&format!(
-                "hook health: new max callback time {max_ms} ms"
-            ));
+            self.paths
+                .log(&format!("hook health: new max callback time {max_ms} ms"));
         }
         // Liveness probe without cursor movement: while idle, send a zero
         // delta marker wheel and check the hook's activity counter advanced.
@@ -1130,7 +1153,8 @@ impl Runtime {
     /// resume (the OS may have dropped the low-level hook or changed the
     /// display mode while locked/asleep).
     fn refresh_hook_and_pacer(&mut self, reason: &str) {
-        self.paths.log(&format!("{reason}; refreshing hook and pacer"));
+        self.paths
+            .log(&format!("{reason}; refreshing hook and pacer"));
         self.install_hook(reason);
         if self.wheel_tx.is_some() {
             let compositor = self.shared.settings().compositor_pacing;
@@ -1164,7 +1188,11 @@ impl Runtime {
                 "display refresh changed: {} -> {} Hz ({} mode); restarting pacer",
                 self.pacer_refresh_hz,
                 hz,
-                if self.pacer_compositor { "compositor" } else { "timer" }
+                if self.pacer_compositor {
+                    "compositor"
+                } else {
+                    "timer"
+                }
             ));
             let compositor = self.pacer_compositor;
             self.start_pacer(compositor);
@@ -1172,6 +1200,13 @@ impl Runtime {
     }
 
     fn poll_foreground(&self) {
+        self.poll_foreground_app();
+        self.poll_reduce_motion();
+    }
+
+    /// Resolve the foreground app + monitor into the shared snapshot. Only
+    /// needed while a UI child is alive or about to be opened.
+    fn poll_foreground_app(&self) {
         let own_pid = std::process::id();
         let ui_pid = self.ui_child_pid.load(Ordering::Acquire);
         if let Some(app) = platform::foreground_app() {
@@ -1195,6 +1230,11 @@ impl Runtime {
                 let _ = changed;
             }
         }
+    }
+
+    /// Poll the OS "reduce motion" preference (cheap SPI query); affects
+    /// engine routing even when no UI is open.
+    fn poll_reduce_motion(&self) {
         // OS reduced-motion may change while running.
         let reduce = platform::is_os_reduce_motion();
         if self.os_reduce.swap(reduce, Ordering::Relaxed) != reduce {
@@ -1232,6 +1272,10 @@ impl Runtime {
     /// Spawn the on-demand UI child process, or forward the request to the
     /// existing child so it can switch/focus instead of silently dropping it.
     fn open_ui(&mut self, request: UiRequest) {
+        // Refresh the snapshot before spawning so the child's first
+        // `ui-runtime.json` read already has the current app/monitor and
+        // reduced-motion state (periodic foreground polling is UI-gated).
+        self.poll_foreground();
         if let Some(child) = self.ui_child.as_mut() {
             match child.try_wait() {
                 Ok(None) => {
@@ -1247,7 +1291,8 @@ impl Runtime {
                             child.id()
                         ));
                     } else {
-                        self.paths.log("failed to forward ui request to existing child");
+                        self.paths
+                            .log("failed to forward ui request to existing child");
                     }
                     return;
                 }
@@ -1354,7 +1399,8 @@ impl Runtime {
             let snapshot = self.shared.stats();
             if write_stats(&self.paths.stats, &snapshot) {
                 self.last_stats_saved = snapshot;
-                self.paths.log("stats reset requested by UI; cleared and saved");
+                self.paths
+                    .log("stats reset requested by UI; cleared and saved");
             } else {
                 self.paths
                     .log("stats reset requested by UI, but saving stats.json failed");
@@ -1403,9 +1449,9 @@ impl Runtime {
                 Ok(SettingsSaveOutcome::Saved { .. }) => {
                     self.paths.log("shutdown: pending toggle flushed")
                 }
-                Ok(SettingsSaveOutcome::WriteLocked { .. }) => {
-                    self.paths.log("shutdown: pending toggle skipped (write-locked)")
-                }
+                Ok(SettingsSaveOutcome::WriteLocked { .. }) => self
+                    .paths
+                    .log("shutdown: pending toggle skipped (write-locked)"),
                 Err(err) => self
                     .paths
                     .log(&format!("shutdown: final toggle save failed: {err}")),
@@ -1601,17 +1647,8 @@ mod tests {
 
     #[test]
     fn save_retry_backoff_is_sane() {
-        assert_eq!(
-            config::save_retry_backoff(1),
-            Duration::from_millis(500)
-        );
-        assert_eq!(
-            config::save_retry_backoff(2),
-            Duration::from_millis(1000)
-        );
-        assert_eq!(
-            config::save_retry_backoff(99),
-            Duration::from_millis(8000)
-        );
+        assert_eq!(config::save_retry_backoff(1), Duration::from_millis(500));
+        assert_eq!(config::save_retry_backoff(2), Duration::from_millis(1000));
+        assert_eq!(config::save_retry_backoff(99), Duration::from_millis(8000));
     }
 }

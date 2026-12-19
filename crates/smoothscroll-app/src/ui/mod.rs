@@ -16,8 +16,8 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::shared::{Shared, Tab, UiEvent, UiRequest};
 use crate::i18n::I18n;
+use crate::shared::{Shared, Tab, UiEvent, UiRequest};
 use dialogs::OnboardingState;
 use theme::Palette;
 
@@ -129,11 +129,11 @@ impl SmoothApp {
         theme::apply_style(&cc.egui_ctx, &p, dark);
         shared.set_ui_ctx(cc.egui_ctx.clone());
         let (mode, tray_geom, initial_tab) = match request {
-            UiRequest::ShowTray {
-                cursor,
-                work,
-                dpi,
-            } => (UiMode::TrayPanel, Some(TrayGeom { cursor, work, dpi }), Tab::Scroll),
+            UiRequest::ShowTray { cursor, work, dpi } => (
+                UiMode::TrayPanel,
+                Some(TrayGeom { cursor, work, dpi }),
+                Tab::Scroll,
+            ),
             UiRequest::ShowSettings => (
                 UiMode::Settings,
                 None,
@@ -146,8 +146,7 @@ impl SmoothApp {
         };
         shared.mark_ui_open(true, Some(mode_str));
         let i18n = I18n::new(&settings.language);
-        let onboarding = if mode == UiMode::Settings && settings.onboarding_completed_at.is_none()
-        {
+        let onboarding = if mode == UiMode::Settings && settings.onboarding_completed_at.is_none() {
             Some(OnboardingState::new())
         } else {
             None
@@ -162,7 +161,11 @@ impl SmoothApp {
         ));
         let pending_scroll = {
             let v = shared.lock().initial_scroll;
-            if v > 0.0 { Some(v) } else { None }
+            if v > 0.0 {
+                Some(v)
+            } else {
+                None
+            }
         };
         let (settings_mtime, runtime_mtime, stats_mtime) = {
             let dir = shared.lock().config_dir.clone();
@@ -369,6 +372,10 @@ impl SmoothApp {
         if !self.direct_save {
             return;
         }
+        // Keep the 220 ms file-poll cadence alive even when the current tab
+        // would otherwise repaint only every 500-800 ms (egui keeps the
+        // smallest requested delay, so this only tightens the schedule).
+        ctx.request_repaint_after(Duration::from_millis(220));
         if self.last_file_poll.elapsed() < Duration::from_millis(220) {
             return;
         }
@@ -434,8 +441,8 @@ impl SmoothApp {
                 self.client_base = Some(loaded.settings.clone());
                 let changed = {
                     let mut inner = self.shared.lock();
-                    let changed = inner.settings != loaded.settings
-                        || inner.write_lock != loaded.write_lock;
+                    let changed =
+                        inner.settings != loaded.settings || inner.write_lock != loaded.write_lock;
                     inner.settings = loaded.settings;
                     inner.write_lock = loaded.write_lock;
                     self.language = inner.settings.language.clone();
@@ -695,19 +702,8 @@ impl SmoothApp {
                     let topmost = self.shared.lock().topmost;
                     activate_native(frame, topmost);
                 }
-                UiRequest::ShowTray {
-                    cursor,
-                    work,
-                    dpi,
-                } => {
-                    self.switch_to_tray(
-                        ctx,
-                        Some(TrayGeom {
-                            cursor,
-                            work,
-                            dpi,
-                        }),
-                    );
+                UiRequest::ShowTray { cursor, work, dpi } => {
+                    self.switch_to_tray(ctx, Some(TrayGeom { cursor, work, dpi }));
                 }
             }
         }
@@ -849,10 +845,8 @@ impl SmoothApp {
                             .show(ui, |ui| {
                                 ui.set_max_width(380.0);
                                 ui.horizontal(|ui| {
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        Vec2::splat(8.0),
-                                        Sense::hover(),
-                                    );
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                                     ui.painter().circle_filled(rect.center(), 4.0, fg);
                                     ui.label(
                                         RichText::new(&toast.text)
@@ -950,11 +944,7 @@ fn build_options(request: &UiRequest, shared: &Shared) -> eframe::NativeOptions 
         .with_app_id("SmoothScroll");
     let mut centered = true;
     match request {
-        UiRequest::ShowTray {
-            cursor,
-            work,
-            dpi,
-        } => {
+        UiRequest::ShowTray { cursor, work, dpi } => {
             let geom = TrayGeom {
                 cursor: *cursor,
                 work: *work,
@@ -1163,9 +1153,7 @@ impl eframe::App for SmoothApp {
                     .client_dirty_since
                     .map(|t| Duration::from_millis(150).saturating_sub(t.elapsed()))
                     .unwrap_or(Duration::ZERO);
-                let wait = retry_wait
-                    .max(debounce_wait)
-                    .max(Duration::from_millis(40));
+                let wait = retry_wait.max(debounce_wait).max(Duration::from_millis(40));
                 ctx.request_repaint_after(wait);
             }
         }

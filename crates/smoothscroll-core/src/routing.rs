@@ -143,6 +143,10 @@ pub struct EffectiveConfig {
     pub v3_active: bool,
     pub shift_wheel_behavior: ShiftWheelBehavior,
     pub wheel_output_mode: WheelOutputMode,
+    /// Effective direction/horizontal switches after the
+    /// device > app/monitor profile > global overlay.
+    pub reverse_wheel_direction: bool,
+    pub horizontal_smoothness: bool,
     pub coast_brake_on_reversal: bool,
     pub max_speed_px_s: Option<f64>,
     pub high_res_soft_knee_boost: f64,
@@ -182,6 +186,8 @@ impl EffectiveConfig {
             v3_active: false,
             shift_wheel_behavior: settings.shift_wheel_behavior,
             wheel_output_mode: settings.wheel_output_mode,
+            reverse_wheel_direction: settings.reverse_wheel_direction,
+            horizontal_smoothness: settings.horizontal_smoothness,
             coast_brake_on_reversal: settings.coast_brake_on_reversal,
             max_speed_px_s: settings.max_speed_px_s,
             high_res_soft_knee_boost: settings.high_res_soft_knee_boost,
@@ -285,13 +291,16 @@ pub fn resolve_profile_choice<'a>(
         format!("{wanted}.exe")
     };
 
-    // 1. App + monitor binding.
+    // 1. App + monitor binding. An unknown/deleted profile ID falls through to
+    // the next precedence level instead of jumping straight to Global.
     if !wanted.is_empty() && !monitor_device_name.is_empty() {
         if let Some(binding) = settings.app_monitor_profiles.iter().find(|p| {
             canonical_process_key(&p.process_name) == wanted
                 && p.device_name.eq_ignore_ascii_case(monitor_device_name)
         }) {
-            return choice_from_id(settings, &binding.profile_id);
+            if let Some(choice) = choice_from_id(settings, &binding.profile_id) {
+                return choice;
+            }
         }
     }
 
@@ -304,26 +313,26 @@ pub fn resolve_profile_choice<'a>(
                 .find(|(k, _)| canonical_process_key(k) == wanted)
                 .map(|(_, v)| v.as_str())
         }) {
-            if value == PROFILE_DISABLED {
-                return ProfileChoice::Disabled;
-            }
-            if let Some(profile) = settings.profile_by_id(value) {
-                return ProfileChoice::Profile(profile);
+            if let Some(choice) = choice_from_id(settings, value) {
+                return choice;
             }
             // Unknown profile id: fall through to monitor/global like the old
             // backend's tolerant lookup.
         }
     }
 
-    // 3. Monitor binding.
+    // 3. Monitor binding. Supports both a real profile and the disabled
+    // sentinel; an unknown/deleted profile ID falls through to Global.
     if !monitor_device_name.is_empty() {
         if let Some(binding) = settings
             .monitor_profiles
             .iter()
             .find(|m| m.device_name.eq_ignore_ascii_case(monitor_device_name))
         {
-            if let Some(profile) = settings.profile_by_id(&binding.profile_id) {
-                return ProfileChoice::Profile(profile);
+            match choice_from_id(settings, &binding.profile_id) {
+                Some(ProfileChoice::Disabled) => return ProfileChoice::MonitorDisabled,
+                Some(choice) => return choice,
+                None => {}
             }
         }
     }
@@ -335,16 +344,17 @@ pub fn resolve_profile_choice<'a>(
 pub enum ProfileChoice<'a> {
     Global,
     Profile(&'a ScrollProfile),
+    /// An app (or app+monitor) binding is set to Disabled (pass-through).
     Disabled,
+    /// A monitor-only binding is set to Disabled (pass-through).
+    MonitorDisabled,
 }
 
-fn choice_from_id<'a>(settings: &'a AppSettings, profile_id: &str) -> ProfileChoice<'a> {
+fn choice_from_id<'a>(settings: &'a AppSettings, profile_id: &str) -> Option<ProfileChoice<'a>> {
     if profile_id == PROFILE_DISABLED {
-        ProfileChoice::Disabled
-    } else if let Some(profile) = settings.profile_by_id(profile_id) {
-        ProfileChoice::Profile(profile)
+        Some(ProfileChoice::Disabled)
     } else {
-        ProfileChoice::Global
+        settings.profile_by_id(profile_id).map(ProfileChoice::Profile)
     }
 }
 
@@ -353,7 +363,9 @@ pub fn profile_label(settings: &AppSettings, process_name: &str, monitor_device_
     match resolve_profile_choice(settings, process_name, monitor_device_name) {
         ProfileChoice::Global => "Default (global)".to_owned(),
         ProfileChoice::Profile(p) => p.name.clone(),
-        ProfileChoice::Disabled => "Disabled (pass-through)".to_owned(),
+        ProfileChoice::Disabled | ProfileChoice::MonitorDisabled => {
+            "Disabled (pass-through)".to_owned()
+        }
     }
 }
 
@@ -420,13 +432,19 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
         ProfileChoice::Disabled if !device_forced => {
             return RouteDecision::pass(effective, PassReason::AppProfileDisabled, input);
         }
-        ProfileChoice::Disabled => {}
+        ProfileChoice::MonitorDisabled if !device_forced => {
+            return RouteDecision::pass(effective, PassReason::ProfileDisabled, input);
+        }
         ProfileChoice::Profile(profile) => {
             effective.profile_id = Some(profile.id.clone());
             effective.profile_name = Some(profile.name.clone());
             overlay_profile(&mut effective, profile);
         }
-        ProfileChoice::Global => {}
+        // Device force-enabled overrides disabled bindings; Global has no
+        // profile overlay.
+        ProfileChoice::Global
+        | ProfileChoice::Disabled
+        | ProfileChoice::MonitorDisabled => {}
     }
 
     // Per-device overrides (except mode, handled above).
@@ -454,8 +472,12 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
     let device_reverse = device.and_then(|d| d.reverse_wheel_direction);
     let device_horizontal = device.and_then(|d| d.horizontal_smoothness);
 
-    let reverse_wheel = device_reverse.unwrap_or(settings.reverse_wheel_direction);
-    let horizontal_smoothness = device_horizontal.unwrap_or(settings.horizontal_smoothness);
+    // Precedence: device profile > app/monitor profile > global. `effective`
+    // already carries the profile overlay (or the global default).
+    let reverse_wheel = device_reverse.unwrap_or(effective.reverse_wheel_direction);
+    let horizontal_smoothness = device_horizontal.unwrap_or(effective.horizontal_smoothness);
+    effective.reverse_wheel_direction = reverse_wheel;
+    effective.horizontal_smoothness = horizontal_smoothness;
     let vertical_to_horizontal = settings.converts_vertical_to_horizontal(input.process_name)
         || effective_profile_vertical_to_horizontal(settings, &effective, input);
     flags.vertical_to_horizontal = vertical_to_horizontal;
@@ -465,10 +487,18 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
     let mut axis = input.axis;
     let mut sign: f64;
     let mut move_axis_to_horizontal = false;
+    let quick = settings.quick_scroll_modifier;
+    // Quick scroll is a plain-wheel speed modifier, so resolve it before the
+    // Ctrl zoom / Alt / Ctrl+Alt passthrough branches; otherwise the Ctrl,
+    // Alt and Ctrl+Alt quick-modifier options are unreachable when zoom or
+    // passthrough is configured.
+    let quick_active = input.axis == Axis::Vertical
+        && quick != QuickScrollModifier::None
+        && mods.matches_quick(quick);
 
     if input.axis == Axis::Vertical {
         // Ctrl+wheel: zoom (only when Ctrl is the isolated modifier).
-        if mods.ctrl {
+        if !quick_active && mods.ctrl {
             if mods.alt || mods.shift {
                 return RouteDecision::pass(effective, PassReason::CtrlPassthrough, input);
             }
@@ -484,10 +514,12 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
             flags.zoom = true;
             effective.speed_scale *= zoom_sensitivity.max(0.01);
             sign = if zoom_invert { -1.0 } else { 1.0 };
-        } else if mods.alt && settings.modifier_passthrough.alt {
+        } else if !quick_active && mods.alt && settings.modifier_passthrough.alt {
             return RouteDecision::pass(effective, PassReason::AltPassthrough, input);
         } else {
-            // Plain vertical wheel (possibly Shift / Alt / quick modifier).
+            // Plain vertical wheel (possibly Shift / Alt / quick modifier). A
+            // quick-scroll chord falls through here so the configured quick
+            // modifier is not stolen by zoom or passthrough.
             if mods.shift && effective.shift_wheel_behavior == ShiftWheelBehavior::ConvertToHorizontal {
                 flags.shift_converted = true;
                 move_axis_to_horizontal = true;
@@ -528,21 +560,13 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
 
     // Quick scroll modifier and the fixed precision modifier (Alt).
     if input.axis == Axis::Vertical && !flags.zoom {
-        let quick = settings.quick_scroll_modifier;
-        if quick != QuickScrollModifier::None && mods.matches_quick(quick) {
+        if quick_active {
             flags.quick_scroll = true;
             effective.speed_scale *= settings.quick_scroll_multiplier.max(0.05);
         } else if mods.alt && !mods.ctrl && !mods.shift {
             // Alt is the precision modifier; Alt passthrough was handled above.
             flags.precise_scroll = true;
             effective.speed_scale *= settings.precise_scroll_multiplier.max(0.01);
-        } else if mods.shift
-            && quick == QuickScrollModifier::Shift
-            && !mods.ctrl
-            && !mods.alt
-        {
-            flags.quick_scroll = true;
-            effective.speed_scale *= settings.quick_scroll_multiplier.max(0.05);
         }
     }
 
@@ -636,6 +660,8 @@ fn overlay_profile(effective: &mut EffectiveConfig, profile: &ScrollProfile) {
     effective.motion_mode = motion_mode_for(&profile.motion_options, profile.easing_mode, profile.animation_easing);
     effective.shift_wheel_behavior = profile.shift_wheel_behavior;
     effective.wheel_output_mode = profile.wheel_output_mode;
+    effective.reverse_wheel_direction = profile.reverse_wheel_direction;
+    effective.horizontal_smoothness = profile.horizontal_smoothness;
     effective.coast_brake_on_reversal = profile.coast_brake_on_reversal;
     effective.max_speed_px_s = profile.max_speed_px_s;
     effective.high_res_soft_knee_boost = profile.high_res_soft_knee_boost;
@@ -762,7 +788,7 @@ pub fn set_app_monitor_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{DeviceProfile, ScrollProfile};
+    use crate::settings::{AppMonitorProfile, DeviceProfile, MonitorProfile, ScrollProfile};
 
     fn base_input<'a>() -> RouteInput<'a> {
         RouteInput {
@@ -1220,5 +1246,450 @@ mod tests {
         input.monitor_height_px = 1200.0;
         let d = resolve_route(&s, &input);
         assert!((d.effective.screen_span_factor - (1200.0 / 1080.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn profile_reverse_and_horizontal_smoothness_overlay() {
+        let mut s = settings_with_v3();
+        // Opposite global values prove the profile fields are overlaid.
+        assert!(!s.reverse_wheel_direction);
+        assert!(s.horizontal_smoothness);
+        let mut p = ScrollProfile::default();
+        p.id = "p_rev".into();
+        p.name = "Reverse".into();
+        p.reverse_wheel_direction = true;
+        p.horizontal_smoothness = false;
+        s.profiles.push(p);
+        s.set_app_profile("chrome.exe", "p_rev");
+
+        // Vertical notch: profile reverse flips the output sign.
+        let d = resolve_route(&s, &base_input());
+        assert!(d.capture);
+        assert_eq!(d.axis, Axis::Vertical);
+        assert_eq!(d.delta, -120.0);
+        assert!(d.effective.reverse_wheel_direction);
+        assert!(!d.effective.horizontal_smoothness);
+
+        // Physical horizontal wheel: profile horizontal_smoothness=false acts
+        // like the global switch and passes the event through raw.
+        let mut horizontal = base_input();
+        horizontal.axis = Axis::Horizontal;
+        let d = resolve_route(&s, &horizontal);
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::HorizontalSmoothingOff));
+
+        // A profile can also turn horizontal smoothing on when global is off.
+        let mut on = settings_with_v3();
+        on.horizontal_smoothness = false;
+        let mut p_on = ScrollProfile::default();
+        p_on.id = "p_on".into();
+        p_on.name = "On".into();
+        p_on.horizontal_smoothness = true;
+        on.profiles.push(p_on);
+        on.set_app_profile("chrome.exe", "p_on");
+        let d = resolve_route(&on, &horizontal);
+        assert!(d.capture);
+        assert!(d.effective.horizontal_smoothness);
+
+        // Profile reverse also applies to profile-driven Shift conversion
+        // (like the global reverse switch does for global conversion).
+        let mut shift_settings = settings_with_v3();
+        let mut p_shift = ScrollProfile::default();
+        p_shift.id = "p_shift".into();
+        p_shift.name = "Shift".into();
+        p_shift.reverse_wheel_direction = true;
+        p_shift.horizontal_smoothness = true;
+        p_shift.shift_wheel_behavior = ShiftWheelBehavior::ConvertToHorizontal;
+        shift_settings.profiles.push(p_shift);
+        shift_settings.set_app_profile("chrome.exe", "p_shift");
+        let mut shift = base_input();
+        shift.modifiers.shift = true;
+        let d = resolve_route(&shift_settings, &shift);
+        assert!(d.capture);
+        assert_eq!(d.axis, Axis::Horizontal);
+        assert!(d.flags.shift_converted);
+        assert_eq!(d.delta, 120.0);
+    }
+
+    #[test]
+    fn device_overrides_profile_for_reverse_and_horizontal_smoothness() {
+        let mut s = settings_with_v3();
+        let mut p = ScrollProfile::default();
+        p.id = "p_rev".into();
+        p.name = "Reverse".into();
+        p.reverse_wheel_direction = true;
+        p.horizontal_smoothness = false;
+        s.profiles.push(p);
+        s.set_app_profile("chrome.exe", "p_rev");
+        s.device_profiles.push(DeviceProfile {
+            device_key: "vid_046d&pid_c52b".into(),
+            name: "MX Master".into(),
+            enabled: None,
+            reverse_wheel_direction: Some(false),
+            horizontal_smoothness: Some(true),
+            ..DeviceProfile::default()
+        });
+
+        // Device profile (highest precedence) overrides the app profile.
+        let d = resolve_route(&s, &base_input());
+        assert_eq!(d.delta, 120.0);
+        assert!(!d.effective.reverse_wheel_direction);
+        let mut horizontal = base_input();
+        horizontal.axis = Axis::Horizontal;
+        let d = resolve_route(&s, &horizontal);
+        assert!(d.capture);
+        assert!(d.effective.horizontal_smoothness);
+
+        // Without a matching device, the profile overrides the global switch.
+        let mut unknown_device = base_input();
+        unknown_device.device_key = None;
+        let d = resolve_route(&s, &unknown_device);
+        assert_eq!(d.delta, -120.0);
+        assert!(d.effective.reverse_wheel_direction);
+        let mut horizontal_global = base_input();
+        horizontal_global.device_key = None;
+        horizontal_global.axis = Axis::Horizontal;
+        let d = resolve_route(&s, &horizontal_global);
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::HorizontalSmoothingOff));
+    }
+
+    #[test]
+    fn quick_scroll_modifier_options_resolve_before_zoom_and_passthrough() {
+        // quick = None: Ctrl/Alt keep their zoom / precision / passthrough
+        // behaviour.
+        let mut s = settings_with_v3();
+        s.smooth_zoom = true;
+        s.zoom_sensitivity = 2.0;
+        let mut ctrl = base_input();
+        ctrl.modifiers.ctrl = true;
+        let d = resolve_route(&s, &ctrl);
+        assert!(d.capture);
+        assert!(d.flags.zoom);
+        assert!(!d.flags.quick_scroll);
+        assert!((d.effective.speed_scale - 2.0).abs() < 1e-9);
+
+        s.modifier_passthrough.ctrl = true;
+        let d = resolve_route(&s, &ctrl);
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::CtrlPassthrough));
+
+        let mut alt = base_input();
+        alt.modifiers.alt = true;
+        s.modifier_passthrough.alt = true;
+        let d = resolve_route(&s, &alt);
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::AltPassthrough));
+        s.modifier_passthrough.alt = false;
+        let d = resolve_route(&s, &alt);
+        assert!(d.capture);
+        assert!(d.flags.precise_scroll);
+        assert!(!d.flags.quick_scroll);
+
+        // quick = Ctrl: Ctrl+Wheel applies the quick multiplier instead of
+        // zoom or Ctrl passthrough.
+        let mut s = settings_with_v3();
+        s.quick_scroll_modifier = QuickScrollModifier::Ctrl;
+        s.quick_scroll_multiplier = 3.0;
+        s.smooth_zoom = true;
+        s.zoom_sensitivity = 2.0;
+        s.modifier_passthrough.ctrl = true;
+        let d = resolve_route(&s, &ctrl);
+        assert!(d.capture);
+        assert!(d.flags.quick_scroll);
+        assert!(!d.flags.zoom);
+        assert!(!d.flags.precise_scroll);
+        assert_eq!(d.axis, Axis::Vertical);
+        assert_eq!(d.delta, 120.0);
+        assert!((d.effective.speed_scale - 3.0).abs() < 1e-9);
+        // Ctrl+Alt is not the Ctrl quick chord; it remains Ctrl passthrough.
+        let mut ctrl_alt = ctrl.clone();
+        ctrl_alt.modifiers.alt = true;
+        let d = resolve_route(&s, &ctrl_alt);
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::CtrlPassthrough));
+
+        // quick = Alt: Alt+Wheel applies quick even when Alt passthrough is on.
+        let mut s = settings_with_v3();
+        s.quick_scroll_modifier = QuickScrollModifier::Alt;
+        s.quick_scroll_multiplier = 4.0;
+        s.modifier_passthrough.alt = true;
+        let d = resolve_route(&s, &alt);
+        assert!(d.capture);
+        assert!(d.flags.quick_scroll);
+        assert!(!d.flags.precise_scroll);
+        assert!((d.effective.speed_scale - 4.0).abs() < 1e-9);
+
+        // quick = Shift: Shift+Wheel applies quick and keeps the axis logic.
+        let mut s = settings_with_v3();
+        s.quick_scroll_modifier = QuickScrollModifier::Shift;
+        s.quick_scroll_multiplier = 5.0;
+        let mut shift = base_input();
+        shift.modifiers.shift = true;
+        let d = resolve_route(&s, &shift);
+        assert!(d.capture);
+        assert!(d.flags.quick_scroll);
+        assert!(!d.flags.precise_scroll);
+        assert_eq!(d.axis, Axis::Vertical);
+        assert!((d.effective.speed_scale - 5.0).abs() < 1e-9);
+        // With ConvertToHorizontal, the conversion still applies alongside quick.
+        s.shift_wheel_behavior = ShiftWheelBehavior::ConvertToHorizontal;
+        let d = resolve_route(&s, &shift);
+        assert!(d.capture);
+        assert!(d.flags.shift_converted);
+        assert!(d.flags.quick_scroll);
+        assert_eq!(d.axis, Axis::Horizontal);
+        assert_eq!(d.delta, -120.0);
+        assert!((d.effective.speed_scale - 5.0).abs() < 1e-9);
+
+        // quick = Ctrl+Alt: applies on Ctrl+Alt even with both passthroughs on
+        // and smooth zoom enabled.
+        let mut s = settings_with_v3();
+        s.quick_scroll_modifier = QuickScrollModifier::CtrlAlt;
+        s.quick_scroll_multiplier = 6.0;
+        s.smooth_zoom = true;
+        s.modifier_passthrough.ctrl = true;
+        s.modifier_passthrough.alt = true;
+        let d = resolve_route(&s, &ctrl_alt);
+        assert!(d.capture);
+        assert!(d.flags.quick_scroll);
+        assert!(!d.flags.zoom);
+        assert!(!d.flags.precise_scroll);
+        assert_eq!(d.delta, 120.0);
+        assert!((d.effective.speed_scale - 6.0).abs() < 1e-9);
+        // Ctrl alone is not the Ctrl+Alt chord: passthrough still applies.
+        let d = resolve_route(&s, &ctrl);
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::CtrlPassthrough));
+    }
+
+    #[test]
+    fn unknown_app_monitor_profile_falls_through_precedence() {
+        fn profile(id: &str, step: f64) -> ScrollProfile {
+            let mut p = ScrollProfile::default();
+            p.id = id.into();
+            p.name = id.into();
+            p.step_size_px = step;
+            p
+        }
+        let mut s = settings_with_v3();
+        s.profiles = vec![
+            profile("p_app", 200.0),
+            profile("p_mon", 300.0),
+            profile("p_appmon", 400.0),
+        ];
+        s.monitor_profiles.push(MonitorProfile {
+            device_name: r"\\.\DISPLAY1".into(),
+            friendly_name: "Primary".into(),
+            profile_id: "p_mon".into(),
+        });
+        s.set_app_profile("chrome.exe", "p_app");
+        // App+monitor binding points at a deleted profile: fall through to the
+        // valid app binding instead of jumping to Global.
+        s.app_monitor_profiles.push(AppMonitorProfile {
+            process_name: "chrome.exe".into(),
+            device_name: r"\\.\DISPLAY1".into(),
+            friendly_name: "Primary".into(),
+            profile_id: "deleted".into(),
+        });
+        let d = resolve_route(&s, &base_input());
+        assert!(d.capture);
+        assert_eq!(d.effective.profile_id.as_deref(), Some("p_app"));
+        assert_eq!(d.effective.step_size_px, 200.0);
+
+        // No app binding: fall through to the valid monitor binding.
+        s.remove_app_profile("chrome.exe");
+        let d = resolve_route(&s, &base_input());
+        assert_eq!(d.effective.profile_id.as_deref(), Some("p_mon"));
+        assert_eq!(d.effective.step_size_px, 300.0);
+
+        // Monitor binding also points at a deleted profile: Global.
+        s.monitor_profiles[0].profile_id = "deleted".into();
+        let d = resolve_route(&s, &base_input());
+        assert!(d.capture);
+        assert_eq!(d.effective.profile_id, None);
+        assert_eq!(d.effective.step_size_px, 144.0);
+
+        // A valid app+monitor binding still outranks the app-level binding.
+        s.monitor_profiles[0].profile_id = "p_mon".into();
+        s.app_monitor_profiles[0].profile_id = "p_appmon".into();
+        s.set_app_profile("chrome.exe", "p_app");
+        let d = resolve_route(&s, &base_input());
+        assert_eq!(d.effective.profile_id.as_deref(), Some("p_appmon"));
+        assert_eq!(d.effective.step_size_px, 400.0);
+    }
+
+    #[test]
+    fn monitor_only_disabled_binding_passes_through() {
+        let mut s = settings_with_v3();
+        s.monitor_profiles.push(MonitorProfile {
+            device_name: r"\\.\DISPLAY1".into(),
+            friendly_name: "Primary".into(),
+            profile_id: PROFILE_DISABLED.into(),
+        });
+        let d = resolve_route(&s, &base_input());
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::ProfileDisabled));
+        assert_eq!(
+            profile_label(&s, "chrome.exe", r"\\.\DISPLAY1"),
+            "Disabled (pass-through)"
+        );
+
+        // A monitor binding on a different monitor does not disable DISPLAY1.
+        let mut other = base_input();
+        other.monitor_device_name = r"\\.\DISPLAY2";
+        assert!(resolve_route(&s, &other).capture);
+
+        // A valid app binding outranks the monitor-only disabled binding.
+        let mut p = ScrollProfile::default();
+        p.id = "p_app".into();
+        p.name = "App".into();
+        p.step_size_px = 200.0;
+        p.horizontal_smoothness = true;
+        s.profiles.push(p);
+        s.set_app_profile("chrome.exe", "p_app");
+        let d = resolve_route(&s, &base_input());
+        assert!(d.capture);
+        assert_eq!(d.effective.profile_id.as_deref(), Some("p_app"));
+        assert_eq!(d.effective.step_size_px, 200.0);
+
+        // Device force-enabled overrides the disabled monitor binding.
+        s.remove_app_profile("chrome.exe");
+        s.device_profiles.push(DeviceProfile {
+            device_key: "vid_046d&pid_c52b".into(),
+            name: "Mouse".into(),
+            enabled: Some(true),
+            ..DeviceProfile::default()
+        });
+        let d = resolve_route(&s, &base_input());
+        assert!(d.capture);
+        assert_eq!(d.effective.profile_id, None);
+        assert_eq!(d.effective.step_size_px, 144.0);
+    }
+
+    #[test]
+    fn app_monitor_disabled_binding_outranks_app_profile() {
+        let mut s = settings_with_v3();
+        let mut p_app = ScrollProfile::default();
+        p_app.id = "p_app".into();
+        p_app.name = "App".into();
+        p_app.step_size_px = 200.0;
+        p_app.horizontal_smoothness = true;
+        s.profiles.push(p_app);
+        s.set_app_profile("chrome.exe", "p_app");
+        s.app_monitor_profiles.push(AppMonitorProfile {
+            process_name: "Chrome.EXE".into(),
+            device_name: r"\\.\DISPLAY1".into(),
+            friendly_name: "Primary".into(),
+            profile_id: PROFILE_DISABLED.into(),
+        });
+        let d = resolve_route(&s, &base_input());
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::AppProfileDisabled));
+        assert_eq!(
+            profile_label(&s, "chrome.exe", r"\\.\DISPLAY1"),
+            "Disabled (pass-through)"
+        );
+
+        // Device force-enabled overrides the disabled app+monitor binding.
+        s.device_profiles.push(DeviceProfile {
+            device_key: "vid_046d&pid_c52b".into(),
+            name: "Mouse".into(),
+            enabled: Some(true),
+            ..DeviceProfile::default()
+        });
+        let d = resolve_route(&s, &base_input());
+        assert!(d.capture);
+        assert_eq!(d.effective.profile_id, None);
+    }
+
+    #[test]
+    fn device_force_enable_matrix() {
+        let mut s = settings_with_v3();
+        s.device_profiles.push(DeviceProfile {
+            device_key: "vid_046d&pid_c52b".into(),
+            name: "MX Master".into(),
+            enabled: Some(true),
+            step_size_px: Some(250.0),
+            ..DeviceProfile::default()
+        });
+
+        // Global kill switch, legacy exclusions, Windows-app auto-disable and
+        // disabled profile bindings are all overridden by a forced device.
+        let mut disabled = s.clone();
+        disabled.enabled = false;
+        let d = resolve_route(&disabled, &base_input());
+        assert!(d.capture, "forced device overrides global kill switch");
+        assert_eq!(d.effective.step_size_px, 250.0);
+
+        let mut excluded = s.clone();
+        excluded.excluded_apps = vec!["chrome.exe".into()];
+        assert!(
+            resolve_route(&excluded, &base_input()).capture,
+            "forced device overrides exclusions"
+        );
+
+        let mut windows_app = base_input();
+        windows_app.target_windows_app = true;
+        assert!(
+            resolve_route(&s, &windows_app).capture,
+            "forced device overrides auto-disable Windows apps"
+        );
+        let mut unforced = s.clone();
+        unforced.device_profiles.clear();
+        assert_eq!(
+            resolve_route(&unforced, &windows_app).pass,
+            Some(PassReason::WindowsNativeApp)
+        );
+
+        let mut app_disabled = s.clone();
+        app_disabled.set_app_profile("chrome.exe", PROFILE_DISABLED);
+        let d = resolve_route(&app_disabled, &base_input());
+        assert!(d.capture, "forced device overrides a disabled app binding");
+        assert_eq!(d.effective.profile_id, None);
+
+        let mut monitor_disabled = s.clone();
+        monitor_disabled.monitor_profiles.push(MonitorProfile {
+            device_name: r"\\.\DISPLAY1".into(),
+            friendly_name: "Primary".into(),
+            profile_id: PROFILE_DISABLED.into(),
+        });
+        assert!(resolve_route(&monitor_disabled, &base_input()).capture);
+
+        let mut app_monitor_disabled = s.clone();
+        app_monitor_disabled
+            .app_monitor_profiles
+            .push(AppMonitorProfile {
+                process_name: "chrome.exe".into(),
+                device_name: r"\\.\DISPLAY1".into(),
+                friendly_name: "Primary".into(),
+                profile_id: PROFILE_DISABLED.into(),
+            });
+        assert!(resolve_route(&app_monitor_disabled, &base_input()).capture);
+
+        // Game mode still wins over force-enable (raw input in known games).
+        let mut game = s.clone();
+        game.game_mode_known_apps = vec!["chrome.exe".into()];
+        let d = resolve_route(&game, &base_input());
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::GameMode));
+
+        // Elevated targets and SmoothScroll's own windows also still pass.
+        let mut elevated = base_input();
+        elevated.target_elevated = true;
+        assert_eq!(
+            resolve_route(&s, &elevated).pass,
+            Some(PassReason::TargetElevated)
+        );
+        let mut own = base_input();
+        own.own_window = true;
+        assert_eq!(resolve_route(&s, &own).pass, Some(PassReason::OwnWindow));
+
+        // Device enabled:false bypasses raw even when smoothing is enabled.
+        let mut bypass = s.clone();
+        bypass.device_profiles[0].enabled = Some(false);
+        let d = resolve_route(&bypass, &base_input());
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::DeviceBypass));
     }
 }

@@ -51,6 +51,11 @@ pub struct StyleMigration {
 /// Feel sliders of style version 1 (the first preset-free default).
 const V1_DEFAULT_STYLE: [f64; 4] = [144.0, 190.0, 20.0, 8.0];
 
+/// Feel sliders of style version 3 (the Physics default that briefly shipped
+/// with the built-in WeChat pass-through binding). Historical values: the
+/// current default may move on, so keep the literals fixed.
+const V3_DEFAULT_STYLE: [f64; 4] = [144.0, 260.0, 20.0, 4.0];
+
 /// The four feel sliders of every preset that existed before the presets were
 /// removed from the app. Only used to recognise old configs in the one-time
 /// migration to the single default style.
@@ -611,7 +616,8 @@ impl AppSettings {
     /// v3 added a default `weixin -> Disabled (pass-through)` binding. Native
     /// WeChat scrolling did not fix the 公众号 stutter and made other WeChat
     /// pages feel worse than Physics, so v4 removes that default binding again.
-    /// A custom WeChat binding (a real profile) is left untouched.
+    /// Callers only invoke this for the stock v3 default feel; a custom v3
+    /// style and a custom WeChat binding (a real profile) are left untouched.
     fn remove_default_wechat_passthrough(&mut self) -> bool {
         let keys: Vec<String> = self
             .app_profiles
@@ -700,12 +706,47 @@ impl AppSettings {
             && self.motion_options.precision == Precision::Unit
     }
 
+    /// True for the style-version-3 built-in default: Physics 144/260/20/4,
+    /// QuinticOut, Fine output, horizontal smoothing + compositor pacing on,
+    /// V3 active on the Windows/SmoothPulses path with safety mode off and
+    /// the optional V3-native flags off. Only when the feel is still the
+    /// stock v3 default is `weixin -> Disabled` treated as the built-in
+    /// binding that v4 reverts; a customised v3 config keeps its WeChat
+    /// binding (it may be a deliberate user choice).
+    fn matches_v3_default_style(&self) -> bool {
+        let current = [
+            self.step_size_px,
+            self.animation_time_ms,
+            self.max_velocity,
+            self.acceleration_max,
+        ];
+        V3_DEFAULT_STYLE
+            .iter()
+            .zip(current.iter())
+            .all(|(a, b)| (a - b).abs() < 1e-9)
+            && self.easing_mode == EasingMode::QuinticOut
+            && self.animation_easing
+            && self.motion_options.precision == Precision::Unit
+            && self.motion_options.physics
+            && !self.motion_options.adaptive
+            && !self.motion_options.flick_momentum
+            && !self.motion_options.detent_cadence
+            && !self.motion_options.cancel_on_reversal
+            && self.horizontal_smoothness
+            && self.compositor_pacing
+            && self.animation_time_enabled
+            && self.engine_timing == EngineTiming::Windows
+            && !self.suspend_v3_motion
+            && self.wheel_output_mode == WheelOutputMode::SmoothPulses
+    }
+
     /// One-time upgrade from the removed preset styles to the single default
     /// feel, and from the first (Legacy 144/190/20/8) default to the current
     /// Physics-based default. Configs whose four feel sliders exactly match one
     /// of the removed presets, or that still match the version-1 default, are
     /// switched; custom hand-tuned values are left untouched. Version-3
-    /// configs lose the default WeChat pass-through binding (v4 revert). The
+    /// configs that still match the stock v3 default feel lose the default
+    /// WeChat pass-through binding (v4 revert); custom v3 configs keep it. The
     /// style version marker is bumped either way.
     pub fn migrate_default_style(&mut self) -> StyleMigration {
         if self.style_default_version >= CURRENT_STYLE_VERSION {
@@ -726,8 +767,12 @@ impl AppSettings {
         }
         // v3's default WeChat pass-through was reverted: native WeChat scroll
         // did not fix the 公众号 list and felt worse than Physics elsewhere.
-        let removed_passthrough_apps =
-            previous == 3 && self.remove_default_wechat_passthrough();
+        // Only drop the binding when the feel is still the stock v3 default;
+        // a customised v3 config keeps it so a manual Disabled assignment is
+        // not silently lost.
+        let removed_passthrough_apps = previous == 3
+            && self.matches_v3_default_style()
+            && self.remove_default_wechat_passthrough();
         StyleMigration {
             changed: true,
             replaced_preset: replaced,
@@ -807,22 +852,22 @@ impl AppSettings {
         dedup_keys(&mut self.discrete_wheel_apps);
         dedup_keys(&mut self.game_mode_known_apps);
         dedup_keys(&mut self.vertical_to_horizontal_apps);
-        // Canonicalize app_profiles keys and drop entries that point at an
-        // unknown profile (except the disabled sentinel).
-        if !self.profiles.is_empty() || !self.app_profiles.is_empty() {
-            let known: std::collections::BTreeSet<String> =
-                self.profiles.iter().map(|p| p.id.clone()).collect();
-            let old = std::mem::take(&mut self.app_profiles);
-            for (key, value) in old {
-                let canonical = canonical_process_key(&key);
-                if canonical.is_empty() {
-                    continue;
-                }
-                if value == PROFILE_DISABLED || known.is_empty() || known.contains(&value) {
-                    self.app_profiles.entry(canonical).or_insert(value);
-                }
+        // Profile references: keep the disabled sentinel and IDs that exist in
+        // `profiles`; drop bindings that point at a deleted/unknown profile and
+        // canonicalize app_profiles keys. Apply the same reference check to
+        // monitor and app+monitor bindings so stale IDs cannot linger.
+        let known: std::collections::BTreeSet<String> =
+            self.profiles.iter().map(|p| p.id.clone()).collect();
+        let known_ref = |id: &str| id == PROFILE_DISABLED || known.contains(id);
+        let old = std::mem::take(&mut self.app_profiles);
+        for (key, value) in old {
+            let canonical = canonical_process_key(&key);
+            if canonical.is_empty() || !known_ref(&value) {
+                continue;
             }
+            self.app_profiles.entry(canonical).or_insert(value);
         }
+        self.monitor_profiles.retain(|m| known_ref(&m.profile_id));
         for profile in &mut self.profiles {
             sanitize_profile(profile);
         }
@@ -847,9 +892,12 @@ impl AppSettings {
                 device.high_res_grab_grace_ms = Some(clamp_finite(v, 0.0, 2000.0, 0.0));
             }
         }
-        // Keep only app-monitor bindings with non-empty keys.
+        // Keep only app-monitor bindings with non-empty keys and a known
+        // profile reference.
         self.app_monitor_profiles.retain(|p| {
-            !canonical_process_key(&p.process_name).is_empty() && !p.device_name.trim().is_empty()
+            !canonical_process_key(&p.process_name).is_empty()
+                && !p.device_name.trim().is_empty()
+                && known_ref(&p.profile_id)
         });
         for binding in &mut self.app_monitor_profiles {
             binding.process_name = canonical_process_key(&binding.process_name);
@@ -897,7 +945,8 @@ impl AppSettings {
     pub fn remove_app_monitor_profile(&mut self, process_name: &str, device_name: &str) {
         let wanted = canonical_process_key(process_name);
         self.app_monitor_profiles.retain(|p| {
-            !(canonical_process_key(&p.process_name) == wanted && p.device_name == device_name)
+            !(canonical_process_key(&p.process_name) == wanted
+                && p.device_name.eq_ignore_ascii_case(device_name))
         });
     }
 
@@ -1003,7 +1052,8 @@ pub fn display_process_name(name: &str) -> String {
 }
 
 /// Parse a hotkey accelerator such as `Ctrl+Alt+S` into a virtual key and
-/// modifier flags. Supports Ctrl, Alt, Shift, Win and A-Z, 0-9, F1-F24.
+/// modifier flags. Supports Ctrl, Alt, Shift, Win and A-Z, 0-9, F1-F24. At
+/// least one modifier is required, except for bare F1-F24 function keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedHotkey {
     pub ctrl: bool,
@@ -1059,6 +1109,13 @@ pub fn parse_hotkey(accelerator: &str) -> Option<ParsedHotkey> {
         }
     }
     let vk = vk?;
+    // A global hotkey without a modifier would swallow that key system-wide.
+    // Match the UI recorder: require Ctrl/Alt/Shift/Win, except that bare
+    // function keys (F1-F24) remain allowed.
+    let function_key = (0x70..=0x87).contains(&vk);
+    if !ctrl && !alt && !shift && !win && !function_key {
+        return None;
+    }
     Some(ParsedHotkey {
         ctrl,
         alt,
@@ -1530,6 +1587,208 @@ mod tests {
     }
 
     #[test]
+    fn v3_custom_style_keeps_wechat_disabled_binding() {
+        // The v4 revert only removes the built-in `weixin -> Disabled` binding
+        // when the feel is still the stock v3 default. Any custom style keeps
+        // the binding (it may be a deliberate user opt-out).
+        let mutations: Vec<(&str, Box<dyn Fn(&mut AppSettings)>)> = vec![
+            ("step_size_px", Box::new(|s| s.step_size_px = 200.0)),
+            ("animation_time_ms", Box::new(|s| s.animation_time_ms = 230.0)),
+            ("max_velocity", Box::new(|s| s.max_velocity = 25.0)),
+            ("acceleration_max", Box::new(|s| s.acceleration_max = 6.0)),
+            ("easing_mode", Box::new(|s| s.easing_mode = EasingMode::Linear)),
+            ("animation_easing", Box::new(|s| s.animation_easing = false)),
+            ("precision", Box::new(|s| s.motion_options.precision = Precision::Twelve)),
+            ("physics", Box::new(|s| s.motion_options.physics = false)),
+            ("adaptive", Box::new(|s| s.motion_options.adaptive = true)),
+            ("flick_momentum", Box::new(|s| s.motion_options.flick_momentum = true)),
+            ("detent_cadence", Box::new(|s| s.motion_options.detent_cadence = true)),
+            ("cancel_on_reversal", Box::new(|s| s.motion_options.cancel_on_reversal = true)),
+            ("horizontal_smoothness", Box::new(|s| s.horizontal_smoothness = false)),
+            ("compositor_pacing", Box::new(|s| s.compositor_pacing = false)),
+            ("animation_time_enabled", Box::new(|s| s.animation_time_enabled = false)),
+            ("engine_timing", Box::new(|s| s.engine_timing = EngineTiming::Legacy)),
+            ("suspend_v3_motion", Box::new(|s| s.suspend_v3_motion = true)),
+            ("wheel_output_mode", Box::new(|s| s.wheel_output_mode = WheelOutputMode::Raw)),
+        ];
+        for (name, mutate) in mutations {
+            let mut s = AppSettings::default();
+            s.style_default_version = 3;
+            s.app_profiles.insert("weixin".to_owned(), PROFILE_DISABLED.to_owned());
+            mutate(&mut s);
+            let migration = s.migrate_default_style();
+            assert!(migration.changed, "{name}");
+            assert!(!migration.removed_passthrough_apps, "{name}");
+            assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION, "{name}");
+            assert_eq!(
+                s.app_profile_entry("weixin"),
+                Some(PROFILE_DISABLED),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn v3_custom_style_keeps_alias_wechat_disabled_binding() {
+        let mut s = AppSettings::default();
+        s.style_default_version = 3;
+        s.animation_time_ms = 230.0;
+        s.app_profiles.insert("Weixin.EXE".to_owned(), PROFILE_DISABLED.to_owned());
+        let migration = s.migrate_default_style();
+        assert!(!migration.removed_passthrough_apps);
+        assert_eq!(s.app_profile_entry("weixin"), Some(PROFILE_DISABLED));
+        assert_eq!(s.animation_time_ms, 230.0);
+    }
+
+    #[test]
+    fn sanitize_prunes_unknown_profile_references() {
+        fn profile(id: &str) -> ScrollProfile {
+            let mut p = ScrollProfile::default();
+            p.id = id.into();
+            p.name = id.into();
+            p
+        }
+        let mut s = AppSettings::default();
+        s.profiles = vec![profile("p_app"), profile("p_mon")];
+        s.app_profiles.insert("Chrome.exe".to_owned(), "p_app".to_owned());
+        s.app_profiles.insert("edge".to_owned(), "deleted".to_owned());
+        s.app_profiles.insert("weixin".to_owned(), PROFILE_DISABLED.to_owned());
+        s.monitor_profiles.push(MonitorProfile {
+            device_name: r"\\.\DISPLAY1".into(),
+            friendly_name: "Primary".into(),
+            profile_id: "p_mon".into(),
+        });
+        s.monitor_profiles.push(MonitorProfile {
+            device_name: r"\\.\DISPLAY2".into(),
+            friendly_name: "Second".into(),
+            profile_id: "deleted".into(),
+        });
+        s.monitor_profiles.push(MonitorProfile {
+            device_name: r"\\.\DISPLAY3".into(),
+            friendly_name: "Third".into(),
+            profile_id: PROFILE_DISABLED.into(),
+        });
+        s.app_monitor_profiles.push(AppMonitorProfile {
+            process_name: "Firefox.exe".into(),
+            device_name: r"\\.\DISPLAY1".into(),
+            friendly_name: "Primary".into(),
+            profile_id: "p_app".into(),
+        });
+        s.app_monitor_profiles.push(AppMonitorProfile {
+            process_name: "Firefox.exe".into(),
+            device_name: r"\\.\DISPLAY2".into(),
+            friendly_name: "Second".into(),
+            profile_id: "deleted".into(),
+        });
+        s.app_monitor_profiles.push(AppMonitorProfile {
+            process_name: "Chrome.exe".into(),
+            device_name: r"\\.\DISPLAY1".into(),
+            friendly_name: "Primary".into(),
+            profile_id: PROFILE_DISABLED.into(),
+        });
+        s.sanitize();
+
+        assert_eq!(
+            s.app_profiles.get("chrome").map(String::as_str),
+            Some("p_app")
+        );
+        assert_eq!(
+            s.app_profiles.get("weixin").map(String::as_str),
+            Some(PROFILE_DISABLED)
+        );
+        assert!(!s.app_profiles.contains_key("edge"));
+        assert_eq!(s.app_profiles.len(), 2);
+
+        assert_eq!(
+            s.monitor_profiles
+                .iter()
+                .map(|m| m.device_name.as_str())
+                .collect::<Vec<_>>(),
+            vec![r"\\.\DISPLAY1", r"\\.\DISPLAY3"]
+        );
+        assert_eq!(s.monitor_profiles[0].profile_id, "p_mon");
+        assert_eq!(s.monitor_profiles[1].profile_id, PROFILE_DISABLED);
+
+        assert_eq!(s.app_monitor_profiles.len(), 2);
+        assert!(s
+            .app_monitor_profiles
+            .iter()
+            .any(|b| b.process_name == "firefox" && b.profile_id == "p_app"));
+        assert!(s.app_monitor_profiles.iter().any(|b| {
+            b.process_name == "chrome" && b.profile_id == PROFILE_DISABLED
+        }));
+
+        // Unknown references are pruned even when the profile list is empty;
+        // the disabled sentinel is always kept.
+        let mut empty = AppSettings::default();
+        empty.app_profiles.insert("chrome".to_owned(), "deleted".to_owned());
+        empty.app_profiles.insert("weixin".to_owned(), PROFILE_DISABLED.to_owned());
+        empty.monitor_profiles.push(MonitorProfile {
+            device_name: r"\\.\DISPLAY1".into(),
+            friendly_name: "Primary".into(),
+            profile_id: "deleted".into(),
+        });
+        empty.monitor_profiles.push(MonitorProfile {
+            device_name: r"\\.\DISPLAY2".into(),
+            friendly_name: "Second".into(),
+            profile_id: PROFILE_DISABLED.into(),
+        });
+        empty.app_monitor_profiles.push(AppMonitorProfile {
+            process_name: "chrome.exe".into(),
+            device_name: r"\\.\DISPLAY1".into(),
+            friendly_name: "Primary".into(),
+            profile_id: "deleted".into(),
+        });
+        empty.app_monitor_profiles.push(AppMonitorProfile {
+            process_name: "chrome.exe".into(),
+            device_name: r"\\.\DISPLAY2".into(),
+            friendly_name: "Second".into(),
+            profile_id: PROFILE_DISABLED.into(),
+        });
+        empty.sanitize();
+        assert_eq!(empty.app_profiles.len(), 1);
+        assert_eq!(
+            empty.app_profiles.get("weixin").map(String::as_str),
+            Some(PROFILE_DISABLED)
+        );
+        assert_eq!(empty.monitor_profiles.len(), 1);
+        assert_eq!(empty.monitor_profiles[0].profile_id, PROFILE_DISABLED);
+        assert_eq!(empty.app_monitor_profiles.len(), 1);
+        assert_eq!(empty.app_monitor_profiles[0].profile_id, PROFILE_DISABLED);
+    }
+
+    #[test]
+    fn remove_app_monitor_profile_is_case_insensitive() {
+        let mut s = AppSettings::default();
+        s.app_monitor_profiles.push(AppMonitorProfile {
+            process_name: "Weixin.EXE".into(),
+            device_name: r"\\.\DISPLAY1".into(),
+            friendly_name: "Primary".into(),
+            profile_id: "p1".into(),
+        });
+        s.app_monitor_profiles.push(AppMonitorProfile {
+            process_name: "weixin.exe".into(),
+            device_name: r"\\.\DISPLAY2".into(),
+            friendly_name: "Second".into(),
+            profile_id: "p1".into(),
+        });
+        s.remove_app_monitor_profile("weixin", r"\\.\display1");
+        assert_eq!(s.app_monitor_profiles.len(), 1);
+        assert_eq!(s.app_monitor_profiles[0].device_name, r"\\.\DISPLAY2");
+
+        // A different process on the same monitor is not removed.
+        s.app_monitor_profiles.push(AppMonitorProfile {
+            process_name: "Chrome.EXE".into(),
+            device_name: r"\\.\DISPLAY1".into(),
+            friendly_name: "Primary".into(),
+            profile_id: "p1".into(),
+        });
+        s.remove_app_monitor_profile("CHROME.EXE", r"\\.\display1");
+        assert_eq!(s.app_monitor_profiles.len(), 1);
+        assert_eq!(s.app_monitor_profiles[0].process_name, "weixin.exe");
+    }
+
+    #[test]
     fn apply_default_style_restores_the_built_in_feel() {
         let mut s = old_config_with_style([100.0, 500.0, 15.0, 6.0], "Pulse".into());
         s.apply_default_style();
@@ -1563,5 +1822,21 @@ mod tests {
         );
         assert!(parse_hotkey("Ctrl+").is_none());
         assert!(parse_hotkey("Alt+A+B").is_none());
+    }
+
+    #[test]
+    fn hotkey_requires_modifier_except_function_keys() {
+        // Bare keys would swallow that key system-wide, so reject them; bare
+        // function keys remain allowed (matching the UI recorder).
+        assert!(parse_hotkey("S").is_none());
+        assert!(parse_hotkey("1").is_none());
+        assert!(parse_hotkey("Space").is_none());
+        assert!(parse_hotkey("Tab").is_none());
+        assert!(parse_hotkey("F12").is_some());
+        assert_eq!(parse_hotkey("F12").unwrap().to_accelerator(), "F12");
+        assert!(parse_hotkey("Ctrl+S").is_some());
+        assert!(parse_hotkey("Shift+Space").is_some());
+        assert!(parse_hotkey("Win+F12").is_some());
+        assert!(parse_hotkey("Ctrl+Alt").is_none());
     }
 }

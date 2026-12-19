@@ -104,7 +104,13 @@ impl Segment {
         } else if elapsed <= t0 + t_exp {
             let dt = elapsed - t0;
             -l + v0 * t0 + (v0 / lambda) * (1.0 - (-lambda * dt).exp())
-        } else if elapsed <= t0 + t_exp + t_lin {
+        } else if elapsed < t0 + t_exp + t_lin {
+            // Strict `<`: `elapsed` is clamped to `t0 + t_exp + t_lin`, and at
+            // that exact boundary the closed-form position can round slightly
+            // negative (e.g. l=119, T=1000 ms), which would make
+            // `physics_progress_at` return 0.99999... instead of 1.0 and keep
+            // a physics segment pending forever. Equality falls through to the
+            // `else` branch (pos = 0 -> e = 1.0).
             let dt = elapsed - t0 - t_exp;
             -l + v0 * t0 + (v0 - v_star) / lambda + v_star * dt - 0.5 * a * dt * dt
         } else {
@@ -276,6 +282,11 @@ struct PhysState {
     target: f64,
     pos: f64,
     v: f64,
+    /// Velocity at the last completed `integrate` step. Retargets use this as
+    /// `v_old` instead of the in-progress profile velocity, so events that
+    /// arrive before the next tick are coalesced the way the WASM does (the
+    /// first event of a cold batch has no completed step yet, so `v_old = 0`).
+    v_at_step: f64,
     phase: PhysPhase,
     t_remaining: f64,
     v_target: f64,
@@ -323,6 +334,7 @@ impl PhysState {
             target,
             pos,
             v: 0.0,
+            v_at_step: 0.0,
             phase: PhysPhase::Ramp,
             t_remaining: 0.0,
             v_target: 0.0,
@@ -374,6 +386,7 @@ impl PhysState {
             target: target_units,
             pos: -target_units,
             v: v_start,
+            v_at_step: 0.0,
             phase: PhysPhase::Ramp,
             t_remaining: t0,
             v_target,
@@ -398,6 +411,23 @@ impl PhysState {
         let t_eff = (t_ms / 1000.0).clamp(0.01, 1.0);
         let h = (t_eff / 10.0).clamp(0.008, 0.02);
         let r = (-self.pos).max(0.0);
+        // A cold event whose target is at most one output quantum (`pos` was
+        // clamped to 0 by `-(D - q).max(0)`) has no remaining travel to
+        // integrate. Without this guard `v` is 0 and `lambda` falls back to
+        // 1e-6, leaving the profile in the Exp phase for days and keeping
+        // `has_pending()` true. Snap straight to done; `step_phys` then emits
+        // `final_magnitude` and clears the state.
+        if r <= 1e-9 {
+            self.v = 0.0;
+            self.phase = PhysPhase::Linear;
+            self.t_remaining = 0.0;
+            self.v_target = 0.0;
+            self.lambda = 1.0;
+            self.v_star = 0.0;
+            self.lin_a = 0.0;
+            self.done = true;
+            return;
+        }
         // Target distance of the current event for the V floor (`b * D_new`).
         let d_new = self.d_new;
         // max_speed_px_s clamps the measured-velocity boost `b * D_new`
@@ -460,6 +490,7 @@ impl PhysState {
             target,
             pos: -remaining.max(0.0),
             v: 0.0,
+            v_at_step: 0.0,
             phase: PhysPhase::Ramp,
             t_remaining: 0.0,
             v_target: 0.0,
@@ -480,6 +511,8 @@ impl PhysState {
     }
 
     /// Accumulate a same-direction event and re-initialise the profile.
+    /// `extra` is signed: speed/precision/soft-knee/screen-span reductions can
+    /// make the final target smaller than the accelerated base (`d_base`).
     fn retarget(&mut self, d_base: f64, extra: f64, v_old: f64, gap_ms: f64, b: f64, animation_time_ms: f64) {
         let d = d_base + extra;
         self.target += d;
@@ -570,6 +603,7 @@ impl PhysState {
                 }
             }
         }
+        self.v_at_step = self.v;
     }
 }
 
@@ -865,7 +899,7 @@ impl AxisState {
         acc.last_event_ms = Some(at);
         acc.last_dir = dir;
 
-        let physics_chosen = choose_physics(eff, p.source, acc);
+        let mut physics_chosen = choose_physics(eff, p.source, acc);
         let step_px = eff.step_size_px.clamp(10.0, 500.0);
         let am = eff.acceleration_max.clamp(1.0, 20.0);
         let max_velocity = if eff.max_velocity.is_finite() && eff.max_velocity > 0.0 {
@@ -1041,11 +1075,22 @@ impl AxisState {
         let adaptive_mode = eff.motion_options.adaptive && !eff.instant;
         let use_phys = (eff.motion_options.physics || eff.motion_options.adaptive) && !eff.instant;
         if use_phys {
-            let extra = (distance - d_base).max(0.0);
+            // Final per-event target after every factor (acceleration,
+            // speed/precision/zoom/device scale, high-res soft knee,
+            // screen-span). `extra` is signed: reductions (<1) must be kept,
+            // not clamped away, or Alt precision / low device speed / small
+            // monitor scaling silently do nothing in Physics mode.
+            let target_distance = distance;
+            let extra = target_distance - d_base;
             let gap_ms = if est_elapsed.is_finite() { est_elapsed.max(0.0) } else { 0.0 };
             let anim = eff.animation_time_ms;
             if let Some(ph) = self.phys.as_mut() {
-                let v_old = ph.v;
+                // Use the velocity at the last completed step as `v_old`, not
+                // the in-progress profile velocity. Events arriving before the
+                // next tick then coalesce like the WASM (a cold first frame
+                // has no completed step, so `v_old = 0` and the ramp is
+                // constant at V from the combined target).
+                let v_old = ph.v_at_step;
                 ph.retarget(d_base, extra, v_old, gap_ms, phys_b, anim);
                 ph.q = q;
                 self.final_target = ph.base + ph.sign as i64 * ph.final_magnitude();
@@ -1080,7 +1125,7 @@ impl AxisState {
                     .unwrap_or(dir) == dir;
                 let pulse_active = self.segments.iter().any(|s| s.progress() < 1.0);
                 if pulse_active && dir_same && gap_prev.is_finite() && gap_prev <= 100.0 {
-                    let d_total = d_base + extra;
+                    let d_total = target_distance;
                     let total_target = self.batch_magnitude + d_total;
                     let remaining = (total_target - pulse_raw).max(0.0);
                     let base = self.base;
@@ -1111,12 +1156,19 @@ impl AxisState {
                     return;
                 }
                 // Not promoted: fall through to a Pulse segment with the exact
-                // V3 target distance.
+                // V3 target distance. The WASM only enters Physics from
+                // Adaptive on an in-flight Pulse->Physics hand-off (or on
+                // high-resolution input), never by appending a physics segment
+                // to a live Pulse batch. `any_physics` target accounting only
+                // counts physics segments, so mixing the two dropped the Pulse
+                // target and produced a ~100 px backward jump when the second
+                // notch landed 101-104 ms after the first.
+                physics_chosen = false;
             } else {
                 let base = self.emitted;
                 let cap = eff.max_speed_px_s;
                 let ph = PhysState::new_batch(
-                    d_base + extra,
+                    target_distance,
                     0.0,
                     gap_ms,
                     phys_b,
@@ -1475,15 +1527,28 @@ impl AxisState {
                                 * self.batch_sign)
                                 .abs();
                             let r = (self.batch_magnitude - emitted_abs).max(0.0);
-                            if r <= 0.0 {
-                                0
-                            } else if r <= 2.0 * q {
+                            let raw = if r <= 2.0 * q {
+                                // Includes r == 0: cap-limited chunks can emit
+                                // past the unrounded batch target when rounding
+                                // up made `final_target > batch_magnitude`;
+                                // the quantised remainder up to `remaining`
+                                // still has to go out or the drain stalls with
+                                // `emitted != final_target` forever.
                                 remaining
                             } else {
                                 let k = 1.0 - (-dt_ms / 45.0).exp();
                                 let chunk = q * ((r * k / q).floor().max(1.0));
                                 let c = chunk.round() as i64;
                                 if remaining >= 0 { c } else { -c }
+                            };
+                            // Never step past the final target in one frame;
+                            // a geometric chunk that overshoots the remaining
+                            // distance can otherwise leave `emitted` beyond
+                            // `final_target` while `r` is already 0.
+                            if remaining >= 0 {
+                                raw.min(remaining)
+                            } else {
+                                raw.max(remaining)
                             }
                         } else {
                             remaining
@@ -1581,9 +1646,13 @@ impl AxisState {
                 // final snap emits the quantized remaining output
                 // (final_magnitude - emitted) once the raw remainder is <= 2q.
                 let r = (p.target - emitted_abs).max(0.0);
-                if r <= 0.0 {
-                    desired_abs = 0.0;
-                } else if r <= 2.0 * q {
+                if r <= 2.0 * q {
+                    // Also covers r == 0: when rounding up made
+                    // `final_magnitude > target` and the cap-limited chunks
+                    // already emitted past the raw target, the last quantum
+                    // (`final_mag - emitted`) still has to go out. Returning 0
+                    // here stalled the drain forever with `done == true`
+                    // (e.g. q=12, target 42.3, final 48, cap 175 px/s).
                     desired_abs = (final_mag as f64 - emitted_abs).max(0.0);
                 } else {
                     let k = 1.0 - (-dt_ms / 45.0).exp();
@@ -1610,6 +1679,12 @@ impl AxisState {
                     p.cap_carry = 1.0;
                 }
             }
+            // Mirror the WASM's per-step output clamp (±480 units). Physics
+            // steps were previously unclamped here, so a 25-50 ms frame hitch
+            // at high velocity could inject up to ~1440 units in one frame.
+            // The un-emitted remainder stays in `final_target` and is emitted
+            // by subsequent steps.
+            out_abs = out_abs.min(MAX_STEP_OUTPUT as i64);
             let out = sign as i64 * out_abs;
             let final_signed = base + sign as i64 * final_mag;
             let done_now = done && self.emitted + out == final_signed;
@@ -2013,5 +2088,304 @@ mod tests {
         engine.reset();
         assert!(!engine.has_pending());
         assert!(engine.step(8.0, 16.0).is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression tests for the core-audit engine fixes (task-2).
+    // -----------------------------------------------------------------------
+
+    /// Run a single-axis scenario with an explicit effective config. Returns
+    /// `(rows (time, delta), total, pending)`.
+    fn run_eff(
+        eff: &EffectiveConfig,
+        events: &[(f64, f64)],
+        dt: f64,
+        max_steps: usize,
+    ) -> (Vec<(f64, i32)>, i32, bool) {
+        let mut engine = ScrollEngine::new();
+        let mut emitted = Vec::new();
+        let mut total = 0;
+        let mut ei = 0;
+        let mut now = 0.0;
+        for _ in 0..max_steps {
+            now += dt;
+            while ei < events.len() && events[ei].0 <= now + 1e-9 {
+                engine.on_wheel(
+                    Axis::Vertical,
+                    events[ei].1,
+                    events[ei].0,
+                    eff,
+                    &RouteFlags::default(),
+                    InputSource::Wheel,
+                );
+                ei += 1;
+            }
+            for o in engine.step(dt, now) {
+                total += o.delta;
+                emitted.push((now, o.delta));
+            }
+            if ei == events.len() && !engine.has_pending() {
+                break;
+            }
+        }
+        (emitted, total, engine.has_pending())
+    }
+
+    #[test]
+    fn cold_physics_tiny_targets_clear_pending() {
+        // A cold Physics event whose target is at most one output quantum used
+        // to leave `has_pending()` true for ~430,782 s (lambda fell back to
+        // 1e-6), keeping the pacer/DwmFlush active until the next event.
+        // q=1: step 100/120 + high-res delta 1 -> D=0.83/1.0 <= 1;
+        // q=1: touchpad delta 0.5 at step 144 -> D=0.6;
+        // q=12 (Legacy/Twelve): delta 10 at step 144 -> D=12 == q;
+        // q=120 (whole notch): delta 1 -> D=1.2 (emits nothing) and
+        // delta 60 -> D=72 (emits one 120 quantum).
+        let cases: [(u32, f64, f64, InputSource, i32); 6] = [
+            (1, 100.0, -1.0, InputSource::HighResWheel, -1),
+            (1, 120.0, -1.0, InputSource::HighResWheel, -1),
+            (1, 144.0, -0.5, InputSource::Touchpad, -1),
+            (12, 144.0, -10.0, InputSource::HighResWheel, -12),
+            (120, 144.0, -1.0, InputSource::HighResWheel, 0),
+            (120, 144.0, -60.0, InputSource::HighResWheel, -120),
+        ];
+        let dt = 1000.0 / 120.0;
+        for (q, step, delta, source, expected_total) in cases {
+            let mut s = AppSettings::default();
+            s.step_size_px = step;
+            let mut eff = effective(&s);
+            eff.quantum = q;
+            if q == 120 {
+                eff.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+            }
+            let mut engine = ScrollEngine::new();
+            engine.on_wheel(Axis::Vertical, delta, 0.0, &eff, &RouteFlags::default(), source);
+            let mut total = 0;
+            let mut steps = 0;
+            let mut now = 0.0;
+            for _ in 0..1200 {
+                now += dt;
+                steps += 1;
+                for o in engine.step(dt, now) {
+                    total += o.delta;
+                }
+                if !engine.has_pending() {
+                    break;
+                }
+            }
+            assert!(
+                !engine.has_pending(),
+                "q={q} step={step} delta={delta}: still pending after {steps} steps"
+            );
+            assert_eq!(total, expected_total, "q={q} step={step} delta={delta}");
+            assert!(steps <= 40, "q={q} step={step} delta={delta}: took {steps} steps");
+        }
+    }
+
+    #[test]
+    fn physics_reduction_factors_are_applied() {
+        // `extra = (distance - d_base).max(0)` dropped every factor below 1, so
+        // Alt precision, low device-speed/post-accel multipliers, low zoom
+        // sensitivity and screen-span < 1 silently scrolled the full 144 px in
+        // the default Physics mode.
+        let s = AppSettings::default(); // Physics 144/260/20/4, Fine (q=1)
+        let cases: [(f64, f64, i32); 7] = [
+            (1.0, 1.0, -144),
+            (0.35, 1.0, -50),   // Alt precision
+            (0.25, 1.0, -36),   // device speed multiplier 0.25
+            (1.0, 0.85, -122),  // <1080p monitor span
+            (0.35, 0.85, -43),  // combined: 144*0.35*0.85 = 42.84 -> 43
+            (1.5, 1.0, -216),   // >1 still applies
+            (1.0, 1.35, -194),  // >1 span still applies
+        ];
+        for (scale, span, expected) in cases {
+            let mut eff = effective(&s);
+            eff.quantum = 1;
+            eff.speed_scale = scale;
+            eff.screen_span_scale = span != 1.0;
+            eff.screen_span_factor = span;
+            let (rows, total, pending) = run_eff(&eff, &[(0.0, -120.0)], 1000.0 / 120.0, 400);
+            assert!(!pending, "scale={scale} span={span}: pending, rows={rows:?}");
+            assert_eq!(total, expected, "scale={scale} span={span} rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn adaptive_gap_101_to_104_matches_oracle_without_backward_jump() {
+        // T=220, am=10, mv=20, Pulse+Fine+Adaptive, two -120 notches.
+        // Golden rows/totals from the shipped WASM (`research/engine/oracle.js`).
+        // Before the fix, gaps 101-104 ms mixed a physics segment into the live
+        // Pulse batch and emitted +105 px opposite to the scroll direction at
+        // ~108 ms (gap 103). All four gaps now match the oracle row-for-row.
+        let mut s = default_settings();
+        s.easing_mode = EasingMode::Pulse;
+        s.motion_options.precision = Precision::Unit;
+        s.motion_options.adaptive = true;
+        let eff = effective(&s);
+        let cases: [(f64, i32, &[i32]); 4] = [
+            (101.0, -337, &[-3, -7, -10, -13, -16, -16, -14, -12, -9, -8, -6, -6, -7, -13, -17, -20, -24, -23, -20, -17, -14, -11, -9, -8, -6, -6, -4, -3, -3, -2, -2, -2, -1, -1, -1, -1, -1, -1]),
+            (102.0, -336, &[-3, -7, -10, -13, -16, -16, -14, -12, -9, -8, -6, -6, -7, -13, -17, -20, -23, -24, -20, -16, -14, -11, -9, -8, -6, -6, -4, -3, -3, -2, -2, -2, -1, -1, -1, -1, -1, -1]),
+            (103.0, -334, &[-3, -7, -10, -13, -16, -16, -14, -12, -9, -8, -6, -6, -7, -13, -17, -20, -23, -23, -20, -16, -14, -11, -9, -8, -6, -6, -4, -3, -3, -2, -2, -2, -1, -1, -1, -1, -1]),
+            (104.0, -333, &[-3, -7, -10, -13, -16, -16, -14, -12, -9, -8, -6, -6, -7, -13, -16, -21, -22, -24, -20, -16, -13, -11, -10, -7, -7, -5, -4, -3, -3, -2, -2, -2, -1, -1, -1, -1, -1]),
+        ];
+        for (gap, expected_total, expected_ys) in cases {
+            let (rows, total, pending) = run_eff(
+                &eff,
+                &[(0.0, -120.0), (gap, -120.0)],
+                1000.0 / 120.0,
+                600,
+            );
+            assert!(!pending, "gap={gap}");
+            assert_eq!(total, expected_total, "gap={gap}");
+            assert!(
+                rows.iter().all(|r| r.1 <= 0),
+                "gap={gap}: backward step in {rows:?}"
+            );
+            let ys: Vec<i32> = rows.iter().map(|r| r.1).collect();
+            assert_eq!(ys, expected_ys, "gap={gap}");
+        }
+    }
+
+    #[test]
+    fn physics_hitch_step_is_clamped_and_matches_oracle() {
+        // Rolling 12x-120 every 20 ms stepped at dt=50 ms (a frame hitch). The
+        // WASM clamps each output to ±480; core used to emit 834 at 150 ms.
+        // With the same-frame coalescing fix this also matches the oracle rows
+        // exactly (175/321/480...).
+        let s = AppSettings::default(); // Physics 144/260/20/4, Fine, v3
+        let eff = effective(&s);
+        let events: Vec<(f64, f64)> = (0..12).map(|i| (i as f64 * 20.0, -120.0)).collect();
+        let (rows, total, pending) = run_eff(&eff, &events, 50.0, 200);
+        assert!(!pending);
+        assert_eq!(total, -3957);
+        assert!(
+            rows.iter().all(|r| r.1.abs() <= MAX_STEP_OUTPUT),
+            "step exceeded ±{MAX_STEP_OUTPUT}: {rows:?}"
+        );
+        assert_eq!(
+            rows,
+            vec![
+                (50.0, -175),
+                (100.0, -321),
+                (150.0, -480),
+                (200.0, -480),
+                (250.0, -480),
+                (300.0, -480),
+                (350.0, -480),
+                (400.0, -480),
+                (450.0, -480),
+                (500.0, -101),
+            ]
+        );
+    }
+
+    #[test]
+    fn same_frame_events_coalesce_like_oracle() {
+        // Events delivered before the next tick are coalesced by the WASM: the
+        // pending target accumulates and the retarget uses the velocity at the
+        // last completed step (`v_at_step`), not the in-progress profile
+        // velocity. Core used to produce a visibly softer first frame.
+        let s = AppSettings::default(); // Physics 144/260/20/4, Fine, v3
+        let eff = effective(&s);
+        let dt = 1000.0 / 120.0;
+
+        // Two notches in one 120 Hz frame: 0 and 5 ms (oracle total -288).
+        let (rows, total, pending) = run_eff(&eff, &[(0.0, -120.0), (5.0, -120.0)], dt, 400);
+        assert!(!pending);
+        assert_eq!(total, -288);
+        assert_eq!(
+            rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+            vec![-19, -18, -19, -18, -18, -18, -17, -15, -15, -13, -13, -12, -12, -10, -10, -9, -9, -7, -7, -6, -6, -4, -4, -3, -3, -1, -1, -1]
+        );
+
+        // Two notches in one 60 Hz frame: 0 and 10 ms (oracle total -288).
+        let (rows, total, pending) = run_eff(&eff, &[(0.0, -120.0), (10.0, -120.0)], 1000.0 / 60.0, 200);
+        assert!(!pending);
+        assert_eq!(total, -288);
+        assert_eq!(
+            rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+            vec![-37, -37, -36, -32, -28, -25, -22, -19, -16, -13, -10, -7, -4, -2]
+        );
+
+        // Same-frame follower after a completed step: 0, 20, 22 ms (oracle -433).
+        // The third event uses the velocity from the last step (before the 20 ms
+        // retarget), not the freshly reset profile velocity.
+        let (rows, total, pending) = run_eff(
+            &eff,
+            &[(0.0, -120.0), (20.0, -120.0), (22.0, -120.0)],
+            dt,
+            400,
+        );
+        assert!(!pending);
+        assert_eq!(total, -433);
+        assert_eq!(
+            rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+            vec![-10, -9, -12, -17, -21, -22, -24, -23, -23, -21, -20, -19, -18, -17, -17, -15, -15, -14, -13, -12, -12, -11, -10, -9, -9, -7, -7, -6, -5, -5, -3, -3, -2, -1, -1]
+        );
+    }
+
+    #[test]
+    fn physics_cap_drain_terminates_when_target_rounds_up() {
+        // q=12, target 42.3 -> final_magnitude 48; with a low cap the rate
+        // chunks can emit past the raw target. `r <= 0` used to force
+        // desired_abs = 0 while 48 - emitted was still owed, so the drain
+        // stalled with `done == true` and has_pending() true forever.
+        let mut s = AppSettings::default();
+        s.step_size_px = 42.3;
+        s.animation_time_ms = 1356.0;
+        s.acceleration_max = 2.6;
+        s.max_velocity = 21.6;
+        s.motion_options.precision = Precision::Twelve;
+        s.motion_options.physics = true;
+        s.max_speed_px_s = Some(175.795);
+        let mut eff = effective(&s);
+        eff.quantum = 12;
+        let (rows, total, pending) = run_eff(&eff, &[(2.856, -120.0)], 25.0, 400);
+        assert!(!pending, "cap drain stalled: rows={rows:?}");
+        assert_eq!(total, -48);
+    }
+
+    #[test]
+    fn ring_cap_drain_terminates_when_emitted_passes_batch_target() {
+        // Legacy q=12, step 100: raw batch_magnitude 100 -> final_target 96.
+        // With cap 500 the rate-limited ring emits ~104 before the segment
+        // finishes, so `r = batch_magnitude - emitted_abs` clamps to 0 while
+        // `remaining` is negative. The old `r <= 0 -> desired = 0` stalled the
+        // drain forever; the geometric chunk could also overshoot final_target.
+        let mut s = AppSettings::default();
+        s.step_size_px = 100.0;
+        s.max_speed_px_s = Some(500.0);
+        let mut eff = effective(&s);
+        eff.quantum = 12;
+        let (rows, total, pending) = run_eff(&eff, &[(0.0, -120.0)], 1000.0 / 120.0, 400);
+        assert!(!pending, "ring cap drain stalled: rows={rows:?}");
+        assert_eq!(total, -96);
+    }
+
+    #[test]
+    fn physics_segment_end_position_snaps_to_complete() {
+        // Adaptive fall-through used to create physics-shaped segments. For
+        // l=119 and T=1000 ms the closed-form end position rounded slightly
+        // negative, so `physics_progress_at` reported 0.99999... at the clamped
+        // end time and `all_finished` never became true (stuck segment).
+        let seg = Segment {
+            start_ms: 0.0,
+            elapsed_ms: 0.0,
+            duration_ms: 1000.0,
+            legacy_rem: 0.0,
+            legacy_e_prev: 0.0,
+            distance: 120.0,
+            sign: -1.0,
+            easing: EasingMode::Pulse,
+            tail: 5.0,
+            animation_easing: true,
+            physics: true,
+            instant: false,
+            animation_time_ms: 1000.0,
+        };
+        // t0 + t_exp + t_lin ~= 1015.05 ms.
+        let end_ms = 1016.0;
+        assert_eq!(seg.physics_progress_at(end_ms), 1.0);
+        assert_eq!(seg.physics_cumulative(end_ms, 1.0), 120.0);
     }
 }

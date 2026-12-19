@@ -14,7 +14,9 @@ P0-3 fat LTO + unwind, P0-4 idle loop / foreground gating / 220 ms UI poll,
 and P0-5 CHANGELOG 2.0.0 + `v2.0.0` tag + release workflow + landing release
 trigger freeze + removal of the broken supporters automation are done. See
 `CHANGELOG.md` 2.0.0 and the closing section of
-`audit-2026-12-19.md`. Remaining items are P1/P2.
+`audit-2026-12-19.md`. The temporary GitHub CI/release workflows were later
+removed at the user's request (local-only build; no GitHub CI/release
+automation). Remaining items are P1/P2.
 
 **Batch-2 status (implemented same day):** P1-6 PE manifest/icon/VERSIONINFO
 resources via `build.rs`; P1-5 dead UI event path/write-only state removed and
@@ -22,7 +24,7 @@ all app-side Win32 FFI moved into new platform primitives (app no longer
 depends on `windows`); P0-3 blocking-I/O hardening (250/300 ms lock timeouts
 with retry, non-blocking settings poll with two-tick corrupt confirmation);
 platform/lock/process/window primitives covered by 4 platform unit tests; CI
-and release workflows run them; app tests 32. Remaining: P1-1/P1-2/P1-3 core
+run locally on Windows; app tests 32. Remaining: P1-1/P1-2/P1-3 core
 resolved mode/dead physics model/routing cleanup, P1-4 UI model/sync/view
 split, P1-7 probe relocation/pure-helper tests/oracle fixture, P2 items. See
 `audit-2026-12-19.md` §8.

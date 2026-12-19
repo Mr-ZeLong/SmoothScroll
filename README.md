@@ -114,10 +114,9 @@ the Engine V3 motion engine is preserved.
 
 ## Install / upgrade
 
-Tagged releases (`v2.0.0` and later) publish
-`SmoothScroll-native-v<version>-win64.zip` plus `SHA256SUMS.txt`; the zip
-contains `smoothscroll-native.exe`, `uninstall.ps1`, README, LICENSE and
-CHANGELOG. No installer/UAC prompt is needed.
+This is a local-first build: there is no CI or auto-publish; the executable is
+cross-built in WSL with the bundled toolchain and copied to the Windows
+machine. No installer/UAC prompt is needed.
 
 1. Exit SmoothScroll from its tray menu.
 2. Copy `smoothscroll-native.exe` to `E:\SmoothScrollRust\smoothscroll-native.exe`
@@ -155,18 +154,20 @@ scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.
 ```
 
 Or on Windows with any Rust toolchain: `cargo build --release --locked`.
-Cargo emits `smoothscroll-app.exe`; the release workflow (and README install
-steps) ship it as `smoothscroll-native.exe`. Effective MSRV is **1.95**
-(driven by eframe/egui 0.38.1); the bundled toolchain is pinned to 1.100.1 by
+Cargo emits `smoothscroll-app.exe`; copy it to the install path as
+`smoothscroll-native.exe` (the deployed copy in `dist/` is just a convenience;
+`dist/` is gitignored). Effective MSRV is **1.95** (driven by eframe/egui
+0.38.1); the bundled toolchain is pinned to 1.100.1 by
 `scripts/setup-windows-build.sh`.
 
-Rust CI (`.github/workflows/rust.yml`) runs `cargo fmt --check`,
-`cargo test -p smoothscroll-core`, and core clippy on Linux, plus
-`cargo check --workspace --all-targets` and app tests on Windows. Tagging
-`v*` runs `.github/workflows/release.yml` to test, build, zip and publish the
-Windows artifacts. The platform probe (`cargo run --release -p
-smoothscroll-platform --bin platform_probe`) and the scripts in `scripts/` are
-manual release gates: they need an unlocked desktop / running runtime.
+No GitHub CI/release workflow is used. Local verification:
+`cargo fmt --all -- --check`; `CARGO_BUILD_TARGET= cargo test -p
+smoothscroll-core --locked`; `cargo test -p smoothscroll-platform --lib
+--locked`; `cargo test -p smoothscroll-app --locked`; `cargo clippy -p
+smoothscroll-core --all-targets --locked -- -D warnings`. The platform probe
+(`cargo run --release -p smoothscroll-platform --bin platform_probe`) and the
+scripts in `scripts/` are manual gates: they need an unlocked desktop / running
+runtime.
 
 The executable embeds an app icon (`assets/icons/app.ico`, regenerated from
 the raw RGBA assets with `scripts/gen-app-ico.py`), VERSIONINFO (2.0.0) and a

@@ -35,8 +35,9 @@ Tauri history.
   `Authenticated Users: Modify`), HKCU Run autostart, path-scoped
   `scripts/uninstall.ps1` (backup-first, `-WhatIf`), `scripts/run-on-windows.sh`
   scratch deploy/report harness, `scripts/win-capture.ps1`.
-- Rust CI (core tests + fmt + clippy on Linux, workspace check + app tests on
-  Windows) and tag-driven Windows release zip + `SHA256SUMS`; `v2.0.0` tag.
+- Local verification baseline (`cargo fmt --check`, core 81 tests + 174
+  vectors + clippy, platform 4 tests, app 32 tests, 55-check platform probe)
+  and a local `v2.0.0` tag. No GitHub CI / release automation is used.
 - Windows PE resources via `crates/smoothscroll-app/build.rs` (windres for
   GNU, auto-detected `rc.exe` for MSVC): multi-size app icon (`app.ico`,
   generated from the RGBA assets by `scripts/gen-app-ico.py`), VERSIONINFO
@@ -44,8 +45,8 @@ Tauri history.
   (`asInvoker`, PerMonitorV2 DPI, `longPathAware`, Windows 7–11
   `supportedOS`).
 - Platform primitives + unit tests (`NamedMutex`/`FileLock`/`process_alive`/
-  foreground/window activation helpers): 4 platform tests run on Windows CI;
-  app tests now 32.
+  foreground/window activation helpers): 4 platform tests run locally on
+  Windows; app tests now 32.
 
 ### Changed
 - Default feel is the single Xiaomi-tuned Physics profile; WeChat uses the
@@ -83,8 +84,9 @@ Tauri history.
   `E:\SmoothScrollTest` scratch dirs (backups under
   `config\backups\old-tauri-20261219\` and `stats-before-reset-20261219.json`).
 - Broken scheduled `update-supporters` workflow/scripts/fixtures (README
-  markers were removed; the job always failed) and the landing `release`
-  trigger while `landing/` still points at the upstream Tauri installer.
+  markers were removed; the job always failed); the landing `release` trigger
+  was dropped while `landing/` still points at the upstream Tauri installer
+  (no GitHub release workflow is configured).
 
 ### Known limitations
 - WeChat 公众号 list rendering is WeChat's own behaviour.

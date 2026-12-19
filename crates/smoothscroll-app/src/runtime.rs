@@ -99,6 +99,9 @@ pub fn run(args: Args) -> i32 {
         Ok(()) => {}
         Err(err) => paths.log(&format!("runtime cookie: write failed: {err}")),
     }
+    // A snapshot left by a previous session with an open UI child is stale;
+    // the runtime rewrites it only while a UI child is alive.
+    let _ = std::fs::remove_file(paths.config_dir.join("ui-runtime.json"));
 
     let (shared, loaded) = load_shared(&paths, &args);
     paths.log(&format!(
@@ -817,15 +820,24 @@ impl Runtime {
                     self.paths.log(&format!("ui child exited ({status})"));
                     self.ui_child = None;
                     self.ui_child_pid.store(0, Ordering::Release);
+                    self.clear_runtime_snapshot();
                 }
                 Ok(None) => {}
                 Err(err) => {
                     self.paths.log(&format!("ui child wait failed: {err}"));
                     self.ui_child = None;
                     self.ui_child_pid.store(0, Ordering::Release);
+                    self.clear_runtime_snapshot();
                 }
             }
         }
+    }
+
+    /// Remove `ui-runtime.json` and reset the write cache once no UI child is
+    /// alive, so a stale foreground/pacer snapshot cannot be read later.
+    fn clear_runtime_snapshot(&mut self) {
+        let _ = std::fs::remove_file(self.paths.config_dir.join("ui-runtime.json"));
+        self.last_runtime_json.clear();
     }
 
     /// Reload settings when the UI child (or a manual edit) rewrites
@@ -1243,10 +1255,12 @@ impl Runtime {
                     self.paths.log(&format!("ui child exited ({status})"));
                     self.ui_child = None;
                     self.ui_child_pid.store(0, Ordering::Release);
+                    self.clear_runtime_snapshot();
                 }
                 Err(_) => {
                     self.ui_child = None;
                     self.ui_child_pid.store(0, Ordering::Release);
+                    self.clear_runtime_snapshot();
                 }
             }
         }
@@ -1379,6 +1393,7 @@ impl Runtime {
             self.ui_child_pid.store(0, Ordering::Release);
             self.paths.log("ui child terminated");
         }
+        self.clear_runtime_snapshot();
         // Flush a pending runtime-owned `enabled` toggle by merging it onto the
         // latest disk settings (UI edits are never overwritten by the runtime).
         if let Some(desired) = self.pending_enabled.take() {

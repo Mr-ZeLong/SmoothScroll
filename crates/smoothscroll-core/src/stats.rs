@@ -14,6 +14,8 @@ pub struct DailyStats {
     pub total_notches: u64,
     pub active_time_ms: u64,
     pub app_distances: BTreeMap<String, f64>,
+    /// Compatibility field preserved in JSON (the app never incremented it;
+    /// kept so existing `stats.json` files round-trip unchanged).
     pub profile_switches: u64,
     pub peak_velocity: f64,
 }
@@ -77,10 +79,6 @@ impl DailyStats {
         }
     }
 
-    pub fn record_profile_switch(&mut self) {
-        self.profile_switches = self.profile_switches.saturating_add(1);
-    }
-
     /// Top apps by distance, descending.
     pub fn top_apps(&self, limit: usize) -> Vec<(String, f64)> {
         let mut items: Vec<(String, f64)> = self
@@ -92,22 +90,15 @@ impl DailyStats {
         items.truncate(limit);
         items
     }
-
-    /// Convert accumulated wheel units to an approximate pixel distance for
-    /// display/stats. The existing app stores pixel-equivalent units where one
-    /// standard wheel notch (120 units) equals the configured step size; we
-    /// record distances directly from the effective step size instead.
-    pub fn notches_for_units(units: i32) -> u64 {
-        (units.unsigned_abs() as u64) / 120
-    }
 }
 
-/// Persisted stats accumulator. Older builds keep only one day; we keep the
-/// same JSON shape and roll over when the date changes.
+/// Read-only loader for the persisted `stats.json`. The app runtime is the
+/// single writer (`write_stats` in `smoothscroll-app`), so this type no longer
+/// owns dirty/save state; `load` returns the current day's [`DailyStats`] and
+/// rolls over when the stored date is stale.
 #[derive(Clone, Debug, Default)]
 pub struct StatsTracker {
     pub today: DailyStats,
-    dirty: bool,
 }
 
 impl StatsTracker {
@@ -119,36 +110,7 @@ impl StatsTracker {
         if stats.date != today {
             stats = DailyStats::new(today);
         }
-        Self {
-            today: stats,
-            dirty: false,
-        }
-    }
-
-    pub fn ensure_date(&mut self, today: &str) {
-        if self.today.ensure_date(today) {
-            self.dirty = true;
-        }
-    }
-
-    pub fn mark_dirty(&mut self) {
-        self.dirty = true;
-    }
-
-    pub fn save_if_dirty(&mut self, path: &std::path::Path) -> std::io::Result<()> {
-        if !self.dirty {
-            return Ok(());
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(&self.today)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, path)?;
-        self.dirty = false;
-        Ok(())
+        Self { today: stats }
     }
 }
 
@@ -188,5 +150,35 @@ mod tests {
         assert!(stats.ensure_date("2026-12-19"));
         assert_eq!(stats.total_notches, 0);
         assert_eq!(stats.date, "2026-12-19");
+    }
+
+    #[test]
+    fn tracker_load_reads_current_day_and_rolls_stale_dates() {
+        let dir =
+            std::env::temp_dir().join(format!("smoothscroll-stats-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stats.json");
+        std::fs::write(
+            &path,
+            r#"{"date":"2026-12-18","total_scroll_distance_px":480.0,"total_notches":4,"active_time_ms":500,"app_distances":{"code":480.0},"profile_switches":0,"peak_velocity":900.0}"#,
+        )
+        .unwrap();
+        let loaded = StatsTracker::load(&path, "2026-12-18");
+        assert_eq!(loaded.today.date, "2026-12-18");
+        assert_eq!(loaded.today.total_notches, 4);
+        assert_eq!(loaded.today.top_apps(1)[0].0, "code");
+        // A stale on-disk day loads as an empty current day instead of
+        // carrying yesterday's totals into today's stats.
+        let rolled = StatsTracker::load(&path, "2026-12-19");
+        assert_eq!(rolled.today.date, "2026-12-19");
+        assert_eq!(rolled.today.total_notches, 0);
+        // Missing/corrupt files fall back to an empty day.
+        let missing = StatsTracker::load(&dir.join("absent.json"), "2026-12-19");
+        assert_eq!(missing.today.total_notches, 0);
+        std::fs::write(&path, "not json").unwrap();
+        let corrupt = StatsTracker::load(&path, "2026-12-19");
+        assert_eq!(corrupt.today.date, "2026-12-19");
+        assert_eq!(corrupt.today.total_notches, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

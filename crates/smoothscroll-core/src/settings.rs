@@ -831,6 +831,9 @@ impl AppSettings {
             self.app_profiles.entry(canonical).or_insert(value);
         }
         self.monitor_profiles.retain(|m| known_ref(&m.profile_id));
+        for monitor in &mut self.monitor_profiles {
+            monitor.device_name = monitor.device_name.trim().to_owned();
+        }
         for profile in &mut self.profiles {
             sanitize_profile(profile);
         }
@@ -869,16 +872,23 @@ impl AppSettings {
     }
 
     /// Find the app-level assignment for a process, tolerating legacy keys with
-    /// or without `.exe` and mixed case.
+    /// or without `.exe` and mixed case. `sanitize()` canonicalises keys, so
+    /// the direct map lookup is the normal path; the fallback only runs for
+    /// unsanitized/legacy configs.
     pub fn app_profile_entry(&self, process_name: &str) -> Option<&str> {
         let wanted = canonical_process_key(process_name);
         if wanted.is_empty() {
             return None;
         }
         self.app_profiles
-            .iter()
-            .find(|(key, _)| canonical_process_key(key) == wanted)
-            .map(|(_, value)| value.as_str())
+            .get(&wanted)
+            .map(String::as_str)
+            .or_else(|| {
+                self.app_profiles
+                    .iter()
+                    .find(|(key, _)| canonical_process_key(key) == wanted)
+                    .map(|(_, value)| value.as_str())
+            })
     }
 
     pub fn set_app_profile(&mut self, process_name: &str, profile_id: &str) {

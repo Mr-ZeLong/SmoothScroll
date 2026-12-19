@@ -2,22 +2,16 @@
 //! generated from the real v1.41 WASM engine (`research/engine/vectors.json`).
 use serde_json::Value;
 use smoothscroll_core::engine::ScrollEngine;
-use smoothscroll_core::routing::{Axis, EffectiveConfig, RouteFlags};
-use smoothscroll_core::settings::{Precision, WheelOutputMode};
+use smoothscroll_core::routing::{Axis, EffectiveConfig, InputSource, RouteFlags};
+use smoothscroll_core::settings::{AppSettings, EasingMode, Precision};
 
 mod support;
 
 fn run_vector(settings: &Value, events: &Value, dt: f64, max_ms: f64) -> (Vec<[i32; 2]>, [i32; 2]) {
     let s = support::vector_settings(settings);
-    let mut eff = EffectiveConfig::default_from(&s);
-    eff.v3_active = s.v3_native_active();
-    eff.quantum = if s.wheel_output_mode == WheelOutputMode::PreserveWholeNotches {
-        120
-    } else if s.motion_options.precision == Precision::Unit {
-        1
-    } else {
-        12
-    };
+    // Resolve the engine mode/output policy through the single resolver the
+    // live routing path uses; tests no longer re-derive V3/quantum rules.
+    let eff = EffectiveConfig::from_settings(&s);
     let mut events: Vec<(f64, i32, Axis)> = events
         .as_array()
         .unwrap()
@@ -54,7 +48,7 @@ fn run_vector(settings: &Value, events: &Value, dt: f64, max_ms: f64) -> (Vec<[i
                 at,
                 &eff,
                 &RouteFlags::default(),
-                smoothscroll_core::routing::InputSource::Wheel,
+                InputSource::Wheel,
             );
             ei += 1;
         }
@@ -214,4 +208,33 @@ fn compare_oracle_vectors() {
         "every oracle vector must now match row-for-row"
     );
     assert_eq!(failed, 0, "row mismatches remain");
+}
+
+#[test]
+fn frozen_v1_41_baseline_fixture_is_literal() {
+    // The oracle baseline comes from `tests/fixtures/v1_41_baseline_settings.json`
+    // (a frozen literal), not from the current app default: future default
+    // changes must not perturb the golden rows.
+    let s = support::vector_settings(&serde_json::json!({}));
+    assert_eq!(
+        (
+            s.step_size_px,
+            s.animation_time_ms,
+            s.max_velocity,
+            s.acceleration_max,
+            s.tail_to_head_ratio
+        ),
+        (144.0, 220.0, 20.0, 10.0, 5.0)
+    );
+    assert_eq!(s.easing_mode, EasingMode::QuinticOut);
+    assert!(s.animation_easing);
+    assert_eq!(s.motion_options.precision, Precision::Legacy);
+    assert!(!s.motion_options.physics);
+    assert!(!s.motion_options.adaptive);
+    assert!(!s.motion_options.detent_cadence);
+    assert!(!s.motion_options.flick_momentum);
+    // The shipped app default intentionally differs from the v1.41 baseline.
+    let app_default = AppSettings::default();
+    assert_eq!(app_default.animation_time_ms, 260.0);
+    assert_eq!(app_default.motion_options.precision, Precision::Unit);
 }

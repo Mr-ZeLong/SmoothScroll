@@ -31,8 +31,9 @@
 //!   the WASM's same-frame behaviour.
 
 use crate::easing::ease;
-use crate::routing::{Axis, EffectiveConfig, InputSource, RouteFlags};
-use crate::settings::{EasingMode, MotionMode, Precision, WheelOutputMode};
+use crate::mode::{Axis, EffectiveConfig, EngineMode, InputSource};
+use crate::routing::RouteFlags;
+use crate::settings::EasingMode;
 
 /// Maximum absolute units emitted in one step (same clamp as the WASM engine).
 pub const MAX_STEP_OUTPUT: i32 = 480;
@@ -51,7 +52,6 @@ pub struct EngineOutput {
 
 #[derive(Clone, Debug)]
 struct Segment {
-    start_ms: f64,
     /// Elapsed time accumulated by `dt_ms` on each step (the oracle's +176
     /// field). Using repeated addition (not `now - start`) reproduces the
     /// oracle's f64 boundary behaviour at exact integer progress points.
@@ -68,9 +68,7 @@ struct Segment {
     easing: EasingMode,
     tail: f64,
     animation_easing: bool,
-    physics: bool,
     instant: bool,
-    animation_time_ms: f64,
 }
 
 impl Segment {
@@ -87,71 +85,6 @@ impl Segment {
         }
         let e = ease(self.easing, p, self.tail, self.animation_easing);
         q + (self.distance - q) * e
-    }
-
-    /// Position/velocity profile for a Physics segment: returns eased
-    /// progress `e` in [0, 1] at `now_ms` for target D (rounded) and the
-    /// measured velocity profile (phase A constant v0, exponential decay with
-    /// lambda until v* = 0.65*v0, then constant deceleration a = v* * lambda).
-    fn physics_progress_at(&self, now_ms: f64) -> f64 {
-        let d = (self.distance - 0.5).ceil().max(1.0);
-        let l = (d - 1.0).max(0.0);
-        if l <= 0.0 {
-            return 1.0;
-        }
-        let t_ms = self.animation_time_ms.clamp(10.0, 1000.0);
-        let t = t_ms / 1000.0;
-        let v0 = 2.0 * l / t;
-        let t0 = 0.04_f64.min(0.275 * t);
-        let lambda = (3.0 / t).min(1350.0 / (t_ms - 80.0).max(1.0));
-        let v_star = 0.65 * v0;
-        let a = v_star * lambda;
-        let t_exp = (v0 / v_star).ln() / lambda;
-        let t_lin = v_star / a;
-        let elapsed = ((now_ms - self.start_ms) / 1000.0).clamp(0.0, t0 + t_exp + t_lin);
-        let pos = if elapsed <= t0 {
-            -l + v0 * elapsed
-        } else if elapsed <= t0 + t_exp {
-            let dt = elapsed - t0;
-            -l + v0 * t0 + (v0 / lambda) * (1.0 - (-lambda * dt).exp())
-        } else if elapsed < t0 + t_exp + t_lin {
-            // Strict `<`: `elapsed` is clamped to `t0 + t_exp + t_lin`, and at
-            // that exact boundary the closed-form position can round slightly
-            // negative (e.g. l=119, T=1000 ms), which would make
-            // `physics_progress_at` return 0.99999... instead of 1.0 and keep
-            // a physics segment pending forever. Equality falls through to the
-            // `else` branch (pos = 0 -> e = 1.0).
-            let dt = elapsed - t0 - t_exp;
-            -l + v0 * t0 + (v0 - v_star) / lambda + v_star * dt - 0.5 * a * dt * dt
-        } else {
-            0.0
-        };
-        ((pos + l) / l).clamp(0.0, 1.0)
-    }
-
-    /// Quantised cumulative target magnitude for a Physics segment at
-    /// `now_ms`: `q * floor(1 + (D - q) * e / q)` (same unified law as legacy,
-    /// with the Physics velocity-profile progress; verified row-for-row,
-    /// including q=12 chunk timing).
-    fn physics_cumulative(&self, now_ms: f64, q: f64) -> f64 {
-        if self.instant {
-            return self.distance;
-        }
-        let d = (self.distance - 0.5).ceil().max(1.0);
-        let e = self.physics_progress_at(now_ms);
-        if e >= 1.0 {
-            if q <= 1.0 {
-                return d;
-            }
-            return q * ((d / q - 0.5).ceil().max(0.0));
-        }
-        if q <= 1.0 {
-            // floor(1 + (d - 1) * e) == floor(pos + d)
-            let l = (d - 1.0).max(0.0);
-            return (1.0 + l * e).floor().clamp(0.0, d);
-        }
-        let v = (1.0 + (d - q) * e / q).floor();
-        (q * v.max(0.0)).min(d)
     }
 }
 
@@ -333,7 +266,6 @@ impl PhysState {
         base: i64,
         sign: f64,
         q: u32,
-        _start_ms: f64,
         cap: Option<f64>,
         animation_time_ms: f64,
     ) -> Self {
@@ -501,7 +433,6 @@ impl PhysState {
         base: i64,
         sign: f64,
         q: u32,
-        _start_ms: f64,
         cap: Option<f64>,
         animation_time_ms: f64,
     ) -> Self {
@@ -635,6 +566,23 @@ impl PhysState {
 }
 
 #[derive(Clone, Debug)]
+/// Per-axis motion state.
+///
+/// State invariant: at most one motion representation is active at a time.
+/// * Physics/Adaptive (non-instant) batches live in `phys` (the ring
+///   `segments` is empty; `final_target` is derived from `phys.base` and
+///   `phys.final_magnitude()`).
+/// * Legacy/Pulse/whole-notch batches, and instant batches of any mode, live
+///   in `segments` (`phys` is `None`; `final_target` is derived from
+///   `base + batch_sign * flush_magnitude()`).
+/// * `reset_batch` (also called on `step_phys` completion) resets `phys`,
+///   `segments` and the batch summary fields together, so an idle axis has
+///   `emitted == final_target`, `phys.is_none()` and empty `segments`.
+///
+/// `batch_physics` is true for Physics/Adaptive batches (state or instant);
+/// on the ring path it only occurs for instant Physics batches, where it
+/// keeps the legacy grace drain and carry accounting from rewriting the
+/// instant output.
 struct AxisState {
     segments: Vec<Segment>,
     /// Signed emitted total when the current batch started.
@@ -652,14 +600,12 @@ struct AxisState {
     /// Signed cumulative output emitted on this axis.
     emitted: i64,
     max_speed_cap: Option<f64>,
-    batch_start_ms: f64,
     last_step_ms: Option<f64>,
     phys: Option<PhysState>,
     /// Legacy emission quantizer carry (signed; one baseline quantum per
     /// segment is added at event creation).
     legacy_residual: f64,
     accel: AccelState,
-    last_source: Option<InputSource>,
     /// High-res stop grace: timer (dt steps elapsed since the last high-res
     /// event, axis+448), configured grace and whether the last event was
     /// high-res (axis+477 == 1).
@@ -686,12 +632,10 @@ impl Default for AxisState {
             final_target: 0,
             emitted: 0,
             max_speed_cap: None,
-            batch_start_ms: 0.0,
             last_step_ms: None,
             phys: None,
             legacy_residual: 0.0,
             accel: AccelState::default(),
-            last_source: None,
             hr_active: false,
             hr_grace_ms: 0.0,
             hr_grace_elapsed_ms: 0.0,
@@ -732,6 +676,10 @@ impl ScrollEngine {
     /// Feed one routed wheel event. `delta` is signed after routing (direction,
     /// touchpad scaling and speed scale already resolved); `at_ms` is a
     /// monotonic millisecond timestamp.
+    ///
+    /// `_flags` is accepted for API compatibility with the app/routing
+    /// pipeline (`RouteDecision::flags`); the engine consumes the resolved
+    /// `EffectiveConfig` instead of re-reading route diagnostics.
     pub fn on_wheel(
         &mut self,
         axis: Axis,
@@ -844,52 +792,22 @@ fn cap_limited_magnitude(
     }
 }
 
-fn quantum_for(eff: &EffectiveConfig) -> u32 {
-    if eff.wheel_output_mode == WheelOutputMode::PreserveWholeNotches {
-        120
-    } else {
-        eff.quantum.max(1)
-    }
-}
-
 impl AxisState {
     fn on_event(&mut self, p: EventParams<'_>) {
         let dir: i8 = if p.delta >= 0.0 { 1 } else { -1 };
         let dirf = dir as f64;
         let at = p.at_ms;
         let eff = p.effective;
-        self.hr_precision_legacy = eff.motion_options.precision == Precision::Legacy;
+        self.hr_precision_legacy = eff.output.precision_legacy;
         // Pending target magnitude before this event (used by the high-res
         // overflow guard below; the oracle resets the axis when queued target
         // travel would exceed 14400 units in Physics/Adaptive or 115200 in
         // legacy/cadence modes).
         let pending_before = (self.final_target - self.emitted).abs();
-        // `suspend_v3_motion` (or any non-V3 route) forces the legacy engine
-        // even when Physics/Adaptive was selected: default QuinticOut with
-        // legacy 12-unit output, ignoring Fine precision and Pulse easing.
-        // `PreserveWholeNotches` is a compatibility output for discrete-wheel
-        // apps (DAWs/CAD): routing keeps it on the legacy engine with V3 off.
-        // Normalise here too so direct engine users get the same contract:
-        // legacy easing, whole 120-unit steps, no V3 acceleration/hand-off.
-        let whole_notch = eff.wheel_output_mode == WheelOutputMode::PreserveWholeNotches;
-        let mut legacy_norm;
-        let eff = if whole_notch
-            || (!eff.v3_active && (eff.motion_options.physics || eff.motion_options.adaptive))
-        {
-            legacy_norm = eff.clone();
-            legacy_norm.motion_options.physics = false;
-            legacy_norm.motion_options.adaptive = false;
-            legacy_norm.motion_options.detent_cadence = false;
-            legacy_norm.motion_options.flick_momentum = false;
-            legacy_norm.motion_mode = MotionMode::Legacy;
-            legacy_norm.easing_mode = EasingMode::QuinticOut;
-            legacy_norm.animation_easing = true;
-            legacy_norm.quantum = 12;
-            &legacy_norm
-        } else {
-            eff
-        };
-        let q = quantum_for(eff);
+        // Mode, V3 activation, whole-notch and quantum rules were already
+        // normalised once by `EffectiveConfig::resolve`; the engine only
+        // matches the resolved `engine_mode`/`output`.
+        let q = eff.quantum.max(1);
 
         let phys_pending = self.phys.as_ref().is_some_and(|p| {
             !p.done || self.emitted != p.base + p.sign as i64 * p.final_magnitude()
@@ -920,18 +838,17 @@ impl AxisState {
         // Opposite direction while travel is pending: cancel the remainder.
         if has_active && active_dir != 0 && active_dir != dir {
             if eff.coast_brake_on_reversal && gap_prev >= COAST_BRAKE_GAP_MS {
-                self.cancel_pending();
+                self.reset_batch();
                 self.accel.reset_burst();
                 self.accel.last_event_ms = Some(at);
                 self.accel.last_dir = dir;
-                self.last_source = Some(p.source);
                 return;
             }
-            self.cancel_pending();
+            self.reset_batch();
         } else if !self.segments.is_empty() && !has_active {
             // A fully finished batch (possibly still draining a speed cap).
             if self.emitted == self.final_target {
-                self.clear_batch();
+                self.reset_batch();
             }
         }
 
@@ -944,9 +861,7 @@ impl AxisState {
         }
 
         // --- acceleration estimate -----------------------------------------
-        let physics_like = eff.motion_options.physics
-            || eff.motion_options.adaptive
-            || eff.motion_options.detent_cadence;
+        let physics_like = eff.output.physics_like;
         let reversal_pending = has_active && active_dir != 0 && active_dir != dir;
         let acc = &mut self.accel;
         let direction_changed = acc.last_dir != 0 && acc.last_dir != dir;
@@ -971,15 +886,15 @@ impl AxisState {
         //    0.7*v_prev*exp(-0.693*gap/200)).
         // `reset_burst` is still invoked by the coast-brake early return and
         // by engine reset.
+        // Whole-notch compatibility output must preserve the input notch
+        // count: no acceleration amplification and no per-event rounding of
+        // accelerated distances (3 rolling notches stay 3 notches, not 4-5
+        // whole steps). That config-level rule is `output.skip_legacy_accel`.
         let legacy_skip_accel = direction_changed
             || reversal_pending
             || !gap_prev.is_finite()
             || gap_prev > 499.0
-            // Whole-notch compatibility output must preserve the input notch
-            // count: no acceleration amplification and no per-event rounding
-            // of accelerated distances (3 rolling notches stay 3 notches, not
-            // 4-5 whole steps).
-            || whole_notch;
+            || eff.output.skip_legacy_accel;
         let gap = if gap_prev.is_finite() && gap_prev > 0.0 {
             gap_prev.clamp(8.0, 500.0)
         } else {
@@ -1074,10 +989,7 @@ impl AxisState {
             // animation time. The extra is applied later, when the event burst
             // has been quiet for >= 100 ms (see `step_phys`), and is retracted
             // if a late 5th event breaks the burst.
-            if eff.motion_options.flick_momentum
-                && p.source != InputSource::HighResWheel
-                && (eff.motion_options.physics || eff.motion_options.adaptive)
-            {
+            if eff.output.flick_momentum && p.source != InputSource::HighResWheel {
                 let base_d = distance;
                 if gap_prev.is_finite() && gap_prev < 500.0 {
                     acc.flick_count += 1;
@@ -1157,7 +1069,8 @@ impl AxisState {
         // physics roll12x50 boost4: event 7 at 300 ms resets; boost 3.5
         // (projected 14368) does not.
         if p.source == InputSource::HighResWheel && pending_before > 0 {
-            let threshold = if eff.motion_options.physics || eff.motion_options.adaptive {
+            let threshold = if matches!(eff.engine_mode, EngineMode::Physics | EngineMode::Adaptive)
+            {
                 14400.0
             } else {
                 115200.0
@@ -1171,8 +1084,9 @@ impl AxisState {
         // Full Physics engine mode (and Adaptive once promoted): drive the
         // exact retargeted state machine (ramp -> exponential -> linear ->
         // snap) instead of additive segments.
-        let adaptive_mode = eff.motion_options.adaptive && !eff.instant;
-        let use_phys = (eff.motion_options.physics || eff.motion_options.adaptive) && !eff.instant;
+        let adaptive_mode = eff.engine_mode == EngineMode::Adaptive && !eff.instant;
+        let use_phys =
+            matches!(eff.engine_mode, EngineMode::Physics | EngineMode::Adaptive) && !eff.instant;
         if use_phys {
             // Final per-event target after every factor (acceleration,
             // speed/precision/zoom/device scale, high-res soft knee,
@@ -1198,7 +1112,6 @@ impl AxisState {
                 ph.q = q;
                 self.final_target = ph.base + ph.sign as i64 * ph.final_magnitude();
                 self.quantum = q;
-                self.last_source = Some(p.source);
                 return;
             }
             if adaptive_mode && p.source != InputSource::HighResWheel {
@@ -1243,7 +1156,6 @@ impl AxisState {
                         base,
                         dirf,
                         q,
-                        at,
                         cap,
                         anim,
                     );
@@ -1251,22 +1163,19 @@ impl AxisState {
                     self.quantum = q;
                     self.batch_physics = true;
                     self.batch_magnitude = total_target;
-                    self.batch_start_ms = at;
                     self.max_speed_cap = cap;
                     self.segments.clear();
                     self.final_target = base + dirf as i64 * ph.final_magnitude();
                     self.phys = Some(ph);
-                    self.last_source = Some(p.source);
                     return;
                 }
                 // Not promoted: fall through to a Pulse segment with the exact
                 // V3 target distance. The WASM only enters Physics from
                 // Adaptive on an in-flight Pulse->Physics hand-off (or on
                 // high-resolution input), never by appending a physics segment
-                // to a live Pulse batch. `any_physics` target accounting only
-                // counts physics segments, so mixing the two dropped the Pulse
-                // target and produced a ~100 px backward jump when the second
-                // notch landed 101-104 ms after the first.
+                // to a live Pulse batch (mixing them dropped the Pulse target
+                // and produced a ~100 px backward jump when the second notch
+                // landed 101-104 ms after the first).
                 physics_chosen = false;
             } else {
                 let base = self.emitted;
@@ -1279,7 +1188,6 @@ impl AxisState {
                     base,
                     dirf,
                     q,
-                    at,
                     cap,
                     anim,
                 );
@@ -1288,18 +1196,19 @@ impl AxisState {
                 self.quantum = q;
                 self.batch_physics = true;
                 self.batch_magnitude = 0.0;
-                self.batch_start_ms = at;
                 self.max_speed_cap = cap;
                 self.segments.clear();
                 self.final_target = base + dirf as i64 * ph.final_magnitude();
                 self.phys = Some(ph);
-                self.last_source = Some(p.source);
                 return;
             }
         }
 
-        // Physics segments run the exact single-detent velocity profile;
-        // legacy/Pulse keep the per-segment eased motion model.
+        // Ring path: legacy/Pulse/whole-notch (and instant batches of any
+        // mode) use additive eased segments. There is no physics-as-segment
+        // model: non-instant Physics/Adaptive always live in `self.phys`, and
+        // instant batches only need the segment path to emit the full target
+        // immediately.
         let duration_ms = eff.animation_time_ms.clamp(10.0, 2000.0);
 
         let instant = eff.instant;
@@ -1314,10 +1223,6 @@ impl AxisState {
             distance
         };
 
-        // Oracle applies the event at the engine clock before the step (the
-        // event timestamp can be up to one frame ahead), so eased segments
-        // start from the previous step time rather than the raw event time.
-        let seg_start = self.last_step_ms.unwrap_or(at);
         let batch_empty = self.segments.is_empty();
         // A legacy detent whose whole target equals one quantum (e.g. a -10
         // delta with q=12 -> D=12) completes on its first step.
@@ -1332,27 +1237,24 @@ impl AxisState {
             distance
         };
         let seg = Segment {
-            start_ms: seg_start,
             elapsed_ms: if short_legacy { duration_ms } else { 0.0 },
             duration_ms: if instant { 0.0 } else { duration_ms },
             legacy_rem: legacy_rem_init,
             legacy_e_prev: 0.0,
             distance,
             sign: dirf,
-            easing: if eff.motion_options.adaptive && !physics_chosen {
+            easing: if adaptive_mode && !physics_chosen {
                 EasingMode::Pulse
             } else {
                 eff.easing_mode
             },
             tail: eff.tail_to_head_ratio,
-            animation_easing: if eff.motion_options.adaptive && !physics_chosen {
+            animation_easing: if adaptive_mode && !physics_chosen {
                 true
             } else {
                 eff.animation_easing
             },
-            physics: physics_chosen,
             instant,
-            animation_time_ms: eff.animation_time_ms,
         };
 
         if batch_empty {
@@ -1362,7 +1264,6 @@ impl AxisState {
             self.batch_magnitude = 0.0;
             self.batch_physics = physics_chosen;
             self.max_speed_cap = effective_speed_cap(eff.max_speed_px_s);
-            self.batch_start_ms = at;
             self.cap_carry = 0.0;
             self.legacy_residual = if physics_chosen {
                 0.0
@@ -1375,7 +1276,6 @@ impl AxisState {
         self.segments.push(seg);
 
         self.final_target = self.base + self.batch_sign as i64 * self.flush_magnitude();
-        self.last_source = Some(p.source);
     }
 
     fn flush_magnitude(&self) -> i64 {
@@ -1387,7 +1287,10 @@ impl AxisState {
         (units * q) as i64
     }
 
-    fn cancel_pending(&mut self) {
+    /// Drop all pending motion and batch bookkeeping, leaving the axis idle at
+    /// the emitted position. Used for opposite-direction cancellation, the
+    /// coast brake and completed-batch cleanup (the state invariant).
+    fn reset_batch(&mut self) {
         self.phys = None;
         self.segments.clear();
         self.legacy_residual = 0.0;
@@ -1395,21 +1298,6 @@ impl AxisState {
         self.batch_sign = 0.0;
         self.batch_magnitude = 0.0;
         self.batch_physics = false;
-        self.batch_start_ms = 0.0;
-        self.final_target = self.emitted;
-        self.quantum = 1;
-        self.cap_carry = 0.0;
-    }
-
-    fn clear_batch(&mut self) {
-        self.phys = None;
-        self.segments.clear();
-        self.legacy_residual = 0.0;
-        self.base = self.emitted;
-        self.batch_sign = 0.0;
-        self.batch_magnitude = 0.0;
-        self.batch_physics = false;
-        self.batch_start_ms = 0.0;
         self.final_target = self.emitted;
         self.quantum = 1;
         self.cap_carry = 0.0;
@@ -1469,7 +1357,6 @@ impl AxisState {
                         self.quantum = q;
                         self.batch_magnitude = GRACE_TAIL_UNITS;
                         self.batch_physics = true;
-                        self.batch_start_ms = now;
                         self.final_target = self.base + dir as i64 * ph.final_magnitude();
                         self.phys = Some(ph);
                     }
@@ -1485,7 +1372,6 @@ impl AxisState {
                     self.quantum = self.quantum.max(1);
                     self.batch_magnitude = GRACE_TAIL_UNITS;
                     self.batch_physics = false;
-                    self.batch_start_ms = now;
                     // The oracle does not clear the max-speed rate accumulator
                     // across the f52 grace reset; keep cap_carry so the
                     // 8,8,9 budget phase continues.
@@ -1508,7 +1394,6 @@ impl AxisState {
                         self.legacy_residual = self.legacy_residual.clamp(-qf, qf);
                     }
                     self.segments.push(Segment {
-                        start_ms: now,
                         elapsed_ms: 0.0,
                         duration_ms: 100.0,
                         legacy_rem: GRACE_TAIL_UNITS,
@@ -1518,9 +1403,7 @@ impl AxisState {
                         easing: EasingMode::ExponentialOut,
                         tail: 5.0,
                         animation_easing: true,
-                        physics: false,
                         instant: false,
-                        animation_time_ms: 100.0,
                     });
                     self.final_target = self.base + dir as i64 * self.flush_magnitude();
                 }
@@ -1532,7 +1415,7 @@ impl AxisState {
         if self.segments.is_empty() {
             if self.emitted != self.final_target {
                 let remaining = self.final_target - self.emitted;
-                let max_out = self.max_out_limit(dt_ms, false) as i64;
+                let max_out = MAX_STEP_OUTPUT as i64;
                 let out = remaining.clamp(-max_out, max_out) as i32;
                 self.emitted += out as i64;
                 return if out != 0 { Some(out) } else { None };
@@ -1542,8 +1425,6 @@ impl AxisState {
         let q = self.quantum.max(1) as f64;
         let mut all_finished = true;
         let mut any_instant = false;
-        let mut any_physics = false;
-        let mut raw_mag = 0.0f64;
         let mut legacy_delta = 0.0f64;
         // Advance the accumulated per-segment clock by this step's dt (the
         // oracle tracks elapsed time in +176 via repeated addition).
@@ -1553,20 +1434,8 @@ impl AxisState {
             }
         }
         for seg in &mut self.segments {
-            if seg.physics && !seg.instant {
-                any_physics = true;
-                let phys_now = seg.start_ms + seg.elapsed_ms;
-                if seg.physics_progress_at(phys_now) >= 1.0 {
-                    raw_mag += seg.physics_cumulative(phys_now, q);
-                } else {
-                    all_finished = false;
-                    raw_mag += seg.physics_cumulative(phys_now, q);
-                }
-                continue;
-            }
             if seg.instant {
                 any_instant = true;
-                raw_mag += seg.distance;
                 continue;
             }
             let p = (seg.elapsed_ms / seg.duration_ms).clamp(0.0, 1.0);
@@ -1585,30 +1454,17 @@ impl AxisState {
             }
         }
 
-        let target_total = if all_finished || any_instant {
+        // Non-instant Physics/Adaptive batches are handled by `step_phys`
+        // above; the ring path only sees legacy/Pulse/whole-notch segments
+        // (plus instant batches, which jump straight to `final_target`).
+        let mut target_total = if all_finished || any_instant {
             self.final_target
-        } else if any_physics || self.batch_physics {
-            // Cadence/physics-shaped legacy segments keep the cumulative-sum
-            // quantizer.
-            let mut t = if q <= 1.0 {
-                raw_mag.floor() as i64
-            } else {
-                ((raw_mag / q).floor() * q) as i64
-            };
-            if all_finished || any_instant {
-                t = (self.final_target - self.base) * if self.batch_sign >= 0.0 { 1 } else { -1 };
-            }
-            self.base + self.batch_sign as i64 * t
         } else {
             let l30 = legacy_delta + self.legacy_residual;
             let n = (l30 / q).trunc() * q;
             self.legacy_residual = l30 - n;
             self.emitted + n as i64
         };
-        let mut target_total = target_total;
-        if all_finished || any_instant {
-            target_total = self.final_target;
-        }
         // Ring-mode max_speed_px_s: per-step rate budget with fractional carry
         // (8,8,9... at 1000 px/s / 120 Hz). While the ring is still running,
         // the budget is the limiter (remaining target desired); once the ring
@@ -1619,78 +1475,63 @@ impl AxisState {
                 if cap > 0.0 {
                     let budget = self.cap_carry + cap * dt_ms / 1000.0;
                     let limit = (budget + 1e-9).floor() as i64;
-                    if self.batch_physics {
-                        // Physics path normally uses step_phys; keep the
-                        // cumulative fallback consistent for hand-offs.
-                        let elapsed_ms = (now - self.batch_start_ms).max(0.0);
-                        let allowed = (cap * elapsed_ms / 1000.0).floor() as i64;
-                        if self.batch_sign >= 0.0 {
-                            target_total = target_total.min(self.base + allowed);
+                    let remaining = self.final_target - self.emitted;
+                    let desired = if all_finished {
+                        let q = self.quantum.max(1) as f64;
+                        // Raw remainder from the unrounded batch target
+                        // (axis+248 = -(batch_magnitude - |emitted-base|)).
+                        let emitted_abs =
+                            ((self.emitted - self.base) as f64 * self.batch_sign).abs();
+                        let r = (self.batch_magnitude - emitted_abs).max(0.0);
+                        let raw = if r <= 2.0 * q {
+                            // Includes r == 0: cap-limited chunks can emit past
+                            // the unrounded batch target when rounding up made
+                            // `final_target > batch_magnitude`; the quantised
+                            // remainder up to `remaining` still has to go out or
+                            // the drain stalls with `emitted != final_target`
+                            // forever.
+                            remaining
                         } else {
-                            target_total = target_total.max(self.base - allowed);
+                            let k = 1.0 - (-dt_ms / 45.0).exp();
+                            let chunk = q * ((r * k / q).floor().max(1.0));
+                            let c = chunk.round() as i64;
+                            if remaining >= 0 {
+                                c
+                            } else {
+                                -c
+                            }
+                        };
+                        // Never step past the final target in one frame; a
+                        // geometric chunk that overshoots the remaining
+                        // distance can otherwise leave `emitted` beyond
+                        // `final_target` while `r` is already 0.
+                        if remaining >= 0 {
+                            raw.min(remaining)
+                        } else {
+                            raw.max(remaining)
                         }
                     } else {
-                        let remaining = self.final_target - self.emitted;
-                        let desired = if all_finished {
-                            let q = self.quantum.max(1) as f64;
-                            // Raw remainder from the unrounded batch target
-                            // (axis+248 = -(batch_magnitude - |emitted-base|)).
-                            let emitted_abs =
-                                ((self.emitted - self.base) as f64 * self.batch_sign).abs();
-                            let r = (self.batch_magnitude - emitted_abs).max(0.0);
-                            let raw = if r <= 2.0 * q {
-                                // Includes r == 0: cap-limited chunks can emit
-                                // past the unrounded batch target when rounding
-                                // up made `final_target > batch_magnitude`;
-                                // the quantised remainder up to `remaining`
-                                // still has to go out or the drain stalls with
-                                // `emitted != final_target` forever.
-                                remaining
-                            } else {
-                                let k = 1.0 - (-dt_ms / 45.0).exp();
-                                let chunk = q * ((r * k / q).floor().max(1.0));
-                                let c = chunk.round() as i64;
-                                if remaining >= 0 {
-                                    c
-                                } else {
-                                    -c
-                                }
-                            };
-                            // Never step past the final target in one frame;
-                            // a geometric chunk that overshoots the remaining
-                            // distance can otherwise leave `emitted` beyond
-                            // `final_target` while `r` is already 0.
-                            if remaining >= 0 {
-                                raw.min(remaining)
-                            } else {
-                                raw.max(remaining)
-                            }
-                        } else {
-                            remaining
-                        };
-                        // Whole-notch mode keeps capped output on whole 120-unit
-                        // boundaries by banking the rate budget until a notch
-                        // is affordable; q=1/q=12 spend the budget in single
-                        // units exactly like before.
-                        let desired_abs = desired.abs();
-                        let mag = cap_limited_magnitude(
-                            desired_abs,
-                            limit,
-                            self.quantum,
-                            budget,
-                            &mut self.cap_carry,
-                        );
-                        let out = if desired >= 0 { mag } else { -mag };
-                        target_total = self.emitted + out;
-                    }
+                        remaining
+                    };
+                    // Whole-notch mode keeps capped output on whole 120-unit
+                    // boundaries by banking the rate budget until a notch is
+                    // affordable; q=1/q=12 spend the budget in single units
+                    // exactly like before.
+                    let desired_abs = desired.abs();
+                    let mag = cap_limited_magnitude(
+                        desired_abs,
+                        limit,
+                        self.quantum,
+                        budget,
+                        &mut self.cap_carry,
+                    );
+                    let out = if desired >= 0 { mag } else { -mag };
+                    target_total = self.emitted + out;
                 }
             }
         }
-        let max_out = if self.batch_physics && !any_instant {
-            MAX_STEP_OUTPUT
-        } else {
-            self.max_out_limit(dt_ms, any_instant)
-        };
+        // Every ring-path emission is clamped to the WASM ±480 per step.
+        let max_out = MAX_STEP_OUTPUT;
         let want = target_total - self.emitted;
         let want_out = if want >= 0 {
             want.min(max_out as i64)
@@ -1702,17 +1543,17 @@ impl AxisState {
             // out (small distances are emitted on the first step). Clear it so
             // `has_pending()` becomes false.
             if (all_finished || any_instant) && self.emitted == self.final_target {
-                self.clear_batch();
+                self.reset_batch();
             }
             return None;
         }
-        if !any_physics && !self.batch_physics && want_out != want {
+        if !self.batch_physics && want_out != want {
             self.legacy_residual += (want - want_out) as f64;
         }
         self.emitted += want_out;
 
         if (all_finished || any_instant) && self.emitted == self.final_target {
-            self.clear_batch();
+            self.reset_batch();
         }
         Some(want_out as i32)
     }
@@ -1827,22 +1668,12 @@ impl AxisState {
             None
         }
     }
-
-    fn max_out_limit(&self, dt_ms: f64, instant: bool) -> i32 {
-        if instant {
-            return MAX_STEP_OUTPUT;
-        }
-        // The speed cap is enforced as a cumulative budget in `step()`; the
-        // per-step output clamp stays the WASM ±480.
-        let _ = dt_ms;
-        MAX_STEP_OUTPUT
-    }
 }
 
 fn choose_physics(eff: &EffectiveConfig, source: InputSource, acc: &AccelState) -> bool {
-    match eff.motion_mode {
-        MotionMode::Physics => true,
-        MotionMode::Adaptive => {
+    match eff.engine_mode {
+        EngineMode::Physics => true,
+        EngineMode::Adaptive => {
             if source == InputSource::HighResWheel {
                 return true;
             }
@@ -1861,17 +1692,13 @@ fn choose_physics(eff: &EffectiveConfig, source: InputSource, acc: &AccelState) 
 mod tests {
     use super::*;
     use crate::routing::{EffectiveConfig, RouteFlags};
-    use crate::settings::{AppSettings, MotionMode, MotionOptions, Precision};
+    use crate::settings::{AppSettings, MotionOptions, Precision, WheelOutputMode};
 
     fn effective(settings: &AppSettings) -> EffectiveConfig {
-        let mut e = EffectiveConfig::default_from(settings);
-        e.v3_active = !matches!(e.motion_mode, MotionMode::Legacy);
-        e.quantum = if settings.motion_options.precision == Precision::Unit {
-            1
-        } else {
-            12
-        };
-        e
+        // The single resolved representation: mode/V3/whole-notch/quantum are
+        // derived once from settings (`from_settings`) instead of re-derived
+        // by each test.
+        EffectiveConfig::from_settings(settings)
     }
 
     fn run(
@@ -2172,8 +1999,8 @@ mod tests {
     fn whole_notch_mode_emits_multiples_of_120() {
         let mut s = default_settings();
         s.motion_options.precision = Precision::Unit;
-        let mut eff = effective(&s);
-        eff.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+        s.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+        let eff = effective(&s);
         let mut engine = ScrollEngine::new();
         engine.on_wheel(
             Axis::Vertical,
@@ -2282,11 +2109,14 @@ mod tests {
         for (q, step, delta, source, expected_total) in cases {
             let mut s = AppSettings::default();
             s.step_size_px = step;
-            let mut eff = effective(&s);
-            eff.quantum = q;
-            if q == 120 {
-                eff.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+            // Resolve the quantum through the single settings-level resolver
+            // instead of overriding `eff.quantum` after resolution.
+            match q {
+                12 => s.motion_options.precision = Precision::Twelve,
+                120 => s.wheel_output_mode = WheelOutputMode::PreserveWholeNotches,
+                _ => {}
             }
+            let eff = effective(&s);
             let mut engine = ScrollEngine::new();
             engine.on_wheel(
                 Axis::Vertical,
@@ -2339,7 +2169,6 @@ mod tests {
         ];
         for (scale, span, expected) in cases {
             let mut eff = effective(&s);
-            eff.quantum = 1;
             eff.speed_scale = scale;
             eff.screen_span_scale = span != 1.0;
             eff.screen_span_factor = span;
@@ -2515,8 +2344,7 @@ mod tests {
         s.motion_options.precision = Precision::Twelve;
         s.motion_options.physics = true;
         s.max_speed_px_s = Some(175.795);
-        let mut eff = effective(&s);
-        eff.quantum = 12;
+        let eff = effective(&s);
         let (rows, total, pending) = run_eff(&eff, &[(2.856, -120.0)], 25.0, 400);
         assert!(!pending, "cap drain stalled: rows={rows:?}");
         assert_eq!(total, -48);
@@ -2532,38 +2360,11 @@ mod tests {
         let mut s = AppSettings::default();
         s.step_size_px = 100.0;
         s.max_speed_px_s = Some(500.0);
-        let mut eff = effective(&s);
-        eff.quantum = 12;
+        s.motion_options.precision = Precision::Twelve;
+        let eff = effective(&s);
         let (rows, total, pending) = run_eff(&eff, &[(0.0, -120.0)], 1000.0 / 120.0, 400);
         assert!(!pending, "ring cap drain stalled: rows={rows:?}");
         assert_eq!(total, -96);
-    }
-
-    #[test]
-    fn physics_segment_end_position_snaps_to_complete() {
-        // Adaptive fall-through used to create physics-shaped segments. For
-        // l=119 and T=1000 ms the closed-form end position rounded slightly
-        // negative, so `physics_progress_at` reported 0.99999... at the clamped
-        // end time and `all_finished` never became true (stuck segment).
-        let seg = Segment {
-            start_ms: 0.0,
-            elapsed_ms: 0.0,
-            duration_ms: 1000.0,
-            legacy_rem: 0.0,
-            legacy_e_prev: 0.0,
-            distance: 120.0,
-            sign: -1.0,
-            easing: EasingMode::Pulse,
-            tail: 5.0,
-            animation_easing: true,
-            physics: true,
-            instant: false,
-            animation_time_ms: 1000.0,
-        };
-        // t0 + t_exp + t_lin ~= 1015.05 ms.
-        let end_ms = 1016.0;
-        assert_eq!(seg.physics_progress_at(end_ms), 1.0);
-        assert_eq!(seg.physics_cumulative(end_ms, 1.0), 120.0);
     }
 
     // -----------------------------------------------------------------------
@@ -2637,11 +2438,11 @@ mod tests {
         let mut legacy = AppSettings::default();
         legacy.motion_options.precision = Precision::Unit;
         legacy.motion_options.physics = false;
-        let physics = AppSettings::default();
+        legacy.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+        let mut physics = AppSettings::default();
+        physics.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
         let make_eff = |s: &AppSettings, cap: Option<f64>| -> EffectiveConfig {
             let mut eff = effective(s);
-            eff.quantum = 120;
-            eff.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
             eff.max_speed_px_s = cap;
             eff
         };
@@ -2728,9 +2529,7 @@ mod tests {
         physics_cfg.motion_options.physics = true;
         for (name, mut s) in [("legacy", legacy), ("physics-config", physics_cfg)] {
             s.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
-            let mut eff = effective(&s);
-            eff.quantum = 120;
-            eff.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+            let eff = effective(&s);
 
             // Three rolling notches @50 ms: exactly three -120 rows (the old
             // accelerated path emitted -480 legacy / -600 physics).
@@ -2902,8 +2701,7 @@ mod tests {
             ),
         ];
         for (name, settings, q, third, fourth) in cases {
-            let mut eff = effective(&settings);
-            eff.quantum = q;
+            let eff = effective(&settings);
             let mut engine = ScrollEngine::new();
             engine.on_wheel(
                 Axis::Vertical,
@@ -2983,6 +2781,150 @@ mod tests {
                 &ys[..first_rows.len()],
                 first_rows,
                 "events={events:?} first rows={ys:?}"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Deterministic pending/drain fuzz across modes (no external deps).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn seeded_pending_drain_fuzz_across_modes() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn range(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+        }
+
+        fn fuzz_settings(mode: u8, cap: Option<f64>) -> AppSettings {
+            let mut s = AppSettings::default();
+            s.max_speed_px_s = cap;
+            match mode {
+                // Legacy q=12.
+                0 => {
+                    s.motion_options = MotionOptions {
+                        precision: Precision::Legacy,
+                        ..MotionOptions::default()
+                    };
+                }
+                // Pulse + Fine (V3).
+                1 => {
+                    s.motion_options = MotionOptions {
+                        precision: Precision::Unit,
+                        ..MotionOptions::default()
+                    };
+                    s.easing_mode = EasingMode::Pulse;
+                }
+                // Physics + Fine (default).
+                2 => {}
+                // Adaptive + Fine + Pulse.
+                3 => {
+                    s.motion_options = MotionOptions {
+                        precision: Precision::Unit,
+                        adaptive: true,
+                        ..MotionOptions::default()
+                    };
+                    s.easing_mode = EasingMode::Pulse;
+                }
+                // Whole-notch compatibility output.
+                4 => {
+                    s.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+                }
+                // Legacy detent-cadence estimator.
+                5 => {
+                    s.motion_options = MotionOptions {
+                        precision: Precision::Unit,
+                        detent_cadence: true,
+                        ..MotionOptions::default()
+                    };
+                }
+                // Physics + Twelve precision.
+                _ => {
+                    s.motion_options = MotionOptions {
+                        precision: Precision::Twelve,
+                        physics: true,
+                        ..MotionOptions::default()
+                    };
+                }
+            }
+            s
+        }
+
+        let dt_choices = [1000.0 / 120.0, 1000.0 / 60.0, 7.0, 16.0, 25.0];
+        let cap_choices = [None, Some(600.0), Some(1000.0), Some(4000.0)];
+        let mut rng = Rng(0x5EED_5C20_0011);
+        for case in 0..60u32 {
+            let mode = (case % 7) as u8;
+            let cap = cap_choices[rng.range(cap_choices.len() as u64) as usize];
+            let s = fuzz_settings(mode, cap);
+            let eff = effective(&s);
+            let n_events = 2 + rng.range(6) as usize;
+            let mut events: Vec<(f64, f64)> = Vec::new();
+            let mut t = 0.0;
+            let mut sign = if rng.range(2) == 0 { 1.0 } else { -1.0 };
+            for _ in 0..n_events {
+                if rng.range(5) == 0 {
+                    sign = -sign;
+                }
+                let magnitude = 1.0 + rng.range(360) as f64;
+                events.push((t, sign * magnitude));
+                t += rng.range(81) as f64;
+            }
+            let dt = dt_choices[rng.range(dt_choices.len() as u64) as usize];
+            let mut engine = ScrollEngine::new();
+            let mut emitted: i64 = 0;
+            let mut ei = 0usize;
+            let mut now = 0.0f64;
+            let mut drained_at = None;
+            for step in 0..5000 {
+                now += dt;
+                while ei < events.len() && events[ei].0 <= now + 1e-9 {
+                    engine.on_wheel(
+                        Axis::Vertical,
+                        events[ei].1,
+                        events[ei].0,
+                        &eff,
+                        &RouteFlags::default(),
+                        InputSource::Wheel,
+                    );
+                    ei += 1;
+                }
+                for out in engine.step(dt, now) {
+                    emitted += out.delta as i64;
+                }
+                if ei == events.len() && !engine.has_pending() {
+                    drained_at = Some(step);
+                    break;
+                }
+            }
+            assert!(
+                drained_at.is_some(),
+                "case {case} mode={mode} cap={cap:?} dt={dt} events={events:?}: pending after 5000 steps"
+            );
+            // Drained means permanently idle: further steps emit nothing.
+            let before = emitted;
+            for _ in 0..3 {
+                now += dt;
+                for out in engine.step(dt, now) {
+                    emitted += out.delta as i64;
+                }
+            }
+            assert_eq!(emitted, before, "case {case}: emitted after drain");
+            assert!(!engine.has_pending(), "case {case}: pending after drain");
+            assert!(emitted != 0, "case {case}: no output for nonzero events");
+            assert!(
+                emitted.abs() <= 50_000,
+                "case {case}: runaway total {emitted}"
             );
         }
     }

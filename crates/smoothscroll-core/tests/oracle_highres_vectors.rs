@@ -4,22 +4,13 @@
 use serde_json::Value;
 use smoothscroll_core::engine::ScrollEngine;
 use smoothscroll_core::routing::{Axis, EffectiveConfig, InputSource, RouteFlags};
-use smoothscroll_core::settings::{Precision, WheelOutputMode};
 
 mod support;
 
 fn run_vector(v: &Value) -> (Vec<[i32; 2]>, [i32; 2]) {
     let settings_val = &v["settings"];
     let s = support::vector_settings(settings_val);
-    let mut eff = EffectiveConfig::default_from(&s);
-    eff.v3_active = s.v3_native_active();
-    eff.quantum = if s.wheel_output_mode == WheelOutputMode::PreserveWholeNotches {
-        120
-    } else if s.motion_options.precision == Precision::Unit {
-        1
-    } else {
-        12
-    };
+    let mut eff = EffectiveConfig::from_settings(&s);
     if eff.screen_span_scale {
         if let Some(h) = v["monitor_height_px"].as_f64() {
             eff.screen_span_factor = (h / 1080.0).clamp(0.85, 1.35);

@@ -70,25 +70,6 @@ fn pulse_a(c: f64) -> f64 {
     }
 }
 
-/// Convenience: the velocity multiplier implied by an easing curve at
-/// progress `p`, i.e. derivative estimate used for tests and diagnostics.
-pub fn ease_velocity(
-    mode: EasingMode,
-    progress: f64,
-    tail_to_head_ratio: f64,
-    animation_easing: bool,
-) -> f64 {
-    let h = 1e-4;
-    let a = (progress - h).clamp(0.0, 1.0);
-    let b = (progress + h).clamp(0.0, 1.0);
-    if (b - a).abs() < f64::EPSILON {
-        return 0.0;
-    }
-    (ease(mode, b, tail_to_head_ratio, animation_easing)
-        - ease(mode, a, tail_to_head_ratio, animation_easing))
-        / (b - a)
-}
-
 /// Sample the curve for drawing a preview (N+1 points, inclusive).
 pub fn sample_curve(
     mode: EasingMode,

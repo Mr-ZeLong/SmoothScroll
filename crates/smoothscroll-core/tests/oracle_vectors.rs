@@ -2,7 +2,7 @@
 //! generated from the real v1.41 WASM engine (`research/engine/vectors.json`).
 use serde_json::Value;
 use smoothscroll_core::engine::ScrollEngine;
-use smoothscroll_core::routing::{Axis, EffectiveConfig, InputSource, RouteFlags};
+use smoothscroll_core::routing::{Axis, EffectiveConfig, InputSource};
 use smoothscroll_core::settings::{AppSettings, EasingMode, Precision};
 
 mod support;
@@ -42,14 +42,7 @@ fn run_vector(settings: &Value, events: &Value, dt: f64, max_ms: f64) -> (Vec<[i
             } else {
                 delta
             };
-            engine.on_wheel(
-                axis,
-                delta as f64,
-                at,
-                &eff,
-                &RouteFlags::default(),
-                InputSource::Wheel,
-            );
+            engine.on_wheel(axis, delta as f64, at, &eff, InputSource::Wheel);
             ei += 1;
         }
         let out = engine.step(dt, now);

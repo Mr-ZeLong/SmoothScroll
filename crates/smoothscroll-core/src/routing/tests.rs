@@ -1,0 +1,1093 @@
+use super::*;
+use crate::settings::{
+    AppMonitorProfile, DeviceProfile, EasingMode, EngineTiming, MonitorProfile, MotionMode,
+    Precision, RespectReduceMotion, ScrollProfile,
+};
+
+fn base_input<'a>() -> RouteInput<'a> {
+    RouteInput {
+        process_name: "chrome.exe",
+        monitor_device_name: r"\\.\DISPLAY1",
+        monitor_height_px: 1080.0,
+        device_key: Some("vid_046d&pid_c52b"),
+        modifiers: Modifiers::default(),
+        axis: Axis::Vertical,
+        source: InputSource::Wheel,
+        delta: 120,
+        target_elevated: false,
+        target_windows_app: false,
+        os_reduce_motion: false,
+        own_window: false,
+    }
+}
+
+fn settings_with_v3() -> AppSettings {
+    let mut s = AppSettings::default();
+    // The built-in default is Physics; these tests exercise the Pulse path.
+    s.motion_options.physics = false;
+    s.motion_options.adaptive = false;
+    s.motion_options.precision = Precision::Unit;
+    s.easing_mode = EasingMode::Pulse;
+    s
+}
+
+#[test]
+fn plain_wheel_captures_and_v3_activates_for_pulse() {
+    let s = settings_with_v3();
+    let d = resolve_route(&s, &base_input());
+    assert!(d.capture);
+    assert_eq!(d.axis, Axis::Vertical);
+    assert_eq!(d.delta, 120.0);
+    assert!(d.effective.v3_active());
+    assert_eq!(d.effective.motion_mode, MotionMode::Pulse);
+}
+
+#[test]
+fn built_in_default_feel_routes_as_physics_with_fine_output() {
+    // The single default is Physics + Fine: the V3 state machine runs with
+    // q=1 and a 260 ms settle.
+    let s = AppSettings::default();
+    let d = resolve_route(&s, &base_input());
+    assert!(d.capture);
+    assert_eq!(d.axis, Axis::Vertical);
+    assert_eq!(d.delta, 120.0);
+    assert!(d.effective.v3_active());
+    assert_eq!(d.effective.motion_mode, MotionMode::Physics);
+    assert_eq!(d.effective.engine_mode, EngineMode::Physics);
+    assert_eq!(d.effective.easing_mode, EasingMode::QuinticOut);
+    assert_eq!(d.effective.quantum, 1);
+    assert_eq!(d.effective.step_size_px, 144.0);
+    assert_eq!(d.effective.animation_time_ms, 260.0);
+    assert_eq!(d.effective.max_velocity, 20.0);
+    assert_eq!(d.effective.acceleration_max, 4.0);
+    // Horizontal smoothing is on by default too.
+    let mut horizontal = base_input();
+    horizontal.axis = Axis::Horizontal;
+    assert!(resolve_route(&s, &horizontal).capture);
+}
+
+#[test]
+fn wechat_uses_the_builtin_physics_default() {
+    // The v3 native pass-through was reverted (it did not fix the 公众号
+    // list and felt worse than Physics elsewhere); WeChat is back on the
+    // built-in Physics feel like every other app.
+    let s = AppSettings::default();
+    let mut input = base_input();
+    input.process_name = "weixin.exe";
+    let d = resolve_route(&s, &input);
+    assert!(d.capture);
+    assert_eq!(d.pass, None);
+    assert!(d.effective.v3_active());
+    assert_eq!(d.effective.motion_mode, MotionMode::Physics);
+    assert_eq!(d.effective.quantum, 1);
+    assert_eq!(d.effective.animation_time_ms, 260.0);
+    assert_eq!(d.effective.acceleration_max, 4.0);
+
+    // A user can still opt WeChat out explicitly in Apps.
+    let mut s = AppSettings::default();
+    s.set_app_profile("weixin", PROFILE_DISABLED);
+    let d = resolve_route(&s, &input);
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::AppProfileDisabled));
+}
+
+#[test]
+fn kill_switch_and_game_mode_pass_through() {
+    let mut s = settings_with_v3();
+    s.enabled = false;
+    let d = resolve_route(&s, &base_input());
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::Disabled));
+
+    let mut s = settings_with_v3();
+    s.game_mode_known_apps = vec!["CHROME.EXE".into()];
+    let d = resolve_route(&s, &base_input());
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::GameMode));
+
+    s.game_mode_enabled = false;
+    assert!(resolve_route(&s, &base_input()).capture);
+}
+
+#[test]
+fn windows_native_apps_auto_disable_unless_forced() {
+    let s = settings_with_v3();
+    let mut input = base_input();
+    input.target_windows_app = true;
+    let d = resolve_route(&s, &input);
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::WindowsNativeApp));
+
+    let mut forced = s.clone();
+    forced.force_enable_all_apps = true;
+    assert!(resolve_route(&forced, &input).capture);
+}
+
+#[test]
+fn reverse_and_horizontal_invert_math() {
+    let mut s = settings_with_v3();
+    s.reverse_wheel_direction = true;
+    let d = resolve_route(&s, &base_input());
+    assert_eq!(d.delta, -120.0);
+
+    let mut s = settings_with_v3();
+    s.horizontal_invert = true;
+    s.horizontal_smoothness = true;
+    let mut input = base_input();
+    input.axis = Axis::Horizontal;
+    let d = resolve_route(&s, &input);
+    assert!(d.capture);
+    assert_eq!(d.delta, -120.0);
+}
+
+#[test]
+fn physical_horizontal_reverse_and_horizontal_invert_compose() {
+    let mut input = base_input();
+    input.axis = Axis::Horizontal;
+
+    // Default (reverse=false, horizontal_invert=false) is unchanged.
+    let s = settings_with_v3();
+    let d = resolve_route(&s, &input);
+    assert!(d.capture);
+    assert_eq!(d.axis, Axis::Horizontal);
+    assert_eq!(d.delta, 120.0);
+    assert!(!d.effective.reverse_wheel_direction);
+
+    // Global reverse flips physical horizontal input.
+    let mut s = settings_with_v3();
+    s.reverse_wheel_direction = true;
+    let d = resolve_route(&s, &input);
+    assert!(d.capture);
+    assert_eq!(d.delta, -120.0);
+
+    // horizontal_invert alone flips it too.
+    let mut s = settings_with_v3();
+    s.horizontal_invert = true;
+    let d = resolve_route(&s, &input);
+    assert!(d.capture);
+    assert_eq!(d.delta, -120.0);
+
+    // reverse + horizontal_invert compose (double flip -> original sign).
+    let mut s = settings_with_v3();
+    s.reverse_wheel_direction = true;
+    s.horizontal_invert = true;
+    let d = resolve_route(&s, &input);
+    assert!(d.capture);
+    assert_eq!(d.delta, 120.0);
+    assert!(d.effective.reverse_wheel_direction);
+}
+
+#[test]
+fn shift_conversion_flips_vertical_to_horizontal() {
+    let mut s = settings_with_v3();
+    s.shift_wheel_behavior = ShiftWheelBehavior::ConvertToHorizontal;
+    let mut input = base_input();
+    input.modifiers.shift = true;
+    let d = resolve_route(&s, &input);
+    assert!(d.capture);
+    assert_eq!(d.axis, Axis::Horizontal);
+    assert_eq!(d.delta, -120.0);
+    assert!(d.flags.shift_converted);
+
+    s.reverse_wheel_direction = true;
+    let d = resolve_route(&s, &input);
+    assert_eq!(d.delta, 120.0);
+
+    s.horizontal_invert = true;
+    let d = resolve_route(&s, &input);
+    assert_eq!(d.delta, -120.0);
+}
+
+#[test]
+fn shift_preserve_keeps_vertical_smooth() {
+    let s = settings_with_v3();
+    let mut input = base_input();
+    input.modifiers.shift = true;
+    let d = resolve_route(&s, &input);
+    assert!(d.capture);
+    assert_eq!(d.axis, Axis::Vertical);
+    assert_eq!(d.delta, 120.0);
+}
+
+#[test]
+fn ctrl_zoom_requires_smooth_zoom_and_no_passthrough() {
+    let mut s = settings_with_v3();
+    let mut input = base_input();
+    input.modifiers.ctrl = true;
+    let d = resolve_route(&s, &input);
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::ZoomDisabled));
+
+    s.smooth_zoom = true;
+    let d = resolve_route(&s, &input);
+    assert!(d.capture);
+    assert!(d.flags.zoom);
+    assert_eq!(d.delta, 120.0);
+
+    s.zoom_invert = true;
+    s.zoom_sensitivity = 2.0;
+    let d = resolve_route(&s, &input);
+    assert_eq!(d.delta, -120.0);
+    assert_eq!(d.effective.speed_scale, 2.0);
+
+    s.modifier_passthrough.ctrl = true;
+    let d = resolve_route(&s, &input);
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::CtrlPassthrough));
+
+    // Ctrl+Shift is never treated as isolated zoom.
+    s.modifier_passthrough.ctrl = false;
+    input.modifiers.shift = true;
+    let d = resolve_route(&s, &input);
+    assert!(!d.capture);
+}
+
+#[test]
+fn alt_is_precision_unless_passthrough_or_quick_modifier() {
+    let mut s = settings_with_v3();
+    let mut input = base_input();
+    input.modifiers.alt = true;
+    let d = resolve_route(&s, &input);
+    assert!(d.capture);
+    assert!(d.flags.precise_scroll);
+    assert!((d.effective.speed_scale - 0.35).abs() < 1e-9);
+
+    s.modifier_passthrough.alt = true;
+    let d = resolve_route(&s, &input);
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::AltPassthrough));
+
+    s.modifier_passthrough.alt = false;
+    s.quick_scroll_modifier = QuickScrollModifier::Alt;
+    s.quick_scroll_multiplier = 2.5;
+    let d = resolve_route(&s, &input);
+    assert!(d.capture);
+    assert!(d.flags.quick_scroll);
+    assert!(!d.flags.precise_scroll);
+    assert!((d.effective.speed_scale - 2.5).abs() < 1e-9);
+}
+
+#[test]
+fn horizontal_wheel_requires_horizontal_smoothness() {
+    let mut s = settings_with_v3();
+    // The built-in default enables horizontal smoothing; exercise the
+    // opt-out path explicitly.
+    s.horizontal_smoothness = false;
+    let mut input = base_input();
+    input.axis = Axis::Horizontal;
+    let d = resolve_route(&s, &input);
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::HorizontalSmoothingOff));
+
+    // Reverse direction does not bypass the horizontal-smoothing gate.
+    s.reverse_wheel_direction = true;
+    let d = resolve_route(&s, &input);
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::HorizontalSmoothingOff));
+
+    s.horizontal_smoothness = true;
+    let d = resolve_route(&s, &input);
+    assert!(d.capture);
+}
+
+#[test]
+fn touchpad_requires_toggle_and_applies_pixel_multiplier() {
+    let mut s = settings_with_v3();
+    let mut input = base_input();
+    input.source = InputSource::Touchpad;
+    input.delta = 24;
+    let d = resolve_route(&s, &input);
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::TouchpadSmoothingOff));
+
+    s.touchpad_smoothing_enabled = true;
+    s.touchpad_pixel_multiplier = 1.5;
+    let d = resolve_route(&s, &input);
+    assert!(d.capture);
+    assert_eq!(d.delta, 36.0);
+    assert!(d.flags.touchpad);
+}
+
+#[test]
+fn profile_precedence_and_disabled() {
+    let mut s = settings_with_v3();
+    let mut p_app = ScrollProfile::default();
+    p_app.id = "p_app".into();
+    p_app.name = "App".into();
+    p_app.step_size_px = 200.0;
+    let mut p_mon = ScrollProfile::default();
+    p_mon.id = "p_mon".into();
+    p_mon.name = "Mon".into();
+    p_mon.step_size_px = 300.0;
+    let mut p_appmon = ScrollProfile::default();
+    p_appmon.id = "p_appmon".into();
+    p_appmon.name = "AppMon".into();
+    p_appmon.step_size_px = 400.0;
+    s.profiles = vec![p_app, p_mon, p_appmon];
+    s.monitor_profiles.push(crate::settings::MonitorProfile {
+        device_name: r"\\.\DISPLAY1".into(),
+        friendly_name: "Primary".into(),
+        profile_id: "p_mon".into(),
+    });
+    s.set_app_profile("chrome.exe", "p_app");
+
+    let d = resolve_route(&s, &base_input());
+    assert_eq!(d.effective.step_size_px, 200.0);
+
+    set_app_monitor_profile(&mut s, "chrome.exe", r"\\.\DISPLAY1", "Primary", "p_appmon");
+    let d = resolve_route(&s, &base_input());
+    assert_eq!(d.effective.step_size_px, 400.0);
+
+    // App disabled wins over monitor profile.
+    s.set_app_profile("chrome.exe", PROFILE_DISABLED);
+    s.app_monitor_profiles.clear();
+    let d = resolve_route(&s, &base_input());
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::AppProfileDisabled));
+
+    // A monitor profile still applies to a different process.
+    let mut input = base_input();
+    input.process_name = "notepad.exe";
+    input.target_windows_app = false;
+    let d = resolve_route(&s, &input);
+    assert_eq!(d.effective.step_size_px, 300.0);
+}
+
+#[test]
+fn device_profile_overlays_and_bypass() {
+    let mut s = settings_with_v3();
+    s.device_profiles.push(DeviceProfile {
+        device_key: "vid_046d&pid_c52b".into(),
+        name: "MX Master".into(),
+        enabled: None,
+        step_size_px: Some(250.0),
+        speed_multiplier: Some(1.5),
+        reverse_wheel_direction: Some(true),
+        ..DeviceProfile::default()
+    });
+    let d = resolve_route(&s, &base_input());
+    assert!(d.capture);
+    assert_eq!(d.effective.step_size_px, 250.0);
+    assert_eq!(d.effective.speed_scale, 1.5);
+    assert_eq!(d.delta, -120.0);
+
+    s.device_profiles[0].enabled = Some(false);
+    let d = resolve_route(&s, &base_input());
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::DeviceBypass));
+
+    s.device_profiles[0].enabled = Some(true);
+    s.enabled = false;
+    let d = resolve_route(&s, &base_input());
+    assert!(d.capture, "force-enabled device overrides global switch");
+}
+
+#[test]
+fn safety_mode_and_legacy_timing_fall_back_to_legacy_quintic() {
+    let mut s = settings_with_v3();
+    s.suspend_v3_motion = true;
+    let d = resolve_route(&s, &base_input());
+    assert!(d.capture);
+    assert!(!d.effective.v3_active());
+    assert_eq!(d.effective.motion_mode, MotionMode::Legacy);
+    assert_eq!(d.effective.easing_mode, EasingMode::QuinticOut);
+
+    let mut s = settings_with_v3();
+    s.engine_timing = EngineTiming::Legacy;
+    s.motion_options.physics = true;
+    let d = resolve_route(&s, &base_input());
+    assert!(!d.effective.v3_active());
+    assert_eq!(d.effective.motion_mode, MotionMode::Legacy);
+
+    // Physics profile stays V3 when timing is Windows and safety off.
+    let mut s = settings_with_v3();
+    let mut p = ScrollProfile::default();
+    p.id = "p".into();
+    p.name = "Physics".into();
+    p.motion_options.physics = true;
+    p.easing_mode = EasingMode::Pulse;
+    s.profiles.push(p);
+    s.set_app_profile("chrome.exe", "p");
+    let d = resolve_route(&s, &base_input());
+    assert!(d.effective.v3_active());
+    assert_eq!(d.effective.motion_mode, MotionMode::Physics);
+}
+
+#[test]
+fn reduce_motion_and_animation_toggle_make_instant() {
+    let mut s = settings_with_v3();
+    let mut input = base_input();
+    input.os_reduce_motion = true;
+    let d = resolve_route(&s, &input);
+    assert!(d.capture);
+    assert!(d.effective.instant);
+    assert!(!d.effective.v3_active());
+    assert!(!d.flags.reduced_motion || d.effective.instant);
+
+    s.respect_reduce_motion = RespectReduceMotion::Never;
+    let d = resolve_route(&s, &input);
+    assert!(!d.effective.instant);
+    assert!(d.effective.v3_active());
+
+    s.animation_time_enabled = false;
+    let d = resolve_route(&s, &input);
+    assert!(d.effective.instant);
+    assert!(!d.effective.v3_active());
+}
+
+#[test]
+fn raw_output_mode_passes_unless_conversion_active() {
+    let mut s = settings_with_v3();
+    s.wheel_output_mode = WheelOutputMode::Raw;
+    let d = resolve_route(&s, &base_input());
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::RawOutputMode));
+
+    s.vertical_to_horizontal_apps = vec!["chrome.exe".into()];
+    let d = resolve_route(&s, &base_input());
+    assert!(d.capture);
+    assert_eq!(d.axis, Axis::Horizontal);
+    assert_eq!(d.delta, -120.0);
+}
+
+#[test]
+fn discrete_wheel_app_gets_whole_notch_output() {
+    let mut s = settings_with_v3();
+    s.discrete_wheel_apps = vec!["reaper.exe".into()];
+    let mut input = base_input();
+    input.process_name = "reaper.exe";
+    let d = resolve_route(&s, &input);
+    assert!(d.capture);
+    assert!(d.flags.discrete_wheel);
+    assert_eq!(
+        d.effective.wheel_output_mode,
+        WheelOutputMode::PreserveWholeNotches
+    );
+}
+
+#[test]
+fn elevated_and_own_window_always_pass() {
+    let s = settings_with_v3();
+    let mut input = base_input();
+    input.target_elevated = true;
+    let d = resolve_route(&s, &input);
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::TargetElevated));
+
+    let mut input = base_input();
+    input.own_window = true;
+    let d = resolve_route(&s, &input);
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::OwnWindow));
+}
+
+#[test]
+fn screen_span_scale_and_span_bounds() {
+    let mut s = settings_with_v3();
+    s.screen_span_scale = true;
+    let mut input = base_input();
+    input.monitor_height_px = 2160.0;
+    let d = resolve_route(&s, &input);
+    assert!((d.effective.screen_span_factor - 1.35).abs() < 1e-9);
+    assert_eq!(d.effective.speed_scale, 1.0);
+    input.monitor_height_px = 4000.0;
+    let d = resolve_route(&s, &input);
+    assert!((d.effective.screen_span_factor - 1.35).abs() < 1e-9);
+    input.monitor_height_px = 500.0;
+    let d = resolve_route(&s, &input);
+    assert!((d.effective.screen_span_factor - 0.85).abs() < 1e-9);
+    // 1200/1080 = 1.111... stays inside the clamp and is applied linearly.
+    input.monitor_height_px = 1200.0;
+    let d = resolve_route(&s, &input);
+    assert!((d.effective.screen_span_factor - (1200.0 / 1080.0)).abs() < 1e-9);
+}
+
+#[test]
+fn profile_reverse_and_horizontal_smoothness_overlay() {
+    let mut s = settings_with_v3();
+    // Opposite global values prove the profile fields are overlaid.
+    assert!(!s.reverse_wheel_direction);
+    assert!(s.horizontal_smoothness);
+    let mut p = ScrollProfile::default();
+    p.id = "p_rev".into();
+    p.name = "Reverse".into();
+    p.reverse_wheel_direction = true;
+    p.horizontal_smoothness = false;
+    s.profiles.push(p);
+    s.set_app_profile("chrome.exe", "p_rev");
+
+    // Vertical notch: profile reverse flips the output sign.
+    let d = resolve_route(&s, &base_input());
+    assert!(d.capture);
+    assert_eq!(d.axis, Axis::Vertical);
+    assert_eq!(d.delta, -120.0);
+    assert!(d.effective.reverse_wheel_direction);
+    assert!(!d.effective.horizontal_smoothness);
+
+    // Physical horizontal wheel: profile horizontal_smoothness=false acts
+    // like the global switch and passes the event through raw.
+    let mut horizontal = base_input();
+    horizontal.axis = Axis::Horizontal;
+    let d = resolve_route(&s, &horizontal);
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::HorizontalSmoothingOff));
+
+    // A profile can also turn horizontal smoothing on when global is off.
+    let mut on = settings_with_v3();
+    on.horizontal_smoothness = false;
+    let mut p_on = ScrollProfile::default();
+    p_on.id = "p_on".into();
+    p_on.name = "On".into();
+    p_on.horizontal_smoothness = true;
+    on.profiles.push(p_on);
+    on.set_app_profile("chrome.exe", "p_on");
+    let d = resolve_route(&on, &horizontal);
+    assert!(d.capture);
+    assert!(d.effective.horizontal_smoothness);
+
+    // Profile reverse also applies to profile-driven Shift conversion
+    // (like the global reverse switch does for global conversion).
+    let mut shift_settings = settings_with_v3();
+    let mut p_shift = ScrollProfile::default();
+    p_shift.id = "p_shift".into();
+    p_shift.name = "Shift".into();
+    p_shift.reverse_wheel_direction = true;
+    p_shift.horizontal_smoothness = true;
+    p_shift.shift_wheel_behavior = ShiftWheelBehavior::ConvertToHorizontal;
+    shift_settings.profiles.push(p_shift);
+    shift_settings.set_app_profile("chrome.exe", "p_shift");
+    let mut shift = base_input();
+    shift.modifiers.shift = true;
+    let d = resolve_route(&shift_settings, &shift);
+    assert!(d.capture);
+    assert_eq!(d.axis, Axis::Horizontal);
+    assert!(d.flags.shift_converted);
+    assert_eq!(d.delta, 120.0);
+
+    // Profile reverse also flips physical horizontal input, and composes
+    // with the global horizontal invert.
+    let d = resolve_route(&shift_settings, &horizontal);
+    assert!(d.capture);
+    assert_eq!(d.axis, Axis::Horizontal);
+    assert_eq!(d.delta, -120.0);
+    assert!(d.effective.reverse_wheel_direction);
+    let mut invert_settings = shift_settings.clone();
+    invert_settings.horizontal_invert = true;
+    let d = resolve_route(&invert_settings, &horizontal);
+    assert!(d.capture);
+    assert_eq!(d.delta, 120.0);
+}
+
+#[test]
+fn device_overrides_profile_for_reverse_and_horizontal_smoothness() {
+    let mut s = settings_with_v3();
+    let mut p = ScrollProfile::default();
+    p.id = "p_rev".into();
+    p.name = "Reverse".into();
+    p.reverse_wheel_direction = true;
+    p.horizontal_smoothness = false;
+    s.profiles.push(p);
+    s.set_app_profile("chrome.exe", "p_rev");
+    s.device_profiles.push(DeviceProfile {
+        device_key: "vid_046d&pid_c52b".into(),
+        name: "MX Master".into(),
+        enabled: None,
+        reverse_wheel_direction: Some(false),
+        horizontal_smoothness: Some(true),
+        ..DeviceProfile::default()
+    });
+
+    // Device profile (highest precedence) overrides the app profile.
+    let d = resolve_route(&s, &base_input());
+    assert_eq!(d.delta, 120.0);
+    assert!(!d.effective.reverse_wheel_direction);
+    let mut horizontal = base_input();
+    horizontal.axis = Axis::Horizontal;
+    let d = resolve_route(&s, &horizontal);
+    assert!(d.capture);
+    assert!(d.effective.horizontal_smoothness);
+    // Device reverse=false overrides the profile reverse=true on physical
+    // horizontal input (device also forces horizontal smoothing on).
+    assert_eq!(d.delta, 120.0);
+
+    // A device reverse=true overrides a profile reverse=false.
+    let mut device_rev = settings_with_v3();
+    device_rev.device_profiles.push(DeviceProfile {
+        device_key: "vid_046d&pid_c52b".into(),
+        name: "MX Master".into(),
+        enabled: None,
+        reverse_wheel_direction: Some(true),
+        horizontal_smoothness: Some(true),
+        ..DeviceProfile::default()
+    });
+    let d = resolve_route(&device_rev, &horizontal);
+    assert!(d.capture);
+    assert_eq!(d.delta, -120.0);
+
+    // Without a matching device, the profile overrides the global switch.
+    let mut unknown_device = base_input();
+    unknown_device.device_key = None;
+    let d = resolve_route(&s, &unknown_device);
+    assert_eq!(d.delta, -120.0);
+    assert!(d.effective.reverse_wheel_direction);
+    let mut horizontal_global = base_input();
+    horizontal_global.device_key = None;
+    horizontal_global.axis = Axis::Horizontal;
+    let d = resolve_route(&s, &horizontal_global);
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::HorizontalSmoothingOff));
+}
+
+#[test]
+fn quick_scroll_modifier_options_resolve_before_zoom_and_passthrough() {
+    // quick = None: Ctrl/Alt keep their zoom / precision / passthrough
+    // behaviour.
+    let mut s = settings_with_v3();
+    s.smooth_zoom = true;
+    s.zoom_sensitivity = 2.0;
+    let mut ctrl = base_input();
+    ctrl.modifiers.ctrl = true;
+    let d = resolve_route(&s, &ctrl);
+    assert!(d.capture);
+    assert!(d.flags.zoom);
+    assert!(!d.flags.quick_scroll);
+    assert!((d.effective.speed_scale - 2.0).abs() < 1e-9);
+
+    s.modifier_passthrough.ctrl = true;
+    let d = resolve_route(&s, &ctrl);
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::CtrlPassthrough));
+
+    let mut alt = base_input();
+    alt.modifiers.alt = true;
+    s.modifier_passthrough.alt = true;
+    let d = resolve_route(&s, &alt);
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::AltPassthrough));
+    s.modifier_passthrough.alt = false;
+    let d = resolve_route(&s, &alt);
+    assert!(d.capture);
+    assert!(d.flags.precise_scroll);
+    assert!(!d.flags.quick_scroll);
+
+    // quick = Ctrl: Ctrl+Wheel applies the quick multiplier instead of
+    // zoom or Ctrl passthrough.
+    let mut s = settings_with_v3();
+    s.quick_scroll_modifier = QuickScrollModifier::Ctrl;
+    s.quick_scroll_multiplier = 3.0;
+    s.smooth_zoom = true;
+    s.zoom_sensitivity = 2.0;
+    s.modifier_passthrough.ctrl = true;
+    let d = resolve_route(&s, &ctrl);
+    assert!(d.capture);
+    assert!(d.flags.quick_scroll);
+    assert!(!d.flags.zoom);
+    assert!(!d.flags.precise_scroll);
+    assert_eq!(d.axis, Axis::Vertical);
+    assert_eq!(d.delta, 120.0);
+    assert!((d.effective.speed_scale - 3.0).abs() < 1e-9);
+    // Ctrl+Alt is not the Ctrl quick chord; it remains Ctrl passthrough.
+    let mut ctrl_alt = ctrl.clone();
+    ctrl_alt.modifiers.alt = true;
+    let d = resolve_route(&s, &ctrl_alt);
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::CtrlPassthrough));
+
+    // quick = Alt: Alt+Wheel applies quick even when Alt passthrough is on.
+    let mut s = settings_with_v3();
+    s.quick_scroll_modifier = QuickScrollModifier::Alt;
+    s.quick_scroll_multiplier = 4.0;
+    s.modifier_passthrough.alt = true;
+    let d = resolve_route(&s, &alt);
+    assert!(d.capture);
+    assert!(d.flags.quick_scroll);
+    assert!(!d.flags.precise_scroll);
+    assert!((d.effective.speed_scale - 4.0).abs() < 1e-9);
+
+    // quick = Shift: Shift+Wheel applies quick and keeps the axis logic.
+    let mut s = settings_with_v3();
+    s.quick_scroll_modifier = QuickScrollModifier::Shift;
+    s.quick_scroll_multiplier = 5.0;
+    let mut shift = base_input();
+    shift.modifiers.shift = true;
+    let d = resolve_route(&s, &shift);
+    assert!(d.capture);
+    assert!(d.flags.quick_scroll);
+    assert!(!d.flags.precise_scroll);
+    assert_eq!(d.axis, Axis::Vertical);
+    assert!((d.effective.speed_scale - 5.0).abs() < 1e-9);
+    // With ConvertToHorizontal, the conversion still applies alongside quick.
+    s.shift_wheel_behavior = ShiftWheelBehavior::ConvertToHorizontal;
+    let d = resolve_route(&s, &shift);
+    assert!(d.capture);
+    assert!(d.flags.shift_converted);
+    assert!(d.flags.quick_scroll);
+    assert_eq!(d.axis, Axis::Horizontal);
+    assert_eq!(d.delta, -120.0);
+    assert!((d.effective.speed_scale - 5.0).abs() < 1e-9);
+
+    // quick = Ctrl+Alt: applies on Ctrl+Alt even with both passthroughs on
+    // and smooth zoom enabled.
+    let mut s = settings_with_v3();
+    s.quick_scroll_modifier = QuickScrollModifier::CtrlAlt;
+    s.quick_scroll_multiplier = 6.0;
+    s.smooth_zoom = true;
+    s.modifier_passthrough.ctrl = true;
+    s.modifier_passthrough.alt = true;
+    let d = resolve_route(&s, &ctrl_alt);
+    assert!(d.capture);
+    assert!(d.flags.quick_scroll);
+    assert!(!d.flags.zoom);
+    assert!(!d.flags.precise_scroll);
+    assert_eq!(d.delta, 120.0);
+    assert!((d.effective.speed_scale - 6.0).abs() < 1e-9);
+    // Ctrl alone is not the Ctrl+Alt chord: passthrough still applies.
+    let d = resolve_route(&s, &ctrl);
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::CtrlPassthrough));
+}
+
+#[test]
+fn unknown_app_monitor_profile_falls_through_precedence() {
+    fn profile(id: &str, step: f64) -> ScrollProfile {
+        let mut p = ScrollProfile::default();
+        p.id = id.into();
+        p.name = id.into();
+        p.step_size_px = step;
+        p
+    }
+    let mut s = settings_with_v3();
+    s.profiles = vec![
+        profile("p_app", 200.0),
+        profile("p_mon", 300.0),
+        profile("p_appmon", 400.0),
+    ];
+    s.monitor_profiles.push(MonitorProfile {
+        device_name: r"\\.\DISPLAY1".into(),
+        friendly_name: "Primary".into(),
+        profile_id: "p_mon".into(),
+    });
+    s.set_app_profile("chrome.exe", "p_app");
+    // App+monitor binding points at a deleted profile: fall through to the
+    // valid app binding instead of jumping to Global.
+    s.app_monitor_profiles.push(AppMonitorProfile {
+        process_name: "chrome".into(),
+        device_name: r"\\.\DISPLAY1".into(),
+        friendly_name: "Primary".into(),
+        profile_id: "deleted".into(),
+    });
+    let d = resolve_route(&s, &base_input());
+    assert!(d.capture);
+    assert_eq!(d.effective.step_size_px, 200.0);
+
+    // No app binding: fall through to the valid monitor binding.
+    s.remove_app_profile("chrome.exe");
+    let d = resolve_route(&s, &base_input());
+    assert_eq!(d.effective.step_size_px, 300.0);
+
+    // Monitor binding also points at a deleted profile: Global.
+    s.monitor_profiles[0].profile_id = "deleted".into();
+    let d = resolve_route(&s, &base_input());
+    assert!(d.capture);
+    assert_eq!(d.effective.step_size_px, 144.0);
+
+    // A valid app+monitor binding still outranks the app-level binding.
+    s.monitor_profiles[0].profile_id = "p_mon".into();
+    s.app_monitor_profiles[0].profile_id = "p_appmon".into();
+    s.set_app_profile("chrome.exe", "p_app");
+    let d = resolve_route(&s, &base_input());
+    assert_eq!(d.effective.step_size_px, 400.0);
+}
+
+#[test]
+fn monitor_only_disabled_binding_passes_through() {
+    let mut s = settings_with_v3();
+    s.monitor_profiles.push(MonitorProfile {
+        device_name: r"\\.\DISPLAY1".into(),
+        friendly_name: "Primary".into(),
+        profile_id: PROFILE_DISABLED.into(),
+    });
+    let d = resolve_route(&s, &base_input());
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::ProfileDisabled));
+    assert_eq!(
+        profile_label(&s, "chrome.exe", r"\\.\DISPLAY1"),
+        "Disabled (pass-through)"
+    );
+
+    // A monitor binding on a different monitor does not disable DISPLAY1.
+    let mut other = base_input();
+    other.monitor_device_name = r"\\.\DISPLAY2";
+    assert!(resolve_route(&s, &other).capture);
+
+    // A valid app binding outranks the monitor-only disabled binding.
+    let mut p = ScrollProfile::default();
+    p.id = "p_app".into();
+    p.name = "App".into();
+    p.step_size_px = 200.0;
+    p.horizontal_smoothness = true;
+    s.profiles.push(p);
+    s.set_app_profile("chrome.exe", "p_app");
+    let d = resolve_route(&s, &base_input());
+    assert!(d.capture);
+    assert_eq!(d.effective.step_size_px, 200.0);
+
+    // Device force-enabled overrides the disabled monitor binding.
+    s.remove_app_profile("chrome.exe");
+    s.device_profiles.push(DeviceProfile {
+        device_key: "vid_046d&pid_c52b".into(),
+        name: "Mouse".into(),
+        enabled: Some(true),
+        ..DeviceProfile::default()
+    });
+    let d = resolve_route(&s, &base_input());
+    assert!(d.capture);
+    assert_eq!(d.effective.step_size_px, 144.0);
+}
+
+#[test]
+fn app_monitor_disabled_binding_outranks_app_profile() {
+    let mut s = settings_with_v3();
+    let mut p_app = ScrollProfile::default();
+    p_app.id = "p_app".into();
+    p_app.name = "App".into();
+    p_app.step_size_px = 200.0;
+    p_app.horizontal_smoothness = true;
+    s.profiles.push(p_app);
+    s.set_app_profile("chrome.exe", "p_app");
+    s.app_monitor_profiles.push(AppMonitorProfile {
+        process_name: "chrome".into(),
+        device_name: r"\\.\DISPLAY1".into(),
+        friendly_name: "Primary".into(),
+        profile_id: PROFILE_DISABLED.into(),
+    });
+    let d = resolve_route(&s, &base_input());
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::AppProfileDisabled));
+    assert_eq!(
+        profile_label(&s, "chrome.exe", r"\\.\DISPLAY1"),
+        "Disabled (pass-through)"
+    );
+
+    // Device force-enabled overrides the disabled app+monitor binding.
+    s.device_profiles.push(DeviceProfile {
+        device_key: "vid_046d&pid_c52b".into(),
+        name: "Mouse".into(),
+        enabled: Some(true),
+        ..DeviceProfile::default()
+    });
+    let d = resolve_route(&s, &base_input());
+    assert!(d.capture);
+}
+
+#[test]
+fn device_force_enable_matrix() {
+    let mut s = settings_with_v3();
+    s.device_profiles.push(DeviceProfile {
+        device_key: "vid_046d&pid_c52b".into(),
+        name: "MX Master".into(),
+        enabled: Some(true),
+        step_size_px: Some(250.0),
+        ..DeviceProfile::default()
+    });
+
+    // Global kill switch, legacy exclusions, Windows-app auto-disable and
+    // disabled profile bindings are all overridden by a forced device.
+    let mut disabled = s.clone();
+    disabled.enabled = false;
+    let d = resolve_route(&disabled, &base_input());
+    assert!(d.capture, "forced device overrides global kill switch");
+    assert_eq!(d.effective.step_size_px, 250.0);
+
+    let mut excluded = s.clone();
+    excluded.excluded_apps = vec!["chrome.exe".into()];
+    assert!(
+        resolve_route(&excluded, &base_input()).capture,
+        "forced device overrides exclusions"
+    );
+
+    let mut windows_app = base_input();
+    windows_app.target_windows_app = true;
+    assert!(
+        resolve_route(&s, &windows_app).capture,
+        "forced device overrides auto-disable Windows apps"
+    );
+    let mut unforced = s.clone();
+    unforced.device_profiles.clear();
+    assert_eq!(
+        resolve_route(&unforced, &windows_app).pass,
+        Some(PassReason::WindowsNativeApp)
+    );
+
+    let mut app_disabled = s.clone();
+    app_disabled.set_app_profile("chrome.exe", PROFILE_DISABLED);
+    let d = resolve_route(&app_disabled, &base_input());
+    assert!(d.capture, "forced device overrides a disabled app binding");
+
+    let mut monitor_disabled = s.clone();
+    monitor_disabled.monitor_profiles.push(MonitorProfile {
+        device_name: r"\\.\DISPLAY1".into(),
+        friendly_name: "Primary".into(),
+        profile_id: PROFILE_DISABLED.into(),
+    });
+    assert!(resolve_route(&monitor_disabled, &base_input()).capture);
+
+    let mut app_monitor_disabled = s.clone();
+    app_monitor_disabled
+        .app_monitor_profiles
+        .push(AppMonitorProfile {
+            process_name: "chrome".into(),
+            device_name: r"\\.\DISPLAY1".into(),
+            friendly_name: "Primary".into(),
+            profile_id: PROFILE_DISABLED.into(),
+        });
+    assert!(resolve_route(&app_monitor_disabled, &base_input()).capture);
+
+    // Game mode still wins over force-enable (raw input in known games).
+    let mut game = s.clone();
+    game.game_mode_known_apps = vec!["chrome.exe".into()];
+    let d = resolve_route(&game, &base_input());
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::GameMode));
+
+    // Elevated targets and SmoothScroll's own windows also still pass.
+    let mut elevated = base_input();
+    elevated.target_elevated = true;
+    assert_eq!(
+        resolve_route(&s, &elevated).pass,
+        Some(PassReason::TargetElevated)
+    );
+    let mut own = base_input();
+    own.own_window = true;
+    assert_eq!(resolve_route(&s, &own).pass, Some(PassReason::OwnWindow));
+
+    // Device enabled:false bypasses raw even when smoothing is enabled.
+    let mut bypass = s.clone();
+    bypass.device_profiles[0].enabled = Some(false);
+    let d = resolve_route(&bypass, &base_input());
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::DeviceBypass));
+}
+
+#[test]
+fn profile_overlays_zoom_and_vertical_conversion_fields_once() {
+    let mut s = settings_with_v3();
+    s.smooth_zoom = false;
+    s.zoom_invert = false;
+    s.zoom_sensitivity = 1.0;
+    let mut p = ScrollProfile::default();
+    p.id = "p_zoom".into();
+    p.name = "Zoom".into();
+    p.smooth_zoom = true;
+    p.zoom_invert = true;
+    p.zoom_sensitivity = 2.0;
+    p.vertical_to_horizontal = true;
+    p.horizontal_smoothness = true;
+    s.profiles.push(p);
+    s.set_app_profile("chrome.exe", "p_zoom");
+
+    // The profile turns zoom on even though the global switch is off, and
+    // its invert/sensitivity fields are overlaid exactly once.
+    let mut ctrl = base_input();
+    ctrl.modifiers.ctrl = true;
+    let d = resolve_route(&s, &ctrl);
+    assert!(d.capture);
+    assert!(d.flags.zoom);
+    assert_eq!(d.delta, -120.0);
+    assert!(d.effective.smooth_zoom);
+    assert!(d.effective.zoom_invert);
+    assert_eq!(d.effective.zoom_sensitivity, 2.0);
+    assert!((d.effective.speed_scale - 2.0).abs() < 1e-9);
+
+    // The profile's vertical_to_horizontal flag converts plain input.
+    let d = resolve_route(&s, &base_input());
+    assert!(d.capture);
+    assert_eq!(d.axis, Axis::Horizontal);
+    assert!(d.flags.vertical_to_horizontal);
+    assert!(d.effective.vertical_to_horizontal);
+
+    // Processes without a profile still use the global defaults.
+    let mut other = base_input();
+    other.process_name = "notepad.exe";
+    let d = resolve_route(&s, &other);
+    assert_eq!(d.axis, Axis::Vertical);
+    assert!(!d.effective.vertical_to_horizontal);
+    assert!(!d.effective.smooth_zoom);
+}
+
+#[test]
+fn whole_notch_and_suspend_resolve_to_normalised_engine_modes() {
+    // Discrete-wheel app: whole-notch compatibility mode, q=120, no V3.
+    let mut s = settings_with_v3(); // Pulse + Fine would otherwise be V3
+    s.discrete_wheel_apps = vec!["chrome.exe".into()];
+    let d = resolve_route(&s, &base_input());
+    assert!(d.capture);
+    assert_eq!(d.effective.engine_mode, EngineMode::WholeNotch);
+    assert_eq!(d.effective.motion_mode, MotionMode::Legacy);
+    assert_eq!(d.effective.quantum, 120);
+    assert!(d.effective.output.whole_notch);
+    assert!(d.effective.output.skip_legacy_accel);
+    assert_eq!(d.effective.easing_mode, EasingMode::QuinticOut);
+    assert!(!d.effective.v3_active());
+
+    // Safety mode forces the legacy engine: 12-unit output even with Fine
+    // precision, QuinticOut, no physics-like acceleration/flick.
+    let mut s = settings_with_v3();
+    s.suspend_v3_motion = true;
+    let d = resolve_route(&s, &base_input());
+    assert!(d.capture);
+    assert_eq!(d.effective.engine_mode, EngineMode::Legacy);
+    assert_eq!(d.effective.quantum, 12);
+    assert_eq!(d.effective.easing_mode, EasingMode::QuinticOut);
+    assert!(!d.effective.output.physics_like);
+    assert!(!d.effective.output.flick_momentum);
+
+    // Default Physics + Fine resolves to V3 Physics with q=1.
+    let d = resolve_route(&AppSettings::default(), &base_input());
+    assert_eq!(d.effective.engine_mode, EngineMode::Physics);
+    assert_eq!(d.effective.quantum, 1);
+    assert!(d.effective.v3_active());
+    assert!(d.effective.output.physics_like);
+}
+
+#[test]
+fn resolved_config_matches_direct_settings_resolution() {
+    // `from_settings` (engine/oracle tests) and routing's global path must
+    // agree on the resolved mode/policy/quantum/easing for every global
+    // configuration; profiles are routing-only overlays.
+    let inputs = [
+        AppSettings::default(),
+        settings_with_v3(),
+        {
+            let mut s = settings_with_v3();
+            s.suspend_v3_motion = true;
+            s
+        },
+        {
+            let mut s = settings_with_v3();
+            s.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+            s
+        },
+        {
+            let mut s = AppSettings::default();
+            s.engine_timing = EngineTiming::Legacy;
+            s
+        },
+        {
+            let mut s = AppSettings::default();
+            s.animation_time_enabled = false;
+            s
+        },
+    ];
+    for s in inputs {
+        let direct = EffectiveConfig::from_settings(&s);
+        let routed = resolve_route(&s, &base_input()).effective;
+        assert_eq!(direct.engine_mode, routed.engine_mode);
+        assert_eq!(direct.motion_mode, routed.motion_mode);
+        assert_eq!(direct.quantum, routed.quantum);
+        assert_eq!(direct.output, routed.output);
+        assert_eq!(direct.easing_mode, routed.easing_mode);
+        assert_eq!(direct.animation_easing, routed.animation_easing);
+        assert_eq!(direct.v3_active(), routed.v3_active());
+    }
+}

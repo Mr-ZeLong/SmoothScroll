@@ -3,7 +3,7 @@
 //! produces the golden vectors from the patched wrapper (`SMOOTHSCROLL_HIGHRES=1`).
 use serde_json::Value;
 use smoothscroll_core::engine::ScrollEngine;
-use smoothscroll_core::routing::{Axis, EffectiveConfig, InputSource, RouteFlags};
+use smoothscroll_core::routing::{Axis, EffectiveConfig, InputSource};
 
 mod support;
 
@@ -53,7 +53,7 @@ fn run_vector(v: &Value) -> (Vec<[i32; 2]>, [i32; 2]) {
             } else {
                 delta
             };
-            engine.on_wheel(axis, delta as f64, at, &eff, &RouteFlags::default(), source);
+            engine.on_wheel(axis, delta as f64, at, &eff, source);
             ei += 1;
         }
         let out = engine.step(dt, now);

@@ -1,5 +1,8 @@
 //! Local-only daily scroll statistics, compatible with the existing
 //! `stats.json` file in `%APPDATA%\SmoothScroll\SmoothScroll\config`.
+//!
+//! This module is the pure data model only: the app runtime owns loading,
+//! rolling over and writing `stats.json`.
 
 use crate::settings::canonical_process_key;
 use serde::{Deserialize, Serialize};
@@ -92,28 +95,6 @@ impl DailyStats {
     }
 }
 
-/// Read-only loader for the persisted `stats.json`. The app runtime is the
-/// single writer (`write_stats` in `smoothscroll-app`), so this type no longer
-/// owns dirty/save state; `load` returns the current day's [`DailyStats`] and
-/// rolls over when the stored date is stale.
-#[derive(Clone, Debug, Default)]
-pub struct StatsTracker {
-    pub today: DailyStats,
-}
-
-impl StatsTracker {
-    pub fn load(path: &std::path::Path, today: &str) -> Self {
-        let mut stats = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<DailyStats>(&text).ok())
-            .unwrap_or_default();
-        if stats.date != today {
-            stats = DailyStats::new(today);
-        }
-        Self { today: stats }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,35 +131,5 @@ mod tests {
         assert!(stats.ensure_date("2026-12-19"));
         assert_eq!(stats.total_notches, 0);
         assert_eq!(stats.date, "2026-12-19");
-    }
-
-    #[test]
-    fn tracker_load_reads_current_day_and_rolls_stale_dates() {
-        let dir =
-            std::env::temp_dir().join(format!("smoothscroll-stats-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("stats.json");
-        std::fs::write(
-            &path,
-            r#"{"date":"2026-12-18","total_scroll_distance_px":480.0,"total_notches":4,"active_time_ms":500,"app_distances":{"code":480.0},"profile_switches":0,"peak_velocity":900.0}"#,
-        )
-        .unwrap();
-        let loaded = StatsTracker::load(&path, "2026-12-18");
-        assert_eq!(loaded.today.date, "2026-12-18");
-        assert_eq!(loaded.today.total_notches, 4);
-        assert_eq!(loaded.today.top_apps(1)[0].0, "code");
-        // A stale on-disk day loads as an empty current day instead of
-        // carrying yesterday's totals into today's stats.
-        let rolled = StatsTracker::load(&path, "2026-12-19");
-        assert_eq!(rolled.today.date, "2026-12-19");
-        assert_eq!(rolled.today.total_notches, 0);
-        // Missing/corrupt files fall back to an empty day.
-        let missing = StatsTracker::load(&dir.join("absent.json"), "2026-12-19");
-        assert_eq!(missing.today.total_notches, 0);
-        std::fs::write(&path, "not json").unwrap();
-        let corrupt = StatsTracker::load(&path, "2026-12-19");
-        assert_eq!(corrupt.today.date, "2026-12-19");
-        assert_eq!(corrupt.today.total_notches, 0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

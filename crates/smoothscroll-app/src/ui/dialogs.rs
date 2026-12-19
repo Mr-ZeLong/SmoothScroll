@@ -14,13 +14,15 @@ use smoothscroll_core::settings::{
 use smoothscroll_platform as platform;
 use smoothscroll_platform::RunningApp;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::theme::{bold_font, regular_font};
 use super::widgets as w;
 use super::{file_mtime, SmoothApp, ToastKind};
 use crate::shared::Tab;
 
+use super::logic::cached_running_apps;
 pub use super::logic::{AbState, DemoScenario};
 
 // Per-dialog rendering lives in child modules; state types and the top-level
@@ -118,13 +120,43 @@ impl ProfileEditorState {
 // Assign profile to app
 // ---------------------------------------------------------------------------
 
+/// Presentation decision for the running-apps picker shared by the Assign and
+/// Excluded dialogs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunningAppsPicker {
+    /// A background worker is enumerating and no snapshot has been published
+    /// yet: show the small loading hint instead of the empty/no-match hint.
+    pub show_loading: bool,
+    /// A worker is in flight: ask for a short repaint so the list appears
+    /// promptly. Once a load completes (including an empty result or a failed
+    /// worker spawn) this is false so the dialog cannot spin.
+    pub request_repaint: bool,
+}
+
+/// Pure projection of the background running-apps cache state for one dialog
+/// frame. `empty` is whether the current snapshot has no rows; `refreshing` is
+/// the in-flight flag from [`super::logic::running_apps_frame`].
+///
+/// Loading is shown only while a worker is in flight and nothing has been
+/// published yet. During a stale-while-refresh the existing list stays visible
+/// (no loading hint) while the repaint flag keeps polling until the new
+/// snapshot lands. After a completed attempt — even one that produced an empty
+/// list or whose worker spawn failed — neither flag is set, so the dialog shows
+/// its empty/no-match hint and stops repainting.
+pub fn running_apps_picker(empty: bool, refreshing: bool) -> RunningAppsPicker {
+    RunningAppsPicker {
+        show_loading: empty && refreshing,
+        request_repaint: refreshing,
+    }
+}
+
 pub struct AssignState {
     pub process_name: String,
     pub monitor: String,
     pub profile_id: String,
     pub query: String,
     pub manual: String,
-    pub running: Vec<RunningApp>,
+    pub running: Arc<Vec<RunningApp>>,
     pub error: Option<String>,
 }
 
@@ -184,7 +216,10 @@ impl AssignState {
             profile_id,
             query: String::new(),
             manual: String::new(),
-            running: platform::list_running_apps(),
+            // Seed from the background cache: an `Arc` clone when a snapshot is
+            // already published (possibly stale), otherwise an empty list while
+            // the worker enumerates off the frame thread.
+            running: cached_running_apps(Instant::now()),
             error: None,
         }
     }
@@ -193,7 +228,7 @@ impl AssignState {
 pub struct ExcludedState {
     pub query: String,
     pub manual: String,
-    pub running: Vec<RunningApp>,
+    pub running: Arc<Vec<RunningApp>>,
 }
 
 impl ExcludedState {
@@ -201,7 +236,9 @@ impl ExcludedState {
         Self {
             query: String::new(),
             manual: String::new(),
-            running: platform::list_running_apps(),
+            // Same background-cache seed as `AssignState`: never blocks on
+            // process/window enumeration.
+            running: cached_running_apps(Instant::now()),
         }
     }
 }
@@ -351,5 +388,36 @@ impl SmoothApp {
         self.dialog_excluded(ctx);
         self.dialog_backup(ctx);
         self.dialog_confirm(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_apps_picker_shows_loading_only_while_first_load_is_in_flight() {
+        // First open: worker in flight with nothing published yet -> loading hint
+        // and a 180 ms repaint loop.
+        let first = running_apps_picker(true, true);
+        assert!(first.show_loading);
+        assert!(first.request_repaint);
+
+        // Stale-while-refresh: the existing list stays visible without a loading
+        // hint, but the dialog keeps repainting until the new snapshot lands.
+        let stale = running_apps_picker(false, true);
+        assert!(!stale.show_loading);
+        assert!(stale.request_repaint);
+
+        // Loaded (non-empty or legitimately empty) or a failed worker spawn (not
+        // refreshing, empty snapshot): show the list / empty hint, never spin.
+        for empty in [false, true] {
+            let loaded = running_apps_picker(empty, false);
+            assert!(!loaded.show_loading, "empty={empty}");
+            assert!(
+                !loaded.request_repaint,
+                "no repaint loop after load completed (empty={empty})"
+            );
+        }
     }
 }

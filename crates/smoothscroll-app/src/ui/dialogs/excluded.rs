@@ -1,6 +1,8 @@
 //! Excluded-apps dialog (apps ignored by SmoothScroll).
 
 use super::*;
+use crate::ui::logic::{force_refresh_running_apps, running_apps_frame, BG_REFRESH_REPAINT};
+use std::time::Instant;
 
 impl SmoothApp {
     pub(crate) fn dialog_excluded(&mut self, ctx: &egui::Context) {
@@ -8,6 +10,16 @@ impl SmoothApp {
             return;
         };
         let p = self.p;
+        // Running apps come from the shared background cache: refresh the visible
+        // snapshot each frame (stale-while-refresh when a new load is due) and ask
+        // for a short repaint only while a worker is in flight. Once the worker
+        // publishes — even an empty/failed result — the repaint loop stops.
+        let (running, refreshing) = running_apps_frame(Instant::now());
+        let picker = running_apps_picker(running.is_empty(), refreshing);
+        st.running = running;
+        if picker.request_repaint {
+            ctx.request_repaint_after(BG_REFRESH_REPAINT);
+        }
         let mut add: Option<String> = None;
         let mut cancel = false;
         let mut refresh = false;
@@ -32,6 +44,7 @@ impl SmoothApp {
                 });
                 ui.add_space(4.0);
                 let q = st.query.trim().to_ascii_lowercase();
+                let mut shown = 0usize;
                 ScrollArea::vertical()
                     .max_height(170.0)
                     .auto_shrink([false, true])
@@ -42,6 +55,7 @@ impl SmoothApp {
                             if !q.is_empty() && !hay.contains(&q) {
                                 continue;
                             }
+                            shown += 1;
                             let label = if app.display_name.trim().is_empty()
                                 || app.display_name.eq_ignore_ascii_case(&app.process_name)
                             {
@@ -58,6 +72,11 @@ impl SmoothApp {
                             if ui.add(btn).clicked() {
                                 add = Some(canonical_process_key(&app.process_name));
                             }
+                        }
+                        if picker.show_loading {
+                            w::muted(ui, &p, self.t_ref("excluded.dialog.scanning"));
+                        } else if shown == 0 {
+                            w::muted(ui, &p, self.t_ref("excluded.dialog.no_match"));
                         }
                     });
                 ui.add_space(6.0);
@@ -84,7 +103,11 @@ impl SmoothApp {
                 });
             });
         if refresh {
-            st.running = platform::list_running_apps();
+            // Force a background re-enumeration instead of blocking the frame
+            // thread: the current snapshot stays visible while the worker reloads
+            // (stale-while-refresh) and the dialog repaints until it publishes.
+            st.running = force_refresh_running_apps(Instant::now());
+            ctx.request_repaint_after(BG_REFRESH_REPAINT);
         }
         if cancel {
             return;

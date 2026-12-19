@@ -1,7 +1,9 @@
 //! Assign dialog for per-app / per-monitor profile overrides.
 
 use super::*;
-use crate::ui::logic::cached_monitors;
+use crate::ui::logic::{
+    cached_monitors, force_refresh_running_apps, running_apps_frame, BG_REFRESH_REPAINT,
+};
 use std::time::Instant;
 
 impl SmoothApp {
@@ -11,6 +13,16 @@ impl SmoothApp {
         };
         let p = self.p;
         let settings = self.settings();
+        // Running apps come from the shared background cache: refresh the visible
+        // snapshot each frame (stale-while-refresh when a new load is due) and ask
+        // for a short repaint only while a worker is in flight. Once the worker
+        // publishes — even an empty/failed result — the repaint loop stops.
+        let (running, refreshing) = running_apps_frame(Instant::now());
+        let picker = running_apps_picker(running.is_empty(), refreshing);
+        st.running = running;
+        if picker.request_repaint {
+            ctx.request_repaint_after(BG_REFRESH_REPAINT);
+        }
         let mut apply = false;
         let mut cancel = false;
         let mut refresh = false;
@@ -130,11 +142,12 @@ impl SmoothApp {
                                 picked = Some(display_process_name(&app.process_name));
                             }
                         }
-                        if st.running.is_empty() {
-                            w::muted(ui, &p, self.t_ref("common.loading_settings"));
+                        if picker.show_loading {
+                            w::muted(ui, &p, self.t_ref("apppicker.loading"));
+                        } else if shown == 0 {
+                            w::muted(ui, &p, self.t_ref("apppicker.empty"));
                         }
                     });
-                let _ = shown;
                 if let Some(app) = picked {
                     st.process_name = app;
                     st.manual.clear();
@@ -182,7 +195,11 @@ impl SmoothApp {
                 });
             });
         if refresh {
-            st.running = platform::list_running_apps();
+            // Force a background re-enumeration instead of blocking the frame
+            // thread: the current snapshot stays visible while the worker reloads
+            // (stale-while-refresh) and the dialog repaints until it publishes.
+            st.running = force_refresh_running_apps(Instant::now());
+            ctx.request_repaint_after(BG_REFRESH_REPAINT);
         }
         if new_profile {
             self.tab = Tab::Apps;

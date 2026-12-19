@@ -771,16 +771,22 @@ fn input_devices_cache() -> &'static Mutex<BgCache<InputDevice>> {
     INPUT_DEVICES_CACHE.get_or_init(|| Mutex::new(BgCache::new()))
 }
 
-/// Return the current snapshot immediately (`Arc` clone) and, when the
-/// snapshot is missing or stale, spawn one named worker thread that runs
-/// `load`, then publishes the result only if its generation is still current.
-fn cached_bg_list<T, F>(
+/// Return the current snapshot immediately (`Arc` clone) together with whether
+/// a worker is still in flight, and when the snapshot is missing or stale,
+/// spawn one named worker thread that runs `load`, then publishes the result
+/// only if its generation is still current.
+///
+/// Both values are copied under the same cache lock (after any due worker was
+/// spawned), so a publish that lands while the caller reads cannot be missed:
+/// while the flag is `true` the caller keeps repainting, and once it turns
+/// `false` the returned snapshot already contains the published result.
+fn cached_bg_list_with_state<T, F>(
     cache: &'static Mutex<BgCache<T>>,
     now: Instant,
     ttl: Duration,
     thread_name: &'static str,
     load: F,
-) -> Arc<Vec<T>>
+) -> (Arc<Vec<T>>, bool)
 where
     T: Send + Sync + 'static,
     F: FnOnce() -> Vec<T> + Send + 'static,
@@ -813,7 +819,43 @@ where
         }
     }
     let slot = lock_unpoisoned(cache);
-    Arc::clone(&slot.data)
+    (Arc::clone(&slot.data), slot.state.is_refreshing())
+}
+
+/// Snapshot-only counterpart of [`cached_bg_list_with_state`], kept for the
+/// Game Mode tab and as the established cache-read API.
+fn cached_bg_list<T, F>(
+    cache: &'static Mutex<BgCache<T>>,
+    now: Instant,
+    ttl: Duration,
+    thread_name: &'static str,
+    load: F,
+) -> Arc<Vec<T>>
+where
+    T: Send + Sync + 'static,
+    F: FnOnce() -> Vec<T> + Send + 'static,
+{
+    cached_bg_list_with_state(cache, now, ttl, thread_name, load).0
+}
+
+/// Force the next cache read to start a background reload even inside the TTL,
+/// then return the current snapshot immediately. The stale snapshot stays
+/// visible while the worker runs; a click while a worker is already in flight
+/// never spawns a concurrent duplicate, it schedules one more load after the
+/// current one finishes.
+fn force_refresh_bg_list<T, F>(
+    cache: &'static Mutex<BgCache<T>>,
+    now: Instant,
+    ttl: Duration,
+    thread_name: &'static str,
+    load: F,
+) -> Arc<Vec<T>>
+where
+    T: Send + Sync + 'static,
+    F: FnOnce() -> Vec<T> + Send + 'static,
+{
+    lock_unpoisoned(cache).state.force();
+    cached_bg_list(cache, now, ttl, thread_name, load)
 }
 
 /// Background-refreshed running-apps snapshot for the Game Mode tab. Returns
@@ -836,6 +878,51 @@ pub fn running_apps_refreshing() -> bool {
     lock_unpoisoned(running_apps_cache()).state.is_refreshing()
 }
 
+/// Coherent `(snapshot, refreshing)` read for the Assign/Excluded dialogs: asks
+/// the same running-apps cache as [`cached_running_apps`] (spawning a worker
+/// when missing, stale, or forced) and reports the in-flight flag under the
+/// same lock as the snapshot. Dialogs refresh their list from this every frame
+/// and schedule a short repaint only while `refreshing` is true, so a publish
+/// landing between two separate cache calls can never be missed and an idle
+/// dialog never repaints.
+pub fn running_apps_frame(now: Instant) -> (Arc<Vec<RunningApp>>, bool) {
+    cached_bg_list_with_state(
+        running_apps_cache(),
+        now,
+        BG_LIST_TTL,
+        "ss-running-apps",
+        platform::list_running_apps,
+    )
+}
+
+/// Assign/Excluded dialog ↻ buttons: force a background re-enumeration even
+/// within [`BG_LIST_TTL`]. Returns the current snapshot immediately (`Arc`
+/// clone) so the dialog keeps its list visible (stale-while-refresh) while the
+/// worker reloads; one in-flight worker at a time, generation-checked publish.
+pub fn force_refresh_running_apps(now: Instant) -> Arc<Vec<RunningApp>> {
+    force_refresh_bg_list(
+        running_apps_cache(),
+        now,
+        BG_LIST_TTL,
+        "ss-running-apps",
+        platform::list_running_apps,
+    )
+}
+
+/// Timestamp of the last completed running-apps load attempt (success, empty
+/// result, or caught failure), if any. Test-only introspection of the cache.
+#[cfg(test)]
+pub fn running_apps_loaded_at() -> Option<Instant> {
+    lock_unpoisoned(running_apps_cache()).state.loaded_at
+}
+
+/// True once at least one running-apps load attempt has completed, so the
+/// initial loading state is over. Test-only introspection of the cache.
+#[cfg(test)]
+pub fn running_apps_ready() -> bool {
+    running_apps_loaded_at().is_some()
+}
+
 /// Background-refreshed input-device snapshot for the Devices tab. Same
 /// contract as [`cached_running_apps`].
 pub fn cached_input_devices(now: Instant) -> Arc<Vec<InputDevice>> {
@@ -856,11 +943,13 @@ pub fn input_devices_refreshing() -> bool {
 /// Devices ↻ button: force a background re-enumeration even within the TTL.
 /// The current snapshot stays visible until the worker publishes the new one.
 pub fn refresh_input_devices(now: Instant) {
-    {
-        let mut slot = lock_unpoisoned(input_devices_cache());
-        slot.state.force();
-    }
-    let _ = cached_input_devices(now);
+    let _ = force_refresh_bg_list(
+        input_devices_cache(),
+        now,
+        BG_LIST_TTL,
+        "ss-input-devices",
+        platform::list_input_devices,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -872,6 +961,7 @@ mod tests {
     use super::*;
     use crate::shared::Tab;
     use crate::shared::UiRequestFile;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const ALL_TABS: [Tab; 8] = [
         Tab::Scroll,
@@ -1909,6 +1999,214 @@ mod tests {
         );
         assert_eq!(fresh.as_slice(), &[9u32]);
         assert!(!Arc::ptr_eq(&after, &fresh));
+    }
+
+    /// Loader used by the force-refresh test: records how many workers started,
+    /// how many are running right now and the peak concurrency, then returns the
+    /// worker id as its only item.
+    fn counting_loader(
+        started: Arc<AtomicUsize>,
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+    ) -> impl FnOnce() -> Vec<u32> + Send + 'static {
+        move || {
+            let id = started.fetch_add(1, Ordering::SeqCst) + 1;
+            let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_active.fetch_max(now_active, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(180));
+            active.fetch_sub(1, Ordering::SeqCst);
+            vec![id as u32]
+        }
+    }
+
+    #[test]
+    fn force_refresh_bg_list_restarts_within_ttl_and_coalesces_in_flight_clicks() {
+        static TEST_CACHE: OnceLock<Mutex<BgCache<u32>>> = OnceLock::new();
+        let cache = TEST_CACHE.get_or_init(|| Mutex::new(BgCache::new()));
+        let t0 = abs_time(0);
+        let ttl = BG_LIST_TTL;
+        let started = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let loader = || {
+            counting_loader(
+                Arc::clone(&started),
+                Arc::clone(&active),
+                Arc::clone(&max_active),
+            )
+        };
+        let wait_idle = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while lock_unpoisoned(cache).state.is_refreshing() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                !lock_unpoisoned(cache).state.is_refreshing(),
+                "background worker exceeded 5 s deadline"
+            );
+        };
+
+        // First read returns the empty snapshot immediately and starts one worker.
+        let first = cached_bg_list(cache, t0, ttl, "ss-test-force", loader());
+        assert!(first.is_empty());
+        assert!(lock_unpoisoned(cache).state.is_refreshing());
+        wait_idle();
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+
+        // A fresh snapshot within the TTL is reused without spawning a worker.
+        let now = t0 + Duration::from_secs(1);
+        let hit = cached_bg_list(cache, now, ttl, "ss-test-force", loader());
+        assert_eq!(hit.as_slice(), &[1]);
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        assert!(!lock_unpoisoned(cache).state.is_refreshing());
+
+        // Forced refresh inside the TTL returns the visible snapshot immediately
+        // (stale-while-refresh) while exactly one worker reloads.
+        let stale = force_refresh_bg_list(cache, now, ttl, "ss-test-force", loader());
+        assert_eq!(
+            stale.as_slice(),
+            &[1],
+            "forced refresh must return the visible snapshot without blocking"
+        );
+        assert!(lock_unpoisoned(cache).state.is_refreshing());
+        wait_idle();
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        let fresh = cached_bg_list(cache, now, ttl, "ss-test-force", loader());
+        assert_eq!(fresh.as_slice(), &[2]);
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            2,
+            "within TTL after a forced load must not spawn"
+        );
+
+        // Two forced clicks while worker #3 is in flight: no duplicate worker; the
+        // second click is remembered and runs once after the in-flight load ends.
+        let first_click = force_refresh_bg_list(cache, now, ttl, "ss-test-force", loader());
+        assert_eq!(first_click.as_slice(), &[2]);
+        assert!(lock_unpoisoned(cache).state.is_refreshing());
+        let second_click = force_refresh_bg_list(cache, now, ttl, "ss-test-force", loader());
+        assert_eq!(
+            second_click.as_slice(),
+            &[2],
+            "a click during in-flight refresh keeps the stale snapshot visible"
+        );
+        wait_idle();
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            3,
+            "no duplicate worker while one is already in flight"
+        );
+
+        // The remembered click starts worker #4 on the next read, which returns
+        // worker #3's published snapshot while #4 runs (stale-while-refresh).
+        let after_first = cached_bg_list(cache, now, ttl, "ss-test-force", loader());
+        assert_eq!(after_first.as_slice(), &[3]);
+        assert!(lock_unpoisoned(cache).state.is_refreshing());
+        wait_idle();
+        let after_second = cached_bg_list(cache, now, ttl, "ss-test-force", loader());
+        assert_eq!(after_second.as_slice(), &[4]);
+        assert_eq!(started.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "at most one worker may run at a time"
+        );
+    }
+
+    #[test]
+    fn cached_bg_list_with_state_pairs_snapshot_with_in_flight_flag() {
+        static TEST_CACHE: OnceLock<Mutex<BgCache<u32>>> = OnceLock::new();
+        let cache = TEST_CACHE.get_or_init(|| Mutex::new(BgCache::new()));
+        let t0 = abs_time(0);
+        // First read returns before the slow worker publishes and reports it in flight.
+        let (first, refreshing) =
+            cached_bg_list_with_state(cache, t0, BG_LIST_TTL, "ss-test-pair", || {
+                std::thread::sleep(Duration::from_millis(120));
+                vec![7u32]
+            });
+        assert!(first.is_empty(), "first read must not block on the loader");
+        assert!(refreshing, "first read must report the worker in flight");
+        // Poll with the coherent read: the call that observes `refreshing == false`
+        // must already return the published snapshot (no lost-wakeup window).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (snapshot, refreshing) = cached_bg_list_with_state(
+                cache,
+                t0 + Duration::from_millis(1),
+                BG_LIST_TTL,
+                "ss-test-pair",
+                || vec![9u32],
+            );
+            if !refreshing {
+                assert_eq!(
+                    snapshot.as_slice(),
+                    &[7u32],
+                    "snapshot must be published by the time the in-flight flag clears"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "background worker exceeded 5 s deadline"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Fresh read within TTL: no worker, same snapshot.
+        let (hit, refreshing) = cached_bg_list_with_state(
+            cache,
+            t0 + Duration::from_millis(2),
+            BG_LIST_TTL,
+            "ss-test-pair",
+            || vec![9u32],
+        );
+        assert!(!refreshing);
+        assert_eq!(hit.as_slice(), &[7u32]);
+    }
+
+    #[test]
+    fn running_apps_frame_loads_off_thread_and_force_refresh_restarts_within_ttl() {
+        let t0 = Instant::now();
+        // First frame read starts the background worker and must not block on
+        // window/process enumeration. Poll with the coherent read until the worker
+        // publishes: only then is the initial load attempt complete.
+        let _ = running_apps_frame(t0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (_, refreshing) = running_apps_frame(t0 + Duration::from_millis(1));
+            if !refreshing {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "running-apps worker exceeded 5 s deadline"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(running_apps_ready(), "completed attempt stamps loaded_at");
+        let loaded = running_apps_loaded_at().expect("initial load timestamp");
+
+        // Forced refresh inside the TTL: returns immediately with the visible
+        // snapshot and starts a new worker (whose completion moves loaded_at).
+        let _stale = force_refresh_running_apps(t0 + Duration::from_millis(2));
+        assert!(
+            running_apps_refreshing() || running_apps_loaded_at() != Some(loaded),
+            "forced refresh must start a new background load even inside the TTL"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (_, refreshing) = running_apps_frame(t0 + Duration::from_millis(3));
+            if running_apps_loaded_at() != Some(loaded) && !refreshing {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "forced running-apps worker exceeded 5 s deadline"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(running_apps_ready());
+        assert_ne!(running_apps_loaded_at(), Some(loaded));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Palette, bundled CJK font setup and egui style. Dark palette is derived
+//! Palette, bundled font setup and egui style. Dark palette is derived
 //! from the web UI's CSS variables (dark bg #17181c, cards #1f2127, border
 //! #2c2f37, accent #4c9aff, green #34d399, red #f87171).
 
@@ -84,36 +84,105 @@ pub fn palette(dark: bool) -> Palette {
 
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert(
+
+    // egui's default families end with built-in fallbacks (Ubuntu-Light and
+    // the always-on egui-icons, plus NotoEmoji-Regular/emoji-icon-font when
+    // the `monochrome_emoji_fonts` feature is enabled). Keep that tail behind
+    // the bundled fonts so symbols/emoji the Noto subsets omit still resolve.
+    let default_tail: Vec<String> = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|name| name != "Ubuntu-Light")
+        .collect();
+
+    // Bundled subsets (coverage enforced by scripts/check-font-coverage.py):
+    // * NotoSC / NotoSC-Bold: Noto Sans CJK SC (CJK, Latin, UI symbols).
+    // * NotoDeva / NotoDeva-Bold: Noto Sans Devanagari (U+0900-097F,
+    //   ZWJ/ZWNJ, dotted circle, hi.json codepoints; GSUB/GPOS kept).
+    // * NotoSymbols: Noto Sans Math subset for U+21BB "↻" (Devices refresh;
+    //   not in NotoSC/Ubuntu-Light/NotoEmoji/NotoSansSymbols2).
+    // * NotoEmoji: Noto Emoji subset for U+1F3AE "🎮" (Game Mode status; the
+    //   app does not enable egui's ~740 KB `monochrome_emoji_fonts` set).
+    let bundled: [(&str, &[u8]); 6] = [
+        (
+            "NotoSC",
+            include_bytes!("../../../../assets/fonts/NotoSansSC-Regular.ttf"),
+        ),
+        (
+            "NotoSC-Bold",
+            include_bytes!("../../../../assets/fonts/NotoSansSC-Bold.ttf"),
+        ),
+        (
+            "NotoDeva",
+            include_bytes!("../../../../assets/fonts/NotoSansDevanagari-Regular.ttf"),
+        ),
+        (
+            "NotoDeva-Bold",
+            include_bytes!("../../../../assets/fonts/NotoSansDevanagari-Bold.ttf"),
+        ),
+        (
+            "NotoSymbols",
+            include_bytes!("../../../../assets/fonts/NotoSansMath-Regular.ttf"),
+        ),
+        (
+            "NotoEmoji",
+            include_bytes!("../../../../assets/fonts/NotoEmoji-Regular.ttf"),
+        ),
+    ];
+    for (name, bytes) in bundled {
+        fonts
+            .font_data
+            .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+    }
+
+    // Proportional (and button/body text): bundled fonts first, then egui's
+    // default tail. NotoSC/NotoDeva win for CJK/Devanagari; Ubuntu-Light and
+    // the emoji/symbol defaults still cover glyphs the subsets lack.
+    let mut proportional = vec![
         "NotoSC".to_owned(),
-        Arc::new(FontData::from_static(include_bytes!(
-            "../../../../assets/fonts/NotoSansSC-Regular.ttf"
-        ))),
+        "NotoDeva".to_owned(),
+        "NotoSymbols".to_owned(),
+        "NotoEmoji".to_owned(),
+        "Ubuntu-Light".to_owned(),
+    ];
+    proportional.extend(default_tail.iter().cloned());
+    fonts
+        .families
+        .insert(FontFamily::Proportional, proportional);
+
+    // Monospace keeps egui's Hack-led default order; bundled fonts are
+    // appended as Unicode fallbacks after it (Hack already covers "↻").
+    let mut monospace = fonts
+        .families
+        .get(&FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+    monospace.extend(
+        ["NotoSC", "NotoDeva", "NotoSymbols", "NotoEmoji"]
+            .into_iter()
+            .map(str::to_owned),
     );
-    fonts.font_data.insert(
+    fonts.families.insert(FontFamily::Monospace, monospace);
+
+    // Bold family: bold weights first, then regular fallbacks, then egui's
+    // default tail (egui-icons/emoji/symbols) so headings keep symbol coverage.
+    let mut bold = vec![
         "NotoSC-Bold".to_owned(),
-        Arc::new(FontData::from_static(include_bytes!(
-            "../../../../assets/fonts/NotoSansSC-Bold.ttf"
-        ))),
-    );
+        "NotoSC".to_owned(),
+        "NotoDeva-Bold".to_owned(),
+        "NotoDeva".to_owned(),
+        "NotoSymbols".to_owned(),
+        "NotoEmoji".to_owned(),
+        "Ubuntu-Light".to_owned(),
+    ];
+    bold.extend(default_tail);
     fonts
         .families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, "NotoSC".to_owned());
-    fonts
-        .families
-        .entry(FontFamily::Monospace)
-        .or_default()
-        .push("NotoSC".to_owned());
-    fonts.families.insert(
-        FontFamily::Name("NotoSC-Bold".into()),
-        vec![
-            "NotoSC-Bold".to_owned(),
-            "NotoSC".to_owned(),
-            "Ubuntu-Light".to_owned(),
-        ],
-    );
+        .insert(FontFamily::Name("NotoSC-Bold".into()), bold);
+
     ctx.set_fonts(fonts);
 }
 

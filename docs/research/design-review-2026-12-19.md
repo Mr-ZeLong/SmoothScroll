@@ -84,6 +84,19 @@ offload, runtime ≤150 ms UI-open loop + foreground/display caches, ring
 96 + 174/174, platform 16/9, app 93, probe 54/54 + pacer 5/5. See
 `audit-2026-12-19.md` §12.
 
+**Performance Batch B status (2026-12-20):** implemented the medium-effort
+set — `Arc<AppTarget>` target cache with PID/TTL validation, no
+`process_name` copy in `RouteDecision`, `Cow` canonical keys, thread-local
+`Arc<str>` device tracking; `RwLock<Arc<AppSettings>>`, 300 ms UI-open
+cadence, snapshot/stats change detection (no JSON/clone when unchanged),
+5 s foreground HWND cache; UI `t_ref` adoption (261 sites), 5 s monitor cache,
+background running-apps/input-devices refresh (10 s TTL). Tests: core 98 +
+174/174, platform 16/9, app 106, probe 54/54 + pacer 5/5. Still open:
+async/batched logger + atomic-save offload (failure-path only), ring
+`segments` pruning (oracle-risky), dialogs' synchronous list enumeration,
+font-scale consolidation, Hindi Devanagari subset; runtime/UI live
+re-measurement pending an unlocked desktop. See `audit-2026-12-19.md` §13.
+
 ## Verdict
 
 The architecture is right for the product. No rewrite, framework change or

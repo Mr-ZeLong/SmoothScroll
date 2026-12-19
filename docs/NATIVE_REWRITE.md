@@ -69,14 +69,15 @@ smoothscroll-app.exe --ui-child …  (on-demand UI, ~78–103 MB WS, exits on cl
 ### Runtime ↔ UI sync (no sockets, no COM)
 
 * **UI → runtime:** the child writes `settings.json` atomically (debounced
-  ~150 ms; flushed on close). The runtime polls the file mtime every 150 ms and
+  ~150 ms; flushed on close). The runtime polls the file mtime every 300 ms
+  while a UI child is alive (events wake it immediately on saves) and
   reloads routing, global hotkey, tray tooltip and pacer mode. Tray-panel
   "Open Settings" switches the child's window in place; "Quit SmoothScroll"
   posts a new `TRAY_QUIT_MESSAGE` (`WM_APP+0x54`) to the tray host, and the
   runtime shuts down cleanly.
 * **Runtime → UI:** the runtime publishes `ui-runtime.json` (current app
   process/display name, hook/hotkey status, pacer mode, OS reduce-motion) when
-  it changes (checked at most every 150 ms while a child is alive). Tray
+  it changes (checked at most every 300 ms while a child is alive). Tray
   left-click / global-hotkey toggles are saved to `settings.json` by the
   runtime; batch A also signals the UI child on settings save, settings
   reload, stats save and stats reset, so the child updates immediately via its
@@ -89,9 +90,9 @@ smoothscroll-app.exe --ui-child …  (on-demand UI, ~78–103 MB WS, exits on cl
   `Local\SmoothScrollUiWake_<instance>` (UI child waiter thread repaints; the
   runtime signals it after writing `ui-runtime.json`/`ui-request.json`). The
   main loop waits on the main event with a deadline computed from the next
-  due timer (150 ms with a UI child; up to 1000 ms tray-only; dirty-retry
+  due timer (300 ms with a UI child; up to 1000 ms tray-only; dirty-retry
   deadline; clamped 1–1000 ms), so idle tray-only is ~1 wake/s and
-  tray/hotkey/second-launch/UI-save wake immediately. The 150 ms file poll
+  tray/hotkey/second-launch/UI-save wake immediately. The 300 ms file poll
   remains as the runtime fallback, and the UI idle fallback is 1 s; files and
   channels stay the payload and events are wake-only/coalescible.
 * **Single instance:** a named mutex (`SmoothScrollNative`); a second normal
@@ -450,9 +451,9 @@ and `scripts/windows-env.sh`.
 ```bash
 source scripts/windows-env.sh
 scripts/build-windows.sh             # release -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256)
-env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 96 unit tests + 174 vectors, Linux host
+env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 98 unit tests + 174 vectors, Linux host
 cargo test -p smoothscroll-platform --lib   # 16 platform tests (Windows; 9 pure also run on Linux host)
-cargo test -p smoothscroll-app       # 93 app unit tests (Windows)
+cargo test -p smoothscroll-app       # 106 app unit tests (Windows)
 cargo build --release -p smoothscroll-probe  # -> target/x86_64-pc-windows-gnu/release/platform_probe.exe
 # deploy/run helper (copies to E:\SmoothScrollTest\<name>, screenshots, memory, stops exact PID):
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
@@ -500,7 +501,7 @@ the same SHA-256). `scripts/build-windows.sh` copies the app to
 
 ## 8. Verification performed
 
-**Core tests — 96 unit tests + oracle vector suite pass:** settings
+**Core tests — 98 unit tests + oracle vector suite pass:** settings
 defaults/sanitize/hotkeys, profile resolution & assignments, input
 classification, V3 gating, easing curves vs frontend values, default-style
 migration (old presets, v1 default, v3 WeChat pass-through revert custom/stock, custom), stats, Legacy/Pulse single & multi
@@ -563,7 +564,7 @@ signal/wait/timeout, main-wake install/signal). Platform modules
 `text`/`classify`/`device_key` are always compiled; `apps.rs` split into
 `apps/{mod,window_process,monitor,uwp,running_apps}`; unused platform
 `serde`/`serde_json` deps removed.
-**App unit tests — 93/93 pass** on Windows: settings load/save/merge/lock
+**App unit tests — 106/106 pass** on Windows: settings load/save/merge/lock
 (including short-timeout WouldBlock), poll two-tick corrupt handling,
 write-lock/migration, i18n, runtime PID helpers, plus 35 UI logic tests
 (tray placement, theme, accelerator keys, formatting, sync state machine,
@@ -603,6 +604,26 @@ are reused (`record_distance_key` + `Shared::record_output_key`), and
 burst end). Core adds one stats-key test (96); app adds 5 A/B + 2 wake-gate +
 1 stats-key tests (93). Probe 54/54 + pacer 5/5; final deployed hash
 `36828179…` (see audit §12).
+
+Batch-B performance pass: (a) hook path — `TARGET_CACHE` returns
+`Arc<AppTarget>` keyed by root HWND + monitor HMONITOR with 800 ms TTL and
+root-PID validation (`app_under_point_arc`; zero String allocs on hit),
+`RawWheelEvent.target` is `Option<Arc<AppTarget>>`, `RouteDecision` no
+longer copies `process_name` (`WheelJob.target` carries the Arc to the engine
+worker), `canonical_process_key_cow` avoids allocation for canonical lowercase
+names, and device tracking (`LAST_DEVICE`/`HANDLE_CACHE`) is hook-thread-local
+with `Arc<str>` keys; `foreground_window_hwnd()` added; (b) runtime —
+`RwLock<Arc<AppSettings>>` with writers swapping a freshly built Arc outside
+the lock, UI-open cadence 150→300 ms (tray-only 1000 ms unchanged),
+`RuntimeFile` equality skip (no JSON when unchanged; one serialization on
+write), `stats_rev` counter (no `DailyStats` clone/write when unchanged),
+foreground resolution cached per HWND for 5 s; (c) UI — 261 `t_ref` call
+sites (plus dead unused theme array removed), 5 s cached monitor list for
+Apps/Assign, background worker caches (10 s TTL, 180 ms repaint until
+populated) for Game Mode running-apps and Devices input-devices; dialogs keep
+synchronous on-open lists. Core +2 Cow/fallback tests (98); app +7
+runtime/shared + 6 cache/refresh tests (106). Final deployed hash `06a24d27…`
+(see audit §13).
 
 The app crate has no `windows` dependency or raw Win32 FFI: settings lock,
 `process_alive`, `allow_any_foreground` and window activation call the
@@ -667,7 +688,8 @@ through the tray panel), and DWM-unavailable fallbacks.
 * Tray icon click behavior mirrors v1.41: left click = toggle, double click =
   settings, right click = quick panel.
 * Settings writes from the UI are debounced 150 ms and flushed on close; the
-  runtime picks them up within ~150 ms. Tray-panel actions take effect on the
+  runtime is woken by the event and otherwise falls back to its 300 ms poll.
+  Tray-panel actions take effect on the
   same cadence. Settings writes are atomic (unique temp + retries), but the
   runtime and UI child remain two separate whole-file writers; a hotkey/tray
   toggle racing a dirty UI edit can still be last-writer-wins (see audit §3).

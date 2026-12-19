@@ -86,7 +86,7 @@ the Engine V3 motion engine is preserved.
   own `smoothscroll-probe` crate, and the no-op touchpad-acceleration slider
   removed (persisted setting kept for config compat). A fifth pass completed
   the P2 list: event-driven main loop / UI wake events (idle ~1 wake/s,
-  tray/hotkey/UI-save wake immediately; 150–220 ms file polls stay as
+  tray/hotkey/UI-save wake immediately; 150–220 ms file polls stayed as
   fallback), flattened i18n maps + cached `Arc<AppSettings>` (no per-frame
   lookup/JSON walk or settings clone), stats file I/O in `config` (core stats
   pure), core tests extracted to sibling files + alloc-free process-list
@@ -108,7 +108,19 @@ the Engine V3 motion engine is preserved.
   UI reload ~245 ms incl. chord), and trimmed the hook hot path (AppTarget
   move instead of clone, 3 modifier keys, `RID_HEADER` raw-input fast path
   with 4 KiB fallback, 1 s day-check throttle, cached stats keys, `motion
-  done` moved under `SMOOTHSCROLL_TRACE=1`). Remaining
+  done` moved under `SMOOTHSCROLL_TRACE=1`).
+  A performance batch B followed: the hook path caches the resolved
+  `AppTarget` as an `Arc` (800 ms TTL + root-PID validation; no per-event
+  String clones), moves the target into the engine job (no `process_name`
+  copy in `RouteDecision`), uses `Cow` canonical process keys, thread-local
+  Raw Input device state with `Arc<str>` keys; runtime routing is
+  `RwLock<Arc<AppSettings>>` (writers swap an Arc, reader drops the lock
+  before routing), the UI-open runtime cadence is 300 ms, snapshots/stats
+  skip serialization/cloning when unchanged (stats revision counter), and
+  foreground resolution is short-circuited when the HWND is unchanged (5 s
+  TTL). UI adds cached monitors (5 s TTL), background-thread running-app /
+  input-device refresh (10 s TTL, first paint not blocked), and 261
+  `t_ref` call sites. Remaining
   known risks are documented
   in
   [docs/research/audit-2026-12-19.md](docs/research/audit-2026-12-19.md).
@@ -179,10 +191,10 @@ Cross-build from WSL2 (Ubuntu) with the bundled toolchain (see
 ```bash
 source scripts/windows-env.sh
 scripts/build-windows.sh   # release build -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256 printed)
-# 96 unit tests + 174 golden vectors (Linux host):
+# 98 unit tests + 174 golden vectors (Linux host):
 env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked
 cargo test -p smoothscroll-platform --lib --locked            # 16 platform tests (Windows; 9 pure also on Linux)
-cargo test -p smoothscroll-app --locked                       # 93 app unit tests (run on Windows)
+cargo test -p smoothscroll-app --locked                       # 106 app unit tests (run on Windows)
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
 ```
 
@@ -202,7 +214,7 @@ No GitHub CI/release workflow is used. Local verification:
 `cargo fmt --all -- --check`; `env -u CARGO_BUILD_TARGET cargo test -p
 smoothscroll-core --locked`; `cargo test -p smoothscroll-platform --lib
 --locked` (16; `env -u CARGO_BUILD_TARGET` runs the 9 pure tests on the host);
-`cargo test -p smoothscroll-app --locked` (93); `cargo clippy -p
+`cargo test -p smoothscroll-app --locked` (106); `cargo clippy -p
 smoothscroll-core --all-targets --locked -- -D warnings`. The platform probe
 (`cargo run --release -p smoothscroll-probe --bin platform_probe`) and the
 scripts in `scripts/` are manual gates: they need an unlocked desktop / running

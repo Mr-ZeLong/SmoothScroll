@@ -17,7 +17,7 @@ Tauri history.
 - Tray runtime + on-demand egui/glow settings UI child process (same exe,
   `--ui-child`), single-instance activation, tray panel, 14 embedded locales
   and bundled Noto Sans SC fonts.
-- Pure `smoothscroll-core` engine/routing/settings/stats crate, pinned to 96
+- Pure `smoothscroll-core` engine/routing/settings/stats crate, pinned to 98
   unit tests + 174 row-exact oracle vectors from the v1.41 WASM; Physics
   default feel `144 px / 260 ms / accel 4`, whole-notch compatibility output,
   per-app/device/monitor profiles and game/zoom/quick/precise routing.
@@ -35,8 +35,8 @@ Tauri history.
   `Authenticated Users: Modify`), HKCU Run autostart, path-scoped
   `scripts/uninstall.ps1` (backup-first, `-WhatIf`), `scripts/run-on-windows.sh`
   scratch deploy/report harness, `scripts/win-capture.ps1`.
-- Local verification baseline (`cargo fmt --check`, core 96 tests + 174
-  vectors + clippy, platform 16 tests (9 pure also on Linux), app 93 tests,
+- Local verification baseline (`cargo fmt --check`, core 98 tests + 174
+  vectors + clippy, platform 16 tests (9 pure also on Linux), app 106 tests,
   54-check platform probe)
   and a local `v2.0.0` tag. No GitHub CI / release automation is used.
 - Windows PE resources via `crates/smoothscroll-app/build.rs` (windres for
@@ -147,6 +147,20 @@ Tauri history.
   to 1 s, caches the canonical stats key per axis (`record_distance_key`),
   and moves `motion done` under `SMOOTHSCROLL_TRACE=1` (no engine-thread
   file I/O at burst end in normal mode).
+- Batch-B performance pass: hook target lookup uses an 800 ms `Arc<AppTarget>`
+  cache keyed by root HWND + monitor with root-PID validation
+  (`app_under_point_arc`; no per-event String clones), `RouteDecision` no
+  longer copies the process name (`WheelJob.target` carries the Arc),
+  canonical process keys borrow via `Cow`, and Raw Input device state is
+  hook-thread-local with `Arc<str>` keys (`foreground_window_hwnd()` helper
+  added). Runtime routing is `RwLock<Arc<AppSettings>>` (Arc built before the
+  write lock; hook drops the read lock before routing), UI-open loop cadence
+  is 300 ms, `ui-runtime.json` skips serialization when unchanged, stats use
+  a revision counter (no clone/write when unchanged), and foreground
+  resolution is reused for 5 s per unchanged HWND. UI converts 261 call sites
+  to `t_ref`, caches monitors (5 s) for Apps/Assign, and refreshes Game Mode
+  running-apps / Devices input-devices on background threads (10 s TTL,
+  180 ms repaint until populated; dialogs stay synchronous on open).
 
 ### Known limitations
 - WeChat 公众号 list rendering is WeChat's own behaviour.

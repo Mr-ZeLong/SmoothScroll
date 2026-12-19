@@ -30,8 +30,9 @@ Tauri history.
   diff/merge of UI edits onto runtime toggles, write-lock/newer-schema
   protection, corrupt-file backups, atomic saves; daily stats with UI live
   refresh and reset; 4 MiB × 3 log rotation; opt-in `SMOOTHSCROLL_TRACE=1`.
-- User-profile install at `%LOCALAPPDATA%\Programs\SmoothScroll\smoothscroll-native.exe`
-  (user-only ACL, HKCU Run autostart), path-scoped
+- Install at `E:\SmoothScrollRust\smoothscroll-native.exe` with an explicit
+  folder ACL (`SYSTEM` / `Administrators` / user only; `E:\` root itself grants
+  `Authenticated Users: Modify`), HKCU Run autostart, path-scoped
   `scripts/uninstall.ps1` (backup-first, `-WhatIf`), `scripts/run-on-windows.sh`
   scratch deploy/report harness, `scripts/win-capture.ps1`.
 - Rust CI (core tests + fmt + clippy on Linux, workspace check + app tests on
@@ -44,9 +45,10 @@ Tauri history.
   unwind so `catch_unwind` FFI guards remain effective.
 - Tray-only idle loop wakes ~20×/s and foreground/monitor resolution only runs
   while a UI child is open; UI file polling runs at ~220 ms.
-- Install moved from `E:\SmoothScrollRust` to the user profile path above;
-  HKCU Run is reconciled automatically. `scripts/uninstall.ps1` backs up
-  config before removal.
+- Installation stays at the previous `E:\SmoothScrollRust` location (a
+  temporary `%LOCALAPPDATA%\Programs\SmoothScroll` relocation was reverted by
+  user preference); HKCU Run is reconciled automatically to the current exe.
+  `scripts/uninstall.ps1` backs up config before removal.
 
 ### Fixed
 - System-wide idle freezes from continuous 160 Hz `DwmFlush` (idle-gated pacer

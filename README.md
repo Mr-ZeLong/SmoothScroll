@@ -120,9 +120,12 @@ contains `smoothscroll-native.exe`, `uninstall.ps1`, README, LICENSE and
 CHANGELOG. No installer/UAC prompt is needed.
 
 1. Exit SmoothScroll from its tray menu.
-2. Copy `smoothscroll-native.exe` to
-   `%LOCALAPPDATA%\Programs\SmoothScroll\smoothscroll-native.exe` and run it.
-   On the default config directory it reconciles
+2. Copy `smoothscroll-native.exe` to `E:\SmoothScrollRust\smoothscroll-native.exe`
+   (the current deployment location; any per-user folder also works, e.g.
+   `%LOCALAPPDATA%\Programs\SmoothScroll`) and run it. `E:\` root grants
+   `Authenticated Users: Modify`, so the `E:\SmoothScrollRust` folder itself is
+   ACL-restricted to `SYSTEM`, `Administrators` and the user. On the default
+   config directory the runtime reconciles
    `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SmoothScroll` to the
    current exe; `--config-dir` scratch runs never touch autostart.
 3. Uninstall: `pwsh -NoProfile -File scripts\uninstall.ps1 -WhatIf` first, then

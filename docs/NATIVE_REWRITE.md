@@ -101,7 +101,7 @@ as fallback. Font subsets are regenerated from `assets/i18n/*.json` and
 ## 2. Repository layout
 
 ```
-Cargo.toml                     workspace (3 crates), MSRV 1.95, release profile opt-level=3, fat LTO, unwind, strip
+Cargo.toml                     workspace (4 crates), MSRV 1.95, release profile opt-level=3, fat LTO, unwind, strip
 crates/smoothscroll-core/      platform-independent, heavily tested
   src/settings.rs              full v1.41 AppSettings schema (schema v3), profiles, hotkey parser,
                                sanitize, canonical process keys, default known games, single
@@ -112,8 +112,9 @@ crates/smoothscroll-core/      platform-independent, heavily tested
   src/routing.rs               input classification, per-app/monitor/profile resolution, V3 gating
   src/stats.rs                 daily stats + tracker
 crates/smoothscroll-platform/  all Win32: hooks, SendInput, tray, hotkey, pacer, app/monitor/device
-                               queries, single instance, autostart, reduce-motion, open URL/folder,
-                               plus src/bin/platform_probe.rs (55-check self-test)
+                               queries, single instance, autostart, reduce-motion, open URL/folder
+crates/smoothscroll-probe/     binary `platform_probe` (55-check on-Windows self-test; separate
+                               crate so the platform layer stays a library and builds alone)
 crates/smoothscroll-app/       binary `smoothscroll-app` (rename/copy to smoothscroll-native.exe if desired)
   src/main.rs                  CLI, panic logging, dispatch (runtime / ui-only / ui-child)
   src/runtime.rs               tray runtime, hook callback, settings reload, UI child spawn, snapshots
@@ -431,10 +432,10 @@ and `scripts/windows-env.sh`.
 ```bash
 source scripts/windows-env.sh
 cargo build --release                # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
-cargo test -p smoothscroll-core      # 81 unit tests + 174 vectors, native Linux
-cargo test -p smoothscroll-platform --lib   # 4 platform primitive tests (Windows)
-cargo test -p smoothscroll-app       # 32 app unit tests (Windows)
-cargo build --release -p smoothscroll-platform --bin platform_probe
+cargo test -p smoothscroll-core      # 90 unit tests + 174 vectors, Linux host (unset CARGO_BUILD_TARGET)
+cargo test -p smoothscroll-platform --lib   # 9 platform unit tests (Windows)
+cargo test -p smoothscroll-app       # 67 app unit tests (Windows)
+cargo build --release -p smoothscroll-probe  # -> target/x86_64-pc-windows-gnu/release/platform_probe.exe
 # deploy/run helper (copies to E:\SmoothScrollTest\<name>, screenshots, memory, stops exact PID):
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
 ```
@@ -475,7 +476,7 @@ the build warns and links without resources. Verify with
 
 ## 8. Verification performed
 
-**Core tests — 81 unit tests + oracle vector suite pass:** settings
+**Core tests — 90 unit tests + oracle vector suite pass:** settings
 defaults/sanitize/hotkeys, profile resolution & assignments, input
 classification, V3 gating, easing curves vs frontend values, default-style
 migration (old presets, v1 default, v3 WeChat pass-through revert custom/stock, custom), stats, Legacy/Pulse single & multi
@@ -487,6 +488,17 @@ termination, factors < 1, MAX_STEP clamp, same-frame coalescing, reset; plus
 (**70/70 totals, 70/70 traces exact**) and `tests/oracle_highres_vectors.rs`
 replaying all 104 high-resolution-input vectors (**104/104 totals, 104/104
 traces exact**; see `docs/evidence/oracle-vector-report.md`).
+
+Core cleanup/extra tests (batch 3): single resolved mode/policy in
+`crates/smoothscroll-core/src/mode.rs` (`EngineMode`, `OutputPolicy`,
+`EffectiveConfig::resolve`; routing/engine/tests no longer re-derive or
+per-event clone the effective config), dead physics-as-segment model and
+write-only state removed, profile overlay/canonical lookup cleanup, stats
+loader-only, frozen v1.41 baseline fixture
+(`tests/fixtures/v1_41_baseline_settings.json`), and a deterministic seeded
+pending/drain fuzz test (60 random scenarios across Legacy/Pulse/Physics/
+Adaptive/WholeNotch/Twelve/cadence; drains within 5000 steps, idle
+afterwards, bounded non-zero total).
 
 **Platform probe — 55/55 checks pass** (release, `docs/evidence/platform-probe.log`,
 desktop unlocked, production runtime stopped); `--pacer-only` passes 5/5
@@ -506,12 +518,18 @@ class isolation, display/power notification events, hook liveness probe
 (zero-delta then net-zero ±1 fallback) and slow-callback telemetry, and
 slow-double-click suppression.
 
-**Platform unit tests — 4/4 pass** (`cargo test -p smoothscroll-platform
---lib`): named-mutex acquire/timeout/release, file-lock contention/timeout,
-`process_alive` (self/0/absent), and best-effort foreground/window helpers.
-**App unit tests — 32/32 pass** on Windows: settings load/save/merge/lock
+**Platform unit tests — 9/9 pass** (`cargo test -p smoothscroll-platform
+--lib`, run on Windows): named-mutex acquire/timeout/release, file-lock
+contention/timeout, `process_alive` (self/0/absent), best-effort
+foreground/window helpers, and pure helpers for tray window-class
+sanitisation, random icon ids, ASCII case-insensitive path matching,
+autostart exe-path normalization, and shell/builtin app classification.
+**App unit tests — 67/67 pass** on Windows: settings load/save/merge/lock
 (including short-timeout WouldBlock), poll two-tick corrupt handling,
-write-lock/migration, i18n, runtime PID helpers.
+write-lock/migration, i18n, runtime PID helpers, plus 35 UI logic tests
+(tray placement, theme, accelerator keys, formatting, sync state machine,
+stats/request helpers, A/B simulation) extracted into `ui/logic.rs`; UI sync
+methods moved to `ui/sync.rs`.
 
 The app crate has no `windows` dependency or raw Win32 FFI: settings lock,
 `process_alive`, `allow_any_foreground` and window activation call the

@@ -23,11 +23,24 @@ resources via `build.rs`; P1-5 dead UI event path/write-only state removed and
 all app-side Win32 FFI moved into new platform primitives (app no longer
 depends on `windows`); P0-3 blocking-I/O hardening (250/300 ms lock timeouts
 with retry, non-blocking settings poll with two-tick corrupt confirmation);
-platform/lock/process/window primitives covered by 4 platform unit tests; CI
-run locally on Windows; app tests 32. Remaining: P1-1/P1-2/P1-3 core
+platform/lock/process/window primitives covered by 4 platform unit tests; run
+locally on Windows; app tests 32. Remaining: P1-1/P1-2/P1-3 core
 resolved mode/dead physics model/routing cleanup, P1-4 UI model/sync/view
 split, P1-7 probe relocation/pure-helper tests/oracle fixture, P2 items. See
 `audit-2026-12-19.md` §8.
+
+**Batch-3 status (implemented same day):** P1-1/P1-2/P1-3 core done
+(`mode.rs` with `EngineMode`/`OutputPolicy` + `EffectiveConfig::resolve`,
+dead physics-segment/write-only state removed, profile overlay/canonical
+lookup/stats-loader cleanup, frozen v1.41 baseline fixture, seeded fuzz;
+90 core tests + 174/174 vectors); P1-4 incremental (pure `ui/logic.rs` with
+35 tests + `ui/sync.rs`; 67 app tests; no-op touchpad slider removed); P1-7
+partial (probe moved to `crates/smoothscroll-probe`, 9 platform tests,
+oracle fixture/fuzz; cfg-free helper split, simulator-loop consolidation and
+full UI view extraction deferred). Still open: P2 items (event-driven wake,
+i18n hot path, further module splits, release polish), `_flags` compat
+parameter, list-item canonicalisation on legacy alias paths, stats writer
+remaining in app. See `audit-2026-12-19.md` §9.
 
 ## Verdict
 

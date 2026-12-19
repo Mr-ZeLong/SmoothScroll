@@ -17,7 +17,7 @@ Tauri history.
 - Tray runtime + on-demand egui/glow settings UI child process (same exe,
   `--ui-child`), single-instance activation, tray panel, 14 embedded locales
   and bundled Noto Sans SC fonts.
-- Pure `smoothscroll-core` engine/routing/settings/stats crate, pinned to 81
+- Pure `smoothscroll-core` engine/routing/settings/stats crate, pinned to 90
   unit tests + 174 row-exact oracle vectors from the v1.41 WASM; Physics
   default feel `144 px / 260 ms / accel 4`, whole-notch compatibility output,
   per-app/device/monitor profiles and game/zoom/quick/precise routing.
@@ -35,8 +35,8 @@ Tauri history.
   `Authenticated Users: Modify`), HKCU Run autostart, path-scoped
   `scripts/uninstall.ps1` (backup-first, `-WhatIf`), `scripts/run-on-windows.sh`
   scratch deploy/report harness, `scripts/win-capture.ps1`.
-- Local verification baseline (`cargo fmt --check`, core 81 tests + 174
-  vectors + clippy, platform 4 tests, app 32 tests, 55-check platform probe)
+- Local verification baseline (`cargo fmt --check`, core 90 tests + 174
+  vectors + clippy, platform 9 tests, app 67 tests, 55-check platform probe)
   and a local `v2.0.0` tag. No GitHub CI / release automation is used.
 - Windows PE resources via `crates/smoothscroll-app/build.rs` (windres for
   GNU, auto-detected `rc.exe` for MSVC): multi-size app icon (`app.ico`,
@@ -45,8 +45,20 @@ Tauri history.
   (`asInvoker`, PerMonitorV2 DPI, `longPathAware`, Windows 7–11
   `supportedOS`).
 - Platform primitives + unit tests (`NamedMutex`/`FileLock`/`process_alive`/
-  foreground/window activation helpers): 4 platform tests run locally on
-  Windows; app tests now 32.
+  foreground/window activation helpers, plus pure tray/util/apps helpers):
+  9 platform unit tests run locally on Windows; `platform_probe` moved to its
+  own `smoothscroll-probe` workspace crate (binary name/path unchanged).
+- Structural cleanup: neutral `mode.rs` with `EngineMode`/`OutputPolicy` and a
+  single `EffectiveConfig::resolve` (routing/engine/tests no longer re-derive
+  motion mode/V3/whole-notch/quantum/instant per event); dead
+  physics-as-segment model, write-only fields and duplicate resets removed;
+  profile overlays/canonical lookups consolidated; stats loader-only owner;
+  frozen `tests/fixtures/v1_41_baseline_settings.json` oracle baseline +
+  deterministic seeded pending/drain fuzz test. UI pure logic moved to
+  `ui/logic.rs` (35 new tests, app total 67) and sync to `ui/sync.rs`.
+  No-op touchpad-acceleration slider removed from Devices (persisted
+  `touchpad_acceleration_factor` kept for config compatibility; no engine
+  consumer).
 
 ### Changed
 - Default feel is the single Xiaomi-tuned Physics profile; WeChat uses the

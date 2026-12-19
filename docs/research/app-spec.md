@@ -186,7 +186,7 @@ Default provenance: `[docs]` landing docs defaults; `[CL]` bundled changelog; `[
 |---|---|---|---|---|
 | `touchpad_smoothing_enabled` | bool · **conflict**: docs "On" vs core/live `false` | — | `false` | Devices › Precision touchpad › Smooth touchpad scrolling |
 | `touchpad_pixel_multiplier` | number × · `1.0` [core/F] | 0.5–3 step 0.1 | `1.0` | Devices › Precision touchpad › Pixel multiplier (disabled when touchpad smoothing off? slider is shown; see TP) |
-| `touchpad_acceleration_factor` | number × · `1.0` [core/F] | 0–3 step 0.1 | `1.0` | Devices › Precision touchpad › Acceleration factor (disabled when smoothing off, `TP:119`) |
+| `touchpad_acceleration_factor` | number × · `1.0` [core/F] | 0–3 step 0.1 | `1.0` | Devices › Precision touchpad › Acceleration factor (disabled when smoothing off, `TP:119`). **Native 2.0.0:** UI control removed (no engine consumer); persisted field kept for config compatibility only. |
 | `game_mode_enabled` | bool · `true` [docs/core] | — | `true` | Game mode › Auto-disable in games |
 | `game_mode_known_apps` | string[] · 28 built-ins [docs/core] | editable `.exe` list; default list equals live 28 entries (§5.4) | 28 entries | Game mode › Known games chips + search/add/remove |
 | `profiles` | `ScrollProfile[]` · `[]` | see §2.4 | `[]` | Apps › Scroll profiles (create/edit/delete) |
@@ -490,7 +490,7 @@ Order: **Precision touchpad** card → **Per-device profiles** card → **Monito
 | Detected row | `settings.touchpad.detected` Detected / 已检测; `settings.touchpad.source.Wheel` Mouse wheel / 鼠标滚轮; `.source.HighResWheel` High-resolution wheel / 高分辨率滚轮; `.source.Touchpad` Precision touchpad / 精密触控板 | Read-only: "Detected:" + emoji (`Wheel` 🖱️, `HighResWheel` 🖱️⚡, `Touchpad` 💻) + label. Source from `get_input_source()` and `input-source-changed` event; defaults `"Wheel"` until fetched |
 | Smooth touchpad scrolling (`touchpad-enable`) | `settings.touchpad.enable.title` Smooth touchpad scrolling / 平滑触控板滚动; `.desc` Turn off to use the application's native touchpad behavior. / 关闭后将使用应用自带的触摸板行为。 | switch `touchpad_smoothing_enabled`; default unclear (docs On; core/live off); patch → debounced save; when off both sliders disabled |
 | Pixel multiplier (`touchpad-mult`) | `settings.touchpad.pixel_multiplier.title` Pixel multiplier / 像素倍率; `.desc` Scale raw pixel deltas from the touchpad / 缩放触控板的原始像素增量 | slider 0.5–3 step 0.1; `touchpad_pixel_multiplier`; fallback 1.0; trailing `x.xx` + `x`; reset button compares against backend defaults; disabled when smoothing off |
-| Acceleration factor (`touchpad-accel`) | `settings.touchpad.acceleration.title` Acceleration factor / 加速系数; `.desc` Boost large flicks. 0 disables acceleration. / 增强快速滑动。0 表示禁用加速。 | slider 0–3 step 0.1; `touchpad_acceleration_factor`; fallback 1.0; trailing `x.xx` + `x`; disabled when smoothing off |
+| Acceleration factor (`touchpad-accel`) | `settings.touchpad.acceleration.title` Acceleration factor / 加速系数; `.desc` Boost large flicks. 0 disables acceleration. / 增强快速滑动。0 表示禁用加速。 | slider 0–3 step 0.1; `touchpad_acceleration_factor`; fallback 1.0; trailing `x.xx` + `x`; disabled when smoothing off. **Native 2.0.0:** control removed; persisted field only. |
 
 #### 3.5.2 Per-device profiles (`D:1-529`)
 
@@ -965,7 +965,7 @@ UI: three controls in Advanced › Advanced scroll: **Precise scroll multiplier*
 - Detection: `get_input_source()` → `Wheel` | `HighResWheel` | `Touchpad`; event `input-source-changed` updates the Devices card ("Detected: …"); classification by OS precision-touchpad marker + delta magnitude evidence (CH 1.34 "classify touchpads by OS marker and delta-magnitude evidence"; CH 1.13 "improve touchpad detection and remove duplicate settings"). Also used for high-res classification.
 - `touchpad_smoothing_enabled` (bool; default conflict: docs On vs core/live false): when false → pass raw / "use native touchpad behavior" (CH 1.32; UI copy: "Turn off to use the application's native touchpad behavior."). When true → scale raw pixel deltas and smooth on touchpad axis (axes independent; two-finger horizontal uses horizontal smoothing? — touchpad horizontal events are likely smoothed when touchpad smoothing on regardless of `horizontal_smoothness`; verify).
 - `touchpad_pixel_multiplier` (0.5–3.0 step 0.1, default 1.0): scales raw pixel deltas from the touchpad.
-- `touchpad_acceleration_factor` (0–3.0 step 0.1, default 1.0): "Boost large flicks. 0 disables acceleration."; engine-side acceleration for touchpad deltas.
+- `touchpad_acceleration_factor` (0–3.0 step 0.1, default 1.0): "Boost large flicks. 0 disables acceleration."; original spec intended engine-side acceleration for touchpad deltas, but the native rewrite has no consumer — the UI control was removed and the persisted field kept for compatibility.
 - Touchpad events are pixel deltas (not wheel notches); step size (`step_size_px`) should not multiply touchpad pixel travel (raw pixel deltas pass through with multiplier) — [?]; verify engine. Touchpad source does not produce wheel-notch output; likely direct pixel scroll injection; verify emitter behavior for touchpad vs wheel.
 
 ### 6.6 High-resolution wheels, screen span, caps, coast brake

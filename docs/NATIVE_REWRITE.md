@@ -104,12 +104,23 @@ smoothscroll-app.exe --ui-child …  (on-demand UI, ~78–103 MB WS, exits on cl
   down; `--no-auto-close` is a test-only override.
 
 Tray icon uses the app's 32×32 RGBA asset; app/UI icons use 64/128 px copies in
-`assets/icons/`. Fonts are bundled Noto Sans CJK SC Regular + Bold subsets
-(~570–580 KB each, ~2,960 glyphs covering all 14 embedded locales + UI symbols),
-installed as egui's primary proportional family with the default Latin fonts
-as fallback. Font subsets are regenerated from `assets/i18n/*.json` and
-`crates/**/*.rs`; Noto CJK is SIL OFL 1.1 (see
-`assets/fonts/LICENSE-NotoSansCJK.txt`).
+`assets/icons/`. Fonts are bundled Noto subsets, prepended to egui's default
+family tail: Noto Sans CJK SC Regular + Bold (~570–580 KB each, ~2,960 glyphs
+covering the 14 embedded locales + UI symbols), Noto Sans Devanagari Regular +
+Bold (~200–206 KB each; U+0900–097F, ZWJ/ZWNJ, dotted circle, and every
+`hi.json` codepoint present in the upstream Deva font, full GSUB/GPOS
+shaping), plus two tiny symbol/emoji subsets — Noto Sans Math (5.6 KB,
+U+21BB `↻` for the Devices refresh button) and Noto Emoji (1.8 KB, U+1F3AE
+`🎮` for Game Mode status). The symbol/emoji
+subsets exist because egui's default emoji fonts (`NotoEmoji`,
+`emoji-icon-font`) are gated behind `monochrome_emoji_fonts` (~740 KB), which
+the app does not enable; the default tail (Ubuntu-Light, egui-icons, and any
+compiled-in emoji fonts) still follows the bundled fonts in the Proportional,
+Bold and Monospace families. Font subsets are regenerated from
+`assets/i18n/*.json` and Rust UI strings; all bundled Noto fonts are SIL OFL
+1.1 (see `assets/fonts/LICENSE-*.txt`), and `scripts/check-font-coverage.py`
+verifies 0 uncovered non-ASCII codepoints across `assets/i18n/*.json` and
+`crates/smoothscroll-app/src/**/*.rs` string literals.
 
 ---
 
@@ -144,7 +155,7 @@ crates/smoothscroll-app/       binary `smoothscroll-app` (rename/copy to smooths
 assets/
   i18n/{en,zh,de,es,fr,hi,id,it,ja,ko,pt-BR,ru,tr,vi}.json   recovered v1.41 translations
   i18n/extra-{en,zh}.json      native-only strings (V3 descriptions, backup, tray panel, onboarding, …)
-  fonts/                       Noto Sans SC Regular/Bold subsets + license
+  fonts/                       Noto Sans SC/Devanagari/Math/Emoji subsets + OFL licenses
   icons/                       app icon RGBA 32/64/128
 docs/
   NATIVE_REWRITE.md            this document
@@ -451,9 +462,9 @@ and `scripts/windows-env.sh`.
 ```bash
 source scripts/windows-env.sh
 scripts/build-windows.sh             # release -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256)
-env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 98 unit tests + 174 vectors, Linux host
-cargo test -p smoothscroll-platform --lib   # 16 platform tests (Windows; 9 pure also run on Linux host)
-cargo test -p smoothscroll-app       # 106 app unit tests (Windows)
+env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 101 unit tests + 174 vectors, Linux host
+cargo test -p smoothscroll-platform --lib   # 23 platform tests (Windows; 9 pure also run on Linux host)
+cargo test -p smoothscroll-app       # 117 app unit tests (Windows)
 cargo build --release -p smoothscroll-probe  # -> target/x86_64-pc-windows-gnu/release/platform_probe.exe
 # deploy/run helper (copies to E:\SmoothScrollTest\<name>, screenshots, memory, stops exact PID):
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
@@ -501,7 +512,7 @@ the same SHA-256). `scripts/build-windows.sh` copies the app to
 
 ## 8. Verification performed
 
-**Core tests — 98 unit tests + oracle vector suite pass:** settings
+**Core tests — 101 unit tests + oracle vector suite pass:** settings
 defaults/sanitize/hotkeys, profile resolution & assignments, input
 classification, V3 gating, easing curves vs frontend values, default-style
 migration (old presets, v1 default, v3 WeChat pass-through revert custom/stock, custom), stats, Legacy/Pulse single & multi
@@ -551,7 +562,7 @@ class isolation, display/power notification events, hook liveness probe
 (zero-delta then net-zero ±1 fallback) and slow-callback telemetry, and
 slow-double-click suppression.
 
-**Platform unit tests — 16/16 pass on Windows** (`cargo test -p
+**Platform unit tests — 23/23 pass on Windows** (`cargo test -p
 smoothscroll-platform --lib`), **9/9 pure tests also on Linux host**
 (`env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-platform --lib`):
 named-mutex acquire/timeout/release, file-lock
@@ -564,7 +575,7 @@ signal/wait/timeout, main-wake install/signal). Platform modules
 `text`/`classify`/`device_key` are always compiled; `apps.rs` split into
 `apps/{mod,window_process,monitor,uwp,running_apps}`; unused platform
 `serde`/`serde_json` deps removed.
-**App unit tests — 106/106 pass** on Windows: settings load/save/merge/lock
+**App unit tests — 117/117 pass** on Windows: settings load/save/merge/lock
 (including short-timeout WouldBlock), poll two-tick corrupt handling,
 write-lock/migration, i18n, runtime PID helpers, plus 35 UI logic tests
 (tray placement, theme, accelerator keys, formatting, sync state machine,
@@ -624,6 +635,28 @@ populated) for Game Mode running-apps and Devices input-devices; dialogs keep
 synchronous on-open lists. Core +2 Cow/fallback tests (98); app +7
 runtime/shared + 6 cache/refresh tests (106). Final deployed hash `06a24d27…`
 (see audit §13).
+
+Batch-C cleanup: (a) core ring modes fold finished inert segments into one
+done-accumulator (`compact_finished_segments`, prefix-only, preserves
+left-to-right summation and batch-open/pending/cap invariants; inert only
+after the normalized-curve ulp residual is flushed) — long rolling bursts
+stay `len <= 8–12` instead of growing with event count; +3 tests (101) and
+174/174 oracle rows plus a 1,080-scenario differential harness; (b) platform
+skips `TARGET_CACHE`/`CORE_CACHE` for UWP frame-host roots (re-resolves
+validated child; +5 tests → 23), and `LAST_DEVICE` seed + `HANDLE_CACHE`
+generation invalidation preserve touchpad state across hook reinstall and
+device re-enumeration; (c) runtime logs go through a background batched
+logger (`log_async`: 100 ms/16 KiB batches, bounded 2048-line queue with drop
+counter, rotation per batch, `flush_log` on runtime/UI-child/process exits;
+sync `append_log_line` kept for tests); (d) Assign/Excluded dialogs use the
+background running-apps cache with loading hint + stale-while-refresh
+(+4 tests); (e) fonts add Noto Sans Devanagari Regular/Bold + Noto Sans Math
+(`↻`) + Noto Emoji (`🎮`) subsets; `scripts/check-font-coverage.py` reports
+1,471 unique non-ASCII codepoints, 0 missing (see audit §14). Final deployed
+hash `224b18c8…` (see audit §15). Deliberately retained: synchronous UI
+settings save (atomic merge/close correctness; failure-path only) and
+per-call-site font-size consolidation (measured <1 MB and not visually
+verifiable while locked).
 
 The app crate has no `windows` dependency or raw Win32 FFI: settings lock,
 `process_alive`, `allow_any_foreground` and window activation call the

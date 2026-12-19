@@ -97,6 +97,20 @@ async/batched logger + atomic-save offload (failure-path only), ring
 font-scale consolidation, Hindi Devanagari subset; runtime/UI live
 re-measurement pending an unlocked desktop. See `audit-2026-12-19.md` §13.
 
+**Batch C / residual completion (2026-12-20):** ring-mode finished segments
+are folded into a done accumulator (bounded segment count; 174/174 oracle +
+fuzz + 1,080-scenario differential harness exact); UWP frame-host roots
+bypass target/core caches; device seed + handle-cache generation preserve
+touchpad state across hook reinstall/device re-enumeration; logging runs on a
+background batched thread with exit flushes; Assign/Excluded dialogs use the
+background running-apps cache; Noto Sans Devanagari + Noto Sans Math (`↻`) +
+Noto Emoji (`🎮`) close the glyph gaps (coverage script: 0 missing). Tests:
+core 101 + 174/174, platform 23/9, app 117, probe 54/54 + pacer 5/5. Retained
+by decision: synchronous UI settings save (failure-path only; atomic
+merge/close correctness), font-size consolidation (<1 MB, visual risk),
+static symbol subsets. Locked desktop prevented final UI idle/toggle and
+font visual re-measurement. See `audit-2026-12-19.md` §14–§15.
+
 ## Verdict
 
 The architecture is right for the product. No rewrite, framework change or

@@ -120,7 +120,15 @@ the Engine V3 motion engine is preserved.
   foreground resolution is short-circuited when the HWND is unchanged (5 s
   TTL). UI adds cached monitors (5 s TTL), background-thread running-app /
   input-device refresh (10 s TTL, first paint not blocked), and 261
-  `t_ref` call sites. Remaining
+  `t_ref` call sites. A final cleanup batch (C) bounds ring-mode segment
+  growth by folding finished inert segments into one done-accumulator (oracle
+  rows and seeded fuzz remain exact), bypasses the target cache for UWP
+  frame-host roots, seeds thread-local device state across hook reinstalls
+  and invalidates the handle cache on device re-enumeration, moves
+  Assign/Excluded running-app lists onto the background cache, batches log
+  writes on a background logger thread with exit flushes, and closes the
+  Hindi/Devanagari + `↻`/`🎮` glyph gaps with OFL subsets (font coverage
+  script: 1,471 unique non-ASCII codepoints, 0 missing). Remaining
   known risks are documented
   in
   [docs/research/audit-2026-12-19.md](docs/research/audit-2026-12-19.md).
@@ -144,7 +152,9 @@ the Engine V3 motion engine is preserved.
   [docs/evidence/oracle-vector-report.md](docs/evidence/oracle-vector-report.md)).
 - **14 locales** — English, 简体中文, Tiếng Việt, Français, Deutsch, हिन्दी,
   Bahasa Indonesia, Italiano, 日本語, 한국어, Português (Brasil), Español,
-  Türkçe, Русский — with bundled Noto Sans SC subsets for CJK and native-only
+  Türkçe, Русский — with bundled Noto Sans SC subsets for CJK, Noto Sans
+  Devanagari for Hindi, and tiny Noto Sans Math / Noto Emoji symbol subsets
+  (Devices `↻`, Game Mode `🎮`), plus native-only
   translations for the new V3/tray/onboarding/backup strings (Chinese included).
 
 ## Screenshots (Windows, 175 % scaling, migrated v1.41 settings)
@@ -191,10 +201,10 @@ Cross-build from WSL2 (Ubuntu) with the bundled toolchain (see
 ```bash
 source scripts/windows-env.sh
 scripts/build-windows.sh   # release build -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256 printed)
-# 98 unit tests + 174 golden vectors (Linux host):
+# 101 unit tests + 174 golden vectors (Linux host):
 env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked
-cargo test -p smoothscroll-platform --lib --locked            # 16 platform tests (Windows; 9 pure also on Linux)
-cargo test -p smoothscroll-app --locked                       # 106 app unit tests (run on Windows)
+cargo test -p smoothscroll-platform --lib --locked            # 23 platform tests (Windows; 9 pure also on Linux)
+cargo test -p smoothscroll-app --locked                       # 117 app unit tests (run on Windows)
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
 ```
 
@@ -275,5 +285,6 @@ and its GitHub automation were removed from this fork (not maintained or
 deployed). This fork is only the desktop tool; the native changelog
 (`CHANGELOG.md`) and research notes are kept for reference.
 License:
-FSL-1.1-Apache-2.0 (see [LICENSE](LICENSE)); bundled Noto Sans SC subsets are
-SIL OFL 1.1 (`assets/fonts/LICENSE-NotoSansCJK.txt`).
+FSL-1.1-Apache-2.0 (see [LICENSE](LICENSE)); bundled Noto Sans SC, Noto Sans
+Devanagari, Noto Sans Math and Noto Emoji subsets are SIL OFL 1.1 (see
+`assets/fonts/LICENSE-*.txt`).

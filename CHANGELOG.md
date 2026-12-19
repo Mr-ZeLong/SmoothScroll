@@ -16,7 +16,8 @@ Tauri history.
 ### Added
 - Tray runtime + on-demand egui/glow settings UI child process (same exe,
   `--ui-child`), single-instance activation, tray panel, 14 embedded locales
-  and bundled Noto Sans SC fonts.
+  and bundled Noto Sans SC + Noto Sans Devanagari + tiny Noto Sans Math /
+  Noto Emoji symbol subsets.
 - Pure `smoothscroll-core` engine/routing/settings/stats crate, pinned to 98
   unit tests + 174 row-exact oracle vectors from the v1.41 WASM; Physics
   default feel `144 px / 260 ms / accel 4`, whole-notch compatibility output,
@@ -35,8 +36,8 @@ Tauri history.
   `Authenticated Users: Modify`), HKCU Run autostart, path-scoped
   `scripts/uninstall.ps1` (backup-first, `-WhatIf`), `scripts/run-on-windows.sh`
   scratch deploy/report harness, `scripts/win-capture.ps1`.
-- Local verification baseline (`cargo fmt --check`, core 98 tests + 174
-  vectors + clippy, platform 16 tests (9 pure also on Linux), app 106 tests,
+- Local verification baseline (`cargo fmt --check`, core 101 tests + 174
+  vectors + clippy, platform 23 tests (9 pure also on Linux), app 117 tests,
   54-check platform probe)
   and a local `v2.0.0` tag. No GitHub CI / release automation is used.
 - Windows PE resources via `crates/smoothscroll-app/build.rs` (windres for
@@ -161,6 +162,22 @@ Tauri history.
   to `t_ref`, caches monitors (5 s) for Apps/Assign, and refreshes Game Mode
   running-apps / Devices input-devices on background threads (10 s TTL,
   180 ms repaint until populated; dialogs stay synchronous on open).
+- Batch-C cleanup: ring-mode segments fold finished inert segments into one
+  done accumulator after the normalized-curve ulp residual is flushed
+  (long rolling bursts stay O(active window); oracle rows + seeded fuzz +
+  1,080-scenario differential harness exact); UWP frame-host roots bypass the
+  target/core caches (re-resolve validated child); device state has a
+  process-global seed and handle-cache generation (touchpad flag survives
+  hook reinstall, stale handle mappings clear on re-enumeration); logging
+  moves to a background batched logger (100 ms/16 KiB batches, bounded
+  queue, rotation per batch, `flush_log` on exits; normal-mode logs remain
+  lifecycle-only); Assign/Excluded dialogs use the background running-apps
+  cache with loading hint and stale-while-refresh; Noto Sans Devanagari +
+  Noto Sans Math (`↻`) + Noto Emoji (`🎮`) subsets close all non-ASCII
+  glyph gaps (`scripts/check-font-coverage.py`: 1,471 codepoints, 0 missing).
+  Deliberately retained: synchronous UI settings save (atomic merge/close
+  correctness; failure-path only) and font-size consolidation (<1 MB, no
+  visual verification while the desktop was locked).
 
 ### Known limitations
 - WeChat 公众号 list rendering is WeChat's own behaviour.

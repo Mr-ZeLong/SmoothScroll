@@ -7,6 +7,73 @@ Versioning: [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-19
+
+Native Rust rewrite of the Windows app: no WebView2/Tauri, no permanent
+background browser family. Earlier entries (1.36.0 and below) are the upstream
+Tauri history.
+
+### Added
+- Tray runtime + on-demand egui/glow settings UI child process (same exe,
+  `--ui-child`), single-instance activation, tray panel, 14 embedded locales
+  and bundled Noto Sans SC fonts.
+- Pure `smoothscroll-core` engine/routing/settings/stats crate, pinned to 81
+  unit tests + 174 row-exact oracle vectors from the v1.41 WASM; Physics
+  default feel `144 px / 260 ms / accel 4`, whole-notch compatibility output,
+  per-app/device/monitor profiles and game/zoom/quick/precise routing.
+- Windows platform layer: idle-gated compositor/timer pacer with fallback
+  retry, cookie-gated tray messages with random icon id and per-config-dir
+  tray class, low-level mouse hook watchdog/liveness probe/slow-callback
+  telemetry, event-driven display/session/power refresh, global hotkey,
+  UWP/foreground target resolution, `platform_probe` (55 checks).
+- Cross-process settings safety: Win32 mutex + `LockFileEx` fallback, JSON
+  diff/merge of UI edits onto runtime toggles, write-lock/newer-schema
+  protection, corrupt-file backups, atomic saves; daily stats with UI live
+  refresh and reset; 4 MiB × 3 log rotation; opt-in `SMOOTHSCROLL_TRACE=1`.
+- User-profile install at `%LOCALAPPDATA%\Programs\SmoothScroll\smoothscroll-native.exe`
+  (user-only ACL, HKCU Run autostart), path-scoped
+  `scripts/uninstall.ps1` (backup-first, `-WhatIf`), `scripts/run-on-windows.sh`
+  scratch deploy/report harness, `scripts/win-capture.ps1`.
+- Rust CI (core tests + fmt + clippy on Linux, workspace check + app tests on
+  Windows) and tag-driven Windows release zip + `SHA256SUMS`; `v2.0.0` tag.
+
+### Changed
+- Default feel is the single Xiaomi-tuned Physics profile; WeChat uses the
+  default Physics feel (the native pass-through experiment was reverted).
+- Effective MSRV is 1.95 (eframe/egui 0.38.1); release profile is fat LTO +
+  unwind so `catch_unwind` FFI guards remain effective.
+- Tray-only idle loop wakes ~20×/s and foreground/monitor resolution only runs
+  while a UI child is open; UI file polling runs at ~220 ms.
+- Install moved from `E:\SmoothScrollRust` to the user profile path above;
+  HKCU Run is reconciled automatically. `scripts/uninstall.ps1` backs up
+  config before removal.
+
+### Fixed
+- System-wide idle freezes from continuous 160 Hz `DwmFlush` (idle-gated pacer
+  with bounded stop).
+- Pending-motion edge cases (cold Physics tiny targets, Adaptive segment end,
+  cap/drain races), speed-cap floor 600 px/s, whole-notch notch-count
+  preservation, physical horizontal reverse, profile overlays, Ctrl
+  quick-scroll reachability, `dt=0` baseline.
+- Settings lost-update race, stale `ui-runtime.json`, hook silent-drop
+  recovery, elevation/UIPI false positives, tray message spoofing, display/
+  session refresh changes, stats reset from the UI child.
+
+### Removed
+- Legacy Tauri app/WebView2 data, registry keys, old `softscroll.*` logs and
+  `E:\SmoothScrollTest` scratch dirs (backups under
+  `config\backups\old-tauri-20261219\` and `stats-before-reset-20261219.json`).
+- Broken scheduled `update-supporters` workflow/scripts/fixtures (README
+  markers were removed; the job always failed) and the landing `release`
+  trigger while `landing/` still points at the upstream Tauri installer.
+
+### Known limitations
+- WeChat 公众号 list rendering is WeChat's own behaviour.
+- Tiny same-frame micro-delta middle rows approximate the WASM oracle (totals
+  and first rows exact); hook cold path keeps lightweight lookups; same-user
+  tray cookie is not a security boundary; probe/scripts are manual gates, not
+  CI jobs.
+
 ## [1.36.0] - 2026-10-11
 
 ### Added

@@ -112,6 +112,30 @@ the Engine V3 motion engine is preserved.
 |---|---|---|
 | ![Tray](docs/screenshots/tray-panel-zh.png) | ![Apps](docs/screenshots/apps-zh.png) | ![Onboarding](docs/screenshots/onboarding-en.png) |
 
+## Install / upgrade
+
+Tagged releases (`v2.0.0` and later) publish
+`SmoothScroll-native-v<version>-win64.zip` plus `SHA256SUMS.txt`; the zip
+contains `smoothscroll-native.exe`, `uninstall.ps1`, README, LICENSE and
+CHANGELOG. No installer/UAC prompt is needed.
+
+1. Exit SmoothScroll from its tray menu.
+2. Copy `smoothscroll-native.exe` to
+   `%LOCALAPPDATA%\Programs\SmoothScroll\smoothscroll-native.exe` and run it.
+   On the default config directory it reconciles
+   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SmoothScroll` to the
+   current exe; `--config-dir` scratch runs never touch autostart.
+3. Uninstall: `pwsh -NoProfile -File scripts\uninstall.ps1 -WhatIf` first, then
+   run without `-WhatIf`. The script stops only processes matching the exact
+   exe path, backs the config directory up to a sibling
+   `uninstall-backup-<timestamp>` folder, removes the config + HKCU Run value,
+   and optionally removes the binary (`-RemoveBinary`); `-KeepConfig` /
+   `-KeepAutostart` are available.
+
+The upgrader keeps `settings.json`/`stats.json` in
+`%APPDATA%\SmoothScroll\SmoothScroll\config`; config schema is forwarded
+compatible (newer-schema files are opened read-only until supported).
+
 ## Build & run
 
 Cross-build from WSL2 (Ubuntu) with the bundled toolchain (see
@@ -119,18 +143,26 @@ Cross-build from WSL2 (Ubuntu) with the bundled toolchain (see
 
 ```bash
 source scripts/windows-env.sh
-cargo build --release
+cargo build --release --locked
 # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
-cargo test -p smoothscroll-core          # 81 unit tests + 174 golden vectors (native Linux)
-cargo test -p smoothscroll-app           # 31 app unit tests (Windows)
+CARGO_BUILD_TARGET= cargo test -p smoothscroll-core --locked  # 81 unit tests + 174 golden vectors (Linux host)
+cargo test -p smoothscroll-app --locked                       # 31 app unit tests (run on Windows)
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
 ```
 
-Or on Windows with any Rust toolchain: `cargo build --release`.
-The binary is `smoothscroll-app.exe`; copy/rename it to
-`smoothscroll-native.exe` if you want to keep it next to the installed old app
-without name confusion. Exit the old SmoothScroll from its tray before running
-this build — both install wheel hooks and register the same default hotkey.
+Or on Windows with any Rust toolchain: `cargo build --release --locked`.
+Cargo emits `smoothscroll-app.exe`; the release workflow (and README install
+steps) ship it as `smoothscroll-native.exe`. Effective MSRV is **1.95**
+(driven by eframe/egui 0.38.1); the bundled toolchain is pinned to 1.100.1 by
+`scripts/setup-windows-build.sh`.
+
+Rust CI (`.github/workflows/rust.yml`) runs `cargo fmt --check`,
+`cargo test -p smoothscroll-core`, and core clippy on Linux, plus
+`cargo check --workspace --all-targets` and app tests on Windows. Tagging
+`v*` runs `.github/workflows/release.yml` to test, build, zip and publish the
+Windows artifacts. The platform probe (`cargo run --release -p
+smoothscroll-platform --bin platform_probe`) and the scripts in `scripts/` are
+manual release gates: they need an unlocked desktop / running runtime.
 
 The config directory defaults to `%APPDATA%\SmoothScroll\SmoothScroll\config`
 and can be overridden with `--config-dir <path>`. Useful flags: `--minimized`,

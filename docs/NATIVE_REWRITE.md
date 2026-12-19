@@ -101,7 +101,7 @@ as fallback. Font subsets are regenerated from `assets/i18n/*.json` and
 ## 2. Repository layout
 
 ```
-Cargo.toml                     workspace (3 crates), release profile opt-level=3, LTO thin, strip
+Cargo.toml                     workspace (3 crates), MSRV 1.95, release profile opt-level=3, fat LTO, unwind, strip
 crates/smoothscroll-core/      platform-independent, heavily tested
   src/settings.rs              full v1.41 AppSettings schema (schema v3), profiles, hotkey parser,
                                sanitize, canonical process keys, default known games, single
@@ -113,7 +113,7 @@ crates/smoothscroll-core/      platform-independent, heavily tested
   src/stats.rs                 daily stats + tracker
 crates/smoothscroll-platform/  all Win32: hooks, SendInput, tray, hotkey, pacer, app/monitor/device
                                queries, single instance, autostart, reduce-motion, open URL/folder,
-                               plus src/bin/platform_probe.rs (38-check self-test)
+                               plus src/bin/platform_probe.rs (55-check self-test)
 crates/smoothscroll-app/       binary `smoothscroll-app` (rename/copy to smoothscroll-native.exe if desired)
   src/main.rs                  CLI, panic logging, dispatch (runtime / ui-only / ui-child)
   src/runtime.rs               tray runtime, hook callback, settings reload, UI child spawn, snapshots
@@ -439,8 +439,10 @@ scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.
 ```
 
 On Windows with a Rust toolchain, `cargo build --release` also works directly
-(MSVC or GNU); the release profile uses thin LTO, one codegen unit, strip, and
-`panic = "abort"`.
+(MSVC or GNU); the release profile uses fat LTO, one codegen unit, strip, and
+`panic = "unwind"` (so the `catch_unwind` guards around hook/tray/hotkey/UI
+callbacks stay effective; +0.35% size vs thin+abort). The bundled toolchain is
+pinned to 1.100.1 and the effective MSRV is 1.95 (eframe/egui 0.38.1).
 
 ### CLI flags
 
@@ -510,7 +512,7 @@ way; old install was never modified):
 | Old preset config migration (v0) | The live pre-preset config carrying Mac-like values (100/500/15/6) + `Pulse` was loaded with `--ui-only`, migrated once to 144/260/20/4 Fine Physics, saved with `style_default_version=2`, and logged `old preset 'mac_like' -> built-in default`; `enabled=false`, Shift=ConvertToHorizontal and exclusions were preserved |
 | First-default migration (v1) | The live config still on style v1 (144/190/20/8, Fine, QuinticOut) — with Physics + flick/cadence/reversal toggled during manual testing — was upgraded on startup to Physics 144/260/20/4, those experimental toggles cleared, saved with `style_default_version=2`, and logged `v1 Legacy default -> Physics 144/260/20/4`; `enabled`, Shift and all other preferences were kept |
 | Idle pacer gate (`--pacer-only`) | Compositor: 0 ticks / 350 ms idle, 56 ticks after `active=true` + wake (160 Hz), 0 late ticks after `active=false`, stop 0 ms. Timer: 0 idle ticks, 20 ticks / 350 ms active (60 Hz), 0 late ticks, stop 0 ms. 4/4 PASS |
-| New default through the full pipeline (160 Hz compositor, Windows 11) | A scratch runtime loaded a copy of the migrated config with `--allow-injected`; one notch logged `wheel raw=-120 ... step=144 q=1 mode=Physics` and `motion done total=-144 frames=35`; two notches 61 ms apart logged `total=-326 frames=45` with no per-notch velocity reset; matches the oracle trace (35 frames, 7 px max step, 231 ms settle). The scratch runtime's autostart write was restored to `E:\SmoothScrollRust\smoothscroll-native.exe` afterwards |
+| New default through the full pipeline (160 Hz compositor, Windows 11) | A scratch runtime loaded a copy of the migrated config with `--allow-injected`; one notch logged `wheel raw=-120 ... step=144 q=1 mode=Physics` and `motion done total=-144 frames=35`; two notches 61 ms apart logged `total=-326 frames=45` with no per-notch velocity reset; matches the oracle trace (35 frames, 7 px max step, 231 ms settle). Historical run when the install was still `E:\SmoothScrollRust`; it now lives at `%LOCALAPPDATA%\Programs\SmoothScroll\smoothscroll-native.exe`. |
 | Audit hardening live smoke (scratch runtime, custom config dir) | Own window: injected wheel over the scratch settings child logged `not captured pass=Some(OwnWindow) target=smoothscroll-audit.exe`; OpenSettings forwarded to live child; parent-death watchdog closed the child; custom-dir runtime skipped HKCU reconciliation and Run stayed on production; UI stats reset cleared runtime + `stats.json`. Logs: `docs/evidence/audit-*.log` |
 | Tray panel + Quit | Runtime 11.9 MB, tray child 78.4 MB; clicking Quit → log `tray quit requested`, clean `shutdown complete`, both processes gone |
 | Single-instance + lazy UI memory | Tray-only 11.8 MB WS / 2.3 MB private → second launch opens UI child 103.3 MB WS / 63.8 MB private (runtime stays 11.9 MB) → close child → runtime 11.9 MB, child gone → second launch opens a new child 103.4 MB → close → runtime 11.9 MB, child gone |

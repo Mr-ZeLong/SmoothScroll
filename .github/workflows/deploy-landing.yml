@@ -1,13 +1,16 @@
 name: Deploy Landing Page
 
+# NOTE: landing/ is the upstream/legacy Tauri site. Its download CTA still
+# points at the upstream repository and the old Tauri installer, so native
+# `v*` releases must NOT redeploy it. Remove this trigger only after landing is
+# retargeted to the native release artifacts (see docs/research/
+# design-review-2026-12-19.md, P0-5).
 on:
   push:
     branches: [master]
     paths:
       - 'landing/**'
       - '.github/workflows/deploy-landing.yml'
-  release:
-    types: [published]
   workflow_dispatch:
 
 # Allow only one concurrent deployment, skipping runs queued between the run in-progress and latest queued

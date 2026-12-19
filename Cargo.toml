@@ -10,7 +10,9 @@ default-members = ["crates/smoothscroll-app"]
 [workspace.package]
 version = "2.0.0"
 edition = "2021"
-rust-version = "1.85"
+# Effective MSRV is driven by eframe/egui 0.38.1 (and egui's epaint/ecolor
+# deps), which declare rust-version 1.95.
+rust-version = "1.95"
 license = "FSL-1.1-Apache-2.0"
 
 [workspace.dependencies]
@@ -23,9 +25,11 @@ windows = { version = "0.101" }
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+# fat LTO + unwind: keeps the catch_unwind guards in hooks/tray/hotkey/runtime
+# effective in release for ~0.35% more size than thin+abort (measured).
+lto = "fat"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = true
 
 [profile.dev]

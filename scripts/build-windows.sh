@@ -13,4 +13,4 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/windows-env.sh
 source "$SCRIPT_DIR/windows-env.sh"
 cd "$SCRIPT_DIR/.."
-exec cargo build --release "$@"
+exec cargo build --release --locked "$@"

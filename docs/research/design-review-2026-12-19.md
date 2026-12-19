@@ -8,6 +8,14 @@ audit; the hazard audit is in `audit-2026-12-19.md`. Three read-only reviews
 (core, app/UI, platform/stack) were run in parallel; measurements below are
 from this checkout at `344040e`.
 
+**Batch-1 status (implemented same day, commit series after `a8bf92e`):**
+P0-1 CI/fmt/clippy baseline, P0-2 MSRV 1.95 + pinned 1.100.1 + `--locked`,
+P0-3 fat LTO + unwind, P0-4 idle loop / foreground gating / 220 ms UI poll,
+and P0-5 CHANGELOG 2.0.0 + `v2.0.0` tag + release workflow + landing release
+trigger freeze + removal of the broken supporters automation are done. See
+`CHANGELOG.md` 2.0.0 and the closing section of
+`audit-2026-12-19.md`. Remaining items are P1/P2.
+
 ## Verdict
 
 The architecture is right for the product. No rewrite, framework change or

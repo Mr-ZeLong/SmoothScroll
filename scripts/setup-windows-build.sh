@@ -5,8 +5,9 @@
 # (default: <repo>/.research/env/toolchain; override SMOOTHSCROLL_TOOLCHAIN_ROOT).
 #
 # What gets installed:
-#   1. rustup + stable Rust (rustc/cargo 1.100.x) with the x86_64-pc-windows-gnu
-#      standard library, via https://sh.rustup.rs  ->  <root>/{rustup,cargo}
+#   1. rustup + pinned Rust (rustc/cargo 1.100.1, override with
+#      SMOOTHSCROLL_RUST_VERSION) with the x86_64-pc-windows-gnu standard
+#      library + rustfmt/clippy, via https://sh.rustup.rs -> <root>/{rustup,cargo}
 #   2. Linux-hosted MinGW-w64 cross toolchain from Ubuntu 24.04 (noble) packages,
 #      downloaded with `apt-get download` (no root) and unpacked with dpkg-deb -x:
 #        gcc-mingw-w64-x86-64-posix  (GCC 13.2, C linker driver)
@@ -38,6 +39,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT="${SMOOTHSCROLL_TOOLCHAIN_ROOT:-$REPO_ROOT/.research/env/toolchain}"
+RUST_VERSION="${SMOOTHSCROLL_RUST_VERSION:-1.100.1}"
 CHECK_ONLY=0
 WRITE_CONFIG=0
 WITH_WINLIBS="${SMOOTHSCROLL_WITH_WINLIBS:-0}"
@@ -58,6 +60,19 @@ CARGO_DIR="$ROOT/cargo"
 MINGW_DIR="$ROOT/mingw-linux"
 MINGW_GCC="$MINGW_DIR/usr/bin/x86_64-w64-mingw32-gcc-posix"
 DL_DIR="$ROOT/downloads"
+
+# True when an installed Linux-hosted toolchain has the Windows GNU std.
+has_win_target() {
+  local d
+  for d in "$RUSTUP_DIR"/toolchains/*-x86_64-unknown-linux-gnu; do
+    [ -d "$d/lib/rustlib/x86_64-pc-windows-gnu" ] && return 0
+  done
+  return 1
+}
+
+has_components() {
+  [ -x "$CARGO_DIR/bin/rustfmt" ] && [ -x "$CARGO_DIR/bin/cargo-clippy" ]
+}
 
 # Ubuntu 24.04 (noble) packages needed for a working Linux-hosted MinGW-w64 linker.
 MINGW_PKGS=(
@@ -92,10 +107,15 @@ check_installation() {
   else
     echo "MISSING: $CARGO_DIR/bin/rustc"; ok=1
   fi
-  if [ -d "$RUSTUP_DIR/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-pc-windows-gnu" ]; then
+  if has_win_target; then
     echo "target std: x86_64-pc-windows-gnu present"
   else
     echo "MISSING: rust-std for x86_64-pc-windows-gnu under $RUSTUP_DIR"; ok=1
+  fi
+  if has_components; then
+    echo "rustfmt/clippy: present"
+  else
+    echo "NOTE: rustfmt/clippy not installed in the bundled toolchain; run scripts/setup-windows-build.sh (or use a host toolchain for fmt/clippy)"
   fi
   if [ -x "$MINGW_GCC" ]; then
     echo "mingw gcc: $("$MINGW_GCC" --version 2>&1 | head -1)"
@@ -122,29 +142,39 @@ if [ "$CHECK_ONLY" = "1" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 1. Rust toolchain: rustup + stable + x86_64-pc-windows-gnu std
+# 1. Rust toolchain: rustup + pinned Rust + x86_64-pc-windows-gnu std
 # ---------------------------------------------------------------------------
 install_rust() {
   local need=0
   [ -x "$CARGO_DIR/bin/cargo" ] || need=1
-  [ -d "$RUSTUP_DIR/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-pc-windows-gnu" ] || need=1
+  has_win_target || need=1
   if [ "$need" = "0" ]; then
+    if ! has_components; then
+      # Best-effort for existing installs: components need network access.
+      RUSTUP_HOME="$RUSTUP_DIR" CARGO_HOME="$CARGO_DIR" "$CARGO_DIR/bin/rustup" component add rustfmt clippy \
+        >/dev/null 2>&1 || echo "NOTE: could not add rustfmt/clippy to the existing toolchain (offline?); fmt/clippy can use a host toolchain"
+    fi
     echo "rust toolchain already installed — skipping"
     return 0
   fi
-  log "installing Rust toolchain (rustup + stable + x86_64-pc-windows-gnu)"
+  log "installing Rust toolchain (rustup + $RUST_VERSION + x86_64-pc-windows-gnu + rustfmt/clippy)"
   mkdir -p "$ROOT" "$DL_DIR" "$RUSTUP_DIR" "$CARGO_DIR"
   local init="$DL_DIR/rustup-init.sh"
   if [ ! -s "$init" ]; then
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$init" || die "downloading rustup-init.sh failed"
   fi
   RUSTUP_HOME="$RUSTUP_DIR" CARGO_HOME="$CARGO_DIR" \
-    sh "$init" -y --no-modify-path --profile minimal --default-toolchain stable --target x86_64-pc-windows-gnu \
+    sh "$init" -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION" \
+      --component rustfmt clippy --target x86_64-pc-windows-gnu \
     || die "rustup-init failed"
   # Make sure the Windows target std is present even if a partial install existed.
-  if [ ! -d "$RUSTUP_DIR/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-pc-windows-gnu" ]; then
+  if ! has_win_target; then
     RUSTUP_HOME="$RUSTUP_DIR" CARGO_HOME="$CARGO_DIR" "$CARGO_DIR/bin/rustup" target add x86_64-pc-windows-gnu \
       || die "rustup target add x86_64-pc-windows-gnu failed"
+  fi
+  if ! has_components; then
+    RUSTUP_HOME="$RUSTUP_DIR" CARGO_HOME="$CARGO_DIR" "$CARGO_DIR/bin/rustup" component add rustfmt clippy \
+      || die "rustup component add rustfmt clippy failed"
   fi
   echo "rust installed: $("$CARGO_DIR/bin/rustc" --version)"
 }

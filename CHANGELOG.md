@@ -55,9 +55,10 @@ Tauri history.
   cap/drain races), speed-cap floor 600 px/s, whole-notch notch-count
   preservation, physical horizontal reverse, profile overlays, Ctrl
   quick-scroll reachability, `dt=0` baseline.
-- Settings lost-update race, stale `ui-runtime.json`, hook silent-drop
-  recovery, elevation/UIPI false positives, tray message spoofing, display/
-  session refresh changes, stats reset from the UI child.
+- Settings lost-update race, stale `ui-runtime.json` / one-shot
+  `ui-request.json` cleanup (no replay on reopen), hook silent-drop recovery,
+  elevation/UIPI false positives, tray message spoofing, display/session
+  refresh changes, stats reset from the UI child.
 
 ### Removed
 - Legacy Tauri app/WebView2 data, registry keys, old `softscroll.*` logs and

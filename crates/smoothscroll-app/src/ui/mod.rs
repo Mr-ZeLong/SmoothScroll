@@ -397,6 +397,9 @@ impl SmoothApp {
                 self.shared
                     .log(&format!("ui child applying forwarded request: {label}"));
                 self.shared.request_ui(req);
+                // One-shot: remove it so a later UI open cannot replay a stale
+                // request (the runtime also clears it on startup/child exit).
+                let _ = std::fs::remove_file(&paths.ui_request);
                 ctx.request_repaint();
             } else {
                 self.shared

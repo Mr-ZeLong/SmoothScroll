@@ -97,9 +97,11 @@ pub fn run(args: Args) -> i32 {
         Ok(()) => {}
         Err(err) => paths.log(&format!("runtime cookie: write failed: {err}")),
     }
-    // A snapshot left by a previous session with an open UI child is stale;
-    // the runtime rewrites it only while a UI child is alive.
+    // A snapshot/request left by a previous session is stale; the runtime
+    // rewrites ui-runtime only while a UI child is alive and ui-request only
+    // when forwarding to a live child.
     let _ = std::fs::remove_file(paths.config_dir.join("ui-runtime.json"));
+    let _ = std::fs::remove_file(paths.config_dir.join("ui-request.json"));
 
     let (shared, loaded) = load_shared(&paths, &args);
     paths.log(&format!(
@@ -861,6 +863,7 @@ impl Runtime {
     /// alive, so a stale foreground/pacer snapshot cannot be read later.
     fn clear_runtime_snapshot(&mut self) {
         let _ = std::fs::remove_file(self.paths.config_dir.join("ui-runtime.json"));
+        let _ = std::fs::remove_file(self.paths.config_dir.join("ui-request.json"));
         self.last_runtime_json.clear();
     }
 

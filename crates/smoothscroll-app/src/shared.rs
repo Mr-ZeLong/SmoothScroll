@@ -182,8 +182,9 @@ pub struct Shared {
     inner: Mutex<SharedInner>,
     /// Set when the UI child is woken by the named UI wake event (or an
     /// in-process `wake_ui`): the next frame must refresh its file snapshot
-    /// immediately instead of waiting for the 220 ms poll gate. The flag is
-    /// consumed by `ui/sync.rs::poll_client_files`.
+    /// immediately instead of waiting for the 220 ms file-check gate (idle
+    /// fallback repaint is 1 s). The flag is consumed by
+    /// `ui/sync.rs::poll_client_files`.
     ui_wake_pending: AtomicBool,
 }
 
@@ -248,7 +249,8 @@ impl Shared {
 
     /// Consume a pending UI wake: true when the UI was woken by the runtime's
     /// wake event since the last poll, so the caller bypasses the 220 ms file
-    /// poll gate and refreshes runtime state on this frame.
+    /// check gate (and its 1 s idle fallback) and refreshes runtime state on
+    /// this frame.
     pub fn take_wake_pending(&self) -> bool {
         self.ui_wake_pending.swap(false, Ordering::AcqRel)
     }
@@ -287,15 +289,39 @@ impl Shared {
     }
 
     /// Record an emitted wheel output for stats. `units` are output units
-    /// (≈ pixels); `process` is the routed app; `notch_delta` is the raw notch
-    /// magnitude in 1/120 detents (used to count notches).
+    /// (≈ pixels); `process` is the routed app; `velocity_px_s`/`dt_ms` feed
+    /// peak velocity and active time. Canonicalises `process` first; hot-path
+    /// callers that already cache the canonical key use [`Self::record_output_key`].
+    ///
+    /// Retained as the convenience entry point for non-hot-path callers and
+    /// tests; the engine worker now calls `record_output_key` directly.
+    #[allow(dead_code)]
     pub fn record_output(&self, process: &str, units: i32, velocity_px_s: f64, dt_ms: f64) {
+        if units == 0 {
+            return;
+        }
+        let key = smoothscroll_core::settings::canonical_process_key(process);
+        self.record_output_key(&key, units, velocity_px_s, dt_ms);
+    }
+
+    /// Like [`Self::record_output`], but `canonical_key` is already the
+    /// [`canonical_process_key`](smoothscroll_core::settings::canonical_process_key)
+    /// result, so the engine worker can cache it per axis instead of
+    /// canonicalising the process name on every emitted frame. An empty key is
+    /// recorded as `"unknown"` by [`DailyStats::record_distance_key`].
+    pub fn record_output_key(
+        &self,
+        canonical_key: &str,
+        units: i32,
+        velocity_px_s: f64,
+        dt_ms: f64,
+    ) {
         if units == 0 {
             return;
         }
         let mut inner = self.lock();
         let mag = units.unsigned_abs() as f64;
-        inner.stats.record_distance(process, mag);
+        inner.stats.record_distance_key(canonical_key, mag);
         inner.stats.record_active(dt_ms.round().max(0.0) as u64);
         inner.stats.record_velocity(velocity_px_s.max(0.0));
     }
@@ -376,5 +402,35 @@ mod tests {
             shared.take_ui_request(),
             Some(UiRequest::ShowSettings)
         ));
+    }
+
+    #[test]
+    fn record_output_key_matches_record_output() {
+        let by_name = test_shared();
+        let by_key = test_shared();
+        let inputs: &[(&str, i32, f64, f64)] = &[
+            ("Chrome.exe", 120, 500.0, 8.4),
+            ("chrome", 60, 300.0, 7.6),
+            ("", 24, 100.0, 4.0),
+            // Zero-unit batches are ignored before stats are touched.
+            ("Feishu", 0, 999.0, 10.0),
+            ("Feishu", -48, 200.0, 16.0),
+        ];
+        for (process, units, velocity, dt) in inputs {
+            let key = smoothscroll_core::settings::canonical_process_key(process);
+            by_name.record_output(process, *units, *velocity, *dt);
+            by_key.record_output_key(&key, *units, *velocity, *dt);
+        }
+        let expected = by_name.stats();
+        let actual = by_key.stats();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.total_scroll_distance_px, 252.0);
+        assert_eq!(actual.app_distances.len(), 3);
+        assert_eq!(actual.app_distances.get("chrome"), Some(&180.0));
+        assert_eq!(actual.app_distances.get("unknown"), Some(&24.0));
+        assert_eq!(actual.app_distances.get("feishu"), Some(&48.0));
+        // round(8.4) + round(7.6) + 4 + 16; the zero-unit batch is skipped.
+        assert_eq!(actual.active_time_ms, 36);
+        assert_eq!(actual.peak_velocity, 500.0);
     }
 }

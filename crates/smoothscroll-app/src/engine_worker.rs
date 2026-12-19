@@ -43,6 +43,12 @@ fn axis_idx(axis: Axis) -> usize {
     }
 }
 
+/// Minimum interval between local-day checks on the engine thread. The pacer
+/// ticks at 160–240 Hz; querying `GetLocalTime` and formatting a date string on
+/// every tick was pure hot-path overhead. Checking at most once per second
+/// keeps the local-midnight stats rollover within ~1 s.
+const DAY_CHECK_INTERVAL_MS: f64 = 1000.0;
+
 fn run(
     shared: Arc<Shared>,
     rx: Receiver<EngineMsg>,
@@ -51,22 +57,35 @@ fn run(
 ) {
     let mut engine = ScrollEngine::new();
     let mut last_process = [String::new(), String::new()];
+    // Canonical stats key for `last_process[idx]`: recomputed only when the
+    // routed process changes, so emitted frames skip canonicalisation.
+    let mut last_stats_key = [String::new(), String::new()];
     let mut last_step_ms: f64 = 0.0;
+    let mut last_day_check_ms: f64 = -1.0;
     let mut running = false;
     let mut notch_frac: f64 = 0.0;
     let mut stats_day = platform::local_date_string();
     let mut out_frames = 0u32;
     let mut out_total = 0i64;
-    // Per-wheel tracing is opt-in (`SMOOTHSCROLL_TRACE=1`): it is high-volume
-    // (one line per wheel event) and does synchronous file I/O on this thread,
-    // which also emits SendInput. Lifecycle errors and `motion done` stay on.
-    let trace_wheel = std::env::var("SMOOTHSCROLL_TRACE").is_ok_and(|v| v == "1");
+    // Diagnostic tracing is opt-in (`SMOOTHSCROLL_TRACE=1`): the wheel-raw and
+    // motion-done lines are high-volume/lifecycle diagnostics that perform
+    // synchronous file I/O on this thread, which also emits SendInput. Normal
+    // mode therefore does no engine-thread file I/O (not even at burst end).
+    let trace = std::env::var("SMOOTHSCROLL_TRACE").is_ok_and(|v| v == "1");
 
     while let Ok(msg) = rx.recv() {
         match msg {
             EngineMsg::Wheel(job) => {
                 let idx = axis_idx(job.decision.axis);
-                last_process[idx] = job.decision.process_name.clone();
+                let process = job.decision.process_name.as_str();
+                // Only touch the reused process buffer when the routed app
+                // actually changes; `clear`+`push_str` keeps its capacity.
+                if last_process[idx] != process {
+                    last_process[idx].clear();
+                    last_process[idx].push_str(process);
+                    last_stats_key[idx] =
+                        smoothscroll_core::settings::canonical_process_key(process);
+                }
                 engine.on_wheel(
                     job.decision.axis,
                     job.decision.delta,
@@ -86,7 +105,7 @@ fn run(
                 }
                 // Trace only after publishing `active` + waking the pacer so a
                 // slow log write can never delay the first paced frame.
-                if trace_wheel {
+                if trace {
                     shared.log(&format!(
                         "wheel raw={} axis={:?} source={:?} capture={} pass={:?} target={} at={:.1} step={} q={} mode={:?} instant={}",
                         job.raw_delta,
@@ -120,8 +139,9 @@ fn run(
                 }
                 let dt = (now_ms - last_step_ms).clamp(0.0, 50.0);
                 last_step_ms = now_ms;
-                // Roll over stats at local midnight.
-                if let Some(today) = day_check(&mut stats_day) {
+                // Roll over stats at local midnight (throttled: see
+                // `DAY_CHECK_INTERVAL_MS`; the first tick always checks).
+                if let Some(today) = day_check(&mut stats_day, &mut last_day_check_ms, now_ms) {
                     shared.ensure_stats_date(&today);
                 }
                 let outputs = engine.step(dt, now_ms);
@@ -134,18 +154,17 @@ fn run(
                         let _ = shared; // best effort; stats still count intended travel
                     }
                     let idx = axis_idx(out.axis);
-                    let process = last_process[idx].as_str();
                     let velocity = if dt > 0.0 {
                         out.delta.abs() as f64 / dt * 1000.0
                     } else {
                         0.0
                     };
-                    shared.record_output(process, out.delta, velocity, dt);
+                    shared.record_output_key(&last_stats_key[idx], out.delta, velocity, dt);
                 }
                 if !engine.has_pending() {
                     running = false;
                     active.store(false, Ordering::Release);
-                    if out_frames > 0 {
+                    if trace && out_frames > 0 {
                         shared.log(&format!(
                             "motion done total={} frames={} last_tick={:.1}",
                             out_total, out_frames, now_ms
@@ -161,12 +180,18 @@ fn run(
     let _ = shared;
 }
 
-/// Returns `Some(today)` once per local day change (throttled cheaply by
-/// checking the date string only when the wall clock second changes).
-fn day_check(last: &mut String) -> Option<String> {
+/// Returns `Some(today)` once per local day change. The wall clock/date is
+/// queried at most once per `DAY_CHECK_INTERVAL_MS` (`last_check_ms < 0.0`
+/// forces the first tick to check); `last` reuses its buffer on change.
+fn day_check(last: &mut String, last_check_ms: &mut f64, now_ms: f64) -> Option<String> {
+    if *last_check_ms >= 0.0 && now_ms - *last_check_ms < DAY_CHECK_INTERVAL_MS {
+        return None;
+    }
+    *last_check_ms = now_ms;
     let today = platform::local_date_string();
-    if &today != last {
-        *last = today.clone();
+    if today != *last {
+        last.clear();
+        last.push_str(&today);
         Some(today)
     } else {
         None

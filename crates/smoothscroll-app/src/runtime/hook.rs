@@ -100,7 +100,9 @@ fn hook_callback(
     }
     // `--allow-injected` lets tests drive the full pipeline with SendInput;
     // injected events do not carry a resolved target, so resolve under cursor.
-    let target = match event.target.clone() {
+    // Move the target out of the event instead of cloning it: the remaining
+    // `event.*` fields read below are Copy or borrowed, so no clone is needed.
+    let target = match event.target {
         Some(target) => target,
         None if event.injected && allow_injected => match platform::app_under_cursor() {
             Some(target) => target,

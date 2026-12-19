@@ -25,7 +25,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -110,12 +110,17 @@ fn key_down(vk: i32) -> bool {
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
 }
 
+/// Read the modifiers routing and quick-scroll care about. `win` is always
+/// `false`: the Windows key is not a routing/quick-scroll modifier (hotkey
+/// parsing and the probe read `Modifiers.win`/Win state through their own
+/// paths), so skipping `VK_LWIN`/`VK_RWIN` saves two `GetAsyncKeyState` calls
+/// per physical wheel event. The `Modifiers.win` field stays part of the API.
 fn read_modifiers() -> Modifiers {
     Modifiers {
         ctrl: key_down(VK_CONTROL.0 as i32),
         alt: key_down(VK_MENU.0 as i32),
         shift: key_down(VK_SHIFT.0 as i32),
-        win: key_down(VK_LWIN.0 as i32) || key_down(VK_RWIN.0 as i32),
+        win: false,
     }
 }
 

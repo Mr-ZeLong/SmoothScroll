@@ -32,7 +32,7 @@ use windows::Win32::Foundation::{HANDLE, HWND, LPARAM};
 use windows::Win32::UI::Input::{
     GetRawInputData, GetRawInputDeviceInfoW, GetRawInputDeviceList, RegisterRawInputDevices,
     HRAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICELIST, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE,
-    RIDI_DEVICEINFO, RIDI_DEVICENAME, RID_DEVICE_INFO, RID_DEVICE_INFO_TYPE, RID_INPUT,
+    RIDI_DEVICEINFO, RIDI_DEVICENAME, RID_DEVICE_INFO, RID_DEVICE_INFO_TYPE, RID_HEADER, RID_INPUT,
     RIM_TYPEHID, RIM_TYPEMOUSE,
 };
 
@@ -402,25 +402,48 @@ fn cached_hid_touchpad(hdevice: HANDLE) -> Option<String> {
     }
 }
 
-/// Aligned scratch buffer for `GetRawInputData(RID_INPUT)` on the hook thread.
+/// Aligned scratch buffer for the `RID_INPUT` fallback on the hook thread.
 /// 4 KiB is far larger than any mouse/touchpad `RAWINPUT`; the whole buffer is
 /// copied (not just `sizeof(RAWINPUT)`), because HID touchpad reports can be
 /// larger than `RAWINPUT` and `RID_INPUT` fails when the buffer is too small.
-/// Only the fixed header is inspected afterwards.
+/// Only the fixed header is inspected afterwards. The normal path reads just
+/// the header via `RID_HEADER`; this buffer is only touched if that fails.
 #[repr(C, align(8))]
 struct RawInputBuf([u8; 4096]);
 
-/// Handle `WM_INPUT` on the hook thread's hidden window: read the Raw Input
-/// header, classify the device and remember it for the next wheel event.
-///
-/// Injected input (`SendInput`) also produces `WM_INPUT` with a NULL `hDevice`;
-/// those are ignored so synthetic output never clobbers the physical device
-/// tracking.
-pub(crate) fn note_raw_input(lparam: LPARAM) {
-    if lparam.0 == 0 {
-        return;
+/// Read just the fixed `RAWINPUTHEADER` via `GetRawInputData(RID_HEADER)`.
+/// `RAWINPUTHEADER` is 24 bytes on x64 (16 on x86); nothing else in the Raw
+/// Input payload is copied. Returns `None` on any failure/short read so the
+/// caller can fall back to the full `RID_INPUT` buffer path.
+fn raw_input_header(hraw: HRAWINPUT) -> Option<RAWINPUTHEADER> {
+    let mut header = RAWINPUTHEADER::default();
+    let mut size = size_of::<RAWINPUTHEADER>() as u32;
+    // SAFETY: `hraw` comes from the WM_INPUT message; `header` is a valid
+    // `RAWINPUTHEADER` out-buffer of `size` bytes and `cbSizeHeader` is the
+    // documented header size.
+    let ret = unsafe {
+        GetRawInputData(
+            hraw,
+            RID_HEADER,
+            Some(&mut header as *mut RAWINPUTHEADER as *mut c_void),
+            &mut size,
+            size_of::<RAWINPUTHEADER>() as u32,
+        )
+    };
+    if ret == 0
+        || ret == u32::MAX
+        || (ret as usize) < size_of::<RAWINPUTHEADER>()
+        || (size as usize) < size_of::<RAWINPUTHEADER>()
+    {
+        return None;
     }
-    let hraw = HRAWINPUT(lparam.0 as *mut c_void);
+    Some(header)
+}
+
+/// Fallback: copy the whole `RAWINPUT` (mouse, or HID touchpad report) into the
+/// 4 KiB scratch buffer and return its fixed header. Only used when the
+/// `RID_HEADER` fast path fails.
+fn raw_input_header_full(hraw: HRAWINPUT) -> Option<RAWINPUTHEADER> {
     let mut buf = RawInputBuf([0u8; 4096]);
     let mut size = buf.0.len() as u32;
     // SAFETY: `hraw` comes from the WM_INPUT message; `buf` is 8-byte aligned
@@ -435,16 +458,36 @@ pub(crate) fn note_raw_input(lparam: LPARAM) {
         )
     };
     if ret == 0 || ret == u32::MAX || (ret as usize) < size_of::<RAWINPUTHEADER>() {
-        return;
+        return None;
     }
     // SAFETY: `buf` is 8-byte aligned and GetRawInputData copied `ret` bytes,
     // which is at least RAWINPUTHEADER-sized.
-    let header = unsafe { &*(buf.0.as_ptr() as *const RAWINPUTHEADER) };
+    Some(unsafe { *(buf.0.as_ptr() as *const RAWINPUTHEADER) })
+}
+
+/// Handle `WM_INPUT` on the hook thread's hidden window: read the Raw Input
+/// header, classify the device and remember it for the next wheel event.
+///
+/// Reads only the fixed header via `RID_HEADER` first (24 bytes on x64 instead
+/// of copying the full mouse/HID report per `WM_INPUT`, which arrives at high
+/// rate for mouse movement); falls back to the full `RID_INPUT` 4 KiB buffer
+/// if the header-only call fails/returns short.
+///
+/// Injected input (`SendInput`) also produces `WM_INPUT` with a NULL `hDevice`;
+/// those are ignored so synthetic output never clobbers the physical device
+/// tracking.
+pub(crate) fn note_raw_input(lparam: LPARAM) {
+    if lparam.0 == 0 {
+        return;
+    }
+    let hraw = HRAWINPUT(lparam.0 as *mut c_void);
+    let Some(header) = raw_input_header(hraw).or_else(|| raw_input_header_full(hraw)) else {
+        return;
+    };
     let hdevice = header.hDevice;
     if hdevice.0.is_null() {
         return;
     }
-    let header = *header;
     if header.dwType == RIM_TYPEHID.0 {
         // Only digitizer-touchpad HID collections are registered in the sink,
         // but verify the usage before flagging the device as a touchpad.

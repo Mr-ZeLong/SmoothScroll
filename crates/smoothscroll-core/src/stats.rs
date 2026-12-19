@@ -55,17 +55,30 @@ impl DailyStats {
     }
 
     pub fn record_distance(&mut self, process: &str, pixels: f64) {
+        let key = canonical_process_key(process);
+        self.record_distance_key(&key, pixels);
+    }
+
+    /// Record distance against an already-canonical app key (see
+    /// [`canonical_process_key`]), avoiding re-canonicalisation on hot paths
+    /// that cache the key. An empty key is stored as `"unknown"`; existing
+    /// entries are updated in place without allocating.
+    pub fn record_distance_key(&mut self, canonical_key: &str, pixels: f64) {
         if !pixels.is_finite() || pixels <= 0.0 {
             return;
         }
         self.total_scroll_distance_px += pixels;
-        let key = canonical_process_key(process);
-        let key = if key.is_empty() {
-            "unknown".to_owned()
+        let key = if canonical_key.is_empty() {
+            "unknown"
         } else {
-            key
+            canonical_key
         };
-        *self.app_distances.entry(key).or_insert(0.0) += pixels;
+        match self.app_distances.get_mut(key) {
+            Some(total) => *total += pixels,
+            None => {
+                self.app_distances.insert(key.to_owned(), pixels);
+            }
+        }
     }
 
     pub fn record_active(&mut self, ms: u64) {
@@ -131,5 +144,45 @@ mod tests {
         assert!(stats.ensure_date("2026-12-19"));
         assert_eq!(stats.total_notches, 0);
         assert_eq!(stats.date, "2026-12-19");
+    }
+
+    #[test]
+    fn record_distance_key_matches_record_distance_without_duplicate_keys() {
+        let mut by_name = DailyStats::new("2026-12-18");
+        let mut by_key = DailyStats::new("2026-12-18");
+        let inputs: &[(&str, f64)] = &[
+            ("Chrome.exe", 144.0),
+            ("chrome", 56.0),
+            (
+                r"C:\Program Files\Google\Chrome\Application\CHROME.EXE",
+                30.0,
+            ),
+            ("", 12.0),
+            ("   ", 8.0),
+            ("Feishu", 100.0),
+            // Invalid distances are ignored before any key is touched, so
+            // they must not add or zero out entries on either path.
+            ("Feishu", 0.0),
+            ("Feishu", -5.0),
+            ("Feishu", f64::NAN),
+            ("Feishu", f64::INFINITY),
+        ];
+        for (process, pixels) in inputs {
+            let key = crate::settings::canonical_process_key(process);
+            by_name.record_distance(process, *pixels);
+            by_key.record_distance_key(&key, *pixels);
+        }
+        assert_eq!(
+            by_name.total_scroll_distance_px,
+            by_key.total_scroll_distance_px
+        );
+        assert_eq!(by_key.total_scroll_distance_px, 350.0);
+        assert_eq!(by_name.app_distances, by_key.app_distances);
+        // Canonicalisation folds Chrome.exe/CHROME.EXE into one `chrome` entry
+        // and both empty forms into one `unknown` entry: no duplicate keys.
+        assert_eq!(by_key.app_distances.len(), 3);
+        assert_eq!(by_key.app_distances.get("chrome"), Some(&230.0));
+        assert_eq!(by_key.app_distances.get("unknown"), Some(&20.0));
+        assert_eq!(by_key.app_distances.get("feishu"), Some(&100.0));
     }
 }

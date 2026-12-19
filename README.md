@@ -162,6 +162,10 @@ and can be overridden with `--config-dir <path>`. Useful flags: `--minimized`,
   findings, and remaining known risks; pacer/live evidence in
   [docs/evidence/pacer-gate-probe.log](docs/evidence/pacer-gate-probe.log) and
   `docs/evidence/audit-*.log`.
+- [docs/research/design-review-2026-12-19.md](docs/research/design-review-2026-12-19.md) —
+  forward-looking design/architecture/tech-stack review: CI, MSRV, panic
+  guards, idle work, IPC cadence, core mode single-source-of-truth, UI
+  modularisation, manifest/release truth, and a "keep/don't change" list.
 
 ## Upstream project
 

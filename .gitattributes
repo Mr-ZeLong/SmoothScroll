@@ -1,0 +1,8 @@
+# GitHub language statistics (Linguist): the product source is the Rust code
+# under crates/. The JavaScript files under research/ are the v1.41 WASM
+# reference oracle / fixture generator, and docs/ + research/ are research,
+# evidence and documentation, not application source; keep them out of the
+# language bar so it reflects the native Rust rewrite.
+research/** linguist-documentation
+docs/** linguist-documentation
+*.log linguist-documentation

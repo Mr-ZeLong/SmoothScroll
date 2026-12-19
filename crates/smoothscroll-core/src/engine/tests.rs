@@ -1,3 +1,6 @@
+// Unit tests for the motion engine. Golden-vector integration tests live in
+// `tests/oracle_vectors.rs` and `tests/oracle_highres_vectors.rs`.
+
 use super::*;
 use crate::routing::EffectiveConfig;
 use crate::settings::{AppSettings, MotionOptions, Precision, WheelOutputMode};

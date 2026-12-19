@@ -4,7 +4,7 @@
   "suspend_desc": "Temporarily suspend all V3 motion, including app and monitor profiles, while retaining your choices. Compositor pacing returns to the legacy timer after restart.",
   "suspend_active": "Safety mode is active. Engine V3 choices below are saved preferences, not active native motion. A/B remains an independent simulation. Pulse falls back to QuinticOut.",
   "title": "Engine V3",
-  "description": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported Windows continuous wheel routes only.",
+  "description": "Choose a motion engine and optional precision controls. These options apply to supported Windows continuous wheel routes only.",
   "incompatible": "This route uses a legacy scheduler, instant scrolling or compatibility output. V3 motion is inactive.",
   "mode": "Motion engine",
   "mode_desc": "Choose the base algorithm; additional options are independent.",
@@ -200,9 +200,8 @@
  },
  "onboarding_intro": {
   "title": "Benvenuto in SmoothScroll",
-  "body": "In meno di un minuto la tua rotellina diventerà liscia come il burro. Scegli un percorso qui sotto.",
-  "just_smooth": "Rendilo solo fluido (consigliato)",
-  "guided": "Configuralo per me (3 passaggi rapidi)",
+  "body": "Una sensazione predefinita già calibrata — fluida e reattiva, senza preset da scegliere. Provala subito; potrai rifinirla più tardi.",
+  "start": "Inizia",
   "skip": "Salta — configurerò più tardi"
  },
  "stats": {
@@ -228,7 +227,7 @@
   "scroll": {
    "label": "Scorrimento",
    "title": "Scorrimento",
-   "description": "Attiva lo scorrimento fluido e scegli la sensazione."
+   "description": "Attiva lo scorrimento fluido e rifinisci la sensazione."
   },
   "devices": {
    "label": "Dispositivi",
@@ -265,29 +264,6 @@
    "title": "Statistiche di scorrimento",
    "description": "Analisi giornaliere dello scorrimento e ripartizione per app."
   }
- },
- "presets": {
-  "slow": "Lento",
-  "default": "Predefinito",
-  "fast": "Veloce",
-  "snappy": "Reattivo",
-  "mac_like": "Stile Mac",
-  "linear": "Lineare",
-  "office": "Ufficio",
-  "design": "Design",
-  "reading": "Lettura",
-  "slow_desc": "Passi brevi e lenti, facili da seguire",
-  "default_desc": "Consigliato per la maggior parte",
-  "fast_desc": "Scorre di più con un'inerzia morbida",
-  "snappy_desc": "Lontano e veloce, si ferma netto: ideale per il codice",
-  "mac_like_desc": "Scorrimento dolce in stile macOS per navigare",
-  "linear_desc": "Senza accelerazione, ogni scatto avanza uguale",
-  "office_desc": "Passi regolari per Word, Excel e PDF",
-  "design_desc": "Passi piccoli e precisi per Figma e Photoshop",
-  "reading_desc": "Passi piccoli e morbidi per articoli lunghi ed e-book",
-  "custom": "Impostazioni personalizzate",
-  "custom_hint": "Regola in {{tab}}",
-  "currently": "Attualmente: {{preset}}"
  },
  "settings": {
   "step_size": {
@@ -514,25 +490,12 @@
   "create_dialog": {
    "title": "Crea profilo",
    "desc": "Dai un nome al nuovo profilo. Potrai modificarne le impostazioni in seguito.",
-   "placeholder": "es. Veloce, Stile Mac, Lettura lenta"
+   "placeholder": "es. Veloce, Lettura, Lento"
   },
   "field": {
    "name": "Nome profilo",
    "name_desc": "Etichetta mostrata nell'elenco delle app"
-  },
-  "suggest": {
-   "title": "Suggerito per {{category}}",
-   "disable": "Disabilita smussatura",
-   "custom_preset": "Preset personalizzato ({{step}}px, {{ms}}ms)",
-   "use": "Usa suggerimento",
-   "pick_manually": "Scegli manualmente"
-  },
-  "apply_preset": "Applica preimpostazione…",
-  "apply_preset_confirm_title": "Sostituire le impostazioni attuali?",
-  "apply_preset_confirm_body": "Sovrascriverà dimensione passo, durata animazione, velocità massima e accelerazione massima.",
-  "apply_preset_confirm": "Sostituisci",
-  "preset": "Applica preset",
-  "preset_desc": "Sostituisci la sensazione di scorrimento con un preset in un clic. Regola i cursori qui sotto per rifinire."
+  }
  },
  "app_profiles": {
   "description": "Scegli come SmoothScroll si comporta in app specifiche. Un'associazione su un singolo monitor prevale su quella dell'app; quella dell'app prevale su quella del monitor; quella del monitor prevale sulle impostazioni globali.",
@@ -701,53 +664,11 @@
   }
  },
  "onboarding": {
-  "skip": "Salta",
   "back": "Indietro",
-  "next": "Avanti",
   "finish": "Va bene — termina",
-  "step1": {
-   "title": "Cosa fai principalmente?",
-   "subtitle": "Sceglieremo valori predefiniti adatti al tuo lavoro."
-  },
-  "step2": {
-   "title": "Come vuoi che si percepisca?",
-   "subtitle": "Scegli una sensazione di partenza. Potrai regolare in seguito."
-  },
   "step3": {
    "title": "Provalo",
    "subtitle": "Scorri l'area sottostante. Se ti piace, termina."
-  },
-  "use_case": {
-   "Reader": {
-    "label": "Lettura",
-    "help": "Articoli, PDF, pagine lunghe."
-   },
-   "Coder": {
-    "label": "Programmazione",
-    "help": "VS Code, JetBrains, terminali."
-   },
-   "Designer": {
-    "label": "Design",
-    "help": "Photoshop, Figma, editor video."
-   },
-   "General": {
-    "label": "Generale",
-    "help": "Un po' di tutto."
-   }
-  },
-  "feel": {
-   "Glide": {
-    "label": "Scorrevole",
-    "help": "Lento, stile mac, fluido."
-   },
-   "Balanced": {
-    "label": "Bilanciato",
-    "help": "Predefinito consigliato."
-   },
-   "Snappy": {
-    "label": "Reattivo",
-    "help": "Veloce, con poca inerzia."
-   }
   }
  },
  "error_boundary": {

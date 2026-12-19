@@ -132,6 +132,27 @@ pub fn load_settings(path: &Path, log_paths: &AppPaths) -> LoadedSettings {
             let disk_version = settings.settings_schema_version;
             let newer = disk_version > CURRENT_SCHEMA_VERSION;
             settings.sanitize();
+            // Presets were removed in favour of one built-in default feel.
+            // Configs still carrying one of the old preset value tables are
+            // upgraded once; custom hand-tuned settings are left alone.
+            if !newer {
+                let migration = settings.migrate_default_style();
+                if migration.changed {
+                    match migration.replaced_preset {
+                        Some(preset) => log_paths.log(&format!(
+                            "default style migration: old preset '{preset}' -> built-in default"
+                        )),
+                        None => log_paths.log(
+                            "default style migration: custom style kept, marker updated",
+                        ),
+                    }
+                    if let Err(err) = save_settings(path, &settings) {
+                        log_paths.log(&format!(
+                            "default style migration could not be persisted: {err}"
+                        ));
+                    }
+                }
+            }
             let write_lock = if newer {
                 Some(WriteLockInfo {
                     kind: WriteLockKind::NewerSchema,
@@ -244,6 +265,7 @@ pub fn parse_imported_settings(path: &Path) -> Result<AppSettings, String> {
     let mut settings: AppSettings =
         serde_json::from_value(candidate).map_err(|e| format!("unexpected settings shape: {e}"))?;
     settings.sanitize();
+    let _ = settings.migrate_default_style();
     Ok(settings)
 }
 
@@ -317,5 +339,120 @@ mod tests {
         let bad = dir.join("bad.json");
         fs::write(&bad, r#"{"hello": 1}"#).unwrap();
         assert!(parse_imported_settings(&bad).is_err());
+    }
+
+    #[test]
+    fn fresh_install_uses_the_single_builtin_style() {
+        let dir = tmp_dir("fresh-style");
+        let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+        let loaded = load_settings(&paths.settings, &paths);
+        let s = &loaded.settings;
+        assert!(!loaded.loaded_from_disk);
+        assert_eq!(s.style_default_version, 1);
+        assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 190.0, 20.0, 8.0));
+        assert_eq!(s.easing_mode, smoothscroll_core::settings::EasingMode::QuinticOut);
+        assert_eq!(s.motion_options.precision, smoothscroll_core::settings::Precision::Unit);
+        assert!(s.horizontal_smoothness);
+        assert!(s.compositor_pacing);
+    }
+
+    #[test]
+    fn old_preset_config_migrates_to_default_style_and_persists() {
+        let dir = tmp_dir("migrate-preset");
+        let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+        paths.ensure_dirs().unwrap();
+        // A migrated v1.41 config that still carried the removed Mac-like
+        // preset values (100/500/15/6) plus user preferences.
+        let old = r#"{
+          "settings_schema_version": 3,
+          "step_size_px": 100,
+          "animation_time_ms": 500,
+          "max_velocity": 15,
+          "acceleration_max": 6,
+          "easing_mode": "Pulse",
+          "motion_options": {"precision": "unit"},
+          "horizontal_smoothness": false,
+          "compositor_pacing": false,
+          "shift_wheel_behavior": "ConvertToHorizontal",
+          "onboarding_completed_at": 123,
+          "excluded_apps": ["foo.exe"]
+        }"#;
+        fs::write(&paths.settings, old).unwrap();
+
+        let loaded = load_settings(&paths.settings, &paths);
+        let s = &loaded.settings;
+        assert_eq!(s.style_default_version, 1);
+        assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 190.0, 20.0, 8.0));
+        assert_eq!(s.easing_mode, smoothscroll_core::settings::EasingMode::QuinticOut);
+        assert_eq!(s.motion_options.precision, smoothscroll_core::settings::Precision::Unit);
+        assert!(s.horizontal_smoothness);
+        assert!(s.compositor_pacing);
+        assert!(!s.suspend_v3_motion);
+        // User preferences are retained.
+        assert_eq!(s.shift_wheel_behavior, smoothscroll_core::settings::ShiftWheelBehavior::ConvertToHorizontal);
+        assert_eq!(s.onboarding_completed_at, Some(123));
+        assert_eq!(s.excluded_apps, vec!["foo.exe".to_owned()]);
+
+        // The migrated config was written back (so runtime and UI agree even
+        // if the user never opens settings).
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
+        assert_eq!(on_disk["style_default_version"], 1);
+        assert_eq!(on_disk["animation_time_ms"], 190.0);
+        assert_eq!(on_disk["step_size_px"], 144.0);
+        assert_eq!(on_disk["shift_wheel_behavior"], "ConvertToHorizontal");
+        assert!(fs::read_to_string(&paths.log_file).unwrap().contains("old preset 'mac_like'"));
+
+        // Loading again is a no-op (migration runs once).
+        let again = load_settings(&paths.settings, &paths);
+        assert_eq!(again.settings, loaded.settings);
+    }
+
+    #[test]
+    fn custom_style_config_is_not_overwritten_by_migration() {
+        let dir = tmp_dir("migrate-custom");
+        let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+        paths.ensure_dirs().unwrap();
+        let custom = r#"{
+          "settings_schema_version": 3,
+          "step_size_px": 111,
+          "animation_time_ms": 333,
+          "max_velocity": 7,
+          "acceleration_max": 3,
+          "easing_mode": "ExponentialOut",
+          "motion_options": {"precision": "unit"},
+          "horizontal_smoothness": false,
+          "compositor_pacing": false
+        }"#;
+        fs::write(&paths.settings, custom).unwrap();
+
+        let loaded = load_settings(&paths.settings, &paths);
+        let s = &loaded.settings;
+        assert_eq!(s.style_default_version, 1);
+        assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (111.0, 333.0, 7.0, 3.0));
+        assert_eq!(s.easing_mode, smoothscroll_core::settings::EasingMode::ExponentialOut);
+        assert!(!s.horizontal_smoothness);
+        assert!(!s.compositor_pacing);
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
+        assert_eq!(on_disk["style_default_version"], 1);
+        assert_eq!(on_disk["step_size_px"], 111.0);
+        assert!(fs::read_to_string(&paths.log_file).unwrap().contains("custom style kept"));
+    }
+
+    #[test]
+    fn importing_an_old_preset_backup_migrates_the_style() {
+        let dir = tmp_dir("import-migrate");
+        fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("old-preset.json");
+        fs::write(
+            &raw,
+            r#"{"settings_schema_version": 3, "step_size_px": 200, "animation_time_ms": 200, "max_velocity": 40, "acceleration_max": 14, "easing_mode": "Pulse"}"#,
+        )
+        .unwrap();
+        let imported = parse_imported_settings(&raw).unwrap();
+        assert_eq!(imported.style_default_version, 1);
+        assert_eq!((imported.step_size_px, imported.animation_time_ms), (144.0, 190.0));
+        assert_eq!(imported.easing_mode, smoothscroll_core::settings::EasingMode::QuinticOut);
     }
 }

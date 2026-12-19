@@ -4,11 +4,13 @@
 use serde_json::Value;
 use smoothscroll_core::engine::ScrollEngine;
 use smoothscroll_core::routing::{Axis, EffectiveConfig, InputSource, RouteFlags};
-use smoothscroll_core::settings::{AppSettings, Precision, WheelOutputMode};
+use smoothscroll_core::settings::{Precision, WheelOutputMode};
+
+mod support;
 
 fn run_vector(v: &Value) -> (Vec<[i32; 2]>, [i32; 2]) {
     let settings_val = &v["settings"];
-    let s: AppSettings = serde_json::from_value(settings_val.clone()).expect("settings parse");
+    let s = support::vector_settings(settings_val);
     let mut eff = EffectiveConfig::default_from(&s);
     eff.v3_active = s.v3_native_active();
     eff.quantum = if s.wheel_output_mode == WheelOutputMode::PreserveWholeNotches {

@@ -4,7 +4,7 @@
   "suspend_desc": "Temporarily suspend all V3 motion, including app and monitor profiles, while retaining your choices. Compositor pacing returns to the legacy timer after restart.",
   "suspend_active": "Safety mode is active. Engine V3 choices below are saved preferences, not active native motion. A/B remains an independent simulation. Pulse falls back to QuinticOut.",
   "title": "Engine V3",
-  "description": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported Windows continuous wheel routes only.",
+  "description": "Choose a motion engine and optional precision controls. These options apply to supported Windows continuous wheel routes only.",
   "incompatible": "This route uses a legacy scheduler, instant scrolling or compatibility output. V3 motion is inactive.",
   "mode": "Motion engine",
   "mode_desc": "Choose the base algorithm; additional options are independent.",
@@ -200,9 +200,8 @@
  },
  "onboarding_intro": {
   "title": "Bem-vindo ao SmoothScroll",
-  "body": "Em menos de um minuto, sua roda ficará suave como manteiga. Escolha um caminho abaixo.",
-  "just_smooth": "Apenas suavizar (recomendado)",
-  "guided": "Configure para mim (3 passos rápidos)",
+  "body": "Uma sensação padrão já ajustada — suave e responsiva, sem predefinições para escolher. Experimente agora; você pode ajustar depois.",
+  "start": "Começar",
   "skip": "Pular — configurarei depois"
  },
  "stats": {
@@ -228,7 +227,7 @@
   "scroll": {
    "label": "Rolagem",
    "title": "Rolagem",
-   "description": "Ative a rolagem suave e escolha a sensação."
+   "description": "Ative a rolagem suave e ajuste a sensação."
   },
   "devices": {
    "label": "Dispositivos",
@@ -265,29 +264,6 @@
    "title": "Estatísticas de rolagem",
    "description": "Análises diárias de rolagem e detalhamento por aplicativo."
   }
- },
- "presets": {
-  "slow": "Lento",
-  "default": "Padrão",
-  "fast": "Rápido",
-  "snappy": "Ágil",
-  "mac_like": "Estilo Mac",
-  "linear": "Linear",
-  "office": "Escritório",
-  "design": "Design",
-  "reading": "Leitura",
-  "slow_desc": "Passos curtos e lentos, fáceis de acompanhar",
-  "default_desc": "Recomendado para a maioria",
-  "fast_desc": "Rola mais longe com inércia suave",
-  "snappy_desc": "Longe e rápido, para firme — ótimo para código",
-  "mac_like_desc": "Deslize suave estilo macOS para navegar",
-  "linear_desc": "Sem aceleração, cada passo anda o mesmo",
-  "office_desc": "Passos regulares para Word, Excel e PDF",
-  "design_desc": "Passos pequenos e precisos para Figma e Photoshop",
-  "reading_desc": "Passos pequenos e suaves para textos longos e e-books",
-  "custom": "Configurações personalizadas",
-  "custom_hint": "Ajustar em {{tab}}",
-  "currently": "Atualmente: {{preset}}"
  },
  "settings": {
   "step_size": {
@@ -514,25 +490,12 @@
   "create_dialog": {
    "title": "Criar perfil",
    "desc": "Dê um nome ao novo perfil. Você poderá editar suas configurações em seguida.",
-   "placeholder": "ex. Rápido, Estilo Mac, Leitura lenta"
+   "placeholder": "ex. Rápido, Leitura, Devagar"
   },
   "field": {
    "name": "Nome do perfil",
    "name_desc": "Rótulo amigável exibido na lista de aplicativos"
-  },
-  "suggest": {
-   "title": "Sugerido para {{category}}",
-   "disable": "Desativar suavização",
-   "custom_preset": "Predefinição personalizada ({{step}}px, {{ms}}ms)",
-   "use": "Usar sugestão",
-   "pick_manually": "Escolher manualmente"
-  },
-  "apply_preset": "Aplicar predefinição…",
-  "apply_preset_confirm_title": "Substituir as configurações atuais?",
-  "apply_preset_confirm_body": "Isso sobrescreverá o tamanho do passo, o tempo de animação, a velocidade máxima e a aceleração máxima.",
-  "apply_preset_confirm": "Substituir",
-  "preset": "Aplicar predefinição",
-  "preset_desc": "Substitua a sensação de rolagem com uma predefinição de um clique. Ajuste os controles abaixo para refinar."
+  }
  },
  "app_profiles": {
   "description": "Escolha como o SmoothScroll se comporta em aplicativos específicos. Uma vinculação em um monitor prevalece sobre a do aplicativo; a do aplicativo prevalece sobre a do monitor; a do monitor prevalece sobre o padrão global.",
@@ -701,53 +664,11 @@
   }
  },
  "onboarding": {
-  "skip": "Pular",
   "back": "Voltar",
-  "next": "Próximo",
   "finish": "Parece bom — concluir",
-  "step1": {
-   "title": "O que você faz principalmente?",
-   "subtitle": "Escolheremos padrões inteligentes para o seu trabalho."
-  },
-  "step2": {
-   "title": "Como deve ser a sensação?",
-   "subtitle": "Escolha uma sensação inicial. Você pode ajustar depois."
-  },
   "step3": {
    "title": "Experimente",
    "subtitle": "Role a área abaixo. Se parecer certo, conclua."
-  },
-  "use_case": {
-   "Reader": {
-    "label": "Leitura",
-    "help": "Artigos, PDFs, páginas longas."
-   },
-   "Coder": {
-    "label": "Programação",
-    "help": "VS Code, JetBrains, terminais."
-   },
-   "Designer": {
-    "label": "Design",
-    "help": "Photoshop, Figma, editores de vídeo."
-   },
-   "General": {
-    "label": "Geral",
-    "help": "Mistura de tudo."
-   }
-  },
-  "feel": {
-   "Glide": {
-    "label": "Deslizante",
-    "help": "Lento, estilo mac, suave."
-   },
-   "Balanced": {
-    "label": "Equilibrada",
-    "help": "Padrão recomendado."
-   },
-   "Snappy": {
-    "label": "Ágil",
-    "help": "Rápido, com pouca inércia."
-   }
   }
  },
  "error_boundary": {

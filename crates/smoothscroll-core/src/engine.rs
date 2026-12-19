@@ -1727,6 +1727,9 @@ mod tests {
         s.acceleration_max = 10.0;
         s.tail_to_head_ratio = 5.0;
         s.easing_mode = EasingMode::QuinticOut;
+        // The engine tests pin the original v1.41 engine defaults (12-unit
+        // quantisation); the app's default style now uses Fine precision.
+        s.motion_options.precision = Precision::Legacy;
         s
     }
 

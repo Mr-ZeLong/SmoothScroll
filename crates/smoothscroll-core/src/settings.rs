@@ -9,11 +9,56 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+/// Version of the single built-in scroll feel. Configs written before the
+/// presets were removed (version 0) are migrated once; see
+/// [`AppSettings::migrate_default_style`].
+pub const CURRENT_STYLE_VERSION: u32 = 1;
 pub const DEFAULT_PROFILE_ID: &str = "default";
 /// Value stored in `app_profiles` to disable smoothing for an app.
 pub const PROFILE_DISABLED: &str = "__disabled__";
 /// Sentinel used by the UI for "all monitors" when assigning an app profile.
 pub const ALL_MONITORS: &str = "__all__";
+
+// The single built-in default feel (the "Xiaomi-like" tuning): immediate onset
+// and a short, crisp QuinticOut settle at 1 px output precision. Compared with
+// a long glide such as the removed Mac-like preset (T=500 ms), it reaches half
+// of the travel in ~25 ms at 120 Hz and finishes in ~190 ms, while still
+// emitting every pixel. See `docs/research/xiaomi-feel.md`.
+pub const DEFAULT_STYLE_STEP_PX: f64 = 144.0;
+pub const DEFAULT_STYLE_ANIMATION_MS: f64 = 190.0;
+pub const DEFAULT_STYLE_MAX_VELOCITY: f64 = 20.0;
+pub const DEFAULT_STYLE_ACCELERATION_MAX: f64 = 8.0;
+pub const DEFAULT_STYLE_TAIL_RATIO: f64 = 5.0;
+
+/// Outcome of the one-time preset-to-single-default style migration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StyleMigration {
+    /// The config was upgraded and should be written back to disk.
+    pub changed: bool,
+    /// Removed preset whose four feel sliders matched, if any.
+    pub replaced_preset: Option<&'static str>,
+}
+
+/// The four feel sliders of every preset that existed before the presets were
+/// removed from the app. Only used to recognise old configs in the one-time
+/// migration to the single default style.
+const REMOVED_PRESETS: &[(&str, [f64; 4])] = &[
+    ("slow", [80.0, 600.0, 10.0, 4.0]),
+    ("default", [144.0, 220.0, 20.0, 10.0]),
+    ("fast", [160.0, 280.0, 30.0, 10.0]),
+    ("snappy", [200.0, 200.0, 40.0, 14.0]),
+    ("mac_like", [100.0, 500.0, 15.0, 6.0]),
+    ("linear", [120.0, 360.0, 5.0, 1.0]),
+    ("office", [120.0, 250.0, 15.0, 4.0]),
+    ("design", [60.0, 150.0, 5.0, 1.0]),
+    ("reading", [90.0, 450.0, 12.0, 3.0]),
+];
+
+/// Missing `style_default_version` fields (configs written before presets were
+/// removed) must deserialize as 0 so the migration runs exactly once.
+fn legacy_style_version() -> u32 {
+    0
+}
 
 macro_rules! string_enum {
     (
@@ -403,6 +448,10 @@ pub fn default_known_games() -> Vec<String> {
 #[serde(default)]
 pub struct AppSettings {
     pub settings_schema_version: u32,
+    /// Version of the built-in default feel; 0/missing means a pre-preset-removal
+    /// config that should be checked by `migrate_default_style`.
+    #[serde(default = "legacy_style_version")]
+    pub style_default_version: u32,
     pub enabled: bool,
     pub step_size_px: f64,
     pub animation_time_ms: f64,
@@ -474,19 +523,23 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             settings_schema_version: CURRENT_SCHEMA_VERSION,
+            style_default_version: CURRENT_STYLE_VERSION,
             enabled: true,
-            step_size_px: 144.0,
-            animation_time_ms: 220.0,
+            step_size_px: DEFAULT_STYLE_STEP_PX,
+            animation_time_ms: DEFAULT_STYLE_ANIMATION_MS,
             animation_time_enabled: true,
-            acceleration_max: 10.0,
-            max_velocity: 20.0,
-            tail_to_head_ratio: 5.0,
+            acceleration_max: DEFAULT_STYLE_ACCELERATION_MAX,
+            max_velocity: DEFAULT_STYLE_MAX_VELOCITY,
+            tail_to_head_ratio: DEFAULT_STYLE_TAIL_RATIO,
             animation_easing: true,
             easing_mode: EasingMode::QuinticOut,
-            horizontal_smoothness: false,
+            horizontal_smoothness: true,
             shift_wheel_behavior: ShiftWheelBehavior::Preserve,
             wheel_output_mode: WheelOutputMode::SmoothPulses,
-            motion_options: MotionOptions::default(),
+            motion_options: MotionOptions {
+                precision: Precision::Unit,
+                ..MotionOptions::default()
+            },
             horizontal_invert: false,
             reverse_wheel_direction: false,
             direction_sync_enabled: false,
@@ -499,7 +552,7 @@ impl Default for AppSettings {
             show_tray_icon_state: true,
             excluded_apps: Vec::new(),
             engine_timing: EngineTiming::Windows,
-            compositor_pacing: false,
+            compositor_pacing: true,
             suspend_v3_motion: false,
             discrete_wheel_apps: Vec::new(),
             profiles: Vec::new(),
@@ -542,6 +595,73 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Reset every feel-related field to the single built-in default style.
+    ///
+    /// Used by the one-time preset migration and by the setup wizard. It does
+    /// not touch app-specific preferences such as Shift+wheel behaviour,
+    /// direction, hotkeys, exclusions, profiles or startup options. Safety mode
+    /// and legacy timing are cleared because they would otherwise override the
+    /// default feel.
+    pub fn apply_default_style(&mut self) {
+        self.step_size_px = DEFAULT_STYLE_STEP_PX;
+        self.animation_time_ms = DEFAULT_STYLE_ANIMATION_MS;
+        self.animation_time_enabled = true;
+        self.animation_easing = true;
+        self.acceleration_max = DEFAULT_STYLE_ACCELERATION_MAX;
+        self.max_velocity = DEFAULT_STYLE_MAX_VELOCITY;
+        self.tail_to_head_ratio = DEFAULT_STYLE_TAIL_RATIO;
+        self.easing_mode = EasingMode::QuinticOut;
+        self.motion_options = MotionOptions {
+            precision: Precision::Unit,
+            ..MotionOptions::default()
+        };
+        self.horizontal_smoothness = true;
+        self.compositor_pacing = true;
+        self.wheel_output_mode = WheelOutputMode::SmoothPulses;
+        self.engine_timing = EngineTiming::Windows;
+        self.suspend_v3_motion = false;
+        self.style_default_version = CURRENT_STYLE_VERSION;
+    }
+
+    fn matches_removed_preset(&self) -> Option<&'static str> {
+        let current = [
+            self.step_size_px,
+            self.animation_time_ms,
+            self.max_velocity,
+            self.acceleration_max,
+        ];
+        REMOVED_PRESETS
+            .iter()
+            .find(|(_, params)| {
+                params
+                    .iter()
+                    .zip(current.iter())
+                    .all(|(a, b)| (a - b).abs() < 1e-9)
+            })
+            .map(|(name, _)| *name)
+    }
+
+    /// One-time upgrade from the removed preset styles to the single default
+    /// feel. Configs whose four feel sliders exactly match one of the removed
+    /// presets are switched to the new default; custom hand-tuned values are
+    /// left untouched. The style version marker is bumped either way.
+    ///
+    pub fn migrate_default_style(&mut self) -> StyleMigration {
+        if self.style_default_version >= CURRENT_STYLE_VERSION {
+            return StyleMigration::default();
+        }
+        let replaced = self.matches_removed_preset();
+        if replaced.is_some() {
+            self.apply_default_style();
+        } else {
+            self.style_default_version = CURRENT_STYLE_VERSION;
+        }
+        StyleMigration {
+            changed: true,
+            replaced_preset: replaced,
+        }
+    }
+
     /// Derive the active motion mode exactly like the Tauri frontend did:
     /// Adaptive > Physics > Pulse (easing_mode Pulse with easing enabled) > Legacy.
     pub fn motion_mode(&self) -> MotionMode {
@@ -1011,6 +1131,9 @@ mod tests {
         }"#;
         let settings: AppSettings = serde_json::from_str(sample).unwrap();
         assert!(settings.enabled);
+        // Pre-preset-removal configs have no style marker and stay legacy-only
+        // until the app runs the one-time migration.
+        assert_eq!(settings.style_default_version, 0);
         assert_eq!(settings.motion_mode(), MotionMode::Pulse);
         assert_eq!(settings.motion_options.precision, Precision::Unit);
         assert!(settings.v3_native_active());
@@ -1065,6 +1188,141 @@ mod tests {
         assert_eq!(settings.motion_mode(), MotionMode::Adaptive);
         settings.suspend_v3_motion = true;
         assert!(!settings.v3_native_active());
+    }
+
+    #[test]
+    fn single_default_style_is_the_tuned_low_latency_profile() {
+        let s = AppSettings::default();
+        assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
+        assert_eq!(
+            (
+                s.step_size_px,
+                s.animation_time_ms,
+                s.max_velocity,
+                s.acceleration_max,
+                s.tail_to_head_ratio,
+            ),
+            (144.0, 190.0, 20.0, 8.0, 5.0)
+        );
+        assert_eq!(s.easing_mode, EasingMode::QuinticOut);
+        assert_eq!(s.motion_options.precision, Precision::Unit);
+        assert!(!s.motion_options.physics);
+        assert!(!s.motion_options.adaptive);
+        assert!(s.animation_easing);
+        assert!(s.horizontal_smoothness);
+        assert!(s.compositor_pacing);
+        assert_eq!(s.wheel_output_mode, WheelOutputMode::SmoothPulses);
+        // Legacy easing + Fine output: immediate ease-out, not the V3-native path.
+        assert_eq!(s.motion_mode(), MotionMode::Legacy);
+        assert!(!s.v3_native_active());
+    }
+
+    fn old_config_with_style(params: [f64; 4], easing: &str) -> AppSettings {
+        let mut raw = serde_json::to_value(AppSettings::default()).unwrap();
+        raw.as_object_mut().unwrap().remove("style_default_version");
+        raw["step_size_px"] = params[0].into();
+        raw["animation_time_ms"] = params[1].into();
+        raw["max_velocity"] = params[2].into();
+        raw["acceleration_max"] = params[3].into();
+        raw["easing_mode"] = easing.into();
+        raw["motion_options"]["precision"] = "unit".into();
+        raw["motion_options"]["physics"] = true.into();
+        raw["horizontal_smoothness"] = false.into();
+        raw["compositor_pacing"] = false.into();
+        raw["suspend_v3_motion"] = true.into();
+        raw["shift_wheel_behavior"] = "ConvertToHorizontal".into();
+        raw["excluded_apps"] = serde_json::json!(["game.exe"]);
+        serde_json::from_value(raw).unwrap()
+    }
+
+    #[test]
+    fn removed_preset_configs_migrate_once_to_default_style() {
+        for (preset, params) in REMOVED_PRESETS {
+            let mut s = old_config_with_style(*params, "Pulse".into());
+            assert_eq!(s.style_default_version, 0);
+            let migration = s.migrate_default_style();
+            assert!(migration.changed, "{preset}");
+            assert_eq!(migration.replaced_preset, Some(*preset), "{preset}");
+            assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
+            assert_eq!(
+                (
+                    s.step_size_px,
+                    s.animation_time_ms,
+                    s.max_velocity,
+                    s.acceleration_max,
+                    s.tail_to_head_ratio,
+                ),
+                (144.0, 190.0, 20.0, 8.0, 5.0),
+                "{preset}"
+            );
+            assert_eq!(s.easing_mode, EasingMode::QuinticOut, "{preset}");
+            assert_eq!(s.motion_options.precision, Precision::Unit, "{preset}");
+            assert!(!s.motion_options.physics, "{preset}");
+            assert!(s.horizontal_smoothness, "{preset}");
+            assert!(s.compositor_pacing, "{preset}");
+            assert!(!s.suspend_v3_motion, "{preset}");
+            assert_eq!(s.wheel_output_mode, WheelOutputMode::SmoothPulses, "{preset}");
+            // Unrelated preferences survive the migration.
+            assert_eq!(s.shift_wheel_behavior, ShiftWheelBehavior::ConvertToHorizontal);
+            assert_eq!(s.excluded_apps, vec!["game.exe".to_owned()]);
+            // Idempotent.
+            let again = s.migrate_default_style();
+            assert!(!again.changed, "{preset}");
+            assert_eq!(again.replaced_preset, None, "{preset}");
+        }
+    }
+
+    #[test]
+    fn custom_style_config_is_kept_by_migration() {
+        let mut s = old_config_with_style([111.0, 333.0, 7.0, 3.0], "ExponentialOut".into());
+        let before = (
+            s.step_size_px,
+            s.animation_time_ms,
+            s.max_velocity,
+            s.acceleration_max,
+            s.easing_mode,
+            s.animation_easing,
+            s.horizontal_smoothness,
+            s.compositor_pacing,
+        );
+        let migration = s.migrate_default_style();
+        assert!(migration.changed);
+        assert_eq!(migration.replaced_preset, None);
+        assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
+        assert_eq!(
+            (
+                s.step_size_px,
+                s.animation_time_ms,
+                s.max_velocity,
+                s.acceleration_max,
+                s.easing_mode,
+                s.animation_easing,
+                s.horizontal_smoothness,
+                s.compositor_pacing,
+            ),
+            before
+        );
+        assert!(!s.migrate_default_style().changed);
+    }
+
+    #[test]
+    fn apply_default_style_restores_the_built_in_feel() {
+        let mut s = old_config_with_style([100.0, 500.0, 15.0, 6.0], "Pulse".into());
+        s.apply_default_style();
+        let d = AppSettings::default();
+        assert_eq!(s.step_size_px, d.step_size_px);
+        assert_eq!(s.animation_time_ms, d.animation_time_ms);
+        assert_eq!(s.max_velocity, d.max_velocity);
+        assert_eq!(s.acceleration_max, d.acceleration_max);
+        assert_eq!(s.tail_to_head_ratio, d.tail_to_head_ratio);
+        assert_eq!(s.easing_mode, d.easing_mode);
+        assert_eq!(s.motion_options, d.motion_options);
+        assert_eq!(s.horizontal_smoothness, d.horizontal_smoothness);
+        assert_eq!(s.compositor_pacing, d.compositor_pacing);
+        assert_eq!(s.wheel_output_mode, d.wheel_output_mode);
+        assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
+        // Still a user preference.
+        assert_eq!(s.shift_wheel_behavior, ShiftWheelBehavior::ConvertToHorizontal);
     }
 
     #[test]

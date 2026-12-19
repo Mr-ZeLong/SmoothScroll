@@ -4,7 +4,7 @@
     "suspend_desc": "暂时停用所有 V3 运动（包括应用与显示器配置），但保留你的偏好设置。合成器节拍会回退到传统计时器。",
     "suspend_active": "安全模式已启用。下方的 V3 选项仅作为保存的偏好，当前不会生效。",
     "title": "引擎 V3",
-    "description": "选择运动引擎与可选的精度控制。现有默认值保持不变；以下选项只影响支持 V3 的路线。",
+    "description": "选择运动引擎与可选的精度控制。以下选项只影响支持 V3 的路线。",
     "incompatible": "此路径使用旧版调度器、即时滚动或兼容输出，V3 运动未启用。",
     "mode": "运动引擎",
     "mode_desc": "选择基础算法；附加选项相互独立。",
@@ -14,7 +14,7 @@
     "mode_adaptive": "Adaptive",
     "pulse_desc": "归一化 Pulse 缓动，塑造滚轮运动的起止节奏。",
     "precision": "输出精度",
-    "precision_desc": "Fine 使用 1 个滚轮单位输出；部分应用需要更大的脉冲。Legacy 保留旧的 12 单位路线。",
+    "precision_desc": "Fine 使用 1 个滚轮单位输出；部分应用需要更大的脉冲。12 单位输出保留旧的粗粒度路线；任意引擎搭配 Fine 都可获得 1 px 细腻步进。",
     "precision_legacy": "Legacy (12)",
     "precision_fine": "Fine (1)",
     "precision_explicit": "V3 (12)",
@@ -49,11 +49,11 @@
     "compare_error": "无法初始化对比，请重试。",
     "play": "播放对比",
     "reset_preview": "重置预览",
-    "description_cross_platform": "选择运动引擎与可选的精度控制。现有默认值保持不变；以下选项只影响支持 V3 的路线。",
+    "description_cross_platform": "选择运动引擎与可选的精度控制。以下选项只影响支持 V3 的路线。",
     "output_rows": "输出帧",
     "pacing_worker": "当前节拍",
     "remember": "提示：切换引擎或精度后，A/B 对比会立即重新计算。",
-    "legacy_desc": "经典缓动曲线（Cubic/Quintic/Exponential）配合 12 单位输出，完全沿用旧版行为。"
+    "legacy_desc": "经典缓动曲线（Cubic/Quintic/Exponential）；输出精度由下方单独选择。"
   },
   "app": {
     "title": "SmoothScroll",
@@ -204,9 +204,8 @@
   },
   "onboarding_intro": {
     "title": "欢迎使用 SmoothScroll",
-    "body": "我们将在一分钟内让您的滚轮变得丝滑顺畅。请在下方选择一种方式。",
-    "just_smooth": "直接平滑(推荐)",
-    "guided": "为我调整(3 个快捷步骤)",
+    "body": "一套调好的默认手感：丝滑、跟手，不用选预设。先试一试，之后随时可以微调。",
+    "start": "开始使用",
     "skip": "跳过 — 稍后设置"
   },
   "stats": {
@@ -232,7 +231,7 @@
     "scroll": {
       "label": "滚动",
       "title": "滚动",
-      "description": "开启平滑滚动并选择你喜欢的手感。"
+      "description": "开启平滑滚动并微调滚动手感。"
     },
     "devices": {
       "label": "设备",
@@ -269,29 +268,6 @@
       "title": "滚动统计",
       "description": "每日滚动分析和按应用细分。"
     }
-  },
-  "presets": {
-    "slow": "慢速",
-    "default": "默认",
-    "fast": "快速",
-    "snappy": "极速",
-    "mac_like": "Mac 风格",
-    "linear": "线性",
-    "office": "办公",
-    "design": "设计",
-    "reading": "阅读",
-    "slow_desc": "步幅短、速度慢，易于跟读",
-    "default_desc": "推荐大多数人使用",
-    "fast_desc": "滚得更远，惯性顺滑",
-    "snappy_desc": "又远又快，停得干脆，适合编程",
-    "mac_like_desc": "macOS 式轻柔滑动，适合浏览",
-    "linear_desc": "无加速，每格滚动距离相同",
-    "office_desc": "适合 Word、Excel 和 PDF 的均匀步幅",
-    "design_desc": "适合 Figma、Photoshop 的小而精准步幅",
-    "reading_desc": "适合长文和电子书的小而柔和步幅",
-    "custom": "自定义设置",
-    "custom_hint": "在{{tab}}中调整",
-    "currently": "当前：{{preset}}"
   },
   "settings": {
     "step_size": {
@@ -518,25 +494,12 @@
     "create_dialog": {
       "title": "创建配置",
       "desc": "为新配置命名，下一步可编辑其设置。",
-      "placeholder": "例如：快速、Mac 风格、慢速阅读"
+      "placeholder": "例如：快速、阅读、慢速"
     },
     "field": {
       "name": "配置名称",
       "name_desc": "在应用列表中显示的友好标签"
-    },
-    "suggest": {
-      "title": "为 {{category}} 推荐",
-      "disable": "禁用平滑滚动",
-      "custom_preset": "自定义预设（{{step}}px，{{ms}}ms）",
-      "use": "使用建议",
-      "pick_manually": "手动选择"
-    },
-    "apply_preset": "应用预设…",
-    "apply_preset_confirm_title": "替换当前设置？",
-    "apply_preset_confirm_body": "这将覆盖步长、动画时长、最大速度和最大加速度。",
-    "apply_preset_confirm": "替换",
-    "preset": "应用预设",
-    "preset_desc": "一键使用预设覆盖滚动手感。可通过下方滑块进行微调。"
+    }
   },
   "app_profiles": {
     "description": "选择 SmoothScroll 在特定应用中的行为方式。单个显示器上的绑定优先于应用绑定；应用绑定优先于显示器绑定；显示器绑定优先于全局默认设置。",
@@ -705,53 +668,11 @@
     }
   },
   "onboarding": {
-    "skip": "跳过",
     "back": "返回",
-    "next": "下一步",
     "finish": "看起来不错 — 完成",
-    "step1": {
-      "title": "您主要做什么?",
-      "subtitle": "我们将为您的工作选择智能默认值。"
-    },
-    "step2": {
-      "title": "您希望的手感如何?",
-      "subtitle": "选择一种起始手感。稍后可以微调。"
-    },
     "step3": {
       "title": "试用一下",
       "subtitle": "滚动下方区域。如果感觉良好,请完成。"
-    },
-    "use_case": {
-      "Reader": {
-        "label": "阅读",
-        "help": "文章、PDF、长页面。"
-      },
-      "Coder": {
-        "label": "编码",
-        "help": "VS Code、JetBrains、终端。"
-      },
-      "Designer": {
-        "label": "设计",
-        "help": "Photoshop、Figma、视频编辑器。"
-      },
-      "General": {
-        "label": "通用",
-        "help": "各种用途的混合。"
-      }
-    },
-    "feel": {
-      "Glide": {
-        "label": "滑行",
-        "help": "缓慢、Mac 风格、平滑。"
-      },
-      "Balanced": {
-        "label": "平衡",
-        "help": "推荐的默认值。"
-      },
-      "Snappy": {
-        "label": "迅捷",
-        "help": "快速、惯性少。"
-      }
     }
   },
   "error_boundary": {

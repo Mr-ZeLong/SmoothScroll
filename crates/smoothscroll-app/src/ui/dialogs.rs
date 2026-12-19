@@ -6,15 +6,14 @@ use eframe::egui::{
     Stroke, Ui, Vec2,
 };
 use smoothscroll_core::engine::ScrollEngine;
-use smoothscroll_core::presets::{
-    self, OnboardingFeel, PresetId, UseCase,
-};
 use smoothscroll_core::routing::{
     resolve_route, Axis, EffectiveConfig, InputSource, RouteFlags, RouteInput,
 };
 use smoothscroll_core::settings::{
     canonical_process_key, display_process_name, AppSettings, EasingMode, MotionOptions, Precision,
-    ScrollProfile, ShiftWheelBehavior, WheelOutputMode, ALL_MONITORS, PROFILE_DISABLED,
+    ScrollProfile, ShiftWheelBehavior, WheelOutputMode, ALL_MONITORS,
+    DEFAULT_STYLE_ACCELERATION_MAX, DEFAULT_STYLE_ANIMATION_MS, DEFAULT_STYLE_MAX_VELOCITY,
+    DEFAULT_STYLE_STEP_PX, DEFAULT_STYLE_TAIL_RATIO, PROFILE_DISABLED,
 };
 use smoothscroll_platform as platform;
 use smoothscroll_platform::RunningApp;
@@ -32,9 +31,7 @@ use crate::shared::{Tab, UiEvent};
 
 pub struct OnboardingState {
     pub step: u8,
-    pub use_case: UseCase,
-    pub feel: OnboardingFeel,
-    pub guided: bool,
+    /// The single built-in default feel has been applied for the try-it step.
     pub applied: bool,
     pub scroll_px: f32,
     pub scroll_anim: f32,
@@ -44,9 +41,6 @@ impl OnboardingState {
     pub fn new() -> Self {
         Self {
             step: 0,
-            use_case: UseCase::General,
-            feel: OnboardingFeel::Balanced,
-            guided: false,
             applied: false,
             scroll_px: 0.0,
             scroll_anim: 0.0,
@@ -539,17 +533,9 @@ impl SmoothApp {
         };
         let p = self.p;
         let step = state.step;
-        let use_case = state.use_case;
-        let feel = state.feel;
-        let guided = state.guided;
-        let applied = state.applied;
-        let mut close = false;
-        let mut next = false;
         let mut back = false;
         let mut skip = false;
-        let mut quick = false;
-        let mut choose_case: Option<UseCase> = None;
-        let mut choose_feel: Option<OnboardingFeel> = None;
+        let mut start = false;
         let mut finish = false;
 
         egui::Window::new("SmoothScroll")
@@ -560,97 +546,19 @@ impl SmoothApp {
             .show(ctx, |ui| {
                 ui.set_width(600.0);
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
+                match step {
+                    0 => {
                         ui.label(
-                            RichText::new(self.t("native.welcome_title"))
+                            RichText::new(self.t("onboarding_intro.title"))
                                 .font(bold_font(20.0))
                                 .color(p.text),
                         );
-                        ui.label(
-                            RichText::new(self.t("native.welcome_body"))
-                                .font(regular_font(12.5))
-                                .color(p.muted),
-                        );
-                    });
-                });
-                ui.add_space(10.0);
-                w::hsep(ui, &p);
-                ui.add_space(8.0);
-                match step {
-                    0 => {
-                        w::subheading(ui, &p, &self.t("onboarding_intro.title"));
+                        ui.add_space(2.0);
                         w::muted(ui, &p, &self.t("onboarding_intro.body"));
-                        ui.add_space(10.0);
-                        if w::primary_button(ui, &p, &self.t("onboarding_intro.just_smooth"), true) {
-                            quick = true;
+                        ui.add_space(12.0);
+                        if w::primary_button(ui, &p, &self.t("onboarding_intro.start"), true) {
+                            start = true;
                         }
-                        ui.add_space(4.0);
-                        if w::secondary_button(ui, &p, &self.t("onboarding_intro.guided"), true) {
-                            next = true;
-                        }
-                    }
-                    1 => {
-                        w::subheading(ui, &p, &self.t("onboarding.step1.title"));
-                        w::muted(ui, &p, &self.t("onboarding.step1.subtitle"));
-                        ui.add_space(10.0);
-                        for case in [UseCase::Reader, UseCase::Coder, UseCase::Designer, UseCase::General] {
-                            let key = format!("onboarding.use_case.{case:?}");
-                            let selected = use_case == case;
-                            let resp = w::choice_card(
-                                ui,
-                                &p,
-                                &self.t(&format!("{key}.label")),
-                                &self.t(&format!("{key}.help")),
-                                selected,
-                            );
-                            if resp {
-                                choose_case = Some(case);
-                            }
-                            ui.add_space(4.0);
-                        }
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if w::secondary_button(ui, &p, &self.t("native.back"), true) {
-                                back = true;
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if w::primary_button(ui, &p, &self.t("onboarding.next"), true) {
-                                    next = true;
-                                }
-                            });
-                        });
-                    }
-                    2 => {
-                        w::subheading(ui, &p, &self.t("onboarding.step2.title"));
-                        w::muted(ui, &p, &self.t("onboarding.step2.subtitle"));
-                        ui.add_space(10.0);
-                        for feel_opt in [OnboardingFeel::Glide, OnboardingFeel::Balanced, OnboardingFeel::Snappy] {
-                            let key = format!("onboarding.feel.{feel_opt:?}");
-                            let selected = feel == feel_opt;
-                            let resp = w::choice_card(
-                                ui,
-                                &p,
-                                &self.t(&format!("{key}.label")),
-                                &self.t(&format!("{key}.help")),
-                                selected,
-                            );
-                            if resp {
-                                choose_feel = Some(feel_opt);
-                            }
-                            ui.add_space(4.0);
-                        }
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if w::secondary_button(ui, &p, &self.t("native.back"), true) {
-                                back = true;
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if w::primary_button(ui, &p, &self.t("onboarding.next"), true) {
-                                    next = true;
-                                }
-                            });
-                        });
                     }
                     _ => {
                         w::subheading(ui, &p, &self.t("onboarding.step3.title"));
@@ -659,11 +567,11 @@ impl SmoothApp {
                         self.onboarding_try_card(ui);
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            if w::secondary_button(ui, &p, &self.t("native.back"), true) {
+                            if w::secondary_button(ui, &p, &self.t("onboarding.back"), true) {
                                 back = true;
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if w::primary_button(ui, &p, &self.t("native.welcome_done"), true) {
+                                if w::primary_button(ui, &p, &self.t("onboarding.finish"), true) {
                                     finish = true;
                                 }
                             });
@@ -672,75 +580,48 @@ impl SmoothApp {
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let step_num = match step {
-                        0 => 1,
-                        1 => 2,
-                        2 => 3,
-                        _ => 4,
-                    };
-                    w::tiny(ui, &p, &format!("{step_num} / 4"));
+                    let step_num = if step == 0 { 1 } else { 2 };
+                    w::tiny(ui, &p, &format!("{step_num} / 2"));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if w::link_button(ui, &p, &self.t("native.welcome_skip")) {
+                        if w::link_button(ui, &p, &self.t("onboarding_intro.skip")) {
                             skip = true;
                         }
                     });
                 });
             });
 
-        if let Some(case) = choose_case {
-            state.use_case = case;
-        }
-        if let Some(feel_opt) = choose_feel {
-            state.feel = feel_opt;
-        }
-        if quick {
-            state.guided = false;
-            state.applied = false;
-            state.step = 3;
+        if start {
+            // Apply the single built-in feel before showing the try-it card so
+            // the preview is truthful even when re-running the wizard from
+            // custom settings. Finishing keeps it; skipping keeps it too.
+            self.patch(|s| s.apply_default_style());
+            state.applied = true;
+            state.step = 1;
         }
         let mut restore = true;
         if back {
-            state.step = state.step.saturating_sub(1);
-        }
-        if next {
-            if state.step == 0 {
-                state.guided = true;
-            }
-            state.step = (state.step + 1).min(3);
-        }
-        if skip {
-            skip = true;
+            state.step = 0;
         }
         if finish {
-            let use_case = state.use_case;
-            let feel = state.feel;
-            let was_quick = !state.guided && !state.applied;
-            let already_applied = state.applied;
+            let applied = state.applied;
             restore = false;
             self.onboarding = None;
             let ts = SmoothApp::now_unix_ms();
             self.patch(|s| {
-                if !already_applied {
-                    if was_quick {
-                        presets::apply_quick_onboarding(s);
-                    } else {
-                        presets::apply_onboarding(s, use_case, feel);
-                    }
+                if !applied {
+                    s.apply_default_style();
                 }
                 s.onboarding_completed_at = Some(ts);
             });
             self.push_toast(self.t("native.saved"), ToastKind::Ok);
-            let _ = close;
-            close = true;
         }
-        if skip && !close {
+        if skip {
             restore = false;
             self.dismiss_onboarding();
         }
         if restore && self.onboarding.is_none() {
             self.onboarding = Some(state);
         }
-        let _ = (guided, applied);
     }
 
     fn onboarding_try_card(&mut self, ui: &mut Ui) {
@@ -829,32 +710,13 @@ impl SmoothApp {
                         );
                         let _ = resp;
                         ui.add_space(6.0);
-
-                        w::section_label(ui, &p, &self.t("native.preset"));
-                        let current_preset = presets::detect_profile(&st.draft);
-                        let options: Vec<(String, String)> = std::iter::once(("__custom__".to_owned(), self.t("native.custom")))
-                            .chain(
-                                PresetId::ALL_WITH_SUGGESTIONS.iter().map(|id| {
-                                    (id.as_str().to_owned(), self.t(&format!("presets.{}", id.as_str())))
-                                }),
-                            )
-                            .collect();
-                        let cur = current_preset
-                            .map(|id| id.as_str().to_owned())
-                            .unwrap_or_else(|| "__custom__".to_owned());
-                        if let Some(sel) = w::select(ui, &p, "profile_preset", &cur, &options, 260.0, true) {
-                            if let Some(id) = PresetId::parse(&sel) {
-                                presets::apply_preset_to_profile(&mut st.draft, id);
-                            }
-                        }
-                        ui.add_space(8.0);
                         w::hsep(ui, &p);
                         w::section_label(ui, &p, &self.t("tabs.advanced.title"));
-                        w::slider_row(ui, &p, &self.t("settings.step_size.title"), &self.t("settings.step_size.desc"), &mut st.draft.step_size_px, 10.0..=500.0, 1.0, " px", 0, 144.0, true);
-                        w::slider_row(ui, &p, &self.t("settings.anim_time.title"), &self.t("settings.anim_time.desc"), &mut st.draft.animation_time_ms, 10.0..=2000.0, 10.0, " ms", 0, 220.0, true);
-                        w::slider_row(ui, &p, &self.t("settings.max_velocity.title"), &self.t("settings.max_velocity.desc"), &mut st.draft.max_velocity, 5.0..=50.0, 1.0, "", 0, 20.0, true);
-                        w::slider_row(ui, &p, &self.t("settings.accel_max.title"), &self.t("settings.accel_max.desc"), &mut st.draft.acceleration_max, 1.0..=20.0, 0.5, "×", 1, 10.0, true);
-                        w::slider_row(ui, &p, &self.t("settings.tail_ratio.title"), &self.t("settings.tail_ratio.desc"), &mut st.draft.tail_to_head_ratio, 1.0..=8.0, 0.1, "", 1, 5.0, true);
+                        w::slider_row(ui, &p, &self.t("settings.step_size.title"), &self.t("settings.step_size.desc"), &mut st.draft.step_size_px, 10.0..=500.0, 1.0, " px", 0, DEFAULT_STYLE_STEP_PX, true);
+                        w::slider_row(ui, &p, &self.t("settings.anim_time.title"), &self.t("settings.anim_time.desc"), &mut st.draft.animation_time_ms, 10.0..=2000.0, 10.0, " ms", 0, DEFAULT_STYLE_ANIMATION_MS, true);
+                        w::slider_row(ui, &p, &self.t("settings.max_velocity.title"), &self.t("settings.max_velocity.desc"), &mut st.draft.max_velocity, 5.0..=50.0, 1.0, "", 0, DEFAULT_STYLE_MAX_VELOCITY, true);
+                        w::slider_row(ui, &p, &self.t("settings.accel_max.title"), &self.t("settings.accel_max.desc"), &mut st.draft.acceleration_max, 1.0..=20.0, 0.5, "×", 1, DEFAULT_STYLE_ACCELERATION_MAX, true);
+                        w::slider_row(ui, &p, &self.t("settings.tail_ratio.title"), &self.t("settings.tail_ratio.desc"), &mut st.draft.tail_to_head_ratio, 1.0..=8.0, 0.1, "", 1, DEFAULT_STYLE_TAIL_RATIO, true);
                         if let Some(v) = w::toggle_row(ui, &p, &self.t("settings.easing_toggle.title"), Some(&self.t("settings.easing_toggle.desc")), st.draft.animation_easing, true) {
                             st.draft.animation_easing = v;
                         }
@@ -1067,9 +929,6 @@ impl SmoothApp {
                             .hint_text(self.t("native.search"))
                             .desired_width(360.0),
                     );
-                    if w::secondary_button(ui, &p, &self.t("profiles.preset"), false) {
-                        // no-op placeholder to keep row layout stable
-                    }
                     if w::link_button(ui, &p, &self.t("apppicker.refresh")) {
                         refresh = true;
                     }
@@ -1573,4 +1432,3 @@ impl SmoothApp {
         }
     }
 }
-

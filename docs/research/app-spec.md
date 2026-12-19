@@ -3,6 +3,13 @@
 Status: research draft for the rewrite team · scope: Windows 10/11 personal use · app version **1.41.0** (bundled changelog; schema version **3**).
 Author: `spec-analyst2` (builds on the crashed agent's `.research/` artifacts; no re-extraction of WASM engine math — see the engine research for formulas).
 
+> **Native rewrite note (2026-12-19):** this document remains the historical
+> v1.41 reference. The native build has since removed the preset grid, the
+> profile preset picker, and the preset-based onboarding branches in favour of
+> one built-in default feel (`144 px / 190 ms / QuinticOut / Fine / accel 8`);
+> old preset configs are migrated once. See
+> [xiaomi-feel.md](xiaomi-feel.md) for the new default and its rationale.
+
 This document specifies **what the product does and what the UI must offer**, with exact labels (en + zh), settings schema, routing precedence, backend command surface, and an acceptance checklist. Engine math (easing/physics/pacing formulas) is out of scope; where the UI implies an engine contract it is marked as such.
 
 ## Key takeaways (for the rewrite team)
@@ -1362,4 +1369,3 @@ Each item is testable on a Windows 10/11 machine with the live config (or a fres
 - Repo `CHANGELOG.md` at root is stale (≤1.36.0 + unrelated tail); never use it to infer v1.37–1.41 behavior. `landing/` docs describe ~v1.36 (secondary).
 - Counts verified: 603 i18n flat keys; 14 locales; 7 rendered tabs (+ hidden `stats`); 9 presets; 28 default games; 57 custom commands (49 invoked, 8 unused); 6 plugin commands invoked; 7 backend→frontend events; 28 game icon assets; 22 profile fields.
 - Sub-analyst closure notes: `api-analyst`, `v3-analyst`, `screens-analyst`, and `input-analyst` all finished; findings are integrated above. Key input-analyst corrections integrated into §5/§6/Appendix A: Ctrl passthrough semantics from latest SEO prose (vs `routing.rs`), Alt=precision is an unverified assumption, precision/timing WASM probe results (12-px quantum), discrete-wheel vs Raw divergence, edge scroll evidence-free, WASM `{}` motion defaults.
-

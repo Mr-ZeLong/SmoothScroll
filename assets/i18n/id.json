@@ -4,7 +4,7 @@
   "suspend_desc": "Temporarily suspend all V3 motion, including app and monitor profiles, while retaining your choices. Compositor pacing returns to the legacy timer after restart.",
   "suspend_active": "Safety mode is active. Engine V3 choices below are saved preferences, not active native motion. A/B remains an independent simulation. Pulse falls back to QuinticOut.",
   "title": "Engine V3",
-  "description": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported Windows continuous wheel routes only.",
+  "description": "Choose a motion engine and optional precision controls. These options apply to supported Windows continuous wheel routes only.",
   "incompatible": "This route uses a legacy scheduler, instant scrolling or compatibility output. V3 motion is inactive.",
   "mode": "Motion engine",
   "mode_desc": "Choose the base algorithm; additional options are independent.",
@@ -200,9 +200,8 @@
  },
  "onboarding_intro": {
   "title": "Selamat datang di SmoothScroll",
-  "body": "Dalam waktu kurang dari satu menit, roda Anda akan terasa selembut mentega. Pilih jalur di bawah.",
-  "just_smooth": "Hanya buat halus (disarankan)",
-  "guided": "Sesuaikan untuk saya (3 langkah cepat)",
+  "body": "Satu rasa bawaan yang sudah disetel — halus dan responsif, tanpa perlu memilih preset. Coba sekarang; nanti Anda bisa menyetelnya lebih lanjut.",
+  "start": "Mulai sekarang",
   "skip": "Lewati — atur nanti"
  },
  "stats": {
@@ -228,7 +227,7 @@
   "scroll": {
    "label": "Gulir",
    "title": "Gulir",
-   "description": "Aktifkan gulir halus dan pilih rasanya."
+   "description": "Aktifkan gulir halus dan sesuaikan rasanya."
   },
   "devices": {
    "label": "Perangkat",
@@ -265,29 +264,6 @@
    "title": "Statistik Gulir",
    "description": "Analitik gulir harian dan rincian per aplikasi."
   }
- },
- "presets": {
-  "slow": "Lambat",
-  "default": "Bawaan",
-  "fast": "Cepat",
-  "snappy": "Tegas",
-  "mac_like": "Gaya Mac",
-  "linear": "Linier",
-  "office": "Kantor",
-  "design": "Desain",
-  "reading": "Membaca",
-  "slow_desc": "Langkah pendek dan pelan, mudah diikuti",
-  "default_desc": "Disarankan untuk kebanyakan orang",
-  "fast_desc": "Bergulir lebih jauh dengan momentum halus",
-  "snappy_desc": "Jauh dan cepat, berhenti tegas — cocok untuk kode",
-  "mac_like_desc": "Meluncur lembut ala macOS untuk menjelajah",
-  "linear_desc": "Tanpa akselerasi, setiap putaran sama jauh",
-  "office_desc": "Langkah stabil untuk Word, Excel, dan PDF",
-  "design_desc": "Langkah kecil dan presisi untuk Figma dan Photoshop",
-  "reading_desc": "Langkah kecil dan lembut untuk artikel panjang dan e-book",
-  "custom": "Pengaturan khusus",
-  "custom_hint": "Atur di {{tab}}",
-  "currently": "Saat ini: {{preset}}"
  },
  "settings": {
   "step_size": {
@@ -514,25 +490,12 @@
   "create_dialog": {
    "title": "Buat profil",
    "desc": "Beri nama profil baru. Anda dapat mengedit pengaturannya berikutnya.",
-   "placeholder": "mis. Cepat, Gaya Mac, Bacaan Lambat"
+   "placeholder": "mis. Cepat, Bacaan, Lambat"
   },
   "field": {
    "name": "Nama profil",
    "name_desc": "Label ramah yang ditampilkan di daftar aplikasi"
-  },
-  "suggest": {
-   "title": "Disarankan untuk {{category}}",
-   "disable": "Nonaktifkan penghalusan",
-   "custom_preset": "Preset khusus ({{step}}px, {{ms}}ms)",
-   "use": "Gunakan saran",
-   "pick_manually": "Pilih manual"
-  },
-  "apply_preset": "Terapkan preset…",
-  "apply_preset_confirm_title": "Ganti pengaturan saat ini?",
-  "apply_preset_confirm_body": "Ini akan menimpa ukuran langkah, waktu animasi, kecepatan maksimum, dan akselerasi maksimum.",
-  "apply_preset_confirm": "Ganti",
-  "preset": "Terapkan preset",
-  "preset_desc": "Ganti nuansa scroll dengan preset sekali klik. Sesuaikan slider di bawah untuk penyetelan lebih lanjut."
+  }
  },
  "app_profiles": {
   "description": "Pilih perilaku SmoothScroll di aplikasi tertentu. Binding pada satu monitor mengalahkan binding aplikasi; binding aplikasi mengalahkan binding monitor; binding monitor mengalahkan bawaan global.",
@@ -701,53 +664,11 @@
   }
  },
  "onboarding": {
-  "skip": "Lewati",
   "back": "Kembali",
-  "next": "Berikutnya",
   "finish": "Bagus — selesai",
-  "step1": {
-   "title": "Apa yang biasanya Anda lakukan?",
-   "subtitle": "Kami akan memilih default cerdas untuk pekerjaan Anda."
-  },
-  "step2": {
-   "title": "Bagaimana rasa yang Anda inginkan?",
-   "subtitle": "Pilih rasa awal. Anda dapat menyetel ulang nanti."
-  },
   "step3": {
    "title": "Coba dulu",
    "subtitle": "Scroll area di bawah. Kalau terasa pas, selesaikan."
-  },
-  "use_case": {
-   "Reader": {
-    "label": "Pembaca",
-    "help": "Artikel, PDF, halaman panjang."
-   },
-   "Coder": {
-    "label": "Pemrogram",
-    "help": "VS Code, JetBrains, terminal."
-   },
-   "Designer": {
-    "label": "Desainer",
-    "help": "Photoshop, Figma, editor video."
-   },
-   "General": {
-    "label": "Umum",
-    "help": "Campuran segalanya."
-   }
-  },
-  "feel": {
-   "Glide": {
-    "label": "Meluncur",
-    "help": "Lambat, gaya mac, halus."
-   },
-   "Balanced": {
-    "label": "Seimbang",
-    "help": "Default yang disarankan."
-   },
-   "Snappy": {
-    "label": "Tegas",
-    "help": "Cepat dengan sedikit inersia."
-   }
   }
  },
  "error_boundary": {

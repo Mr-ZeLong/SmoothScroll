@@ -4,7 +4,7 @@
   "suspend_desc": "Temporarily suspend all V3 motion, including app and monitor profiles, while retaining your choices. Compositor pacing returns to the legacy timer after restart.",
   "suspend_active": "Safety mode is active. Engine V3 choices below are saved preferences, not active native motion. A/B remains an independent simulation. Pulse falls back to QuinticOut.",
   "title": "Engine V3",
-  "description": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported Windows continuous wheel routes only.",
+  "description": "Choose a motion engine and optional precision controls. These options apply to supported Windows continuous wheel routes only.",
   "incompatible": "This route uses a legacy scheduler, instant scrolling or compatibility output. V3 motion is inactive.",
   "mode": "Motion engine",
   "mode_desc": "Choose the base algorithm; additional options are independent.",
@@ -200,9 +200,8 @@
  },
  "onboarding_intro": {
   "title": "Willkommen bei SmoothScroll",
-  "body": "In unter einer Minute fühlt sich Ihr Mausrad butterweich an. Wählen Sie unten einen Pfad.",
-  "just_smooth": "Einfach glätten (empfohlen)",
-  "guided": "Für mich anpassen (3 schnelle Schritte)",
+  "body": "Ein abgestimmtes Standardgefühl — geschmeidig und reaktionsschnell, ohne Voreinstellungen wählen zu müssen. Probieren Sie es jetzt aus; später können Sie feinjustieren.",
+  "start": "Loslegen",
   "skip": "Überspringen — später konfigurieren"
  },
  "stats": {
@@ -228,7 +227,7 @@
   "scroll": {
    "label": "Scrollen",
    "title": "Scrollen",
-   "description": "Weiches Scrollen einschalten und das Gefühl wählen."
+   "description": "Weiches Scrollen einschalten und das Gefühl feinjustieren."
   },
   "devices": {
    "label": "Geräte",
@@ -265,29 +264,6 @@
    "title": "Scroll-Statistiken",
    "description": "Tägliche Scroll-Analysen und Aufschlüsselung pro App."
   }
- },
- "presets": {
-  "slow": "Langsam",
-  "default": "Standard",
-  "fast": "Schnell",
-  "snappy": "Reaktionsschnell",
-  "mac_like": "Mac-Stil",
-  "linear": "Linear",
-  "office": "Büro",
-  "design": "Design",
-  "reading": "Lesen",
-  "slow_desc": "Kurze, langsame Bewegung, leicht zu verfolgen",
-  "default_desc": "Für die meisten empfohlen",
-  "fast_desc": "Scrollt weiter mit sanftem Schwung",
-  "snappy_desc": "Weit und schnell, stoppt präzise – ideal für Code",
-  "mac_like_desc": "Sanftes Gleiten wie auf macOS, gut zum Surfen",
-  "linear_desc": "Ohne Beschleunigung, jede Raste gleich weit",
-  "office_desc": "Gleichmäßige Schritte für Word, Excel und PDFs",
-  "design_desc": "Kleine, präzise Schritte für Figma und Photoshop",
-  "reading_desc": "Weiche, kleine Schritte für lange Texte und E-Books",
-  "custom": "Eigene Einstellungen",
-  "custom_hint": "In {{tab}} anpassen",
-  "currently": "Aktuell: {{preset}}"
  },
  "settings": {
   "step_size": {
@@ -514,25 +490,12 @@
   "create_dialog": {
    "title": "Profil erstellen",
    "desc": "Geben Sie Ihrem neuen Profil einen Namen. Die Einstellungen können Sie anschließend anpassen.",
-   "placeholder": "z. B. Schnell, Mac-Stil, Langsames Lesen"
+   "placeholder": "z. B. Schnell, Lesen, Langsam"
   },
   "field": {
    "name": "Profilname",
    "name_desc": "Beschriftung in der App-Liste"
-  },
-  "suggest": {
-   "title": "Vorgeschlagen für {{category}}",
-   "disable": "Glättung deaktivieren",
-   "custom_preset": "Benutzerdefiniertes Preset ({{step}}px, {{ms}}ms)",
-   "use": "Vorschlag verwenden",
-   "pick_manually": "Manuell auswählen"
-  },
-  "apply_preset": "Voreinstellung anwenden…",
-  "apply_preset_confirm_title": "Aktuelle Einstellungen ersetzen?",
-  "apply_preset_confirm_body": "Dies überschreibt Schrittweite, Animationsdauer, maximale Geschwindigkeit und maximale Beschleunigung.",
-  "apply_preset_confirm": "Ersetzen",
-  "preset": "Voreinstellung anwenden",
-  "preset_desc": "Überschreiben Sie das Scrollgefühl mit einer Voreinstellung. Mit den Reglern unten können Sie feinjustieren."
+  }
  },
  "app_profiles": {
   "description": "Legt fest, wie sich SmoothScroll in bestimmten Apps verhält. Eine Bindung auf einem Monitor schlägt die App-Bindung; die App-Bindung schlägt die Monitor-Bindung; die Monitor-Bindung schlägt die globalen Einstellungen.",
@@ -701,53 +664,11 @@
   }
  },
  "onboarding": {
-  "skip": "Überspringen",
   "back": "Zurück",
-  "next": "Weiter",
   "finish": "Sieht gut aus — fertig",
-  "step1": {
-   "title": "Was machen Sie hauptsächlich?",
-   "subtitle": "Wir wählen passende Standardwerte für Ihre Arbeit."
-  },
-  "step2": {
-   "title": "Wie soll es sich anfühlen?",
-   "subtitle": "Wählen Sie ein Ausgangsgefühl. Sie können später feinjustieren."
-  },
   "step3": {
    "title": "Probieren Sie es aus",
    "subtitle": "Scrollen Sie im Bereich unten. Wenn es passt, fertigstellen."
-  },
-  "use_case": {
-   "Reader": {
-    "label": "Leser",
-    "help": "Artikel, PDFs, lange Seiten."
-   },
-   "Coder": {
-    "label": "Entwickler",
-    "help": "VS Code, JetBrains, Terminals."
-   },
-   "Designer": {
-    "label": "Designer",
-    "help": "Photoshop, Figma, Video-Editoren."
-   },
-   "General": {
-    "label": "Allgemein",
-    "help": "Eine Mischung aus allem."
-   }
-  },
-  "feel": {
-   "Glide": {
-    "label": "Gleitend",
-    "help": "Langsam, mac-artig, sanft."
-   },
-   "Balanced": {
-    "label": "Ausgewogen",
-    "help": "Empfohlene Standardeinstellung."
-   },
-   "Snappy": {
-    "label": "Reaktionsschnell",
-    "help": "Schnell, kaum Trägheit."
-   }
   }
  },
  "error_boundary": {

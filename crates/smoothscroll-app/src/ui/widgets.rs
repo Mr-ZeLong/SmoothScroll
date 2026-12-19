@@ -387,63 +387,6 @@ pub fn hsep(ui: &mut Ui, p: &Palette) {
     ui.add_space(2.0);
 }
 
-/// Selectable card with title and help text; returns true when clicked.
-pub fn choice_card(
-    ui: &mut Ui,
-    p: &Palette,
-    title: &str,
-    help: &str,
-    selected: bool,
-) -> bool {
-    let width = ui.available_width();
-    let resp = ui.allocate_ui_with_layout(
-        Vec2::new(width, 56.0),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            Frame::new()
-                .fill(if selected { p.accent_soft } else { p.input })
-                .stroke(Stroke::new(
-                    1.0,
-                    if selected { p.accent } else { p.border },
-                ))
-                .corner_radius(CornerRadius::same(11))
-                .inner_margin(Margin::symmetric(14, 8))
-                .show(ui, |ui| {
-                    ui.set_min_width(width - 30.0);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(title)
-                                .font(bold_font(13.5))
-                                .color(if selected { p.text } else { p.text }),
-                        );
-                        ui.label(RichText::new(help).font(regular_font(11.5)).color(p.muted));
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                        let c = rect.center();
-                        ui.painter().circle_stroke(
-                            c,
-                            8.0,
-                            Stroke::new(
-                                1.5,
-                                if selected { p.accent } else { p.border_strong },
-                            ),
-                        );
-                        if selected {
-                            ui.painter().circle_filled(c, 4.5, p.accent);
-                        }
-                    });
-                });
-        },
-    );
-    let response = resp.response.interact(Sense::click());
-    let clicked = response.clicked();
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    clicked
-}
-
 /// Smooth ease-out curve preview graph.
 pub fn curve_preview(
     ui: &mut Ui,

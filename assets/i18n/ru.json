@@ -4,7 +4,7 @@
   "suspend_desc": "Temporarily suspend all V3 motion, including app and monitor profiles, while retaining your choices. Compositor pacing returns to the legacy timer after restart.",
   "suspend_active": "Safety mode is active. Engine V3 choices below are saved preferences, not active native motion. A/B remains an independent simulation. Pulse falls back to QuinticOut.",
   "title": "Engine V3",
-  "description": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported Windows continuous wheel routes only.",
+  "description": "Choose a motion engine and optional precision controls. These options apply to supported Windows continuous wheel routes only.",
   "incompatible": "This route uses a legacy scheduler, instant scrolling or compatibility output. V3 motion is inactive.",
   "mode": "Motion engine",
   "mode_desc": "Choose the base algorithm; additional options are independent.",
@@ -200,9 +200,8 @@
  },
  "onboarding_intro": {
   "title": "Добро пожаловать в SmoothScroll",
-  "body": "Менее чем за минуту ваше колесо станет идеально плавным. Выберите путь ниже.",
-  "just_smooth": "Просто сделать плавно (рекомендуется)",
-  "guided": "Настройте за меня (3 быстрых шага)",
+  "body": "Одно настроенное ощущение по умолчанию — плавное и отзывчивое, без пресетов на выбор. Попробуйте сейчас — потом сможете тонко настроить.",
+  "start": "Начать",
   "skip": "Пропустить — настрою позже"
  },
  "stats": {
@@ -228,7 +227,7 @@
   "scroll": {
    "label": "Прокрутка",
    "title": "Прокрутка",
-   "description": "Включите плавную прокрутку и выберите ощущение."
+   "description": "Включите плавную прокрутку и тонко настройте ощущение."
   },
   "devices": {
    "label": "Устройства",
@@ -265,29 +264,6 @@
    "title": "Статистика прокрутки",
    "description": "Ежедневная аналитика прокрутки и разбивка по приложениям."
   }
- },
- "presets": {
-  "slow": "Медленно",
-  "default": "По умолчанию",
-  "fast": "Быстро",
-  "snappy": "Резко",
-  "mac_like": "Стиль Mac",
-  "linear": "Линейно",
-  "office": "Офис",
-  "design": "Дизайн",
-  "reading": "Чтение",
-  "slow_desc": "Короткий и медленный шаг, легко следить",
-  "default_desc": "Рекомендуется большинству",
-  "fast_desc": "Прокручивает дальше с плавной инерцией",
-  "snappy_desc": "Далеко и быстро, чёткая остановка — для кода",
-  "mac_like_desc": "Мягкое скольжение как в macOS, для сёрфинга",
-  "linear_desc": "Без ускорения, каждый щелчок одинаков",
-  "office_desc": "Ровный шаг для Word, Excel и PDF",
-  "design_desc": "Мелкий точный шаг для Figma и Photoshop",
-  "reading_desc": "Мелкий мягкий шаг для длинных статей и книг",
-  "custom": "Пользовательские настройки",
-  "custom_hint": "Настроить в разделе «{{tab}}»",
-  "currently": "Сейчас: {{preset}}"
  },
  "settings": {
   "step_size": {
@@ -514,25 +490,12 @@
   "create_dialog": {
    "title": "Создать профиль",
    "desc": "Дайте новому профилю имя. Настройки можно будет отредактировать далее.",
-   "placeholder": "напр. Быстрый, Стиль Mac, Медленное чтение"
+   "placeholder": "напр. Быстрый, Чтение, Медленный"
   },
   "field": {
    "name": "Имя профиля",
    "name_desc": "Понятная метка, отображаемая в списке приложений"
-  },
-  "suggest": {
-   "title": "Предложение для {{category}}",
-   "disable": "Отключить сглаживание",
-   "custom_preset": "Пользовательский пресет ({{step}}px, {{ms}}ms)",
-   "use": "Использовать предложение",
-   "pick_manually": "Выбрать вручную"
-  },
-  "apply_preset": "Применить пресет…",
-  "apply_preset_confirm_title": "Заменить текущие настройки?",
-  "apply_preset_confirm_body": "Это перезапишет размер шага, время анимации, максимальную скорость и максимальное ускорение.",
-  "apply_preset_confirm": "Заменить",
-  "preset": "Применить пресет",
-  "preset_desc": "Замените ощущение прокрутки пресетом в один клик. Для точной настройки используйте ползунки ниже."
+  }
  },
  "app_profiles": {
   "description": "Выберите поведение SmoothScroll в отдельных приложениях. Привязка на одном мониторе важнее привязки приложения; привязка приложения важнее привязки монитора; привязка монитора важнее глобальных настроек.",
@@ -701,53 +664,11 @@
   }
  },
  "onboarding": {
-  "skip": "Пропустить",
   "back": "Назад",
-  "next": "Далее",
   "finish": "Хорошо — завершить",
-  "step1": {
-   "title": "Что вы делаете чаще всего?",
-   "subtitle": "Мы выберем умные настройки по умолчанию для вашей работы."
-  },
-  "step2": {
-   "title": "Какое ощущение вам ближе?",
-   "subtitle": "Выберите начальное ощущение. Позже можно подстроить."
-  },
   "step3": {
    "title": "Попробуйте",
    "subtitle": "Прокрутите область ниже. Если нравится — завершите."
-  },
-  "use_case": {
-   "Reader": {
-    "label": "Чтение",
-    "help": "Статьи, PDF, длинные страницы."
-   },
-   "Coder": {
-    "label": "Код",
-    "help": "VS Code, JetBrains, терминалы."
-   },
-   "Designer": {
-    "label": "Дизайн",
-    "help": "Photoshop, Figma, видеоредакторы."
-   },
-   "General": {
-    "label": "Общее",
-    "help": "Всего понемногу."
-   }
-  },
-  "feel": {
-   "Glide": {
-    "label": "Скольжение",
-    "help": "Медленно, в стиле mac, плавно."
-   },
-   "Balanced": {
-    "label": "Сбалансированно",
-    "help": "Рекомендуется по умолчанию."
-   },
-   "Snappy": {
-    "label": "Резко",
-    "help": "Быстро, с малой инерцией."
-   }
   }
  },
  "error_boundary": {

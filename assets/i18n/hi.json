@@ -4,7 +4,7 @@
   "suspend_desc": "Temporarily suspend all V3 motion, including app and monitor profiles, while retaining your choices. Compositor pacing returns to the legacy timer after restart.",
   "suspend_active": "Safety mode is active. Engine V3 choices below are saved preferences, not active native motion. A/B remains an independent simulation. Pulse falls back to QuinticOut.",
   "title": "Engine V3",
-  "description": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported Windows continuous wheel routes only.",
+  "description": "Choose a motion engine and optional precision controls. These options apply to supported Windows continuous wheel routes only.",
   "incompatible": "This route uses a legacy scheduler, instant scrolling or compatibility output. V3 motion is inactive.",
   "mode": "Motion engine",
   "mode_desc": "Choose the base algorithm; additional options are independent.",
@@ -200,9 +200,8 @@
  },
  "onboarding_intro": {
   "title": "SmoothScroll में आपका स्वागत है",
-  "body": "एक मिनट से कम में आपका व्हील मक्खन-जैसा चिकना हो जाएगा। नीचे एक पथ चुनें।",
-  "just_smooth": "बस इसे स्मूथ करें (अनुशंसित)",
-  "guided": "मेरे लिए ट्यून करें (3 त्वरित चरण)",
+  "body": "एक ट्यून किया हुआ डिफ़ॉल्ट अनुभव — स्मूद और तुरंत प्रतिक्रिया देने वाला, कोई प्रीसेट चुनने की ज़रूरत नहीं। अभी आज़माएँ; बाद में आप बारीकी से समायोजित कर सकते हैं।",
+  "start": "शुरू करें",
   "skip": "छोड़ें — बाद में सेट करूँगा"
  },
  "stats": {
@@ -228,7 +227,7 @@
   "scroll": {
    "label": "स्क्रॉल",
    "title": "स्क्रॉल",
-   "description": "स्मूद स्क्रॉलिंग चालू करें और अपना अनुभव चुनें।"
+   "description": "स्मूद स्क्रॉलिंग चालू करें और अनुभव को बारीकी से समायोजित करें।"
   },
   "devices": {
    "label": "डिवाइस",
@@ -265,29 +264,6 @@
    "title": "स्क्रॉल सांख्यिकी",
    "description": "दैनिक स्क्रॉल विश्लेषण और प्रति-ऐप विवरण।"
   }
- },
- "presets": {
-  "slow": "धीमा",
-  "default": "डिफ़ॉल्ट",
-  "fast": "तेज़",
-  "snappy": "तीव्र",
-  "mac_like": "Mac-शैली",
-  "linear": "रेखीय",
-  "office": "ऑफ़िस",
-  "design": "डिज़ाइन",
-  "reading": "पढ़ना",
-  "slow_desc": "छोटे, धीमे कदम, आसानी से नज़र रखें",
-  "default_desc": "ज़्यादातर लोगों के लिए अनुशंसित",
-  "fast_desc": "हल्के मोमेंटम के साथ ज़्यादा दूर तक",
-  "snappy_desc": "दूर और तेज़, तुरंत रुकता है — कोड के लिए बढ़िया",
-  "mac_like_desc": "macOS जैसा हल्का ग्लाइड, ब्राउज़िंग के लिए",
-  "linear_desc": "बिना एक्सेलेरेशन, हर नॉच बराबर",
-  "office_desc": "Word, Excel और PDF के लिए एकसमान कदम",
-  "design_desc": "Figma और Photoshop के लिए छोटे, सटीक कदम",
-  "reading_desc": "लंबे लेख और ई-बुक के लिए नरम, छोटे कदम",
-  "custom": "कस्टम सेटिंग्स",
-  "custom_hint": "{{tab}} में बदलें",
-  "currently": "वर्तमान: {{preset}}"
  },
  "settings": {
   "step_size": {
@@ -514,25 +490,12 @@
   "create_dialog": {
    "title": "प्रोफ़ाइल बनाएँ",
    "desc": "अपनी नई प्रोफ़ाइल को नाम दें। अगले चरण में सेटिंग्स संपादित करें।",
-   "placeholder": "उदा. तेज़, Mac-शैली, धीमा पठन"
+   "placeholder": "उदा. तेज़, पठन, धीमा"
   },
   "field": {
    "name": "प्रोफ़ाइल नाम",
    "name_desc": "ऐप सूची में दिखने वाला लेबल"
-  },
-  "suggest": {
-   "title": "{{category}} के लिए सुझाया गया",
-   "disable": "स्मूथिंग निष्क्रिय करें",
-   "custom_preset": "कस्टम प्रीसेट ({{step}}px, {{ms}}ms)",
-   "use": "सुझाव का उपयोग करें",
-   "pick_manually": "मैन्युअल रूप से चुनें"
-  },
-  "apply_preset": "प्रीसेट लागू करें…",
-  "apply_preset_confirm_title": "वर्तमान सेटिंग्स बदलें?",
-  "apply_preset_confirm_body": "यह स्टेप साइज़, एनिमेशन समय, अधिकतम वेग और अधिकतम त्वरण को अधिलेखित कर देगा।",
-  "apply_preset_confirm": "बदलें",
-  "preset": "प्रीसेट लागू करें",
-  "preset_desc": "एक क्लिक में प्रीसेट से स्क्रॉल फ़ील बदलें। बारीक समायोजन के लिए नीचे के स्लाइडर बदलें।"
+  }
  },
  "app_profiles": {
   "description": "चुनें कि SmoothScroll विशिष्ट ऐप्स में कैसा व्यवहार करे। एक मॉनिटर पर बाइंडिंग ऐप बाइंडिंग पर भारी पड़ती है; ऐप बाइंडिंग मॉनिटर बाइंडिंग पर; मॉनिटर बाइंडिंग वैश्विक डिफ़ॉल्ट पर।",
@@ -701,53 +664,11 @@
   }
  },
  "onboarding": {
-  "skip": "छोड़ें",
   "back": "वापस",
-  "next": "अगला",
   "finish": "अच्छा लग रहा है — समाप्त",
-  "step1": {
-   "title": "आप मुख्य रूप से क्या करते हैं?",
-   "subtitle": "हम आपके काम के लिए स्मार्ट डिफ़ॉल्ट चुनेंगे।"
-  },
-  "step2": {
-   "title": "आपको कैसा अनुभव चाहिए?",
-   "subtitle": "एक प्रारंभिक अनुभव चुनें। बाद में ट्यून कर सकते हैं।"
-  },
   "step3": {
    "title": "आज़माएँ",
    "subtitle": "नीचे दिए क्षेत्र को स्क्रॉल करें। अच्छा लगे तो समाप्त करें।"
-  },
-  "use_case": {
-   "Reader": {
-    "label": "पाठक",
-    "help": "लेख, PDF, लंबे पेज।"
-   },
-   "Coder": {
-    "label": "कोडर",
-    "help": "VS Code, JetBrains, टर्मिनल।"
-   },
-   "Designer": {
-    "label": "डिज़ाइनर",
-    "help": "Photoshop, Figma, वीडियो एडिटर।"
-   },
-   "General": {
-    "label": "सामान्य",
-    "help": "सभी का मिश्रण।"
-   }
-  },
-  "feel": {
-   "Glide": {
-    "label": "सरकाव",
-    "help": "धीमा, mac-जैसा, स्मूथ।"
-   },
-   "Balanced": {
-    "label": "संतुलित",
-    "help": "अनुशंसित डिफ़ॉल्ट।"
-   },
-   "Snappy": {
-    "label": "तीव्र",
-    "help": "तेज़, कम जड़त्व के साथ।"
-   }
   }
  },
  "error_boundary": {

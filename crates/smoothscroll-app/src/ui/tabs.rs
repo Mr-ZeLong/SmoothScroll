@@ -5,12 +5,12 @@ use eframe::egui::{
     self, Align, Align2, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, ScrollArea,
     Sense, Stroke, Ui, Vec2,
 };
-use smoothscroll_core::presets::{self, PresetId};
 use smoothscroll_core::routing;
 use smoothscroll_core::settings::{
     canonical_process_key, display_process_name, AppSettings, EasingMode, MotionMode, MotionOptions,
     Precision, QuickScrollModifier, RespectReduceMotion, ShiftWheelBehavior, Theme,
-    WheelOutputMode, ALL_MONITORS, PROFILE_DISABLED,
+    WheelOutputMode, ALL_MONITORS, DEFAULT_STYLE_ACCELERATION_MAX, DEFAULT_STYLE_ANIMATION_MS,
+    DEFAULT_STYLE_MAX_VELOCITY, DEFAULT_STYLE_STEP_PX, DEFAULT_STYLE_TAIL_RATIO, PROFILE_DISABLED,
 };
 use smoothscroll_platform as platform;
 use std::time::{Duration, Instant};
@@ -267,94 +267,6 @@ impl SmoothApp {
                 });
             });
         });
-        ui.add_space(10.0);
-        w::section_label(ui, &p, &self.t("native.quick_start"));
-        let current = presets::detect(presets::PresetParams {
-            step_size_px: settings.step_size_px,
-            animation_time_ms: settings.animation_time_ms,
-            max_velocity: settings.max_velocity,
-            acceleration_max: settings.acceleration_max,
-        });
-        let cols = 3usize;
-        let gap = 10.0;
-        let total_w = ui.available_width();
-        let card_w = ((total_w - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
-        let ids = PresetId::ALL;
-        let mut clicked_preset: Option<PresetId> = None;
-        egui::Grid::new("preset_grid")
-            .num_columns(cols)
-            .spacing([gap, gap])
-            .show(ui, |ui| {
-                for (i, id) in ids.iter().enumerate() {
-                    let selected = current == Some(*id);
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, 86.0), Sense::click());
-                    let hovered = resp.hovered();
-                    let painter = ui.painter_at(rect);
-                    painter.rect_filled(
-                        rect,
-                        CornerRadius::same(12),
-                        if selected {
-                            p.accent_soft
-                        } else if hovered {
-                            p.hover
-                        } else {
-                            p.card
-                        },
-                    );
-                    painter.rect_stroke(
-                        rect,
-                        CornerRadius::same(12),
-                        Stroke::new(
-                            if selected { 1.5 } else { 1.0 },
-                            if selected { p.accent } else { p.border },
-                        ),
-                        egui::StrokeKind::Inside,
-                    );
-                    let name = self.t(&format!("presets.{}", id.as_str()));
-                    painter.text(
-                        egui::pos2(rect.left() + 14.0, rect.top() + 16.0),
-                        Align2::LEFT_CENTER,
-                        name,
-                        bold_font(13.5),
-                        if selected { p.accent } else { p.text },
-                    );
-                    let desc = self.t(&format!("presets.{}_desc", id.as_str()));
-                    let galley = painter.layout(
-                        desc,
-                        regular_font(11.0),
-                        p.muted,
-                        card_w - 28.0,
-                    );
-                    painter.galley(egui::pos2(rect.left() + 14.0, rect.top() + 34.0), galley, p.muted);
-                    if selected {
-                        painter.circle_filled(egui::pos2(rect.right() - 16.0, rect.top() + 16.0), 4.0, p.accent);
-                    }
-                    if hovered {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() {
-                        clicked_preset = Some(*id);
-                    }
-                    if i % cols == cols - 1 {
-                        ui.end_row();
-                    }
-                }
-            });
-        if let Some(id) = clicked_preset {
-            self.patch(|s| presets::apply_preset(s, id));
-            let name = self.t(&format!("presets.{}", id.as_str()));
-            self.push_toast(format!("{}: {}", self.t("native.saved"), name), ToastKind::Ok);
-        }
-        ui.add_space(4.0);
-        let current_label = match current {
-            Some(id) => self.t(&format!("presets.{}", id.as_str())),
-            None => self.t("native.custom"),
-        };
-        ui.label(
-            RichText::new(self.tf("presets.currently", &[("preset", current_label.as_str())]))
-                .font(regular_font(11.5))
-                .color(p.muted),
-        );
         ui.add_space(14.0);
 
         // Animation.
@@ -468,23 +380,23 @@ impl SmoothApp {
         w::section_label(ui, &p, &self.t("section.advanced_scroll"));
         w::card(ui, &p, |ui| {
             let mut step = settings.step_size_px;
-            if w::slider_row(ui, &p, &self.t("settings.step_size.title"), &self.t("settings.step_size.desc"), &mut step, 10.0..=500.0, 1.0, " px", 0, 144.0, true) {
+            if w::slider_row(ui, &p, &self.t("settings.step_size.title"), &self.t("settings.step_size.desc"), &mut step, 10.0..=500.0, 1.0, " px", 0, DEFAULT_STYLE_STEP_PX, true) {
                 self.patch(|s| s.step_size_px = step);
             }
             let mut anim = settings.animation_time_ms;
-            if w::slider_row(ui, &p, &self.t("settings.anim_time.title"), &self.t("settings.anim_time.desc"), &mut anim, 10.0..=2000.0, 10.0, " ms", 0, 220.0, true) {
+            if w::slider_row(ui, &p, &self.t("settings.anim_time.title"), &self.t("settings.anim_time.desc"), &mut anim, 10.0..=2000.0, 10.0, " ms", 0, DEFAULT_STYLE_ANIMATION_MS, true) {
                 self.patch(|s| s.animation_time_ms = anim);
             }
             let mut vel = settings.max_velocity;
-            if w::slider_row(ui, &p, &self.t("settings.max_velocity.title"), &self.t("settings.max_velocity.desc"), &mut vel, 5.0..=50.0, 1.0, "", 0, 20.0, true) {
+            if w::slider_row(ui, &p, &self.t("settings.max_velocity.title"), &self.t("settings.max_velocity.desc"), &mut vel, 5.0..=50.0, 1.0, "", 0, DEFAULT_STYLE_MAX_VELOCITY, true) {
                 self.patch(|s| s.max_velocity = vel);
             }
             let mut accel = settings.acceleration_max;
-            if w::slider_row(ui, &p, &self.t("settings.accel_max.title"), &self.t("settings.accel_max.desc"), &mut accel, 1.0..=20.0, 0.5, "×", 1, 10.0, true) {
+            if w::slider_row(ui, &p, &self.t("settings.accel_max.title"), &self.t("settings.accel_max.desc"), &mut accel, 1.0..=20.0, 0.5, "×", 1, DEFAULT_STYLE_ACCELERATION_MAX, true) {
                 self.patch(|s| s.acceleration_max = accel);
             }
             let mut tail = settings.tail_to_head_ratio;
-            if w::slider_row(ui, &p, &self.t("settings.tail_ratio.title"), &self.t("settings.tail_ratio.desc"), &mut tail, 1.0..=8.0, 0.1, "", 1, 5.0, true) {
+            if w::slider_row(ui, &p, &self.t("settings.tail_ratio.title"), &self.t("settings.tail_ratio.desc"), &mut tail, 1.0..=8.0, 0.1, "", 1, DEFAULT_STYLE_TAIL_RATIO, true) {
                 self.patch(|s| s.tail_to_head_ratio = tail);
             }
         });
@@ -668,7 +580,9 @@ impl SmoothApp {
                     MotionMode::Legacy => {
                         s.motion_options.physics = false;
                         s.motion_options.adaptive = false;
-                        s.motion_options.precision = Precision::Legacy;
+                        // Output precision is independent of the easing engine:
+                        // keep the user's current Fine/Legacy/V3 choice (the
+                        // built-in default is Legacy easing + Fine output).
                         if s.easing_mode == EasingMode::Pulse {
                             s.easing_mode = EasingMode::QuinticOut;
                         }
@@ -744,9 +658,14 @@ impl SmoothApp {
             ui.horizontal(|ui| {
                 if w::secondary_button(ui, &p, &self.t("native.reset_v3"), true) {
                     self.patch(|s| {
-                        s.motion_options = MotionOptions::default();
+                        // Match the built-in default feel: Fine output, no
+                        // Physics/Adaptive/flick/cadence, compositor pacing on.
+                        s.motion_options = MotionOptions {
+                            precision: Precision::Unit,
+                            ..MotionOptions::default()
+                        };
                         s.suspend_v3_motion = false;
-                        s.compositor_pacing = false;
+                        s.compositor_pacing = true;
                         s.easing_mode = EasingMode::QuinticOut;
                         s.animation_easing = true;
                     });

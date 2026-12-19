@@ -88,8 +88,8 @@ smoothscroll-app.exe --ui-child …  (on-demand UI, ~78–103 MB WS, exits on cl
   down; `--no-auto-close` is a test-only override.
 
 Tray icon uses the app's 32×32 RGBA asset; app/UI icons use 64/128 px copies in
-`assets/icons/`. Fonts are bundled Noto Sans SC Regular + Bold subsets
-(~500 KB each, ~1,640 glyphs covering all 14 embedded locales + UI symbols),
+`assets/icons/`. Fonts are bundled Noto Sans CJK SC Regular + Bold subsets
+(~570–580 KB each, ~2,960 glyphs covering all 14 embedded locales + UI symbols),
 installed as egui's primary proportional family with the default Latin fonts
 as fallback. Font subsets are regenerated from `assets/i18n/*.json` and
 `crates/**/*.rs`; Noto CJK is SIL OFL 1.1 (see
@@ -103,12 +103,12 @@ as fallback. Font subsets are regenerated from `assets/i18n/*.json` and
 Cargo.toml                     workspace (3 crates), release profile opt-level=3, LTO thin, strip
 crates/smoothscroll-core/      platform-independent, heavily tested
   src/settings.rs              full v1.41 AppSettings schema (schema v3), profiles, hotkey parser,
-                               sanitize, canonical process keys, default known games
+                               sanitize, canonical process keys, default known games, single
+                               built-in default feel + one-time preset migration
   src/easing.rs                exact frontend easing curves incl. Pulse a(kp)/a(k)
   src/engine.rs                Legacy/Pulse + Engine V3 Physics/Adaptive, precision, reversal,
                                coast brake, flick momentum, high-res shaping, speed cap, quantisation
   src/routing.rs               input classification, per-app/monitor/profile resolution, V3 gating
-  src/presets.rs               6 presets + office/design/reading suggestions + onboarding mapping
   src/stats.rs                 daily stats + tracker
 crates/smoothscroll-platform/  all Win32: hooks, SendInput, tray, hotkey, pacer, app/monitor/device
                                queries, single instance, autostart, reduce-motion, open URL/folder,
@@ -141,10 +141,23 @@ scripts/                       windows-env.sh, build-windows.sh, run-on-windows.
 
 All eight settings tabs from the v1.41 UI are implemented:
 
-* **Scroll** — master switch, current app row, 6 pre-defined presets (Slow,
-  Default, Fast, Snappy, Mac-like, Linear; Office/Design/Reading also available
-  in the profile editor), animation easing toggle + curve picker + live curve
-  preview, engine/pacing/runtime summary card.
+* **Scroll** — master switch, current app row, animation easing toggle + curve
+  picker + live curve preview, engine/pacing/runtime summary card. Quick-start
+  style cards were removed; there are no presets anywhere in the UI.
+* **Single built-in default feel (Xiaomi/HyperOS-like)** — immediate onset and
+  a short crisp settle: `easing_mode=QuinticOut`, Fine (`q=1`) output,
+  step `144 px`, animation `190 ms`, `max_velocity=20`, `acceleration_max=8`,
+  horizontal smoothing + compositor pacing on. At 160 Hz one notch moves
+  ~23 px in the first frame, reaches 50 % at ~25 ms and 90 % at ~75 ms, and
+  settles at ~194 ms. See [docs/research/xiaomi-feel.md](research/xiaomi-feel.md)
+  for evidence, metrics and alternatives.
+* **Preset migration** — `style_default_version` marks the new default.
+  Version-0 configs whose four feel sliders exactly match one of the nine
+  removed presets (Slow/Default/Fast/Snappy/Mac-like/Linear/Office/Design/
+  Reading) are switched once to the built-in default on load/import; custom
+  values and non-feel preferences (Shift+wheel, profiles, bindings, exclusions,
+  hotkeys, autostart) are kept. The migrated file is written back with a log
+  line (`old preset 'mac_like' -> built-in default`).
 * **Devices** — detected input devices (platform Raw Input), touchpad
   smoothing toggle / pixel multiplier / acceleration factor, per-device
   profiles (default / force enabled / bypass, step size, speed multiplier,
@@ -162,7 +175,7 @@ All eight settings tabs from the v1.41 UI are implemented:
   `include_advanced` switch, animated bars, first output / settle / net units /
   output rows).
 * **Apps** — custom scroll profiles (create/edit/delete, all 22 profile fields,
-  presets, V3 options, in-use delete protection), monitor profiles, per-app and
+  V3 options, in-use delete protection), monitor profiles, per-app and
   per-app+monitor assignments (assign dialog with running-app picker, manual
   process name, monitor selector, Disabled option, edit/remove), legacy
   vertical-to-horizontal app list, legacy excluded-apps list.
@@ -188,11 +201,12 @@ All eight settings tabs from the v1.41 UI are implemented:
 * **Tray panel** — current app name + app profile selector + smoothing status,
   master toggle, start-with-Windows toggle, open settings, quit, hook status,
   hint. (Right-click the tray icon; closes on focus loss / Esc.)
-* **Onboarding** — "Just smooth it" quick path, guided 3-step path (use case →
-  feel → try-it card), skip; applied via the same preset/onboarding mappings as
-  the original; runs on first launch when `onboarding_completed_at` is absent;
-  can be re-run from Behavior/About.
-* **Profile editor** — name, preset, feel sliders, easing toggle/curve,
+* **Onboarding** — 2-step wizard: intro ("Get started") → try-it card → finish,
+  with skip. Starting the preview applies the single built-in default feel (so
+  re-running from custom settings previews the default truthfully); finishing
+  marks `onboarding_completed_at`. Runs on first launch when that timestamp is
+  absent; can be re-run from Behavior/About to restore the default feel.
+* **Profile editor** — name, feel sliders, easing toggle/curve,
   Physics/Adaptive flags, precision, reversal, cadence, flick, direction,
   horizontal, vertical→horizontal, zoom options, shift/out modes, coast brake,
   speed cap, high-res fields.
@@ -398,7 +412,7 @@ and `scripts/windows-env.sh`.
 ```bash
 source scripts/windows-env.sh
 cargo build --release                # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
-cargo test -p smoothscroll-core      # 46 tests, native Linux
+cargo test -p smoothscroll-core      # 48 tests + 174 vectors, native Linux
 cargo build --release -p smoothscroll-platform --bin platform_probe
 # deploy/run helper (copies to E:\SmoothScrollTest\<name>, screenshots, memory, stops exact PID):
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
@@ -428,10 +442,10 @@ On Windows with a Rust toolchain, `cargo build --release` also works directly
 
 ## 8. Verification performed
 
-**Core tests — 46 unit tests + oracle vector suite pass:** settings
+**Core tests — 48 unit tests + oracle vector suite pass:** settings
 defaults/sanitize/hotkeys, profile resolution & assignments, input
-classification, V3 gating, easing curves vs frontend values, presets/onboarding,
-stats, Legacy/Pulse single & multi vectors, acceleration totals, reversal,
+classification, V3 gating, easing curves vs frontend values, default-style
+migration, stats, Legacy/Pulse single & multi vectors, acceleration totals, reversal,
 coast brake, precision/whole-notch, instant mode, speed cap, Physics
 single/rolling/two-detent, Adaptive, reset; plus
 `tests/oracle_vectors.rs` replaying all 70 normal-input WASM vectors
@@ -461,15 +475,18 @@ way; old install was never modified):
 | Wheel while disabled | Hook sees event, `not captured pass=Some(Disabled)`; target receives raw `-120` single event |
 | Runtime → UI child sync | After hotkey toggle, UI child log `ui child loaded settings from runtime` |
 | UI child → runtime sync | Clicking the hero toggle in the child UI: child log `ui child saved settings enabled=true`; runtime log `settings reloaded from disk` |
-| Onboarding on fresh config | Runtime spawned settings child with onboarding; clicking "Just smooth it" → "Start using SmoothScroll" wrote `onboarding_completed_at`, step 144, time 220, vel 20, accel 10, ExponentialOut, Shift=Preserve, SmoothPulses, animation_easing=true; runtime reloaded |
+| Onboarding on fresh config (UI preview) | Fresh config auto-opened the 2-step wizard in `--ui-only`; "Get started" applied the built-in default (step 144, time 190, vel 20, accel 8, QuinticOut, Fine, horizontal smoothness, compositor pacing) and switched to the try-it card; "Looks good — finish" closed the wizard and showed Saved. (`--ui-only` previews do not persist by design; the real UI child saves through the same `patch` → direct-save path already exercised by the hero toggle.) |
+| Old preset config migration | Config carrying Mac-like values (100/500/15/6) + `Pulse` + `suspend_v3_motion=true` was loaded, migrated once to 144/190/20/8 Fine QuinticOut, saved with `style_default_version=1`, and logged `old preset 'mac_like' -> built-in default`; user preferences (Shift=ConvertToHorizontal, exclusions) preserved |
+| New default through the full pipeline (160 Hz compositor, Windows 11) | Live wheel input logged `wheel raw=-120 ... step=144 q=1 mode=Legacy` and `motion done total=-144 frames=20`; multi-notch bursts logged q=1 Legacy with accelerated totals (e.g. 2 notches → 288–417 px, 3 fast notches → 941–1374 px depending gap); confirms the default routes to Fine output and uses the compositor pacer |
 | Tray panel + Quit | Runtime 11.9 MB, tray child 78.4 MB; clicking Quit → log `tray quit requested`, clean `shutdown complete`, both processes gone |
 | Single-instance + lazy UI memory | Tray-only 11.8 MB WS / 2.3 MB private → second launch opens UI child 103.3 MB WS / 63.8 MB private (runtime stays 11.9 MB) → close child → runtime 11.9 MB, child gone → second launch opens a new child 103.4 MB → close → runtime 11.9 MB, child gone |
-| Profile editor dialog smoke | Apps → Create profile rendered the full editor (name, preset, all sliders/V3 options, scrollable) without crash; child alive at ~106 MB |
+| Profile editor dialog smoke | Apps → Create profile rendered the full editor (name, all sliders/V3 options, scrollable) without crash; child alive at ~106 MB |
 | Autostart reconciliation | Migrated `start_with_os=true` with no `HKCU\...\Run\SmoothScroll` value (old install removed): launching the runtime wrote `"E:\SmoothScrollRust\smoothscroll-native.exe"` and logged `autostart: enabled HKCU Run -> current exe`; stale entries are removed when `start_with_os=false` |
 
 **UI screenshots** (`docs/screenshots/`, captured at 175 % scaling with the
 real migrated v1.41 config in Chinese, plus fresh-install onboarding in
-English): Scroll, Engine V3 card, A/B comparison, Apps, tray panel, onboarding.
+English): Scroll (no quick-start presets), Engine V3 card, A/B comparison, Apps,
+tray panel, 2-step onboarding.
 
 **Not exercised live (code reviewed/unit-tested only):** write-lock banner
 unlock/reset clicks, backup export/import via UI clicks, profile save/delete

@@ -4,7 +4,7 @@
   "suspend_desc": "Tạm ngừng toàn bộ chuyển động V3, kể cả profile ứng dụng và màn hình, nhưng giữ các tùy chọn đã lưu. Pacing trở về timer Legacy sau khi khởi động lại.",
   "suspend_active": "Chế độ an toàn đang bật. Các tùy chọn V3 bên dưới là cấu hình lưu, không phải thuật toán đang chạy. A/B vẫn mô phỏng độc lập. Pulse dùng QuinticOut thay thế.",
   "title": "Engine V3",
-  "description": "Chọn thuật toán chuyển động và tùy chọn độ chính xác. Mặc định cũ được giữ nguyên; chỉ áp dụng cho đường xử lý cuộn liên tục Windows được hỗ trợ.",
+  "description": "Chọn thuật toán chuyển động và tùy chọn độ chính xác. Chỉ áp dụng cho đường xử lý cuộn liên tục Windows được hỗ trợ.",
   "incompatible": "Đang dùng bộ lập lịch cũ, cuộn tức thì hoặc đầu ra tương thích. Chuyển động V3 không hoạt động.",
   "mode": "Thuật toán cuộn",
   "mode_desc": "Chọn thuật toán chính; các tùy chọn bổ sung hoạt động độc lập.",
@@ -200,9 +200,8 @@
  },
  "onboarding_intro": {
   "title": "Chào mừng đến với SmoothScroll",
-  "body": "Chỉ trong dưới một phút, bánh xe chuột của bạn sẽ mượt như nhung. Chọn một lựa chọn bên dưới.",
-  "just_smooth": "Cứ làm mượt thôi (khuyên dùng)",
-  "guided": "Tinh chỉnh giúp tôi (3 bước nhanh)",
+  "body": "Một cảm giác mặc định đã được tinh chỉnh — mượt mà và phản hồi tức thì, không có preset nào để chọn. Dùng thử ngay; bạn có thể tinh chỉnh sau.",
+  "start": "Bắt đầu ngay",
   "skip": "Bỏ qua — tôi sẽ thiết lập sau"
  },
  "stats": {
@@ -228,7 +227,7 @@
   "scroll": {
    "label": "Cuộn",
    "title": "Cuộn",
-   "description": "Bật cuộn mượt và chọn cảm giác cuộn bạn thích."
+   "description": "Bật cuộn mượt và tinh chỉnh cảm giác cuộn."
   },
   "devices": {
    "label": "Thiết bị",
@@ -265,29 +264,6 @@
    "title": "Thống kê cuộn",
    "description": "Phân tích cuộn hàng ngày và chi tiết theo ứng dụng."
   }
- },
- "presets": {
-  "slow": "Chậm",
-  "default": "Mặc định",
-  "fast": "Nhanh",
-  "snappy": "Nhanh tức thì",
-  "mac_like": "Kiểu Mac",
-  "linear": "Tuyến tính",
-  "office": "Văn phòng",
-  "design": "Thiết kế",
-  "reading": "Đọc dài",
-  "slow_desc": "Bước ngắn, trôi chậm, dễ theo dõi",
-  "default_desc": "Khuyên dùng cho đa số",
-  "fast_desc": "Cuộn xa hơn, có quán tính mượt",
-  "snappy_desc": "Xa và nhanh, dừng gọn, hợp viết code",
-  "mac_like_desc": "Trôi êm kiểu macOS, hợp lướt web",
-  "linear_desc": "Không gia tốc, mỗi nấc cuộn như nhau",
-  "office_desc": "Bước đều cho Word, Excel và PDF",
-  "design_desc": "Bước nhỏ, chính xác cho Figma, Photoshop",
-  "reading_desc": "Bước nhỏ, êm cho bài dài và e-book",
-  "custom": "Đang dùng cài đặt tùy chỉnh",
-  "custom_hint": "Chỉnh trong {{tab}}",
-  "currently": "Đang dùng: {{preset}}"
  },
  "settings": {
   "step_size": {
@@ -514,25 +490,12 @@
   "create_dialog": {
    "title": "Tạo hồ sơ",
    "desc": "Đặt tên cho hồ sơ mới. Bạn sẽ chỉnh sửa cài đặt ở bước tiếp theo.",
-   "placeholder": "VD: Nhanh, Kiểu Mac, Đọc chậm"
+   "placeholder": "VD: Nhanh, Đọc, Chậm"
   },
   "field": {
    "name": "Tên hồ sơ",
    "name_desc": "Tên hiển thị trong danh sách ứng dụng"
-  },
-  "suggest": {
-   "title": "Gợi ý cho {{category}}",
-   "disable": "Tắt làm mượt",
-   "custom_preset": "Hồ sơ tuỳ chỉnh ({{step}}px, {{ms}}ms)",
-   "use": "Dùng gợi ý",
-   "pick_manually": "Tự chọn"
-  },
-  "apply_preset": "Áp dụng preset…",
-  "apply_preset_confirm_title": "Thay thế cài đặt hiện tại?",
-  "apply_preset_confirm_body": "Hành động này sẽ ghi đè kích thước bước, thời gian hiệu ứng, vận tốc tối đa và gia tốc tối đa.",
-  "apply_preset_confirm": "Thay thế",
-  "preset": "Áp dụng preset",
-  "preset_desc": "Ghi đè cảm giác cuộn bằng preset một chạm. Tinh chỉnh thêm bằng các thanh trượt bên dưới."
+  }
  },
  "app_profiles": {
   "description": "Chọn cách SmoothScroll hoạt động trong từng ứng dụng. Gán hồ sơ cho ứng dụng trên một màn hình sẽ thắng gán cho cả ứng dụng; gán cho cả ứng dụng thắng gán cho màn hình; gán cho màn hình thắng cài đặt chung.",
@@ -701,53 +664,11 @@
   }
  },
  "onboarding": {
-  "skip": "Bỏ qua",
   "back": "Quay lại",
-  "next": "Tiếp",
   "finish": "Tốt rồi — hoàn tất",
-  "step1": {
-   "title": "Bạn thường dùng máy để làm gì?",
-   "subtitle": "Chúng tôi sẽ chọn cài đặt phù hợp cho công việc của bạn."
-  },
-  "step2": {
-   "title": "Bạn muốn cảm giác cuộn thế nào?",
-   "subtitle": "Chọn cảm giác khởi đầu. Bạn có thể tinh chỉnh sau."
-  },
   "step3": {
    "title": "Thử ngay",
    "subtitle": "Cuộn vùng bên dưới. Nếu thấy ổn, hãy hoàn tất."
-  },
-  "use_case": {
-   "Reader": {
-    "label": "Đọc",
-    "help": "Bài viết, PDF, trang dài."
-   },
-   "Coder": {
-    "label": "Lập trình",
-    "help": "VS Code, JetBrains, terminal."
-   },
-   "Designer": {
-    "label": "Thiết kế",
-    "help": "Photoshop, Figma, video editor."
-   },
-   "General": {
-    "label": "Chung",
-    "help": "Tổng hợp mọi thứ."
-   }
-  },
-  "feel": {
-   "Glide": {
-    "label": "Lướt nhẹ",
-    "help": "Chậm, kiểu Mac, mượt mà."
-   },
-   "Balanced": {
-    "label": "Cân bằng",
-    "help": "Mặc định khuyên dùng."
-   },
-   "Snappy": {
-    "label": "Tức thì",
-    "help": "Nhanh, ít quán tính."
-   }
   }
  },
  "error_boundary": {

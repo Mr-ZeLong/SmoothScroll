@@ -4,7 +4,7 @@
   "suspend_desc": "Temporarily suspend all V3 motion, including app and monitor profiles, while retaining your choices. Compositor pacing returns to the legacy timer after restart.",
   "suspend_active": "Safety mode is active. Engine V3 choices below are saved preferences, not active native motion. A/B remains an independent simulation. Pulse falls back to QuinticOut.",
   "title": "Engine V3",
-  "description": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported Windows continuous wheel routes only.",
+  "description": "Choose a motion engine and optional precision controls. These options apply to supported Windows continuous wheel routes only.",
   "incompatible": "This route uses a legacy scheduler, instant scrolling or compatibility output. V3 motion is inactive.",
   "mode": "Motion engine",
   "mode_desc": "Choose the base algorithm; additional options are independent.",
@@ -200,9 +200,8 @@
  },
  "onboarding_intro": {
   "title": "Bienvenue dans SmoothScroll",
-  "body": "Votre molette sera fluide comme du beurre en moins d'une minute. Choisissez une option ci-dessous.",
-  "just_smooth": "Juste fluidifier (recommandé)",
-  "guided": "Ajuster pour moi (3 étapes rapides)",
+  "body": "Une sensation par défaut déjà réglée — fluide et réactive, sans préréglage à choisir. Essayez dès maintenant ; vous pourrez affiner plus tard.",
+  "start": "Commencer",
   "skip": "Ignorer — je configurerai plus tard"
  },
  "stats": {
@@ -228,7 +227,7 @@
   "scroll": {
    "label": "Défilement",
    "title": "Défilement",
-   "description": "Activez le défilement fluide et choisissez la sensation."
+   "description": "Activez le défilement fluide et affinez la sensation."
   },
   "devices": {
    "label": "Périphériques",
@@ -265,29 +264,6 @@
    "title": "Statistiques de défilement",
    "description": "Analyses quotidiennes de défilement et répartition par application."
   }
- },
- "presets": {
-  "slow": "Lent",
-  "default": "Par défaut",
-  "fast": "Rapide",
-  "snappy": "Vif",
-  "mac_like": "Style Mac",
-  "linear": "Linéaire",
-  "office": "Bureautique",
-  "design": "Design",
-  "reading": "Lecture",
-  "slow_desc": "Pas courts et lents, faciles à suivre",
-  "default_desc": "Recommandé pour la plupart",
-  "fast_desc": "Va plus loin avec une inertie douce",
-  "snappy_desc": "Loin et vite, s'arrête net ; idéal pour coder",
-  "mac_like_desc": "Glisse douce façon macOS pour naviguer",
-  "linear_desc": "Sans accélération, chaque cran avance pareil",
-  "office_desc": "Pas réguliers pour Word, Excel et PDF",
-  "design_desc": "Petits pas précis pour Figma et Photoshop",
-  "reading_desc": "Petits pas doux pour longs articles et e-books",
-  "custom": "Réglages personnalisés",
-  "custom_hint": "Ajuster dans {{tab}}",
-  "currently": "Actuellement : {{preset}}"
  },
  "settings": {
   "step_size": {
@@ -514,25 +490,12 @@
   "create_dialog": {
    "title": "Créer un profil",
    "desc": "Donnez un nom à votre nouveau profil. Vous pourrez modifier ses réglages ensuite.",
-   "placeholder": "ex. Rapide, Style Mac, Lecture lente"
+   "placeholder": "ex. Rapide, Lecture, Lent"
   },
   "field": {
    "name": "Nom du profil",
    "name_desc": "Étiquette affichée dans la liste des applications"
-  },
-  "suggest": {
-   "title": "Suggéré pour {{category}}",
-   "disable": "Désactiver le lissage",
-   "custom_preset": "Préréglage personnalisé ({{step}}px, {{ms}}ms)",
-   "use": "Utiliser la suggestion",
-   "pick_manually": "Choisir manuellement"
-  },
-  "apply_preset": "Appliquer le préréglage…",
-  "apply_preset_confirm_title": "Remplacer les réglages actuels ?",
-  "apply_preset_confirm_body": "Ceci remplacera la taille de pas, la durée d'animation, la vitesse maximale et l'accélération maximale.",
-  "apply_preset_confirm": "Remplacer",
-  "preset": "Appliquer un préréglage",
-  "preset_desc": "Remplacez le comportement avec un préréglage en un clic. Ajustez les curseurs ci-dessous pour affiner."
+  }
  },
  "app_profiles": {
   "description": "Choisissez le comportement de SmoothScroll pour chaque application. Une liaison sur un écran remplace celle de l'application ; celle de l'application remplace celle de l'écran ; celle de l'écran remplace les réglages généraux.",
@@ -701,53 +664,11 @@
   }
  },
  "onboarding": {
-  "skip": "Ignorer",
   "back": "Retour",
-  "next": "Suivant",
   "finish": "Ça me va — terminer",
-  "step1": {
-   "title": "Que faites-vous principalement ?",
-   "subtitle": "Nous choisirons des valeurs par défaut adaptées à votre travail."
-  },
-  "step2": {
-   "title": "Quel ressenti souhaitez-vous ?",
-   "subtitle": "Choisissez un ressenti de départ. Vous pourrez ajuster ensuite."
-  },
   "step3": {
    "title": "Essayez",
    "subtitle": "Faites défiler la zone ci-dessous. Si ça vous plaît, terminez."
-  },
-  "use_case": {
-   "Reader": {
-    "label": "Lecture",
-    "help": "Articles, PDF, longues pages."
-   },
-   "Coder": {
-    "label": "Développement",
-    "help": "VS Code, JetBrains, terminaux."
-   },
-   "Designer": {
-    "label": "Design",
-    "help": "Photoshop, Figma, éditeurs vidéo."
-   },
-   "General": {
-    "label": "Général",
-    "help": "Un peu de tout."
-   }
-  },
-  "feel": {
-   "Glide": {
-    "label": "Glissant",
-    "help": "Lent, style mac, fluide."
-   },
-   "Balanced": {
-    "label": "Équilibré",
-    "help": "Recommandé par défaut."
-   },
-   "Snappy": {
-    "label": "Vif",
-    "help": "Rapide, peu d'inertie."
-   }
   }
  },
  "error_boundary": {

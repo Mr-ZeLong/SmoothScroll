@@ -4,7 +4,7 @@
     "suspend_desc": "Temporarily suspend all V3 motion, including app and monitor profiles, while retaining your choices. Compositor pacing returns to the legacy timer after restart.",
     "suspend_active": "Safety mode is active. Engine V3 choices below are saved preferences, not active native motion. A/B remains an independent simulation. Pulse falls back to QuinticOut.",
     "title": "Engine V3",
-    "description": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported Windows continuous wheel routes only.",
+    "description": "Choose a motion engine and optional precision controls. These options apply to supported Windows continuous wheel routes only.",
     "incompatible": "This route uses a legacy scheduler, instant scrolling or compatibility output. V3 motion is inactive.",
     "mode": "Motion engine",
     "mode_desc": "Choose the base algorithm; additional options are independent.",
@@ -14,7 +14,7 @@
     "mode_adaptive": "Adaptive",
     "pulse_desc": "Normalized Pulse easing shapes the beginning and end of wheel motion.",
     "precision": "Output precision",
-    "precision_desc": "Fine output uses 1 wheel unit; some apps require larger pulses. Legacy keeps the old route; 12 units explicitly opts into V3.",
+    "precision_desc": "Fine output uses 1 wheel unit; some apps require larger pulses. 12-unit output keeps the old coarse route; use Fine with any engine for smooth 1 px steps.",
     "precision_legacy": "Legacy (12)",
     "precision_fine": "Fine (1)",
     "precision_explicit": "V3 (12)",
@@ -52,7 +52,7 @@
     "description_cross_platform": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported continuous wheel routes.",
     "output_rows": "Output rows",
     "pacing_worker": "Active pacing worker",
-    "legacy_desc": "Classic easing curves (Cubic/Quintic/Exponential) with 12-unit output — the original behaviour."
+    "legacy_desc": "Classic easing curves (Cubic/Quintic/Exponential); output precision is chosen below."
   },
   "app": {
     "title": "SmoothScroll",
@@ -203,9 +203,8 @@
   },
   "onboarding_intro": {
     "title": "Welcome to SmoothScroll",
-    "body": "We'll get your wheel feeling buttery smooth in under a minute. Pick a path below.",
-    "just_smooth": "Just smooth it (recommended)",
-    "guided": "Tune it for me (3 quick steps)",
+    "body": "One tuned default feel — smooth and responsive, with no presets to pick. Try it now; you can fine-tune later.",
+    "start": "Get started",
     "skip": "Skip — I'll configure later"
   },
   "stats": {
@@ -231,7 +230,7 @@
     "scroll": {
       "label": "Scroll",
       "title": "Scroll",
-      "description": "Turn smooth scrolling on and pick how it feels."
+      "description": "Turn smooth scrolling on and fine-tune how it feels."
     },
     "devices": {
       "label": "Devices",
@@ -268,29 +267,6 @@
       "title": "Scroll Statistics",
       "description": "Daily scroll analytics and per-app breakdown."
     }
-  },
-  "presets": {
-    "slow": "Slow",
-    "default": "Default",
-    "fast": "Fast",
-    "snappy": "Snappy",
-    "mac_like": "Mac-like",
-    "linear": "Linear",
-    "office": "Office",
-    "design": "Design",
-    "reading": "Reading",
-    "slow_desc": "Short, slow glide that is easy to follow",
-    "default_desc": "Recommended for most people",
-    "fast_desc": "Moves further with smooth momentum",
-    "snappy_desc": "Far and quick, stops crisply — great for code",
-    "mac_like_desc": "Gentle macOS-style glide for browsing",
-    "linear_desc": "No acceleration, every notch moves the same",
-    "office_desc": "Steady steps for Word, Excel, and PDFs",
-    "design_desc": "Small, precise steps for Figma and Photoshop",
-    "reading_desc": "Soft, small steps for long articles and e-books",
-    "custom": "Custom settings",
-    "custom_hint": "Adjust in {{tab}}",
-    "currently": "Currently: {{preset}}"
   },
   "settings": {
     "step_size": {
@@ -517,25 +493,12 @@
     "create_dialog": {
       "title": "Create profile",
       "desc": "Give your new profile a name. You can edit its settings next.",
-      "placeholder": "e.g. Fast, Mac-like, Slow Reading"
+      "placeholder": "e.g. Fast, Reading, Slow"
     },
     "field": {
       "name": "Profile name",
       "name_desc": "A friendly label shown in the app list"
-    },
-    "suggest": {
-      "title": "Suggested for {{category}}",
-      "disable": "Disable smoothing",
-      "custom_preset": "Custom preset ({{step}}px, {{ms}}ms)",
-      "use": "Use suggestion",
-      "pick_manually": "Pick manually"
-    },
-    "preset": "Apply preset",
-    "preset_desc": "Override feel with a one-click preset. Adjust sliders below for fine control.",
-    "apply_preset": "Apply preset…",
-    "apply_preset_confirm_title": "Replace current settings?",
-    "apply_preset_confirm_body": "This will overwrite step size, animation time, max velocity, and acceleration max.",
-    "apply_preset_confirm": "Replace"
+    }
   },
   "app_profiles": {
     "description": "Choose how SmoothScroll behaves in specific apps. A binding on one monitor overrides the app's binding; the app's binding overrides the monitor's; the monitor's overrides the global default.",
@@ -704,53 +667,11 @@
     }
   },
   "onboarding": {
-    "skip": "Skip",
     "back": "Back",
-    "next": "Next",
     "finish": "Looks good — finish",
-    "step1": {
-      "title": "What do you mostly do?",
-      "subtitle": "We'll pick smart defaults for your work."
-    },
-    "step2": {
-      "title": "How should it feel?",
-      "subtitle": "Pick a starting feel. You can fine-tune later."
-    },
     "step3": {
       "title": "Try it out",
       "subtitle": "Scroll the area below. If it feels right, finish."
-    },
-    "use_case": {
-      "Reader": {
-        "label": "Reader",
-        "help": "Articles, PDFs, long pages."
-      },
-      "Coder": {
-        "label": "Coder",
-        "help": "VS Code, JetBrains, terminals."
-      },
-      "Designer": {
-        "label": "Designer",
-        "help": "Photoshop, Figma, video editors."
-      },
-      "General": {
-        "label": "General",
-        "help": "A mix of everything."
-      }
-    },
-    "feel": {
-      "Glide": {
-        "label": "Glide",
-        "help": "Slow, mac-like, smooth."
-      },
-      "Balanced": {
-        "label": "Balanced",
-        "help": "Recommended default."
-      },
-      "Snappy": {
-        "label": "Snappy",
-        "help": "Fast with little inertia."
-      }
     }
   },
   "error_boundary": {

@@ -12,6 +12,8 @@ the Engine V3 motion engine is preserved.
 > 在需要时才启动独立子进程，关闭即退出并释放内存。原有设置（`%APPDATA%` 下的
 > 配置文件）直接兼容；Engine V3 的 Pulse / Physics / Adaptive、精度、反向取消、
 > 档位节奏、甩动惯性、合成器节拍、安全模式以及 A/B 对比都保留在「高级」页。
+> 快速开始里的预设风格已移除，只保留一套调好的默认手感（144 px / 190 ms /
+> 五次缓出 / 1 px 细粒度，跟手且不拖尾），旧预设配置会自动迁移一次。
 > 详见 [docs/NATIVE_REWRITE.md](docs/NATIVE_REWRITE.md)。
 
 | | Resident memory |
@@ -37,6 +39,13 @@ the Engine V3 motion engine is preserved.
   modifier passthrough, quick/precise scroll, reduce motion, theme, 14
   languages, autostart, backup/restore), Stats, About; plus onboarding wizard
   and the tray panel.
+- **One tuned default feel, no presets** — Quick-start style cards and preset
+  pickers were removed. The single built-in feel is tuned to a Xiaomi/HyperOS-
+  like character: immediate onset, 1 px (Fine) output, a short 190 ms
+  `QuinticOut` settle, crisp stop and controlled acceleration — silky at
+  120–160 Hz without the long "floating" glide that reads as delay. Existing
+  configs that still carry an old preset table migrate once; custom settings are
+  preserved. See [docs/research/xiaomi-feel.md](docs/research/xiaomi-feel.md).
 - **v1.41 config compatibility** — same `%APPDATA%\SmoothScroll\SmoothScroll\config`
   layout, schema v3, unknown fields preserved, corrupt-file backup + write
   lock, newer-schema read-only lock, atomic saves, daily stats, logs.
@@ -82,7 +91,7 @@ Cross-build from WSL2 (Ubuntu) with the bundled toolchain (see
 source scripts/windows-env.sh
 cargo build --release
 # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
-cargo test -p smoothscroll-core          # 46 unit tests + 70-scenario oracle vector suite (native Linux)
+cargo test -p smoothscroll-core          # 48 unit tests + 174 golden vectors (native Linux)
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
 ```
 
@@ -108,6 +117,9 @@ and can be overridden with `--config-dir <path>`. Useful flags: `--minimized`,
 - [docs/research/engine-v3.md](docs/research/engine-v3.md) — measured Engine V3
   formulas, traces and open questions; oracle + 70 normal and 104 high-res
   golden vectors in [research/engine/](research/engine/).
+- [docs/research/xiaomi-feel.md](docs/research/xiaomi-feel.md) — Xiaomi/HyperOS
+  scroll-feel research, Android-vs-iOS momentum evidence, and why the single
+  default is `144 px / 190 ms / QuinticOut / Fine / accel 8`.
 - [docs/evidence/platform-probe.log](docs/evidence/platform-probe.log) — 38/38
   platform self-test checks (release build on Windows 11).
 

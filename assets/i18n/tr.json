@@ -4,7 +4,7 @@
   "suspend_desc": "Temporarily suspend all V3 motion, including app and monitor profiles, while retaining your choices. Compositor pacing returns to the legacy timer after restart.",
   "suspend_active": "Safety mode is active. Engine V3 choices below are saved preferences, not active native motion. A/B remains an independent simulation. Pulse falls back to QuinticOut.",
   "title": "Engine V3",
-  "description": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported Windows continuous wheel routes only.",
+  "description": "Choose a motion engine and optional precision controls. These options apply to supported Windows continuous wheel routes only.",
   "incompatible": "This route uses a legacy scheduler, instant scrolling or compatibility output. V3 motion is inactive.",
   "mode": "Motion engine",
   "mode_desc": "Choose the base algorithm; additional options are independent.",
@@ -200,9 +200,8 @@
  },
  "onboarding_intro": {
   "title": "SmoothScroll'a hoş geldiniz",
-  "body": "Bir dakikadan kısa sürede tekerleğiniz tereyağı gibi yumuşak hissettirecek. Aşağıdan bir yol seçin.",
-  "just_smooth": "Sadece yumuşat (önerilir)",
-  "guided": "Benim için ayarla (3 hızlı adım)",
+  "body": "Ayarlanmış tek bir varsayılan his — yumuşak ve anında tepki veren, ön ayar seçmeye gerek yok. Şimdi deneyin; daha sonra ince ayar yapabilirsiniz.",
+  "start": "Başlayın",
   "skip": "Atla — daha sonra ayarlayacağım"
  },
  "stats": {
@@ -228,7 +227,7 @@
   "scroll": {
    "label": "Kaydırma",
    "title": "Kaydırma",
-   "description": "Yumuşak kaydırmayı açın ve hissi seçin."
+   "description": "Yumuşak kaydırmayı açın ve hissi ince ayarlayın."
   },
   "devices": {
    "label": "Cihazlar",
@@ -265,29 +264,6 @@
    "title": "Kaydırma İstatistikleri",
    "description": "Günlük kaydırma analizi ve uygulama bazında döküm."
   }
- },
- "presets": {
-  "slow": "Yavaş",
-  "default": "Varsayılan",
-  "fast": "Hızlı",
-  "snappy": "Çevik",
-  "mac_like": "Mac tarzı",
-  "linear": "Doğrusal",
-  "office": "Ofis",
-  "design": "Tasarım",
-  "reading": "Okuma",
-  "slow_desc": "Kısa ve yavaş adımlar, takip etmesi kolay",
-  "default_desc": "Çoğu kişi için önerilir",
-  "fast_desc": "Yumuşak ivmeyle daha uzağa kaydırır",
-  "snappy_desc": "Uzağa ve hızlı, net durur — kod için ideal",
-  "mac_like_desc": "macOS tarzı yumuşak kayma, gezinme için",
-  "linear_desc": "İvmesiz, her tık aynı mesafe",
-  "office_desc": "Word, Excel ve PDF için düzenli adımlar",
-  "design_desc": "Figma ve Photoshop için küçük, hassas adımlar",
-  "reading_desc": "Uzun yazılar ve e-kitaplar için küçük, yumuşak adımlar",
-  "custom": "Özel ayarlar",
-  "custom_hint": "{{tab}} bölümünde ayarla",
-  "currently": "Şu an: {{preset}}"
  },
  "settings": {
   "step_size": {
@@ -514,25 +490,12 @@
   "create_dialog": {
    "title": "Profil oluştur",
    "desc": "Yeni profilinize bir ad verin. Ayarlarını sonraki adımda düzenleyebilirsiniz.",
-   "placeholder": "örn. Hızlı, Mac tarzı, Yavaş okuma"
+   "placeholder": "örn. Hızlı, Okuma, Yavaş"
   },
   "field": {
    "name": "Profil adı",
    "name_desc": "Uygulama listesinde gösterilen kullanıcı dostu etiket"
-  },
-  "suggest": {
-   "title": "{{category}} için önerilen",
-   "disable": "Yumuşatmayı devre dışı bırak",
-   "custom_preset": "Özel ön ayar ({{step}}px, {{ms}}ms)",
-   "use": "Öneriyi kullan",
-   "pick_manually": "Manuel olarak seç"
-  },
-  "apply_preset": "Ön ayarı uygula…",
-  "apply_preset_confirm_title": "Geçerli ayarlar değiştirilsin mi?",
-  "apply_preset_confirm_body": "Bu, adım boyutu, animasyon süresi, en yüksek hız ve en yüksek ivmeyi üzerine yazar.",
-  "apply_preset_confirm": "Değiştir",
-  "preset": "Ön ayarı uygula",
-  "preset_desc": "Tek tıklamayla bir ön ayar kullanın. İnce ayar için aşağıdaki kaydırıcıları düzenleyin."
+  }
  },
  "app_profiles": {
   "description": "SmoothScroll'un belirli uygulamalarda nasıl davranacağını seçin. Tek bir monitördeki bağlama, uygulama bağlamasından üstündür; uygulama bağlaması monitör bağlamasından üstündür; monitör bağlaması genel varsayılandan üstündür.",
@@ -701,53 +664,11 @@
   }
  },
  "onboarding": {
-  "skip": "Atla",
   "back": "Geri",
-  "next": "İleri",
   "finish": "İyi görünüyor — bitir",
-  "step1": {
-   "title": "Çoğunlukla ne yapıyorsunuz?",
-   "subtitle": "Çalışmanız için akıllı varsayılanlar seçeceğiz."
-  },
-  "step2": {
-   "title": "Nasıl bir his istiyorsunuz?",
-   "subtitle": "Bir başlangıç hissi seçin. Sonra ince ayar yapabilirsiniz."
-  },
   "step3": {
    "title": "Deneyin",
    "subtitle": "Aşağıdaki alanı kaydırın. Hoşunuza giderse bitirin."
-  },
-  "use_case": {
-   "Reader": {
-    "label": "Okuyucu",
-    "help": "Makaleler, PDF'ler, uzun sayfalar."
-   },
-   "Coder": {
-    "label": "Kodlayıcı",
-    "help": "VS Code, JetBrains, terminaller."
-   },
-   "Designer": {
-    "label": "Tasarımcı",
-    "help": "Photoshop, Figma, video editörler."
-   },
-   "General": {
-    "label": "Genel",
-    "help": "Her şeyin karışımı."
-   }
-  },
-  "feel": {
-   "Glide": {
-    "label": "Süzülme",
-    "help": "Yavaş, mac tarzı, yumuşak."
-   },
-   "Balanced": {
-    "label": "Dengeli",
-    "help": "Önerilen varsayılan."
-   },
-   "Snappy": {
-    "label": "Çevik",
-    "help": "Hızlı, az atalet ile."
-   }
   }
  },
  "error_boundary": {

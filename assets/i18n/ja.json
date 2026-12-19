@@ -4,7 +4,7 @@
   "suspend_desc": "Temporarily suspend all V3 motion, including app and monitor profiles, while retaining your choices. Compositor pacing returns to the legacy timer after restart.",
   "suspend_active": "Safety mode is active. Engine V3 choices below are saved preferences, not active native motion. A/B remains an independent simulation. Pulse falls back to QuinticOut.",
   "title": "Engine V3",
-  "description": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported Windows continuous wheel routes only.",
+  "description": "Choose a motion engine and optional precision controls. These options apply to supported Windows continuous wheel routes only.",
   "incompatible": "This route uses a legacy scheduler, instant scrolling or compatibility output. V3 motion is inactive.",
   "mode": "Motion engine",
   "mode_desc": "Choose the base algorithm; additional options are independent.",
@@ -200,9 +200,8 @@
  },
  "onboarding_intro": {
   "title": "SmoothScroll へようこそ",
-  "body": "1分以内にホイールが滑らかに感じられるようになります。下から経路を選んでください。",
-  "just_smooth": "とりあえずスムーズに (推奨)",
-  "guided": "私に合わせて調整 (3つの簡単なステップ)",
+  "body": "調整済みのデフォルトの感触はひとつだけ — 滑らかで反応が良く、プリセットを選ぶ必要はありません。まずは試してみてください。後からいつでも微調整できます。",
+  "start": "はじめる",
   "skip": "スキップ — 後で設定する"
  },
  "stats": {
@@ -228,7 +227,7 @@
   "scroll": {
    "label": "スクロール",
    "title": "スクロール",
-   "description": "スムーズスクロールをオンにして、好みの感触を選びます。"
+   "description": "スムーズスクロールをオンにして、感触を微調整します。"
   },
   "devices": {
    "label": "デバイス",
@@ -265,29 +264,6 @@
    "title": "スクロール統計",
    "description": "日次スクロール分析とアプリ別の内訳。"
   }
- },
- "presets": {
-  "slow": "遅い",
-  "default": "デフォルト",
-  "fast": "速い",
-  "snappy": "キビキビ",
-  "mac_like": "Macライク",
-  "linear": "リニア",
-  "office": "オフィス",
-  "design": "デザイン",
-  "reading": "読書",
-  "slow_desc": "短くゆっくり、目で追いやすい",
-  "default_desc": "ほとんどの人におすすめ",
-  "fast_desc": "なめらかな慣性で大きく進む",
-  "snappy_desc": "速く大きく進み、ピタッと止まる。コード向け",
-  "mac_like_desc": "macOS風のやさしい慣性。ブラウジング向け",
-  "linear_desc": "加速なし。1ノッチごとに同じ量",
-  "office_desc": "Word・Excel・PDF向けの一定の送り",
-  "design_desc": "Figma・Photoshop向けの小さく正確な送り",
-  "reading_desc": "長文や電子書籍向けの小さくやわらかな送り",
-  "custom": "カスタム設定",
-  "custom_hint": "{{tab}}で調整",
-  "currently": "現在：{{preset}}"
  },
  "settings": {
   "step_size": {
@@ -514,25 +490,12 @@
   "create_dialog": {
    "title": "プロファイルを作成",
    "desc": "新しいプロファイルに名前を付けてください。次の手順で設定を編集できます。",
-   "placeholder": "例: 速い、Macライク、ゆっくり読む"
+   "placeholder": "例: 速い、読書、ゆっくり"
   },
   "field": {
    "name": "プロファイル名",
    "name_desc": "アプリ一覧に表示されるラベル"
-  },
-  "suggest": {
-   "title": "{{category}} におすすめ",
-   "disable": "スムージングを無効化",
-   "custom_preset": "カスタムプリセット ({{step}}px, {{ms}}ms)",
-   "use": "提案を使用",
-   "pick_manually": "手動で選ぶ"
-  },
-  "apply_preset": "プリセットを適用…",
-  "apply_preset_confirm_title": "現在の設定を置き換えますか？",
-  "apply_preset_confirm_body": "ステップサイズ、アニメーション時間、最大速度、最大加速度が上書きされます。",
-  "apply_preset_confirm": "置き換える",
-  "preset": "プリセットを適用",
-  "preset_desc": "ワンクリックのプリセットでスクロール感を上書きします。下のスライダーで微調整できます。"
+  }
  },
  "app_profiles": {
   "description": "特定のアプリにおけるSmoothScrollの動作を選びます。1台のモニターへの割り当てはアプリへの割り当てより優先され、アプリへの割り当てはモニターへの割り当てより優先され、モニターへの割り当てはグローバル設定より優先されます。",
@@ -701,53 +664,11 @@
   }
  },
  "onboarding": {
-  "skip": "スキップ",
   "back": "戻る",
-  "next": "次へ",
   "finish": "良い感じ — 完了",
-  "step1": {
-   "title": "主に何をしますか?",
-   "subtitle": "あなたの作業に合わせたスマートなデフォルトを選択します。"
-  },
-  "step2": {
-   "title": "どんな感覚がいいですか?",
-   "subtitle": "開始時の感覚を選択してください。後で微調整できます。"
-  },
   "step3": {
    "title": "試してみる",
    "subtitle": "下のエリアをスクロールしてください。良ければ完了させてください。"
-  },
-  "use_case": {
-   "Reader": {
-    "label": "リーダー",
-    "help": "記事、PDF、長いページ。"
-   },
-   "Coder": {
-    "label": "コーダー",
-    "help": "VS Code、JetBrains、ターミナル。"
-   },
-   "Designer": {
-    "label": "デザイナー",
-    "help": "Photoshop、Figma、動画編集。"
-   },
-   "General": {
-    "label": "一般",
-    "help": "様々な用途のミックス。"
-   }
-  },
-  "feel": {
-   "Glide": {
-    "label": "グライド",
-    "help": "ゆっくり、Macライク、スムーズ。"
-   },
-   "Balanced": {
-    "label": "バランス",
-    "help": "推奨デフォルト。"
-   },
-   "Snappy": {
-    "label": "キビキビ",
-    "help": "速く、慣性が少ない。"
-   }
   }
  },
  "error_boundary": {

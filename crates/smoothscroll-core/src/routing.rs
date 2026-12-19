@@ -800,6 +800,30 @@ mod tests {
     }
 
     #[test]
+    fn built_in_default_feel_routes_as_legacy_with_fine_output() {
+        // The single default is QuinticOut with Fine precision: the easing
+        // engine runs with q=1 even though v3_active is false (it is not the
+        // Physics/Adaptive/Pulse V3 state machine).
+        let s = AppSettings::default();
+        let d = resolve_route(&s, &base_input());
+        assert!(d.capture);
+        assert_eq!(d.axis, Axis::Vertical);
+        assert_eq!(d.delta, 120.0);
+        assert!(!d.effective.v3_active);
+        assert_eq!(d.effective.motion_mode, MotionMode::Legacy);
+        assert_eq!(d.effective.easing_mode, EasingMode::QuinticOut);
+        assert_eq!(d.effective.quantum, 1);
+        assert_eq!(d.effective.step_size_px, 144.0);
+        assert_eq!(d.effective.animation_time_ms, 190.0);
+        assert_eq!(d.effective.max_velocity, 20.0);
+        assert_eq!(d.effective.acceleration_max, 8.0);
+        // Horizontal smoothing is on by default too.
+        let mut horizontal = base_input();
+        horizontal.axis = Axis::Horizontal;
+        assert!(resolve_route(&s, &horizontal).capture);
+    }
+
+    #[test]
     fn kill_switch_and_game_mode_pass_through() {
         let mut s = settings_with_v3();
         s.enabled = false;
@@ -940,14 +964,16 @@ mod tests {
 
     #[test]
     fn horizontal_wheel_requires_horizontal_smoothness() {
-        let s = settings_with_v3();
+        let mut s = settings_with_v3();
+        // The built-in default enables horizontal smoothing; exercise the
+        // opt-out path explicitly.
+        s.horizontal_smoothness = false;
         let mut input = base_input();
         input.axis = Axis::Horizontal;
         let d = resolve_route(&s, &input);
         assert!(!d.capture);
         assert_eq!(d.pass, Some(PassReason::HorizontalSmoothingOff));
 
-        let mut s = s;
         s.horizontal_smoothness = true;
         let d = resolve_route(&s, &input);
         assert!(d.capture);

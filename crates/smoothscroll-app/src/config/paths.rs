@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::logging::append_log_line;
+use super::logging::log_async;
 
 #[derive(Clone, Debug)]
 pub struct AppPaths {
@@ -52,13 +52,17 @@ impl AppPaths {
     }
 
     /// Best-effort log line with unix timestamp.
+    ///
+    /// Enqueued to the background batch writer ([`log_async`]): callers never
+    /// touch the filesystem; normal exits call [`super::logging::flush_log`] so
+    /// queued lines are persisted. Lines appear within ~100 ms (or on flush).
     pub fn log(&self, message: &str) {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let line = format!("[{secs}] {message}\n");
-        let _ = append_log_line(&self.log_file, &line);
+        log_async(&self.log_file, &line);
     }
 }
 pub fn default_config_dir() -> PathBuf {

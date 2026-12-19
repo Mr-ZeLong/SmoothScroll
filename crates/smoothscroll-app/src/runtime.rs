@@ -518,6 +518,10 @@ impl Runtime {
         self.save_stats();
         config::remove_runtime_cookie(&self.paths);
         self.paths.log("shutdown complete");
+        // Persist the shutdown lines ("shutdown: stopping runtime", "shutdown
+        // complete", pending toggle/stats messages) through the async batch
+        // logger before the runtime process exits.
+        config::flush_log();
     }
 }
 

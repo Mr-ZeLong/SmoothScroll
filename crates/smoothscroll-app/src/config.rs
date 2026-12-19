@@ -27,7 +27,9 @@ pub use legacy::drop_legacy_persisted_keys;
 pub use lock::SettingsLock;
 #[allow(unused_imports)] // compatibility re-exports used by tests / internal callers
 pub use lock::{settings_lock_name, SETTINGS_LOCK_TIMEOUT};
-pub use logging::append_log_line;
+#[allow(unused_imports)]
+// append_log_line/dropped_log_lines kept as public API for tests/diagnostics
+pub use logging::{append_log_line, dropped_log_lines, flush_log, log_async};
 #[allow(unused_imports)] // compatibility re-exports used by tests / internal callers
 pub(crate) use logging::{append_log_line_rotating, LOG_MAX_BYTES, LOG_ROTATIONS};
 #[allow(unused_imports)] // test-only compatibility re-export (file-lock fallback tests)

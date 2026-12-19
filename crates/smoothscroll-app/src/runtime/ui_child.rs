@@ -61,6 +61,8 @@ pub(super) fn run_ui_only(args: Args) -> i32 {
     paths.log("ui-only preview start");
     crate::ui::run(shared);
     paths.log("ui-only preview exit");
+    // Persist the preview start/exit lines before returning to `main`.
+    crate::config::flush_log();
     0
 }
 
@@ -111,6 +113,10 @@ pub(super) fn run_ui_child(args: Args) -> i32 {
     }
     crate::ui::run_client(shared);
     paths.log("ui child exited");
+    // The UI child is a short-lived process: flush the batch logger ("ui: start",
+    // "ui: close_requested", "ui: run_native returned …", "ui child exited")
+    // so those lines are on disk before the process exits.
+    crate::config::flush_log();
     0
 }
 
@@ -147,6 +153,8 @@ fn spawn_parent_watchdog(parent_pid: u32, shared: Arc<Shared>) {
             // Give the normal close path (flush + exit) a moment; if the UI
             // thread is stuck (e.g. GL/event-loop failure), exit hard.
             std::thread::sleep(Duration::from_millis(1500));
+            // The UI thread may never return to flush; persist this line now.
+            crate::config::flush_log();
             std::process::exit(0);
         });
 }

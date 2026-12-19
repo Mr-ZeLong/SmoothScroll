@@ -391,12 +391,18 @@ impl Shared {
         inner.stats_rev = inner.stats_rev.wrapping_add(1);
     }
 
-    /// Append a line to the runtime log file (used for wheel/engine traces).
+    /// Enqueue a line for the runtime log file (used for wheel/engine traces,
+    /// runtime/UI events and `ui:` lifecycle messages).
+    ///
+    /// Routed through the background batch writer: the caller formats the line
+    /// and enqueues it without filesystem I/O; the worker appends batches every
+    /// ~100 ms / 16 KiB, and normal exits call `config::flush_log()` so queued
+    /// lines are on disk before the process ends.
     pub fn log(&self, msg: &str) {
         let path = self.lock().log_file.clone();
         let tick = smoothscroll_platform::monotonic_ms();
         let line = format!("[{tick}] {msg}\n");
-        let _ = crate::config::append_log_line(&path, &line);
+        crate::config::log_async(&path, &line);
     }
 }
 

@@ -35,6 +35,11 @@ fn main() {
     // (platform queries are DPI-aware through winit/eframe when a UI exists.)
 
     let code = runtime::run(args);
+    // Persist any log lines the async batch logger still holds (runtime
+    // cleanup and the UI child/preview paths also flush at their return
+    // points; this covers early/other returns and is a cheap no-op when the
+    // queue is already empty).
+    config::flush_log();
     std::process::exit(code);
 }
 

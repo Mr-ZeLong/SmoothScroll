@@ -3,6 +3,9 @@
 
 use super::*;
 
+use super::logging::{
+    AsyncLogger, LOG_BATCH_MAX_BYTES, LOG_FLUSH_INTERVAL, LOG_FLUSH_TIMEOUT, LOG_QUEUE_MAX_LINES,
+};
 use smoothscroll_core::settings::AppSettings;
 use smoothscroll_core::stats::DailyStats;
 use std::fs;
@@ -178,6 +181,9 @@ fn old_preset_config_migrates_to_default_style_and_persists() {
     assert_eq!(on_disk["step_size_px"], 144.0);
     assert_eq!(on_disk["motion_options"]["physics"], true);
     assert_eq!(on_disk["shift_wheel_behavior"], "ConvertToHorizontal");
+    // `AppPaths::log` routes through the async batch logger: flush so the
+    // migration log line is on disk before reading it.
+    assert!(flush_log());
     assert!(fs::read_to_string(&paths.log_file)
         .unwrap()
         .contains("old preset 'mac_like'"));
@@ -227,6 +233,9 @@ fn custom_style_config_is_not_overwritten_by_migration() {
         serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
     assert_eq!(on_disk["style_default_version"], 4);
     assert_eq!(on_disk["step_size_px"], 111.0);
+    // `AppPaths::log` routes through the async batch logger: flush so the
+    // migration log line is on disk before reading it.
+    assert!(flush_log());
     assert!(fs::read_to_string(&paths.log_file)
         .unwrap()
         .contains("custom style kept"));
@@ -305,6 +314,9 @@ fn v1_legacy_default_migrates_to_physics_default() {
     assert_eq!(on_disk["style_default_version"], 4);
     assert_eq!(on_disk["animation_time_ms"], 260.0);
     assert_eq!(on_disk["motion_options"]["physics"], true);
+    // `AppPaths::log` routes through the async batch logger: flush so the
+    // migration log line is on disk before reading it.
+    assert!(flush_log());
     assert!(fs::read_to_string(&paths.log_file)
         .unwrap()
         .contains("v1 Legacy default -> Physics"));
@@ -332,6 +344,9 @@ fn custom_v1_style_is_not_overwritten() {
     assert_eq!(s.animation_time_ms, 230.0);
     assert_eq!(s.acceleration_max, 8.0);
     assert!(!s.motion_options.physics);
+    // `AppPaths::log` routes through the async batch logger: flush so the
+    // migration log line is on disk before reading it.
+    assert!(flush_log());
     assert!(fs::read_to_string(&paths.log_file)
         .unwrap()
         .contains("custom style kept"));
@@ -379,6 +394,9 @@ fn v3_wechat_passthrough_is_removed_and_physics_is_kept() {
         serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
     assert_eq!(on_disk["style_default_version"], 4);
     assert_eq!(on_disk["app_profiles"], serde_json::json!({}));
+    // `AppPaths::log` routes through the async batch logger: flush so the
+    // migration log line is on disk before reading it.
+    assert!(flush_log());
     assert!(fs::read_to_string(&paths.log_file)
         .unwrap()
         .contains("removed WeChat pass-through"));
@@ -977,4 +995,241 @@ fn concurrent_update_settings_serializes_default_lock() {
 #[test]
 fn concurrent_update_settings_serializes_file_lock_fallback() {
     concurrent_updates(SettingsLock::acquire_file_lock, "stress-file");
+}
+
+// --- Async batch logger tests -------------------------------------------
+
+#[test]
+fn async_logger_constants_are_in_target_ranges() {
+    assert!(
+        (Duration::from_millis(80)..=Duration::from_millis(120)).contains(&LOG_FLUSH_INTERVAL),
+        "batch flush interval should be ~80-120 ms, got {LOG_FLUSH_INTERVAL:?}"
+    );
+    assert!(
+        (8 * 1024..=16 * 1024).contains(&LOG_BATCH_MAX_BYTES),
+        "batch size threshold should be 8-16 KiB, got {LOG_BATCH_MAX_BYTES}"
+    );
+    assert!(
+        LOG_QUEUE_MAX_LINES >= 1024,
+        "queue bound too small for floods"
+    );
+    assert_eq!(LOG_MAX_BYTES, 4 * 1024 * 1024);
+    assert_eq!(LOG_ROTATIONS, 3);
+    assert!(LOG_FLUSH_TIMEOUT >= LOG_FLUSH_INTERVAL);
+}
+
+#[test]
+fn async_log_lines_appear_after_flush_and_keep_order() {
+    let dir = tmp_dir("log-async-order");
+    let log = dir.join("logs").join("smoothscroll.log");
+    let lines: Vec<String> = (0..300).map(|i| format!("[{i}] seq-{i:04}\n")).collect();
+    for line in &lines {
+        log_async(&log, line);
+    }
+    assert!(flush_log(), "flush_log must acknowledge queued lines");
+    let content = fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        content,
+        lines.concat(),
+        "async lines must appear after flush_log in enqueue order"
+    );
+}
+
+#[test]
+fn async_log_lines_appear_promptly_without_explicit_flush() {
+    // The worker's ~100 ms batch timer (not just exit flushes) makes a lone
+    // line visible while the process is still running, so UI child lines such
+    // as "ui: close_requested" show up promptly in live log tails.
+    let dir = tmp_dir("log-async-prompt");
+    let log = dir.join("smoothscroll.log");
+    let marker = "prompt-line-visible-without-flush";
+    log_async(&log, &format!("[{marker}]\n"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if fs::read_to_string(&log)
+            .map(|text| text.contains(marker))
+            .unwrap_or(false)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "queued line was not flushed by the ~100 ms batch timer"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(flush_log());
+}
+
+#[test]
+fn async_logger_flushes_at_batch_size_without_explicit_flush() {
+    // A 30 s flush interval means only the byte threshold can explain the file
+    // appearing inside this short poll window: proves batching flushes by size.
+    let dir = tmp_dir("log-async-size");
+    let log = dir.join("smoothscroll.log");
+    let logger = AsyncLogger::spawn(
+        LOG_MAX_BYTES,
+        LOG_ROTATIONS,
+        Duration::from_secs(30),
+        32,
+        64,
+    );
+    let lines: Vec<String> = (0..10).map(|i| format!("line-{i:02} abcdef\n")).collect();
+    for line in &lines {
+        logger.log(&log, line);
+    }
+    // Batches flush once pending bytes reach 32; the first batch holds three
+    // 15-byte lines (45 bytes) and must land without any flush request.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(meta) = fs::metadata(&log) {
+            if meta.len() >= 45 {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "size-threshold batch was not flushed without an explicit flush"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let partial = fs::read_to_string(&log).unwrap();
+    assert!(
+        partial.starts_with(&lines[..3].concat()),
+        "first size-triggered batch must preserve order: {partial:?}"
+    );
+    // An explicit flush persists the remaining partial batch, still in order.
+    assert!(logger.flush());
+    assert_eq!(fs::read_to_string(&log).unwrap(), lines.concat());
+}
+
+#[test]
+fn async_worker_rotates_and_bounds_generations() {
+    // Small worker limits (25-byte rotation threshold, 5 ms flush interval):
+    // one line per flush makes each line its own batch, exercising the real
+    // worker's rotation-check + append path per batch.
+    let dir = tmp_dir("log-async-worker-rotate");
+    let nested = dir.join("nested");
+    let log = nested.join("smoothscroll.log");
+    let logger = AsyncLogger::spawn(25, 3, Duration::from_millis(5), 1024, 64);
+    let line = "0123456789\n";
+    for _ in 0..4 {
+        logger.log(&log, line);
+        assert!(logger.flush());
+    }
+    // 11 -> 22 -> 33 -> rotate (.1 = 33 bytes) + 11.
+    assert!(nested.join("smoothscroll.log.1").exists());
+    assert_eq!(fs::read_to_string(&log).unwrap(), line);
+    for _ in 0..20 {
+        logger.log(&log, line);
+        assert!(logger.flush());
+    }
+    assert!(nested.join("smoothscroll.log.3").exists());
+    assert!(!nested.join("smoothscroll.log.4").exists());
+    for i in 1..=3 {
+        let len = fs::metadata(nested.join(format!("smoothscroll.log.{i}")))
+            .unwrap()
+            .len();
+        assert!(
+            len <= 25 + line.len() as u64,
+            "generation {i} too large: {len}"
+        );
+    }
+}
+
+#[test]
+fn async_logger_drops_when_bounded_queue_is_full() {
+    let dir = tmp_dir("log-async-drop");
+    let log = dir.join("smoothscroll.log");
+    // Capacity 0: every line is over the bound, so each must be dropped and
+    // counted without touching the filesystem or blocking the caller.
+    let logger = AsyncLogger::spawn(
+        LOG_MAX_BYTES,
+        LOG_ROTATIONS,
+        LOG_FLUSH_INTERVAL,
+        LOG_BATCH_MAX_BYTES,
+        0,
+    );
+    for i in 0..8 {
+        logger.log(&log, &format!("dropped-{i}\n"));
+    }
+    assert_eq!(logger.dropped(), 8);
+    assert!(logger.flush());
+    assert!(!log.exists(), "dropped lines must not be persisted");
+    // Global helpers must stay panic-free regardless of other tests' state.
+    let _ = dropped_log_lines();
+    assert!(flush_log());
+}
+
+#[test]
+fn async_log_rotates_at_real_threshold_via_flush() {
+    // End-to-end production-configuration check (> 4 MiB): four flushed
+    // 1.1 MiB rounds stay in the current file; the fifth round's first batch
+    // sees the file at/over LOG_MAX_BYTES and rotates it to `.1` before
+    // appending. Uses 1100 lines/round so the bounded queue (2048) can never
+    // fill even if the worker has not drained yet.
+    let dir = tmp_dir("log-async-real-rotate");
+    let logs = dir.join("logs");
+    let log = logs.join("smoothscroll.log");
+    let dropped_before = dropped_log_lines();
+    let make_line =
+        |round: usize, i: usize| -> String { format!("R{round} {i:04} {}\n", "x".repeat(1000)) };
+    let mut first_round = String::new();
+    for round in 1..=5 {
+        for i in 0..1100 {
+            let line = make_line(round, i);
+            if round == 1 && i == 0 {
+                first_round = line.clone();
+            }
+            log_async(&log, &line);
+        }
+        assert!(flush_log(), "flush of round {round} must be acknowledged");
+    }
+    // The rotation check runs before every batch, so once round 4 pushes the
+    // file past the threshold the remaining round-4 batches land in the fresh
+    // file and round 5 follows them. Exactly one rotation happens in total.
+    let current = fs::read_to_string(&log).unwrap();
+    assert!(
+        current.contains("R5 0000 "),
+        "current log must hold round 5 head"
+    );
+    assert!(
+        current.contains("R5 1099 "),
+        "current log must hold round 5 tail"
+    );
+    assert!(
+        !current.contains("R1 0000 "),
+        "round 1 must have rotated out of the current file"
+    );
+    assert!(
+        !current.contains("R3 1099 "),
+        "round 3 (written before the threshold) must have rotated out"
+    );
+    let previous = fs::read_to_string(logs.join("smoothscroll.log.1")).unwrap();
+    assert!(
+        previous.contains(&first_round),
+        "rotated generation .1 must hold round 1 head"
+    );
+    assert!(
+        previous.contains("R3 1099 "),
+        "rotated generation .1 must hold round 3 tail"
+    );
+    assert!(
+        !previous.contains("R5 0000 "),
+        "round 5 must not appear in the rotated generation"
+    );
+    let previous_len = previous.len() as u64;
+    assert!(
+        previous_len >= LOG_MAX_BYTES && previous_len <= LOG_MAX_BYTES + 32 * 1024,
+        "rotated generation should be just over the 4 MiB threshold: {previous_len}"
+    );
+    assert!(
+        !logs.join("smoothscroll.log.2").exists(),
+        "only one rotation expected after ~5.5 MiB"
+    );
+    assert_eq!(
+        dropped_log_lines(),
+        dropped_before,
+        "no lines may be dropped at 1100 lines/round"
+    );
 }

@@ -1,15 +1,15 @@
 # SmoothScroll — Native Rust rewrite (v2.0.0)
 
-A Windows-only, WebView2-free rewrite of [SmoothScroll](https://github.com/quangtruong2003/SmoothScroll)
-as a local open-source desktop tool. This fork contains only the Windows app:
+A Windows-only, WebView2-free native smooth-scrolling tool for Windows 10/11,
+built as a local open-source desktop app. It contains only the Windows app:
 there is no website, web frontend, CI/release automation or auto-updater. The
-Tauri/WebView2 shell and its JS frontend are replaced by
+old Tauri/WebView2 shell and JS frontend are replaced by
 a native Rust tray runtime (Win32 low-level mouse hook, `SendInput` wheel
 emission, tray icon, global hotkey, high-resolution/compositor pacing) and an
 on-demand `egui`/`eframe` settings UI. The v1.41 on-disk settings format and
 the Engine V3 motion engine is preserved.
 
-> 中文简介：这是把原 Tauri + WebView2 版本用纯 Rust 重写的 Windows 版本。
+> 中文简介：这是纯 Rust 重写的 Windows 版本，不再使用 Tauri + WebView2。
 > 后台只保留一个约 12 MB 的托盘运行时（不再常驻 WebView2），设置窗口和托盘面板
 > 在需要时才启动独立子进程，关闭即退出并释放内存。原有设置（`%APPDATA%` 下的
 > 配置文件）直接兼容；Engine V3 的 Pulse / Physics / Adaptive、精度、反向取消、
@@ -94,7 +94,7 @@ the Engine V3 motion engine is preserved.
   on Linux, `apps.rs` split, dialog/tab/config/runtime module splits,
   side-effect-free `--version`, reproducible PE timestamps, and
   `scripts/build-windows.sh` copying `dist/smoothscroll-native.exe` + SHA-256.
-  A final legacy sweep removed the upstream Tauri `landing/` site, all
+  A final legacy sweep removed the old Tauri `landing/` site, all
   `.github/` automation/templates and the root Node/commitlint tooling
   (`research/engine/` keeps its own ESM manifest), pruned the cookie-0 tray
   wrappers (the probe now only tests the cookie+instance API, 54 checks),
@@ -286,18 +286,8 @@ and can be overridden with `--config-dir <path>`. Useful flags: `--minimized`,
   guards, idle work, IPC cadence, core mode single-source-of-truth, UI
   modularisation, manifest/release truth, and a "keep/don't change" list.
 
-## Upstream project
+## License
 
-SmoothScroll was originally created by Nguyễn Quang Trường as a Tauri desktop
-app: [quangtruong2003/SmoothScroll](https://github.com/quangtruong2003/SmoothScroll)
-· [smoothscroll.top](https://smoothscroll.top/) · [releases](https://github.com/quangtruong2003/SmoothScroll/releases).
-This repository is a personal native Rust rewrite; it is not affiliated with
-the upstream releases. The upstream project's website belongs to its original
-author and is not part of this repository; the upstream Tauri web landing page
-and its GitHub automation were removed from this fork (not maintained or
-deployed). This fork is only the desktop tool; the native changelog
-(`CHANGELOG.md`) and research notes are kept for reference.
-License:
 FSL-1.1-Apache-2.0 (see [LICENSE](LICENSE)); bundled Noto Sans SC, Noto Sans
 Devanagari, Noto Sans Math and Noto Emoji subsets are SIL OFL 1.1 (see
 `assets/fonts/LICENSE-*.txt`).

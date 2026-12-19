@@ -297,6 +297,7 @@
       "title": "Easing curve",
       "desc": "Shape of the deceleration curve",
       "preview": "Preview",
+      "physics_note": "Physics / Adaptive is active; the easing curve only applies to Legacy and Pulse modes.",
       "ExponentialOut": "Exponential Out",
       "CubicOut": "Cubic Out",
       "QuinticOut": "Quintic Out (default)",

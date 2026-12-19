@@ -298,6 +298,7 @@
       "title": "缓动曲线",
       "desc": "减速曲线的形状",
       "preview": "预览",
+      "physics_note": "当前为物理 / 自适应模式；缓动曲线仅在传统与 Pulse 模式下生效。",
       "ExponentialOut": "指数 Out",
       "CubicOut": "三次 Out",
       "QuinticOut": "五次 Out（默认）",

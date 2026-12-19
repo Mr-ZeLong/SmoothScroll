@@ -34,7 +34,16 @@ pub fn vector_settings(raw: &Value) -> AppSettings {
     base["tail_to_head_ratio"] = 5.0.into();
     base["easing_mode"] = "QuinticOut".into();
     base["animation_easing"] = true.into();
-    base["motion_options"]["precision"] = "legacy".into();
+    // Reset every V3 option: the app default now enables Physics, while the
+    // golden vectors were recorded against the original Legacy defaults.
+    base["motion_options"] = serde_json::json!({
+        "precision": "legacy",
+        "cancel_on_reversal": false,
+        "detent_cadence": false,
+        "physics": false,
+        "adaptive": false,
+        "flick_momentum": false,
+    });
     merge(&mut base, raw);
     serde_json::from_value(base).expect("settings parse")
 }

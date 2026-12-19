@@ -6,8 +6,8 @@ Author: `spec-analyst2` (builds on the crashed agent's `.research/` artifacts; n
 > **Native rewrite note (2026-12-19):** this document remains the historical
 > v1.41 reference. The native build has since removed the preset grid, the
 > profile preset picker, and the preset-based onboarding branches in favour of
-> one built-in default feel (`144 px / 190 ms / QuinticOut / Fine / accel 8`);
-> old preset configs are migrated once. See
+> one built-in default feel (`144 px / 260 ms / Physics / Fine / accel 4`);
+> old preset configs and the first Legacy-based default are migrated once. See
 > [xiaomi-feel.md](xiaomi-feel.md) for the new default and its rationale.
 
 This document specifies **what the product does and what the UI must offer**, with exact labels (en + zh), settings schema, routing precedence, backend command surface, and an acceptance checklist. Engine math (easing/physics/pacing formulas) is out of scope; where the UI implies an engine contract it is marked as such.

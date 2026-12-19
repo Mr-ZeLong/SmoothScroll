@@ -1,9 +1,9 @@
 # Xiaomi / HyperOS scroll feel — research and default tuning
 
-Date: 2026-12-19. Scope: choosing the single built-in scroll feel after removing
-the quick-start presets. Research question: what makes Xiaomi's scrolling feel
-"silky" while staying "跟手" (attached to the hand, immediate), and how does that
-map onto SmoothScroll's wheel-motion parameters?
+Date: 2026-12-19 (revision 2). Scope: choosing the single built-in scroll feel
+after removing the quick-start presets. Research question: what makes Xiaomi's
+scrolling feel "silky" while staying "跟手" (attached to the hand, immediate),
+and how does that map onto SmoothScroll's wheel-motion parameters?
 
 ## TL;DR
 
@@ -13,23 +13,26 @@ map onto SmoothScroll's wheel-motion parameters?
 - Android-family flings decelerate faster than iOS: AOSP uses a friction spline
   (default friction `0.015`, deceleration rate `ln(0.78)/ln(0.90) ≈ 2.36`) and
   stops sooner, while iOS `UIScrollView` decays at `0.998/ms` (`0.99` fast) and
-  keeps gliding. Flutter's platform guide summarises the same contrast: Android
-  reaches speed faster and stops more abruptly; iOS gains speed gradually and
-  stays "slippery" at low speed. The user's "Apple feels delayed" is consistent
-  with a long glide, not with bad tracking (both platforms track 1:1 in contact).
+  keeps gliding. The user's "Apple feels delayed" is consistent with a long
+  glide, not with bad tracking (both platforms track 1:1 in contact).
 - SmoothScroll's old Mac-like feel (`100 px / 500 ms / Pulse`) was a caricature
   of that long glide: 1 px in the first 160 Hz frame, 50 % at ~194 ms, 90 % at
-  ~381 ms, settle at 500 ms. The old built-in default (`144 / 220 ms`,
-  `QuinticOut`, 12-unit chunks) was already quicker but visibly stepped.
-- New single default: **Legacy easing + Fine (1 px) precision, `step=144`,
-  `T=190 ms`, `max_velocity=20`, `acceleration_max=8`, `QuinticOut`,
-  `tail=5`**, plus horizontal smoothing and compositor pacing on.
-  It starts immediately (first 160 Hz frame ≈ 23 px), reaches 50 % in ~25 ms and
-  90 % in ~75 ms, and settles at ~194 ms with every pixel emitted.
-- The removed presets are migrated once by `style_default_version`: configs
-  whose four feel sliders exactly match an old preset move to the built-in
-  default; custom values are kept. Other preferences (Shift+wheel, exclusions,
-  profiles, hotkeys, profile bindings) are untouched.
+  ~381 ms, settle at 500 ms.
+- **Revision 1** replaced the presets with a Legacy `QuinticOut` + Fine
+  `144 px / 190 ms / accel 8` default. It was responsive, but real use still
+  felt "一段段" (stepped): the Legacy path starts each new notch as a fresh
+  ease-out segment, so a second notch arriving at 50 ms snapped the per-frame
+  step from 7 px back up to 29 px.
+- **Revision 2 (current)** uses the **Physics engine + Fine (1 px)**:
+  **`144 px / 260 ms / max_velocity 20 / acceleration_max 4`**, with horizontal
+  smoothing and compositor pacing on. At 160 Hz one notch is spread over
+  **~35 frames with a 7 px maximum step**; a new notch retargets the running
+  physics state instead of restarting it, so scrolling through a burst ramps
+  smoothly (e.g. 2 notches at 50 ms: 7 → 13 px/frame) with no per-notch reset.
+  It reaches 50 % at ~69 ms and 90 % at ~163 ms, settling at ~231 ms.
+- Migration now runs for three cases: old preset configs (v0), the first
+  Legacy-based default (v1: 144/190/20/8), and custom configs (kept as-is).
+  `style_default_version` is now 2.
 
 ## 1. Evidence on Xiaomi vs iOS momentum
 
@@ -71,114 +74,139 @@ map onto SmoothScroll's wheel-motion parameters?
   responsive at onset, not uniformly the smoothest in every benchmark.
   [Xiaomi.eu thread](https://xiaomi.eu/community/threads/sluggish-scroll-speed-in-some-apps-after-hyperos-update.70912)
 
-Takeaway for a **mouse-wheel** smoother: Xiaomi's feel is about a low-latency
-onset and a decisive, quickly decaying glide. It is not a long springy slide,
-and it is not a slow-in S-curve. Phone overscroll/spring effects do not map to
-injected wheel events and were not imitated.
+Takeaway for a **mouse-wheel** smoother: motion should start immediately and
+stay continuous while the wheel is moving. Phone overscroll/spring effects do
+not map to injected wheel events and were not imitated.
 
 ## 2. What SmoothScroll can express
 
 From `docs/research/engine-v3.md` and the oracle vectors:
 
-| Path | Onset | Shape | Precision | Notes |
-|---|---|---|---|---|
-| Pulse (`easing_mode=Pulse`, Fine) | slow: ~2 px first 160 Hz frame | S-curve, fast middle, long tail | 1 px | Old Mac-like used this with T=500; even at T=220 it starts later than the chosen default. |
-| Adaptive | Pulse for a single detent | Physics only on follow-ups | 1 px | Same slow single-notch onset as Pulse. |
-| Physics | ~9 px first 160 Hz frame | velocity plateau then exponential/linear decay | 1 px | Natural "fling" feel, but 50 % only at ~56 ms and 90 % at ~131 ms; reads softer/less attached. |
-| Legacy `QuinticOut` + **Fine** | immediate: ~23 px first 160 Hz frame | front-loaded ease-out | 1 px | Fine (`precision=unit`) is what removes the old 12-unit chunks; legacy + Fine is a real oracle-verified path. |
-| Legacy `ExponentialOut` | abrupt: 34 px first 120 Hz frame | very front-loaded | 1 px | Too jumpy. |
-| Legacy `CubicOut` | 16 px first 120 Hz frame | moderate ease-out | 1 px | Less immediate than Quintic; 90 % at ~125 ms. |
+| Path | Onset | Shape | Behaviour across notches |
+|---|---|---|---|
+| Legacy (`QuinticOut`, Fine) | immediate: ~23 px first 160 Hz frame | front-loaded ease-out, 20 frames | **each notch adds a new independent ease-out segment** → velocity resets upward on every notch; reads as "一段段" |
+| Physics | immediate: ~7 px first 160 Hz frame at T=260 | velocity ramp, plateau, smooth decay; 35 frames | **retargets the existing state** → velocity ramps smoothly across notches, no reset |
+| Pulse (`T=260`, Fine) | slow: ~2 px first 160 Hz frame | S-curve; 35 frames | additive segments, but smooth; first frame and 60 Hz steps are larger than Physics |
+| Adaptive | Pulse for a single notch; Physics once bursts arrive | Pulse then Physics | single-notch onset stays slow (~2 px); bursts behave like Physics |
+| Legacy `ExponentialOut` / `CubicOut` | 34 px / 16 px first 120 Hz frame | very front-loaded / moderate | same per-notch segment reset as Legacy |
 
 `Legacy` here only means the easing-based engine path rather than the
-Physics/Adaptive state machine; `v3_active` is false and the UI labels the mode
-"Legacy". Fine precision still applies because the routing layer sets output
-quantum `q=1` for `precision=unit` even when `v3_active=false`.
+Physics/Adaptive state machine; precision is independent (`precision=unit` gives
+`q=1` on every path). The UI labels the mode "Legacy" / "Physics" accordingly.
 
-## 3. Chosen profile and measured behaviour
+## 3. Why revision 1 still felt stepped
+
+Measured with the real WASM oracle at 160 Hz, 144 px notch, Fine precision:
+
+| Profile | Frames | First frame | Max step | 25 % | 50 % | 75 % | 90 % | Settle |
+|---|---|---|---|---|---|---|---|---|
+| Old Mac-like 100/500/15/6 Pulse Fine | 67 | 1 px | — | 125 ms | 194 ms | 283 ms | 381 ms | 500 ms |
+| Old built-in default 144/220/20/10 Quintic q12 | 11 | 24 px | 24 px | 13 ms | 31 ms | 58 ms | 88 ms | 225 ms |
+| **v1 default** 144/190/20/8 Legacy Quintic Fine | 20 | 23 px | **23 px** | 13 ms | 25 ms | 50 ms | 75 ms | 194 ms |
+| **v2 default** 144/260/20/4 **Physics** Fine | **35** | **7 px** | **7 px** | 38 ms | 69 ms | 119 ms | 163 ms | **231 ms** |
+| Pulse 144/260/20/8 Fine | 35 | 2 px | 11 px | 44 ms | 69 ms | 100 ms | 144 ms | 263 ms |
+| Adaptive 144/240/20/4 Fine | 33 | 2 px | 11 px | 44 ms | 63 ms | 94 ms | 138 ms | 244 ms |
+| Physics 144/240/20/4 Fine (snappier alt) | 32 | 8 px | 8 px | 31 ms | 63 ms | 106 ms | 150 ms | 213 ms |
+
+The key difference is not just the single-notch step size — it is what happens
+when another notch arrives. Per-frame steps for 2 notches 50 ms apart at 160 Hz:
+
+- v1 Legacy: `23 19 16 15 12 11 9 7 | 29 25 21 18 15 13 11 9 …` — the second
+  notch restarts the ease-out and the step jumps from 7 px to 29 px.
+- Physics T=260: `7 7 7 7 7 7 7 6 | 7 9 11 11 11 13 12 13 13 13 …` — the
+  running state is retargeted; the step only ramps to 13 px, then decays.
+- Pulse T=260: `2 2 5 6 7 8 10 10 | 12 12 13 14 14 14 15 15 …` — also smooth,
+  but the onset is only 2 px and the 60 Hz profile is less uniform.
+
+Burst totals at 160 Hz (v1 Legacy / v2 Physics / Pulse 260):
+
+| Scenario | Legacy 144/190 | Physics 144/260 am4 | Pulse 144/260 |
+|---|---|---|---|
+| 2 notches @50 ms | 288 px | 335 px | 288 px |
+| 3 notches @33 ms | 640 px | 533 px | 521 px |
+| 4 notches @50 ms | 896 px | 1,084 px | 713 px |
+| 12 notches @50 ms | 5,847 px | 5,508 px | 3,493 px |
+| 3 fast notches @30/46 ms | ~1,318 px | 479 px | 812 px |
+
+Physics keeps a fast flick accelerating (12@50 max per-frame step 72 px, versus
+138 px for Legacy), while `acceleration_max=4` keeps total travel close to the
+v1 default. The fast 3-notch case is more restrained because Physics does not
+promote every quick gap into a full saturation burst.
+
+At 60 Hz (worst case) Physics T=260 emits 14 frames with a 19 px first/max step
+and settles at 233 ms; Pulse T=260 has a 7 px first step but a 26 px max step
+and settles at 267 ms. At 120 Hz Physics emits 27 frames (10 px first/max,
+settle 233 ms).
+
+## 4. Chosen profile (style version 2)
 
 Built-in default (`AppSettings::default()` / `apply_default_style()`):
 
 ```text
-easing_mode       = QuinticOut
-animation_easing  = true
-precision         = unit (q = 1)
-step_size_px      = 144
-animation_time_ms = 190
-max_velocity      = 20
-acceleration_max  = 8
-tail_to_head_ratio= 5        (inert for QuinticOut)
-horizontal_smoothness = true
-compositor_pacing = true
-wheel_output_mode = SmoothPulses
-engine_timing     = windows
+motion_options.physics = true          # Physics engine
+motion_options.precision = unit        # q = 1 (Fine)
+easing_mode            = QuinticOut    # fallback if Physics is disabled
+step_size_px           = 144
+animation_time_ms      = 260
+max_velocity           = 20
+acceleration_max       = 4
+tail_to_head_ratio     = 5             # inert in Physics
+animation_easing       = true
+horizontal_smoothness  = true
+compositor_pacing      = true
+wheel_output_mode      = SmoothPulses
+engine_timing          = windows
 ```
 
-Oracle measurements, single `-120` notch, 160 Hz (the target machine's refresh
-rate), 120 Hz and 60 Hz:
+Why this one:
 
-| Profile | First frame | 50 % | 90 % | Settle | Frames @160 Hz |
-|---|---|---|---|---|---|
-| Old Mac-like 100/500/15/6, Pulse, Fine | 1 px | 194 ms | 381 ms | 500 ms | 67 |
-| Old built-in default 144/220/20/10, Quintic, q12 | 24 px | 31 ms | 88 ms | 225 ms | 11 |
-| **New default 144/190/20/8, Quintic, Fine** | **23 px** | **25 ms** | **75 ms** | **194 ms** | **20** |
-| Physics alt 144/220/20/6, Fine | 9 px | 56 ms | 131 ms | 194 ms | 29 |
-| Pulse alt 144/200/20/8, Fine | 2 px | 50 ms | 113 ms | 200 ms | 29 |
+- **Smoothest measured profile**: 35 frames at 160 Hz and a 7 px maximum step,
+  the lowest of all tested modes; velocity changes by at most 1 px/frame in the
+  steady ramp. At 60 Hz it still has the smallest maximum step (19 px).
+- **Immediate**: first frame 7 px at 160 Hz (10 % of the notch, 13 ms to 10 %);
+  50 % at 69 ms. It is not a slow-start S-curve, and it is far from the old
+  500 ms Mac-like glide.
+- **Continuous across notches**: Physics retargets the running state, removing
+  the 7 → 29 px jump that defined the v1 "segmented" feel; continuous scrolling
+  ramps 7 → 13 → 24 → 44 px over 2/4/12-notch bursts instead of restarting.
+- **Controlled**: `acceleration_max=4` keeps 12@50 at 5,508 px (v1: 5,847) and
+  3@33 at 533 px (v1: 640); a fast burst accelerates without flying away.
+- **T=260 rather than 240/300**: 240 is snappier (32 frames, 8 px max, 90 % at
+  150 ms, settle 213 ms); 300 is more floaty (41 frames, 6 px max, 90 % at
+  188 ms, settle 275 ms). 260 is the balance point at 35 frames / 231 ms.
 
-Fast-burst totals @160 Hz (3 notches / 4 notches / 12 notches, spaced 33 ms /
-50 ms / 50 ms):
+Tuning knobs if it still does not feel right: `animation_time_ms` (shorter =
+snappier, longer = more glide), `acceleration_max` (lower = fast spins travel
+less), `step_size_px` (distance per notch), and mode selection in Advanced
+(Legacy/Pulse/Adaptive remain available as alternatives).
 
-| Profile | 3@33 ms | 4@50 ms | 12@50 ms |
-|---|---|---|---|
-| Old Mac-like | 484 px | 682 px | 4,832 px |
-| Old built-in default (am=10) | 696 px | 984 px | 7,020 px |
-| **New default (am=8)** | **640 px** | **896 px** | **5,847 px** |
-| Physics am=6 | 601 px | 1,422 px | 8,029 px |
+## 5. Migration and compatibility
 
-`animation_time_ms=190` is the main latency cut; `Fine` gives 16 frames at
-120 Hz and 20 at 160 Hz instead of 9 / 11 chunks. `acceleration_max=8` keeps
-fast spins from running away (12@50 is ~17 % shorter than the old default)
-while leaving a 3-notch flick close to the old behaviour. The settings remain
-fully adjustable in Advanced; "re-run setup wizard" restores this default.
-
-### Why not the alternatives?
-
-- **Pulse / Adaptive**: the slow onset (2–3 px in the first frame) and S-curve
-  are the part of the old Mac-like feel that reads as "delay". Adaptive only
-  improves multi-event bursts; a single notch is still Pulse.
-- **Physics**: attractive 29-frame glide, but 50 % arrives at 56 ms and 90 % at
-  131 ms; it feels more like coasting than following the wheel. It also changes
-  burst totals more (4@50 = 2.5× base) and ignores `max_velocity` for a single
-  notch.
-- **ExponentialOut / CubicOut**: more front-loaded or less immediate; 34 px or
-  16 px first frames without the clean Quintic decay.
-
-## 4. Migration and compatibility
-
-- New settings field `style_default_version` (missing = 0) marks configs written
-  before presets were removed.
-- On load/import, a version-0 config whose `(step, time, max_velocity,
-  acceleration_max)` exactly matches one of the nine removed presets is switched
-  to the built-in default via `apply_default_style()`. A custom four-slider
-  combination is left untouched.
+- New settings field `style_default_version` (missing = 0). Current version 2.
+- **v0 (old preset table)**: if `(step, time, max_velocity, acceleration_max)`
+  exactly matches one of the nine removed presets, switch to the built-in
+  default; custom four-slider values stay.
+- **v1 (first preset-free default)**: if the config still matches the
+  `144/190/20/8` sliders + QuinticOut + Fine, upgrade to the Physics default.
+  Engine flags are ignored here, so manually trying Physics/flick/cadence at
+  T=190/am=8 still upgrades; other custom v1 tweaks (e.g. T=230) stay.
+- **Custom configs** are left untouched; only the version marker is bumped.
 - Migration also keeps user preferences that are not part of feel: Shift+wheel
   behaviour, profiles, app bindings, exclusions, hotkeys, language, theme,
   autostart, etc.
 - `apply_default_style()` clears `suspend_v3_motion` and legacy timing because
   those would override the default; it also enables horizontal smoothing and
-  compositor pacing.
-- The v1.41 settings schema stays `3`; the new field is additive and older/unknown
-  consumers keep ignoring it (unknown fields are preserved by `extra`).
+  compositor pacing. `style_default_version` stays additive under schema 3.
 
-## 5. Caveats
+## 6. Caveats
 
-- No Xiaomi-published scroll curve, duration or deceleration number was found;
-  T=190 ms is a reasoned mapping from Android's shorter momentum and Xiaomi's
-  stated immediacy, not a measurement of HyperOS.
+- No Xiaomi-published scroll curve, duration or deceleration number was found.
+  T=260 / am=4 are reasoned mappings from Android's shorter momentum, Xiaomi's
+  stated immediacy and measured smoothness, not a measurement of HyperOS.
 - Touch sampling rate / 120 Hz display features are hardware-level and cannot be
-  reproduced for a wheel; 1 px output + compositor pacing covers the high-frame-
-  rate part.
-- Feel is subjective and display-refresh dependent: at 60 Hz the first frame is
-  ~53 px (37 % of a notch) and only ~9 frames are visible; at 120/160 Hz it is
-  much finer. Tune `animation_time_ms` in Advanced if a slower glide is wanted.
+  reproduced for a wheel; 1 px output + compositor pacing covers the
+  high-frame-rate part.
+- Feel is subjective and refresh-rate dependent: at 60 Hz the first frame is
+  ~19 px and only ~14 frames are visible; at 120/160 Hz it is much finer.
 - App-specific behaviour still belongs in profiles: per-app slider, V3 options,
-  and speed multiplier are unchanged.
+  speed multiplier and profile bindings are unchanged.

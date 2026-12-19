@@ -1728,8 +1728,11 @@ mod tests {
         s.tail_to_head_ratio = 5.0;
         s.easing_mode = EasingMode::QuinticOut;
         // The engine tests pin the original v1.41 engine defaults (12-unit
-        // quantisation); the app's default style now uses Fine precision.
+        // quantisation and the Legacy easing path); the app's default style
+        // now uses Physics + Fine precision.
         s.motion_options.precision = Precision::Legacy;
+        s.motion_options.physics = false;
+        s.motion_options.adaptive = false;
         s
     }
 

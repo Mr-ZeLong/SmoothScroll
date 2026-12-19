@@ -143,21 +143,30 @@ All eight settings tabs from the v1.41 UI are implemented:
 
 * **Scroll** — master switch, current app row, animation easing toggle + curve
   picker + live curve preview, engine/pacing/runtime summary card. Quick-start
-  style cards were removed; there are no presets anywhere in the UI.
-* **Single built-in default feel (Xiaomi/HyperOS-like)** — immediate onset and
-  a short crisp settle: `easing_mode=QuinticOut`, Fine (`q=1`) output,
-  step `144 px`, animation `190 ms`, `max_velocity=20`, `acceleration_max=8`,
-  horizontal smoothing + compositor pacing on. At 160 Hz one notch moves
-  ~23 px in the first frame, reaches 50 % at ~25 ms and 90 % at ~75 ms, and
-  settles at ~194 ms. See [docs/research/xiaomi-feel.md](research/xiaomi-feel.md)
-  for evidence, metrics and alternatives.
-* **Preset migration** — `style_default_version` marks the new default.
-  Version-0 configs whose four feel sliders exactly match one of the nine
-  removed presets (Slow/Default/Fast/Snappy/Mac-like/Linear/Office/Design/
-  Reading) are switched once to the built-in default on load/import; custom
-  values and non-feel preferences (Shift+wheel, profiles, bindings, exclusions,
-  hotkeys, autostart) are kept. The migrated file is written back with a log
-  line (`old preset 'mac_like' -> built-in default`).
+  style cards were removed; there are no presets anywhere in the UI. When
+  Physics/Adaptive is active a note under the curve preview explains that the
+  easing curve only applies to Legacy/Pulse modes.
+* **Single built-in default feel (Xiaomi/HyperOS-like, style v2)** — the
+  **Physics engine at Fine (`q=1`) precision**: `step=144 px`, animation
+  `260 ms`, `max_velocity=20`, `acceleration_max=4`, horizontal smoothing +
+  compositor pacing on. At 160 Hz one notch is spread over ~35 frames with a
+  **7 px maximum step** (first frame 7 px), reaches 50 % at ~69 ms and 90 % at
+  ~163 ms, and settles at ~231 ms. Because a new notch retargets the running
+  physics state instead of starting a fresh ease-out, continuous scrolling
+  ramps smoothly across notches (e.g. 2 notches 50 ms apart: 7 → 13 px/frame)
+  instead of resetting to a 29 px step. See
+  [docs/research/xiaomi-feel.md](research/xiaomi-feel.md) for the v1 Legacy
+  experiment that still felt "一段段" (segmented), measurements and
+  alternatives.
+* **Style migration** — `style_default_version` is now 2. Version-0 configs
+  whose four feel sliders exactly match one of the nine removed presets
+  (Slow/Default/Fast/Snappy/Mac-like/Linear/Office/Design/Reading) are switched
+  once to the built-in default on load/import; version-1 configs still matching
+  the first preset-free default (Legacy 144/190/20/8, QuinticOut, Fine) are
+  upgraded to the Physics default. Custom values and non-feel preferences
+  (Shift+wheel, profiles, bindings, exclusions, hotkeys, autostart) are kept.
+  The migrated file is written back with a log line (`old preset 'mac_like' ->
+  built-in default` or `v1 Legacy default -> Physics 144/260/20/4`).
 * **Devices** — detected input devices (platform Raw Input), touchpad
   smoothing toggle / pixel multiplier / acceleration factor, per-device
   profiles (default / force enabled / bypass, step size, speed multiplier,
@@ -412,7 +421,7 @@ and `scripts/windows-env.sh`.
 ```bash
 source scripts/windows-env.sh
 cargo build --release                # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
-cargo test -p smoothscroll-core      # 48 tests + 174 vectors, native Linux
+cargo test -p smoothscroll-core      # 51 tests + 174 vectors, native Linux
 cargo build --release -p smoothscroll-platform --bin platform_probe
 # deploy/run helper (copies to E:\SmoothScrollTest\<name>, screenshots, memory, stops exact PID):
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
@@ -442,10 +451,11 @@ On Windows with a Rust toolchain, `cargo build --release` also works directly
 
 ## 8. Verification performed
 
-**Core tests — 48 unit tests + oracle vector suite pass:** settings
+**Core tests — 51 unit tests + oracle vector suite pass:** settings
 defaults/sanitize/hotkeys, profile resolution & assignments, input
 classification, V3 gating, easing curves vs frontend values, default-style
-migration, stats, Legacy/Pulse single & multi vectors, acceleration totals, reversal,
+migration (old presets, v1 default, custom), stats, Legacy/Pulse single & multi
+vectors, acceleration totals, reversal,
 coast brake, precision/whole-notch, instant mode, speed cap, Physics
 single/rolling/two-detent, Adaptive, reset; plus
 `tests/oracle_vectors.rs` replaying all 70 normal-input WASM vectors
@@ -475,9 +485,10 @@ way; old install was never modified):
 | Wheel while disabled | Hook sees event, `not captured pass=Some(Disabled)`; target receives raw `-120` single event |
 | Runtime → UI child sync | After hotkey toggle, UI child log `ui child loaded settings from runtime` |
 | UI child → runtime sync | Clicking the hero toggle in the child UI: child log `ui child saved settings enabled=true`; runtime log `settings reloaded from disk` |
-| Onboarding on fresh config (UI preview) | Fresh config auto-opened the 2-step wizard in `--ui-only`; "Get started" applied the built-in default (step 144, time 190, vel 20, accel 8, QuinticOut, Fine, horizontal smoothness, compositor pacing) and switched to the try-it card; "Looks good — finish" closed the wizard and showed Saved. (`--ui-only` previews do not persist by design; the real UI child saves through the same `patch` → direct-save path already exercised by the hero toggle.) |
-| Old preset config migration | Config carrying Mac-like values (100/500/15/6) + `Pulse` + `suspend_v3_motion=true` was loaded, migrated once to 144/190/20/8 Fine QuinticOut, saved with `style_default_version=1`, and logged `old preset 'mac_like' -> built-in default`; user preferences (Shift=ConvertToHorizontal, exclusions) preserved |
-| New default through the full pipeline (160 Hz compositor, Windows 11) | Live wheel input logged `wheel raw=-120 ... step=144 q=1 mode=Legacy` and `motion done total=-144 frames=20`; multi-notch bursts logged q=1 Legacy with accelerated totals (e.g. 2 notches → 288–417 px, 3 fast notches → 941–1374 px depending gap); confirms the default routes to Fine output and uses the compositor pacer |
+| Onboarding on fresh config (UI preview) | Fresh config auto-opened the 2-step wizard in `--ui-only`; "Get started" applied the built-in default (step 144, time 260, vel 20, accel 4, Physics, Fine, horizontal smoothness, compositor pacing) and switched to the try-it card; "Looks good — finish" closed the wizard and showed Saved. (`--ui-only` previews do not persist by design; the real UI child saves through the same `patch` → direct-save path already exercised by the hero toggle.) |
+| Old preset config migration (v0) | The live pre-preset config carrying Mac-like values (100/500/15/6) + `Pulse` was loaded with `--ui-only`, migrated once to 144/260/20/4 Fine Physics, saved with `style_default_version=2`, and logged `old preset 'mac_like' -> built-in default`; `enabled=false`, Shift=ConvertToHorizontal and exclusions were preserved |
+| First-default migration (v1) | The live config still on style v1 (144/190/20/8, Fine, QuinticOut) — with Physics + flick/cadence/reversal toggled during manual testing — was upgraded on startup to Physics 144/260/20/4, those experimental toggles cleared, saved with `style_default_version=2`, and logged `v1 Legacy default -> Physics 144/260/20/4`; `enabled`, Shift and all other preferences were kept |
+| New default through the full pipeline (160 Hz compositor, Windows 11) | A scratch runtime loaded a copy of the migrated config with `--allow-injected`; one notch logged `wheel raw=-120 ... step=144 q=1 mode=Physics` and `motion done total=-144 frames=35`; two notches 61 ms apart logged `total=-326 frames=45` with no per-notch velocity reset; matches the oracle trace (35 frames, 7 px max step, 231 ms settle). The scratch runtime's autostart write was restored to `E:\SmoothScrollRust\smoothscroll-native.exe` afterwards |
 | Tray panel + Quit | Runtime 11.9 MB, tray child 78.4 MB; clicking Quit → log `tray quit requested`, clean `shutdown complete`, both processes gone |
 | Single-instance + lazy UI memory | Tray-only 11.8 MB WS / 2.3 MB private → second launch opens UI child 103.3 MB WS / 63.8 MB private (runtime stays 11.9 MB) → close child → runtime 11.9 MB, child gone → second launch opens a new child 103.4 MB → close → runtime 11.9 MB, child gone |
 | Profile editor dialog smoke | Apps → Create profile rendered the full editor (name, all sliders/V3 options, scrollable) without crash; child alive at ~106 MB |

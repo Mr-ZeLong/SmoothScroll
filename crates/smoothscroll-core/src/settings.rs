@@ -10,25 +10,28 @@ use std::fmt;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 /// Version of the single built-in scroll feel. Configs written before the
-/// presets were removed (version 0) are migrated once; see
+/// presets were removed (version 0) and configs still carrying the first
+/// Legacy-based default (version 1) are migrated once; see
 /// [`AppSettings::migrate_default_style`].
-pub const CURRENT_STYLE_VERSION: u32 = 1;
+pub const CURRENT_STYLE_VERSION: u32 = 2;
 pub const DEFAULT_PROFILE_ID: &str = "default";
 /// Value stored in `app_profiles` to disable smoothing for an app.
 pub const PROFILE_DISABLED: &str = "__disabled__";
 /// Sentinel used by the UI for "all monitors" when assigning an app profile.
 pub const ALL_MONITORS: &str = "__all__";
 
-// The single built-in default feel (the "Xiaomi-like" tuning): immediate onset
-// and a short, crisp QuinticOut settle at 1 px output precision. Compared with
-// a long glide such as the removed Mac-like preset (T=500 ms), it reaches half
-// of the travel in ~25 ms at 120 Hz and finishes in ~190 ms, while still
-// emitting every pixel. See `docs/research/xiaomi-feel.md`.
+// The single built-in default feel: the Physics engine at 1 px output
+// precision. A new wheel notch retargets the existing physics state instead of
+// starting a fresh ease-out segment, so velocity ramps and decays continuously
+// across notches; at 160 Hz a 144 px notch is spread over ~35 frames with a
+// 7 px maximum step (vs 23 px / 20 frames for the old Legacy 190 ms default).
+// See `docs/research/xiaomi-feel.md`.
 pub const DEFAULT_STYLE_STEP_PX: f64 = 144.0;
-pub const DEFAULT_STYLE_ANIMATION_MS: f64 = 190.0;
+pub const DEFAULT_STYLE_ANIMATION_MS: f64 = 260.0;
 pub const DEFAULT_STYLE_MAX_VELOCITY: f64 = 20.0;
-pub const DEFAULT_STYLE_ACCELERATION_MAX: f64 = 8.0;
+pub const DEFAULT_STYLE_ACCELERATION_MAX: f64 = 4.0;
 pub const DEFAULT_STYLE_TAIL_RATIO: f64 = 5.0;
+pub const DEFAULT_STYLE_PHYSICS: bool = true;
 
 /// Outcome of the one-time preset-to-single-default style migration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,7 +40,13 @@ pub struct StyleMigration {
     pub changed: bool,
     /// Removed preset whose four feel sliders matched, if any.
     pub replaced_preset: Option<&'static str>,
+    /// The config still matched the first (Legacy 144/190/20/8) built-in
+    /// default and was upgraded to the current Physics-based default.
+    pub upgraded_previous_default: bool,
 }
+
+/// Feel sliders of style version 1 (the first preset-free default).
+const V1_DEFAULT_STYLE: [f64; 4] = [144.0, 190.0, 20.0, 8.0];
 
 /// The four feel sliders of every preset that existed before the presets were
 /// removed from the app. Only used to recognise old configs in the one-time
@@ -538,6 +547,7 @@ impl Default for AppSettings {
             wheel_output_mode: WheelOutputMode::SmoothPulses,
             motion_options: MotionOptions {
                 precision: Precision::Unit,
+                physics: DEFAULT_STYLE_PHYSICS,
                 ..MotionOptions::default()
             },
             horizontal_invert: false,
@@ -613,6 +623,7 @@ impl AppSettings {
         self.easing_mode = EasingMode::QuinticOut;
         self.motion_options = MotionOptions {
             precision: Precision::Unit,
+            physics: DEFAULT_STYLE_PHYSICS,
             ..MotionOptions::default()
         };
         self.horizontal_smoothness = true;
@@ -641,17 +652,50 @@ impl AppSettings {
             .map(|(name, _)| *name)
     }
 
-    /// One-time upgrade from the removed preset styles to the single default
-    /// feel. Configs whose four feel sliders exactly match one of the removed
-    /// presets are switched to the new default; custom hand-tuned values are
-    /// left untouched. The style version marker is bumped either way.
+    /// True for the first preset-free default (style version 1): 144/190/20/8
+    /// with Fine output and QuinticOut easing. It was superseded because every
+    /// new notch restarted the ease-out, producing a stepped, per-notch
+    /// velocity pattern.
     ///
+    /// The engine flags (Physics/Adaptive/flick/cadence/reversal) are ignored
+    /// here: switching the mode in Advanced while keeping the four feel sliders
+    /// still means the config is on the old default tuning. This also upgrades
+    /// configs where the user already tried Physics manually at T=190/am=8.
+    fn matches_v1_default_style(&self) -> bool {
+        let current = [
+            self.step_size_px,
+            self.animation_time_ms,
+            self.max_velocity,
+            self.acceleration_max,
+        ];
+        V1_DEFAULT_STYLE
+            .iter()
+            .zip(current.iter())
+            .all(|(a, b)| (a - b).abs() < 1e-9)
+            && self.easing_mode == EasingMode::QuinticOut
+            && self.animation_easing
+            && self.motion_options.precision == Precision::Unit
+    }
+
+    /// One-time upgrade from the removed preset styles to the single default
+    /// feel, and from the first (Legacy 144/190/20/8) default to the current
+    /// Physics-based default. Configs whose four feel sliders exactly match one
+    /// of the removed presets, or that still match the version-1 default, are
+    /// switched; custom hand-tuned values are left untouched. The style version
+    /// marker is bumped either way.
     pub fn migrate_default_style(&mut self) -> StyleMigration {
         if self.style_default_version >= CURRENT_STYLE_VERSION {
             return StyleMigration::default();
         }
-        let replaced = self.matches_removed_preset();
-        if replaced.is_some() {
+        let previous = self.style_default_version;
+        let replaced = if previous == 0 {
+            self.matches_removed_preset()
+        } else {
+            None
+        };
+        let upgraded_previous_default =
+            previous == 1 && replaced.is_none() && self.matches_v1_default_style();
+        if replaced.is_some() || upgraded_previous_default {
             self.apply_default_style();
         } else {
             self.style_default_version = CURRENT_STYLE_VERSION;
@@ -659,6 +703,7 @@ impl AppSettings {
         StyleMigration {
             changed: true,
             replaced_preset: replaced,
+            upgraded_previous_default,
         }
     }
 
@@ -1176,6 +1221,9 @@ mod tests {
     #[test]
     fn motion_mode_derivation_matches_frontend() {
         let mut settings = AppSettings::default();
+        // Built-in default is the Physics engine.
+        assert_eq!(settings.motion_mode(), MotionMode::Physics);
+        settings.motion_options.physics = false;
         assert_eq!(settings.motion_mode(), MotionMode::Legacy);
         settings.easing_mode = EasingMode::Pulse;
         assert_eq!(settings.motion_mode(), MotionMode::Pulse);
@@ -1191,7 +1239,7 @@ mod tests {
     }
 
     #[test]
-    fn single_default_style_is_the_tuned_low_latency_profile() {
+    fn single_default_style_is_the_smooth_physics_profile() {
         let s = AppSettings::default();
         assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
         assert_eq!(
@@ -1202,19 +1250,19 @@ mod tests {
                 s.acceleration_max,
                 s.tail_to_head_ratio,
             ),
-            (144.0, 190.0, 20.0, 8.0, 5.0)
+            (144.0, 260.0, 20.0, 4.0, 5.0)
         );
         assert_eq!(s.easing_mode, EasingMode::QuinticOut);
         assert_eq!(s.motion_options.precision, Precision::Unit);
-        assert!(!s.motion_options.physics);
+        assert!(s.motion_options.physics);
         assert!(!s.motion_options.adaptive);
         assert!(s.animation_easing);
         assert!(s.horizontal_smoothness);
         assert!(s.compositor_pacing);
         assert_eq!(s.wheel_output_mode, WheelOutputMode::SmoothPulses);
-        // Legacy easing + Fine output: immediate ease-out, not the V3-native path.
-        assert_eq!(s.motion_mode(), MotionMode::Legacy);
-        assert!(!s.v3_native_active());
+        // Physics + Fine output is the V3-native path.
+        assert_eq!(s.motion_mode(), MotionMode::Physics);
+        assert!(s.v3_native_active());
     }
 
     fn old_config_with_style(params: [f64; 4], easing: &str) -> AppSettings {
@@ -1243,6 +1291,7 @@ mod tests {
             let migration = s.migrate_default_style();
             assert!(migration.changed, "{preset}");
             assert_eq!(migration.replaced_preset, Some(*preset), "{preset}");
+            assert!(!migration.upgraded_previous_default, "{preset}");
             assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
             assert_eq!(
                 (
@@ -1252,12 +1301,13 @@ mod tests {
                     s.acceleration_max,
                     s.tail_to_head_ratio,
                 ),
-                (144.0, 190.0, 20.0, 8.0, 5.0),
+                (144.0, 260.0, 20.0, 4.0, 5.0),
                 "{preset}"
             );
             assert_eq!(s.easing_mode, EasingMode::QuinticOut, "{preset}");
             assert_eq!(s.motion_options.precision, Precision::Unit, "{preset}");
-            assert!(!s.motion_options.physics, "{preset}");
+            assert!(s.motion_options.physics, "{preset}");
+            assert_eq!(s.motion_mode(), MotionMode::Physics, "{preset}");
             assert!(s.horizontal_smoothness, "{preset}");
             assert!(s.compositor_pacing, "{preset}");
             assert!(!s.suspend_v3_motion, "{preset}");
@@ -1269,7 +1319,88 @@ mod tests {
             let again = s.migrate_default_style();
             assert!(!again.changed, "{preset}");
             assert_eq!(again.replaced_preset, None, "{preset}");
+            assert!(!again.upgraded_previous_default, "{preset}");
         }
+    }
+
+    fn v1_default_config() -> AppSettings {
+        let mut s = AppSettings::default();
+        // Rewind to the first preset-free default: Legacy QuinticOut + Fine.
+        s.style_default_version = 1;
+        s.step_size_px = 144.0;
+        s.animation_time_ms = 190.0;
+        s.max_velocity = 20.0;
+        s.acceleration_max = 8.0;
+        s.tail_to_head_ratio = 5.0;
+        s.easing_mode = EasingMode::QuinticOut;
+        s.animation_easing = true;
+        s.motion_options = MotionOptions {
+            precision: Precision::Unit,
+            ..MotionOptions::default()
+        };
+        s
+    }
+
+    #[test]
+    fn v1_default_style_upgrades_to_physics_default() {
+        let mut s = v1_default_config();
+        assert_eq!(s.motion_mode(), MotionMode::Legacy);
+        let migration = s.migrate_default_style();
+        assert!(migration.changed);
+        assert_eq!(migration.replaced_preset, None);
+        assert!(migration.upgraded_previous_default);
+        assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
+        assert_eq!(
+            (
+                s.step_size_px,
+                s.animation_time_ms,
+                s.max_velocity,
+                s.acceleration_max,
+                s.tail_to_head_ratio,
+            ),
+            (144.0, 260.0, 20.0, 4.0, 5.0)
+        );
+        assert_eq!(s.easing_mode, EasingMode::QuinticOut);
+        assert_eq!(s.motion_options.precision, Precision::Unit);
+        assert!(s.motion_options.physics);
+        assert_eq!(s.motion_mode(), MotionMode::Physics);
+        // Idempotent.
+        assert!(!s.migrate_default_style().changed);
+    }
+
+    #[test]
+    fn v1_default_with_manual_engine_toggles_still_upgrades() {
+        // The user may have tried Physics / flick / cadence in Advanced while
+        // keeping the old T=190, am=8 tuning; that is still the v1 default.
+        let mut s = v1_default_config();
+        s.motion_options.physics = true;
+        s.motion_options.flick_momentum = true;
+        s.motion_options.detent_cadence = true;
+        s.motion_options.cancel_on_reversal = true;
+        let migration = s.migrate_default_style();
+        assert!(migration.changed);
+        assert!(migration.upgraded_previous_default);
+        assert_eq!(s.animation_time_ms, 260.0);
+        assert_eq!(s.acceleration_max, 4.0);
+        assert!(s.motion_options.physics);
+        assert!(!s.motion_options.flick_momentum);
+        assert!(!s.motion_options.detent_cadence);
+        assert!(!s.motion_options.cancel_on_reversal);
+        assert_eq!(s.motion_mode(), MotionMode::Physics);
+    }
+
+    #[test]
+    fn custom_v1_style_is_kept_on_upgrade() {
+        let mut s = v1_default_config();
+        s.animation_time_ms = 230.0;
+        let migration = s.migrate_default_style();
+        assert!(migration.changed);
+        assert!(!migration.upgraded_previous_default);
+        assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
+        assert_eq!(s.animation_time_ms, 230.0);
+        assert_eq!(s.acceleration_max, 8.0);
+        assert!(!s.motion_options.physics);
+        assert_eq!(s.motion_mode(), MotionMode::Legacy);
     }
 
     #[test]
@@ -1288,6 +1419,7 @@ mod tests {
         let migration = s.migrate_default_style();
         assert!(migration.changed);
         assert_eq!(migration.replaced_preset, None);
+        assert!(!migration.upgraded_previous_default);
         assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
         assert_eq!(
             (

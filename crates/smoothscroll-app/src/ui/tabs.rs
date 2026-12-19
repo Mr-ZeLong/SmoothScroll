@@ -318,6 +318,9 @@ impl SmoothApp {
             ui.add_space(6.0);
             w::curve_preview(ui, &p, settings.easing_mode, settings.tail_to_head_ratio, settings.animation_easing, 92.0);
             w::tiny(ui, &p, &self.t("settings.easing_curve.preview"));
+            if matches!(settings.motion_mode(), MotionMode::Physics | MotionMode::Adaptive) {
+                w::tiny(ui, &p, &self.t("settings.easing_curve.physics_note"));
+            }
         });
         ui.add_space(14.0);
         w::section_label(ui, &p, &self.t("native.runtime"));
@@ -659,9 +662,10 @@ impl SmoothApp {
                 if w::secondary_button(ui, &p, &self.t("native.reset_v3"), true) {
                     self.patch(|s| {
                         // Match the built-in default feel: Fine output, no
-                        // Physics/Adaptive/flick/cadence, compositor pacing on.
+                        // Adaptive/flick/cadence, Physics on, compositor pacing on.
                         s.motion_options = MotionOptions {
                             precision: Precision::Unit,
+                            physics: true,
                             ..MotionOptions::default()
                         };
                         s.suspend_v3_motion = false;

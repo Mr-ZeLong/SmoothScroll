@@ -783,6 +783,9 @@ mod tests {
 
     fn settings_with_v3() -> AppSettings {
         let mut s = AppSettings::default();
+        // The built-in default is Physics; these tests exercise the Pulse path.
+        s.motion_options.physics = false;
+        s.motion_options.adaptive = false;
         s.motion_options.precision = Precision::Unit;
         s.easing_mode = EasingMode::Pulse;
         s
@@ -800,23 +803,23 @@ mod tests {
     }
 
     #[test]
-    fn built_in_default_feel_routes_as_legacy_with_fine_output() {
-        // The single default is QuinticOut with Fine precision: the easing
-        // engine runs with q=1 even though v3_active is false (it is not the
-        // Physics/Adaptive/Pulse V3 state machine).
+    fn built_in_default_feel_routes_as_physics_with_fine_output() {
+        // The single default is Physics + Fine: the V3 state machine runs with
+        // q=1 and a 260 ms settle.
         let s = AppSettings::default();
         let d = resolve_route(&s, &base_input());
         assert!(d.capture);
         assert_eq!(d.axis, Axis::Vertical);
         assert_eq!(d.delta, 120.0);
-        assert!(!d.effective.v3_active);
-        assert_eq!(d.effective.motion_mode, MotionMode::Legacy);
+        assert!(d.effective.v3_active);
+        assert_eq!(d.effective.motion_mode, MotionMode::Physics);
+        assert!(d.effective.motion_options.physics);
         assert_eq!(d.effective.easing_mode, EasingMode::QuinticOut);
         assert_eq!(d.effective.quantum, 1);
         assert_eq!(d.effective.step_size_px, 144.0);
-        assert_eq!(d.effective.animation_time_ms, 190.0);
+        assert_eq!(d.effective.animation_time_ms, 260.0);
         assert_eq!(d.effective.max_velocity, 20.0);
-        assert_eq!(d.effective.acceleration_max, 8.0);
+        assert_eq!(d.effective.acceleration_max, 4.0);
         // Horizontal smoothing is on by default too.
         let mut horizontal = base_input();
         horizontal.axis = Axis::Horizontal;

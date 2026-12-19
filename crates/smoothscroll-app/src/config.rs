@@ -142,6 +142,9 @@ pub fn load_settings(path: &Path, log_paths: &AppPaths) -> LoadedSettings {
                         Some(preset) => log_paths.log(&format!(
                             "default style migration: old preset '{preset}' -> built-in default"
                         )),
+                        None if migration.upgraded_previous_default => log_paths.log(
+                            "default style migration: v1 Legacy default -> Physics 144/260/20/4",
+                        ),
                         None => log_paths.log(
                             "default style migration: custom style kept, marker updated",
                         ),
@@ -348,10 +351,12 @@ mod tests {
         let loaded = load_settings(&paths.settings, &paths);
         let s = &loaded.settings;
         assert!(!loaded.loaded_from_disk);
-        assert_eq!(s.style_default_version, 1);
-        assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 190.0, 20.0, 8.0));
+        assert_eq!(s.style_default_version, 2);
+        assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 260.0, 20.0, 4.0));
         assert_eq!(s.easing_mode, smoothscroll_core::settings::EasingMode::QuinticOut);
         assert_eq!(s.motion_options.precision, smoothscroll_core::settings::Precision::Unit);
+        assert!(s.motion_options.physics);
+        assert_eq!(s.motion_mode(), smoothscroll_core::settings::MotionMode::Physics);
         assert!(s.horizontal_smoothness);
         assert!(s.compositor_pacing);
     }
@@ -381,10 +386,11 @@ mod tests {
 
         let loaded = load_settings(&paths.settings, &paths);
         let s = &loaded.settings;
-        assert_eq!(s.style_default_version, 1);
-        assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 190.0, 20.0, 8.0));
+        assert_eq!(s.style_default_version, 2);
+        assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 260.0, 20.0, 4.0));
         assert_eq!(s.easing_mode, smoothscroll_core::settings::EasingMode::QuinticOut);
         assert_eq!(s.motion_options.precision, smoothscroll_core::settings::Precision::Unit);
+        assert!(s.motion_options.physics);
         assert!(s.horizontal_smoothness);
         assert!(s.compositor_pacing);
         assert!(!s.suspend_v3_motion);
@@ -397,9 +403,10 @@ mod tests {
         // if the user never opens settings).
         let on_disk: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
-        assert_eq!(on_disk["style_default_version"], 1);
-        assert_eq!(on_disk["animation_time_ms"], 190.0);
+        assert_eq!(on_disk["style_default_version"], 2);
+        assert_eq!(on_disk["animation_time_ms"], 260.0);
         assert_eq!(on_disk["step_size_px"], 144.0);
+        assert_eq!(on_disk["motion_options"]["physics"], true);
         assert_eq!(on_disk["shift_wheel_behavior"], "ConvertToHorizontal");
         assert!(fs::read_to_string(&paths.log_file).unwrap().contains("old preset 'mac_like'"));
 
@@ -428,14 +435,14 @@ mod tests {
 
         let loaded = load_settings(&paths.settings, &paths);
         let s = &loaded.settings;
-        assert_eq!(s.style_default_version, 1);
+        assert_eq!(s.style_default_version, 2);
         assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (111.0, 333.0, 7.0, 3.0));
         assert_eq!(s.easing_mode, smoothscroll_core::settings::EasingMode::ExponentialOut);
         assert!(!s.horizontal_smoothness);
         assert!(!s.compositor_pacing);
         let on_disk: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
-        assert_eq!(on_disk["style_default_version"], 1);
+        assert_eq!(on_disk["style_default_version"], 2);
         assert_eq!(on_disk["step_size_px"], 111.0);
         assert!(fs::read_to_string(&paths.log_file).unwrap().contains("custom style kept"));
     }
@@ -451,8 +458,73 @@ mod tests {
         )
         .unwrap();
         let imported = parse_imported_settings(&raw).unwrap();
-        assert_eq!(imported.style_default_version, 1);
-        assert_eq!((imported.step_size_px, imported.animation_time_ms), (144.0, 190.0));
+        assert_eq!(imported.style_default_version, 2);
+        assert_eq!((imported.step_size_px, imported.animation_time_ms), (144.0, 260.0));
         assert_eq!(imported.easing_mode, smoothscroll_core::settings::EasingMode::QuinticOut);
+        assert!(imported.motion_options.physics);
+    }
+
+    #[test]
+    fn v1_legacy_default_migrates_to_physics_default() {
+        let dir = tmp_dir("migrate-v1");
+        let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+        paths.ensure_dirs().unwrap();
+        // Config written by the first preset-free build (144/190/20/8, Fine,
+        // QuinticOut), with the user having tried Physics/flick/cadence in
+        // Advanced. Still the v1 tuning, so it must upgrade.
+        let v1 = r#"{
+          "settings_schema_version": 3,
+          "style_default_version": 1,
+          "step_size_px": 144,
+          "animation_time_ms": 190,
+          "max_velocity": 20,
+          "acceleration_max": 8,
+          "easing_mode": "QuinticOut",
+          "motion_options": {"precision": "unit", "physics": true, "adaptive": false, "cancel_on_reversal": true, "detent_cadence": true, "flick_momentum": true},
+          "horizontal_smoothness": true,
+          "compositor_pacing": true
+        }"#;
+        fs::write(&paths.settings, v1).unwrap();
+
+        let loaded = load_settings(&paths.settings, &paths);
+        let s = &loaded.settings;
+        assert_eq!(s.style_default_version, 2);
+        assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 260.0, 20.0, 4.0));
+        assert!(s.motion_options.physics);
+        assert_eq!(s.motion_options.precision, smoothscroll_core::settings::Precision::Unit);
+        assert!(!s.motion_options.flick_momentum);
+        assert!(!s.motion_options.detent_cadence);
+        assert_eq!(s.motion_mode(), smoothscroll_core::settings::MotionMode::Physics);
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
+        assert_eq!(on_disk["style_default_version"], 2);
+        assert_eq!(on_disk["animation_time_ms"], 260.0);
+        assert_eq!(on_disk["motion_options"]["physics"], true);
+        assert!(fs::read_to_string(&paths.log_file).unwrap().contains("v1 Legacy default -> Physics"));
+    }
+
+    #[test]
+    fn custom_v1_style_is_not_overwritten() {
+        let dir = tmp_dir("migrate-v1-custom");
+        let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+        paths.ensure_dirs().unwrap();
+        let v1 = r#"{
+          "settings_schema_version": 3,
+          "style_default_version": 1,
+          "step_size_px": 144,
+          "animation_time_ms": 230,
+          "max_velocity": 20,
+          "acceleration_max": 8,
+          "easing_mode": "QuinticOut",
+          "motion_options": {"precision": "unit", "physics": false, "adaptive": false}
+        }"#;
+        fs::write(&paths.settings, v1).unwrap();
+        let loaded = load_settings(&paths.settings, &paths);
+        let s = &loaded.settings;
+        assert_eq!(s.style_default_version, 2);
+        assert_eq!(s.animation_time_ms, 230.0);
+        assert_eq!(s.acceleration_max, 8.0);
+        assert!(!s.motion_options.physics);
+        assert!(fs::read_to_string(&paths.log_file).unwrap().contains("custom style kept"));
     }
 }

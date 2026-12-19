@@ -1,13 +1,19 @@
-//! System queries, autostart registry, shell integration and single-instance
-//! handling.
+//! System queries, autostart registry, shell integration, single-instance
+//! handling, cross-process locks, process liveness and foreground activation.
 
 use std::ffi::c_void;
+use std::fs::File;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
-    LPARAM, WPARAM,
+    HWND, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
+use windows::Win32::Storage::FileSystem::{
+    LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Registry::{
@@ -15,10 +21,15 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, ReleaseMutex, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+};
+use windows::Win32::System::IO::OVERLAPPED;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, PostMessageW, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL,
+    AllowSetForegroundWindow, FindWindowW, PostMessageW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, ASFW_ANY, HWND_NOTOPMOST, HWND_TOPMOST,
+    SPI_GETCLIENTAREAANIMATION, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
@@ -415,5 +426,405 @@ impl Drop for SingleInstance {
             let _ = unsafe { CloseHandle(HANDLE(self.handle as *mut c_void)) };
             self.handle = 0;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-process named mutex
+// ---------------------------------------------------------------------------
+
+/// Result of [`acquire_named_mutex`].
+#[derive(Debug)]
+pub enum NamedMutexLock {
+    /// Mutex ownership was acquired. The lock is held until the [`NamedMutex`]
+    /// guard is dropped.
+    Acquired(NamedMutex),
+    /// The named mutex could not be created/opened (`CreateMutexW` failed), or
+    /// the wait failed with an unexpected status. The handle (when one was
+    /// opened) was closed; callers may fall back to another lock mechanism.
+    Unavailable,
+    /// The mutex exists but was not acquired within the caller's timeout. The
+    /// handle was closed; do not bypass the held lock with a different lock the
+    /// holder does not own.
+    TimedOut,
+}
+
+/// RAII ownership guard for a named Win32 mutex from [`acquire_named_mutex`].
+///
+/// Dropping the guard calls `ReleaseMutex` and then `CloseHandle`. Win32 mutex
+/// ownership is thread-affine: **drop this guard on the thread that acquired
+/// it** (the guard holds the raw `HANDLE`, so it is `!Send` and safe code
+/// cannot move it to another thread).
+#[derive(Debug)]
+pub struct NamedMutex {
+    handle: HANDLE,
+}
+
+impl Drop for NamedMutex {
+    fn drop(&mut self) {
+        // SAFETY: `handle` was returned by `CreateMutexW` and is owned by this
+        // guard; `ReleaseMutex` runs on the acquiring thread (documented
+        // contract) and `CloseHandle` then drops our reference to the mutex
+        // object. Both are best-effort: a failing release (e.g. wrong thread)
+        // must not abort unwinding, and closing still releases the handle.
+        unsafe {
+            let _ = ReleaseMutex(self.handle);
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Acquire the named Win32 mutex `name` within `timeout_ms` milliseconds.
+///
+/// `name` is passed verbatim to `CreateMutexW` (e.g.
+/// `Local\SmoothScrollSettings_<hash>`; the caller owns any namespace prefix).
+/// A fresh handle is opened and waited on per call:
+/// * `WAIT_OBJECT_0` / `WAIT_ABANDONED` → [`NamedMutexLock::Acquired`] (an
+///   abandoned mutex means the previous owner died without releasing it; the
+///   caller now owns it).
+/// * `WAIT_TIMEOUT` → [`NamedMutexLock::TimedOut`] (handle closed).
+/// * `CreateMutexW` failure, or any other wait result → handle closed (when
+///   open) and [`NamedMutexLock::Unavailable`].
+///
+/// Drop the returned [`NamedMutex`] on the acquiring thread.
+pub fn acquire_named_mutex(name: &str, timeout_ms: u32) -> NamedMutexLock {
+    let wide_name = wide(name);
+    // SAFETY: `wide_name` is NUL-terminated UTF-16 and outlives the call; the
+    // returned handle is owned by the guard or closed on every failure path.
+    let Ok(handle) = (unsafe { CreateMutexW(None, false, PCWSTR(wide_name.as_ptr())) }) else {
+        return NamedMutexLock::Unavailable;
+    };
+    // SAFETY: `handle` is a valid mutex handle from `CreateMutexW`; the timeout
+    // is a plain millisecond count.
+    let wait = unsafe { WaitForSingleObject(handle, timeout_ms) };
+    if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+        return NamedMutexLock::Acquired(NamedMutex { handle });
+    }
+    // Ownership was not acquired: close the handle we opened. On `WAIT_TIMEOUT`
+    // another thread still owns the mutex; on any other status the wait failed
+    // and the lock is unusable.
+    // SAFETY: `handle` is valid and was not stored in a guard.
+    let _ = unsafe { CloseHandle(handle) };
+    if wait == WAIT_TIMEOUT {
+        NamedMutexLock::TimedOut
+    } else {
+        NamedMutexLock::Unavailable
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-process exclusive sentinel file lock
+// ---------------------------------------------------------------------------
+
+/// Exclusive 1-byte range lock at offset 0 of a sentinel file, from
+/// [`acquire_file_lock`].
+///
+/// Dropping the guard calls `UnlockFileEx` and closes the file handle. The
+/// sentinel file is **never deleted**, so every waiter locks the same file and
+/// waiters cannot end up locking separate unlinked files.
+#[derive(Debug)]
+pub struct FileLock {
+    file: File,
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        unlock_file(&self.file);
+        // `self.file` closes right after this returns.
+    }
+}
+
+/// How long [`acquire_file_lock`] sleeps between non-blocking lock attempts.
+const FILE_LOCK_RETRY: Duration = Duration::from_millis(10);
+
+/// Acquire an exclusive 1-byte lock at offset 0 on `path`, retrying every
+/// ~10 ms until `timeout` expires.
+///
+/// Missing parent directories are created (when `path` has a non-empty parent)
+/// and the file is opened read/write/create, so it is a stable sentinel that is
+/// never truncated or deleted. Returns `None` if the file cannot be opened or
+/// the lock is still held when `timeout` elapses; on success the returned
+/// [`FileLock`] releases the byte range and closes the handle on drop.
+pub fn acquire_file_lock(path: &Path, timeout: Duration) -> Option<FileLock> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            // Best-effort: if creation fails, opening the file below fails and
+            // we return `None`.
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(path)
+        .ok()?;
+    let deadline = Instant::now().checked_add(timeout);
+    loop {
+        if try_lock_file(&file) {
+            return Some(FileLock { file });
+        }
+        let expired = match deadline {
+            Some(deadline) => Instant::now() >= deadline,
+            // `timeout` is too large to represent as an `Instant`: wait
+            // indefinitely instead of panicking on overflow.
+            None => false,
+        };
+        if expired {
+            return None;
+        }
+        std::thread::sleep(FILE_LOCK_RETRY);
+    }
+}
+
+/// Non-blocking exclusive lock attempt on the first byte of `file`.
+fn try_lock_file(file: &File) -> bool {
+    // Zeroed `OVERLAPPED` = synchronous call, byte range at offset 0, no event.
+    let mut overlapped = OVERLAPPED::default();
+    // `LOCKFILE_FAIL_IMMEDIATELY` makes the call non-blocking; the caller's
+    // retry loop supplies the bounded wait.
+    let flags = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
+    // SAFETY: `file` is open read/write (valid handle for the call);
+    // `overlapped` is a zeroed synchronous `OVERLAPPED` on the stack that
+    // outlives the call; the range is one byte at offset 0.
+    unsafe {
+        LockFileEx(
+            HANDLE(file.as_raw_handle()),
+            flags,
+            None,
+            1,
+            0,
+            &mut overlapped,
+        )
+        .is_ok()
+    }
+}
+
+/// Release the one-byte lock taken by [`try_lock_file`].
+fn unlock_file(file: &File) {
+    let mut overlapped = OVERLAPPED::default();
+    // SAFETY: `file` is the handle that successfully locked the first byte;
+    // `overlapped` describes the same one-byte range at offset 0 and outlives
+    // the call.
+    unsafe {
+        let _ = UnlockFileEx(HANDLE(file.as_raw_handle()), None, 1, 0, &mut overlapped);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Process liveness
+// ---------------------------------------------------------------------------
+
+/// True while the process `pid` is still running.
+///
+/// Opens the process with `SYNCHRONIZE` (`OpenProcess`) and queries it with a
+/// zero-timeout wait: `WAIT_TIMEOUT` means the process object is not signalled
+/// yet (still alive), while `WAIT_OBJECT_0` or an `OpenProcess` failure means
+/// the process has exited and is not a live target. Returns `false` for
+/// `pid == 0` (System Idle Process, which cannot be opened) and for any PID
+/// that cannot be opened (including access-denied for protected processes).
+pub fn process_alive(pid: u32) -> bool {
+    // SAFETY: access flag and PID are plain values; a returned handle is owned
+    // by this function, closed on every path, and only queried with a
+    // zero-timeout wait.
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+            return false;
+        };
+        let wait = WaitForSingleObject(handle, 0);
+        let _ = CloseHandle(handle);
+        wait == WAIT_TIMEOUT
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Foreground activation
+// ---------------------------------------------------------------------------
+
+/// Allow any process to bring its window to the foreground on behalf of this
+/// process (`AllowSetForegroundWindow(ASFW_ANY)`).
+///
+/// Best-effort: failures (e.g. a restricted token) are ignored. Used by the
+/// tray runtime before spawning/signalling the UI child so the child can call
+/// [`activate_raw_window`] despite the Windows foreground lock.
+pub fn allow_any_foreground() {
+    // SAFETY: `ASFW_ANY` is a documented sentinel value; no pointers or handles
+    // are involved.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+}
+
+/// Bring a raw window handle to the foreground and set its topmost state.
+///
+/// Ports the UI's previous native activation: `ShowWindow(SW_SHOW)`, then
+/// `SetWindowPos` with `HWND_TOPMOST`/`HWND_NOTOPMOST` and
+/// `SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW`, then `SetForegroundWindow`.
+/// Every call is best-effort (errors are ignored); `hwnd == 0` is a no-op.
+/// `hwnd` should be a live window handle owned by the calling process; stale
+/// or foreign handles fail harmlessly.
+pub fn activate_raw_window(hwnd: isize, topmost: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd as *mut c_void);
+    let insert_after = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    // SAFETY: Win32 validates window handles and these calls fail harmlessly
+    // for stale/foreign handles; no pointers cross the boundary and the return
+    // values are intentionally ignored.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(insert_after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Process-unique suffix so repeated/parallel test runs never collide on
+    /// Win32 object names or on-disk lock files.
+    fn unique_suffix(tag: &str) -> String {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{tag}-{}-{n}-{nanos}", std::process::id())
+    }
+
+    fn unique_mutex_name(tag: &str) -> String {
+        format!("Local\\SmoothScrollPlatformTest_{}", unique_suffix(tag))
+    }
+
+    fn unique_lock_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("smoothscroll-platform-test-{}", unique_suffix(tag)))
+    }
+
+    #[test]
+    fn named_mutex_acquires_times_out_and_releases() {
+        let name = unique_mutex_name("named");
+        let guard = match acquire_named_mutex(&name, 1000) {
+            NamedMutexLock::Acquired(guard) => guard,
+            other => panic!("first acquire should succeed, got {other:?}"),
+        };
+
+        // While the main thread owns the mutex, a second thread's bounded wait
+        // must time out instead of acquiring it.
+        let probe_name = name.clone();
+        let started = Instant::now();
+        let timed_out = std::thread::spawn(move || {
+            matches!(
+                acquire_named_mutex(&probe_name, 100),
+                NamedMutexLock::TimedOut
+            )
+        })
+        .join()
+        .expect("probe thread must not panic");
+        assert!(
+            timed_out,
+            "second thread must time out while the mutex is held"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(80),
+            "bounded wait must actually wait for its timeout"
+        );
+
+        // `Drop` calls ReleaseMutex/CloseHandle: the mutex must be immediately
+        // reacquirable on this thread.
+        drop(guard);
+        let reacquired = acquire_named_mutex(&name, 1000);
+        assert!(
+            matches!(reacquired, NamedMutexLock::Acquired(_)),
+            "mutex must be reacquirable after the RAII guard drops"
+        );
+    }
+
+    #[test]
+    fn file_lock_creates_parents_contends_and_times_out() {
+        let dir = unique_lock_dir("file");
+        let lock_path = dir.join("nested").join("settings.lock");
+        let held =
+            acquire_file_lock(&lock_path, Duration::from_millis(500)).expect("first file lock");
+        assert!(
+            lock_path.is_file(),
+            "sentinel lock file must be created (parents included)"
+        );
+        assert!(
+            lock_path.parent().expect("lock parent").is_dir(),
+            "missing parent directories must be created"
+        );
+
+        // While `held` is alive, a second thread's bounded retries must time
+        // out (`None`) rather than steal the exclusive byte-range lock.
+        let probe_path = lock_path.clone();
+        let started = Instant::now();
+        let contended =
+            std::thread::spawn(move || acquire_file_lock(&probe_path, Duration::from_millis(120)))
+                .join()
+                .expect("probe thread must not panic");
+        assert!(
+            contended.is_none(),
+            "second thread must not acquire the lock while it is held"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(80),
+            "retry loop must wait until the deadline before giving up"
+        );
+
+        // RAII drop unlocks the range and closes the handle, but never deletes
+        // the sentinel: the same path must be immediately re-lockable.
+        drop(held);
+        assert!(
+            lock_path.is_file(),
+            "sentinel lock file must never be deleted"
+        );
+        let again = acquire_file_lock(&lock_path, Duration::from_millis(500));
+        assert!(
+            again.is_some(),
+            "lock must be reacquirable after the RAII guard drops"
+        );
+        drop(again);
+        assert!(
+            lock_path.is_file(),
+            "sentinel lock file must still exist after final release"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_alive_reports_self_and_rejects_absent_pids() {
+        assert!(
+            process_alive(std::process::id()),
+            "current process must be reported alive"
+        );
+        assert!(!process_alive(0), "pid 0 is not an openable process");
+        assert!(
+            !process_alive(u32::MAX),
+            "an absent pid must not be reported alive"
+        );
+    }
+
+    #[test]
+    fn foreground_activation_helpers_are_best_effort() {
+        // Best-effort by contract: these must never panic, even without
+        // foreground rights or with a null HWND; return values are ignored.
+        allow_any_foreground();
+        activate_raw_window(0, true);
+        activate_raw_window(0, false);
     }
 }

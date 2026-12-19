@@ -19,7 +19,9 @@
 //!   event) and joins.
 //! * `MouseHook`, `TrayIcon`, `HotkeyService`, `Pacer` and `SingleInstance` are
 //!   `Drop`-safe: forgetting to call `stop()` still unhooks/removes the tray
-//!   icon/unregisters the hotkey/joins the thread/close the mutex.
+//!   icon/unregisters the hotkey/joins the thread/close the mutex. The lock
+//!   guards [`NamedMutex`] and [`FileLock`] are `Drop`-safe too; a
+//!   [`NamedMutex`] must be dropped on the thread that acquired it.
 #![cfg(windows)]
 
 mod apps;
@@ -350,6 +352,17 @@ impl SingleInstance {
     /// Release the lock explicitly (equivalent to dropping the value).
     pub fn release(self) {}
 }
+
+// ---------------------------------------------------------------------------
+// Cross-process locks, process liveness, foreground activation
+// ---------------------------------------------------------------------------
+
+// The implementations (and their detailed docs) live in `system`; re-export
+// them at the crate root so app/runtime code uses `smoothscroll_platform::*`.
+pub use system::{
+    acquire_file_lock, acquire_named_mutex, activate_raw_window, allow_any_foreground,
+    process_alive, FileLock, NamedMutex, NamedMutexLock,
+};
 
 // ---------------------------------------------------------------------------
 // Mouse hook + wheel emission

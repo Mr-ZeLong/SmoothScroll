@@ -24,19 +24,19 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     PostMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSLLHOOKSTRUCT, MSG, WH_MOUSE_LL,
-    WINDOW_EX_STYLE, WM_INPUT, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPED,
+    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WINDOW_EX_STYLE,
+    WM_INPUT, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
-use smoothscroll_core::routing::{Axis, Modifiers};
 use crate::util::{init_dpi_awareness, register_window_class, wide};
 use crate::{MouseHook, RawWheelEvent, WHEEL_MARKER};
+use smoothscroll_core::routing::{Axis, Modifiers};
 
 const HOOK_WINDOW_CLASS: &str = "SmoothScrollHookHostNative";
 
@@ -200,7 +200,8 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
             Some(cb) => {
                 // A panic in the user closure must not unwind across the FFI
                 // boundary; treat it as "pass the physical event through".
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(event))).unwrap_or(false)
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(event)))
+                    .unwrap_or(false)
             }
             None => false,
         },
@@ -344,11 +345,15 @@ where
         ) {
             Ok(h) if !h.0.is_null() => h,
             Ok(_) => {
-                let _ = ready_tx.send(Err("CreateWindowExW returned NULL for hook host".to_owned()));
+                let _ =
+                    ready_tx.send(Err("CreateWindowExW returned NULL for hook host".to_owned()));
                 return;
             }
             Err(e) => {
-                let _ = ready_tx.send(Err(format!("CreateWindowExW(hook host) failed: {}", e.message())));
+                let _ = ready_tx.send(Err(format!(
+                    "CreateWindowExW(hook host) failed: {}",
+                    e.message()
+                )));
                 return;
             }
         };
@@ -362,7 +367,9 @@ where
             Ok(_) => {
                 let _ = crate::input::unregister_input();
                 let _ = DestroyWindow(hwnd);
-                let _ = ready_tx.send(Err("SetWindowsHookExW(WH_MOUSE_LL) returned NULL".to_owned()));
+                let _ = ready_tx.send(Err(
+                    "SetWindowsHookExW(WH_MOUSE_LL) returned NULL".to_owned()
+                ));
                 return;
             }
             Err(e) => {
@@ -469,9 +476,7 @@ pub(crate) fn stop_mouse_hook(hook: &mut MouseHook) {
         if hook.thread_id != 0 {
             // SAFETY: PostThreadMessageW to a thread's queue; failure means the
             // thread already exited (join below then returns immediately).
-            let _ = unsafe {
-                PostThreadMessageW(hook.thread_id, WM_QUIT, WPARAM(0), LPARAM(0))
-            };
+            let _ = unsafe { PostThreadMessageW(hook.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
         }
         let _ = join.join();
         hook.thread_id = 0;

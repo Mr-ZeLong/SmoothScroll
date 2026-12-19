@@ -98,7 +98,14 @@ pub fn sample_curve(
 ) -> Vec<f32> {
     let n = samples.max(1);
     (0..=n)
-        .map(|i| ease(mode, i as f64 / n as f64, tail_to_head_ratio, animation_easing) as f32)
+        .map(|i| {
+            ease(
+                mode,
+                i as f64 / n as f64,
+                tail_to_head_ratio,
+                animation_easing,
+            ) as f32
+        })
         .collect()
 }
 

@@ -116,11 +116,16 @@ pub fn link_button(ui: &mut Ui, p: &Palette, text: &str) -> bool {
 pub fn small_reset_button(ui: &mut Ui, p: &Palette, enabled: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(
         Vec2::new(26.0, 24.0),
-        if enabled { Sense::click() } else { Sense::hover() },
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
     let hovered = enabled && resp.hovered();
     if hovered {
-        ui.painter().rect_filled(rect, CornerRadius::same(6), p.hover);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), p.hover);
     }
     let c = rect.center();
     let r = 6.0;
@@ -178,8 +183,7 @@ pub fn toggle(ui: &mut Ui, p: &Palette, checked: bool, enabled: bool) -> Option<
     } else {
         p.toggle_off
     };
-    ui.painter()
-        .rect_filled(rect, rect.height() / 2.0, track);
+    ui.painter().rect_filled(rect, rect.height() / 2.0, track);
     let radius = 9.0;
     let left = rect.left() + 3.0 + radius;
     let right = rect.right() - 3.0 - radius;
@@ -225,11 +229,7 @@ pub fn toggle_row(
             if let Some(desc) = desc {
                 if !desc.is_empty() {
                     ui.add_space(-3.0);
-                    ui.label(
-                        RichText::new(desc)
-                            .font(regular_font(11.5))
-                            .color(p.muted),
-                    );
+                    ui.label(RichText::new(desc).font(regular_font(11.5)).color(p.muted));
                 }
             }
         });
@@ -269,12 +269,11 @@ pub fn segmented(
                     } else {
                         Color32::TRANSPARENT
                     };
-                    let btn = egui::Button::new(
-                        RichText::new(*label).font(regular_font(12.5)).color(fg),
-                    )
-                    .fill(fill)
-                    .corner_radius(7)
-                    .min_size(Vec2::new(64.0, 26.0));
+                    let btn =
+                        egui::Button::new(RichText::new(*label).font(regular_font(12.5)).color(fg))
+                            .fill(fill)
+                            .corner_radius(7)
+                            .min_size(Vec2::new(64.0, 26.0));
                     if ui.add_enabled(enabled, btn).clicked() && !active {
                         clicked = Some(i);
                     }
@@ -430,11 +429,7 @@ pub fn curve_preview(
         points.push(egui::pos2(x, y));
     }
     painter.add(egui::Shape::line(points, Stroke::new(2.2, p.accent)));
-    painter.circle_filled(
-        egui::pos2(inner.right(), inner.top()),
-        3.0,
-        p.accent,
-    );
+    painter.circle_filled(egui::pos2(inner.right(), inner.top()), 3.0, p.accent);
 }
 
 /// Motion/V3 options shared by the profile editor (the global V3 card has a
@@ -448,23 +443,58 @@ pub fn motion_options_ui(
     let t = |k: &str| i18n.t(k);
     section_label(ui, p, &t("motion_v3.title"));
     let precision_opts = [
-        (smoothscroll_core::settings::Precision::Legacy, t("motion_v3.precision_legacy")),
-        (smoothscroll_core::settings::Precision::Unit, t("motion_v3.precision_fine")),
-        (smoothscroll_core::settings::Precision::Twelve, t("motion_v3.precision_explicit")),
+        (
+            smoothscroll_core::settings::Precision::Legacy,
+            t("motion_v3.precision_legacy"),
+        ),
+        (
+            smoothscroll_core::settings::Precision::Unit,
+            t("motion_v3.precision_fine"),
+        ),
+        (
+            smoothscroll_core::settings::Precision::Twelve,
+            t("motion_v3.precision_explicit"),
+        ),
     ];
     ui.horizontal(|ui| {
-        ui.label(RichText::new(t("motion_v3.precision")).font(regular_font(13.0)).color(p.text));
-        if let Some(v) = select(ui, p, "motion_precision", &opts.precision, &precision_opts, 190.0, true) {
+        ui.label(
+            RichText::new(t("motion_v3.precision"))
+                .font(regular_font(13.0))
+                .color(p.text),
+        );
+        if let Some(v) = select(
+            ui,
+            p,
+            "motion_precision",
+            &opts.precision,
+            &precision_opts,
+            190.0,
+            true,
+        ) {
             opts.precision = v;
         }
     });
-    if let Some(v) = toggle_row(ui, p, &t("motion_v3.mode_physics"), Some(&t("motion_v3.description")), opts.physics, true) {
+    if let Some(v) = toggle_row(
+        ui,
+        p,
+        &t("motion_v3.mode_physics"),
+        Some(&t("motion_v3.description")),
+        opts.physics,
+        true,
+    ) {
         opts.physics = v;
         if v {
             opts.adaptive = false;
         }
     }
-    if let Some(v) = toggle_row(ui, p, &t("motion_v3.mode_adaptive"), Some(&t("settings.easing_curve.AdaptiveDescription")), opts.adaptive, true) {
+    if let Some(v) = toggle_row(
+        ui,
+        p,
+        &t("motion_v3.mode_adaptive"),
+        Some(&t("settings.easing_curve.AdaptiveDescription")),
+        opts.adaptive,
+        true,
+    ) {
         opts.adaptive = v;
         if v {
             opts.physics = false;

@@ -49,14 +49,22 @@ impl SmoothApp {
                         .fill(Color32::TRANSPARENT)
                         .corner_radius(6)
                         .min_size(Vec2::new(26.0, 26.0));
-                        if ui.add(close).on_hover_text(self.t("common.close")).clicked() {
+                        if ui
+                            .add(close)
+                            .on_hover_text(self.t("common.close"))
+                            .clicked()
+                        {
                             self.close_self(&ctx);
                         }
                         w::status_pill(
                             ui,
                             &p,
                             settings.enabled,
-                            &self.t(if settings.enabled { "tray.status_on" } else { "tray.status_off" }),
+                            &self.t(if settings.enabled {
+                                "tray.status_on"
+                            } else {
+                                "tray.status_off"
+                            }),
                         );
                     });
                 });
@@ -67,7 +75,9 @@ impl SmoothApp {
                 let app_display = current
                     .as_ref()
                     .map(|a| {
-                        if a.display_name.trim().is_empty() || a.display_name.eq_ignore_ascii_case(&a.process_name) {
+                        if a.display_name.trim().is_empty()
+                            || a.display_name.eq_ignore_ascii_case(&a.process_name)
+                        {
                             display_process_name(&a.process_name)
                         } else {
                             a.display_name.clone()
@@ -126,21 +136,30 @@ impl SmoothApp {
                                 .color(p.muted),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let mut opts: Vec<(String, String)> = vec![(
-                                String::new(),
-                                self.t("tray.profile_default"),
-                            )];
+                            let mut opts: Vec<(String, String)> =
+                                vec![(String::new(), self.t("tray.profile_default"))];
                             for prof in &settings.profiles {
                                 opts.push((prof.id.clone(), prof.name.clone()));
                             }
-                            opts.push((PROFILE_DISABLED.to_owned(), self.t("tray.profile_disabled")));
+                            opts.push((
+                                PROFILE_DISABLED.to_owned(),
+                                self.t("tray.profile_disabled"),
+                            ));
                             let current_pid = app_process
                                 .as_ref()
                                 .and_then(|proc| settings.app_profile_entry(proc))
                                 .map(|s| s.to_owned())
                                 .unwrap_or_default();
                             let enabled = app_process.is_some();
-                            if let Some(sel) = w::select(ui, &p, "tray_app_profile", &current_pid, &opts, 190.0, enabled) {
+                            if let Some(sel) = w::select(
+                                ui,
+                                &p,
+                                "tray_app_profile",
+                                &current_pid,
+                                &opts,
+                                190.0,
+                                enabled,
+                            ) {
                                 if let Some(proc) = app_process.clone() {
                                     self.patch(|s| {
                                         if sel.is_empty() {
@@ -226,7 +245,11 @@ impl SmoothApp {
                         .font(regular_font(10.5))
                         .color(p.faint),
                 );
-                let _ = (canonical_process_key, routing::profile_label, platform::local_date_string);
+                let _ = (
+                    canonical_process_key,
+                    routing::profile_label,
+                    platform::local_date_string,
+                );
                 let _ = CursorIcon::PointingHand;
                 let _ = (ToastKind::Info, UiMode::TrayPanel);
                 let _ = ui.available_size();

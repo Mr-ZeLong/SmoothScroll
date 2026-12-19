@@ -6,10 +6,10 @@ use std::sync::{Mutex, MutexGuard, Once};
 
 use windows::Win32::Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, WIN32_ERROR};
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::WindowsAndMessaging::{
-    RegisterClassExW, SetProcessDPIAware, WNDCLASSEXW,
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::WindowsAndMessaging::{RegisterClassExW, SetProcessDPIAware, WNDCLASSEXW};
 
 /// UTF-16, NUL-terminated copy of `s` (for passing as `PCWSTR`).
 pub fn wide(s: &str) -> Vec<u16> {
@@ -78,7 +78,10 @@ pub fn register_window_class(wc: &WNDCLASSEXW) -> Result<(), String> {
         if err == ERROR_CLASS_ALREADY_EXISTS {
             return Ok(());
         }
-        Err(format!("RegisterClassExW failed: {}", win32_error_text(err.0)))
+        Err(format!(
+            "RegisterClassExW failed: {}",
+            win32_error_text(err.0)
+        ))
     }
 }
 

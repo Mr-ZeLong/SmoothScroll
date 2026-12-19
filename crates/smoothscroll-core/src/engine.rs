@@ -153,9 +153,6 @@ impl Segment {
         let v = (1.0 + (d - q) * e / q).floor();
         (q * v.max(0.0)).min(d)
     }
-
-
-
 }
 
 #[derive(Clone, Debug, Default)]
@@ -235,7 +232,11 @@ impl AccelState {
     /// and the +-11520 notch accumulator is reset after each velocity update.
     /// Returns `(b, elapsed_gap_ms)`.
     fn estimate_event(&mut self, at: f64, delta: f64, mode: i32, mv: f64) -> (f64, f64) {
-        let mv = if mv.is_finite() && mv > 0.0 { mv.clamp(5.0, 50.0) } else { 20.0 };
+        let mv = if mv.is_finite() && mv > 0.0 {
+            mv.clamp(5.0, 50.0)
+        } else {
+            20.0
+        };
         let elapsed = if self.est_valid && at >= self.est_last_at {
             at - self.est_last_at
         } else {
@@ -317,12 +318,13 @@ struct PhysState {
 
 impl PhysState {
     const V_STAR_RATIO: f64 = 0.65;
-    const LN_INV_RATIO: f64 = 0.43078291609245423; // ln(1 / 0.65)
+    const LN_INV_RATIO: f64 = 0.4307829160924542; // ln(1 / 0.65); same f64 bits as the 17-digit form
     const LINEAR_DISTANCE_RATIO: f64 = 0.675; // 0.35 (exp) + 0.325 (linear)
 
     /// Initialise a fresh Physics batch from the first event (pos starts at
     /// -(D-1); v starts at V so phase A is constant). `gap_ms` is the elapsed
     /// time since the previous event in the same burst (0 for a first event).
+    #[allow(clippy::too_many_arguments)]
     fn new_batch(
         d: f64,
         v_old: f64,
@@ -416,7 +418,14 @@ impl PhysState {
 
     /// Re-initialise the velocity profile after a same-direction event has
     /// already updated `target`/`pos`. `v_old` is the velocity at the event.
-    fn init_retarget(&mut self, v_old: f64, gap_ms: f64, b: f64, animation_time_ms: f64, first_event: bool) {
+    fn init_retarget(
+        &mut self,
+        v_old: f64,
+        gap_ms: f64,
+        b: f64,
+        animation_time_ms: f64,
+        first_event: bool,
+    ) {
         let t_ms = animation_time_ms.clamp(10.0, 2000.0);
         let t_eff = (t_ms / 1000.0).clamp(0.01, 1.0);
         let h = (t_eff / 10.0).clamp(0.008, 0.02);
@@ -523,7 +532,15 @@ impl PhysState {
     /// Accumulate a same-direction event and re-initialise the profile.
     /// `extra` is signed: speed/precision/soft-knee/screen-span reductions can
     /// make the final target smaller than the accelerated base (`d_base`).
-    fn retarget(&mut self, d_base: f64, extra: f64, v_old: f64, gap_ms: f64, b: f64, animation_time_ms: f64) {
+    fn retarget(
+        &mut self,
+        d_base: f64,
+        extra: f64,
+        v_old: f64,
+        gap_ms: f64,
+        b: f64,
+        animation_time_ms: f64,
+    ) {
         let d = d_base + extra;
         self.target += d;
         self.pos -= d;
@@ -1123,6 +1140,9 @@ impl AxisState {
         //   factor = 1 + min(boost, 4) * v / (v + 800)
         // applied after the acceleration factor and before screen-span scaling.
         if p.source == InputSource::HighResWheel && eff.high_res_soft_knee_boost > 0.0 {
+            // Keep min().max() rather than clamp(): the engine's float
+            // semantics for non-finite/odd inputs are oracle-pinned.
+            #[allow(clippy::manual_clamp)]
             let boost = eff.high_res_soft_knee_boost.min(4.0).max(0.0);
             distance *= 1.0 + boost * hr_vel_for_event / (hr_vel_for_event + 800.0);
         }
@@ -1161,7 +1181,11 @@ impl AxisState {
             // monitor scaling silently do nothing in Physics mode.
             let target_distance = distance;
             let extra = target_distance - d_base;
-            let gap_ms = if est_elapsed.is_finite() { est_elapsed.max(0.0) } else { 0.0 };
+            let gap_ms = if est_elapsed.is_finite() {
+                est_elapsed.max(0.0)
+            } else {
+                0.0
+            };
             let anim = eff.animation_time_ms;
             if let Some(ph) = self.phys.as_mut() {
                 // Use the velocity at the last completed step as `v_old`, not
@@ -1201,7 +1225,8 @@ impl AxisState {
                     .rev()
                     .find(|s| s.progress() < 1.0)
                     .map(|s| if s.sign >= 0.0 { 1 } else { -1 })
-                    .unwrap_or(dir) == dir;
+                    .unwrap_or(dir)
+                    == dir;
                 let pulse_active = self.segments.iter().any(|s| s.progress() < 1.0);
                 if pulse_active && dir_same && gap_prev.is_finite() && gap_prev <= 100.0 {
                     let d_total = target_distance;
@@ -1339,7 +1364,11 @@ impl AxisState {
             self.max_speed_cap = effective_speed_cap(eff.max_speed_px_s);
             self.batch_start_ms = at;
             self.cap_carry = 0.0;
-            self.legacy_residual = if physics_chosen { 0.0 } else { dirf * quantum as f64 };
+            self.legacy_residual = if physics_chosen {
+                0.0
+            } else {
+                dirf * quantum as f64
+            };
             self.segments.clear();
         }
         self.batch_magnitude += seg.distance;
@@ -1406,8 +1435,13 @@ impl AxisState {
         };
         if self.hr_active && pending_now > 0 && self.hr_grace_ms > 0.0 {
             self.hr_grace_elapsed_ms += dt_ms;
-            if self.hr_grace_elapsed_ms > self.hr_grace_ms && pending_now as f64 > GRACE_TAIL_UNITS {
-                let dir: i8 = if self.final_target >= self.emitted { 1 } else { -1 };
+            if self.hr_grace_elapsed_ms > self.hr_grace_ms && pending_now as f64 > GRACE_TAIL_UNITS
+            {
+                let dir: i8 = if self.final_target >= self.emitted {
+                    1
+                } else {
+                    -1
+                };
                 let physics_drain = self.phys.is_some() || self.batch_physics;
                 if physics_drain {
                     // Physics/adaptive drain (f3 B97): f42(axis+40, 100)
@@ -1436,8 +1470,7 @@ impl AxisState {
                         self.batch_magnitude = GRACE_TAIL_UNITS;
                         self.batch_physics = true;
                         self.batch_start_ms = now;
-                        self.final_target =
-                            self.base + dir as i64 * ph.final_magnitude();
+                        self.final_target = self.base + dir as i64 * ph.final_magnitude();
                         self.phys = Some(ph);
                     }
                 } else {
@@ -1602,9 +1635,8 @@ impl AxisState {
                             let q = self.quantum.max(1) as f64;
                             // Raw remainder from the unrounded batch target
                             // (axis+248 = -(batch_magnitude - |emitted-base|)).
-                            let emitted_abs = ((self.emitted - self.base) as f64
-                                * self.batch_sign)
-                                .abs();
+                            let emitted_abs =
+                                ((self.emitted - self.base) as f64 * self.batch_sign).abs();
                             let r = (self.batch_magnitude - emitted_abs).max(0.0);
                             let raw = if r <= 2.0 * q {
                                 // Includes r == 0: cap-limited chunks can emit
@@ -1618,7 +1650,11 @@ impl AxisState {
                                 let k = 1.0 - (-dt_ms / 45.0).exp();
                                 let chunk = q * ((r * k / q).floor().max(1.0));
                                 let c = chunk.round() as i64;
-                                if remaining >= 0 { c } else { -c }
+                                if remaining >= 0 {
+                                    c
+                                } else {
+                                    -c
+                                }
                             };
                             // Never step past the final target in one frame;
                             // a geometric chunk that overshoots the remaining
@@ -1675,9 +1711,7 @@ impl AxisState {
         }
         self.emitted += want_out;
 
-        if all_finished && self.emitted == self.final_target {
-            self.clear_batch();
-        } else if any_instant && self.emitted == self.final_target {
+        if (all_finished || any_instant) && self.emitted == self.final_target {
             self.clear_batch();
         }
         Some(want_out as i32)
@@ -1761,13 +1795,7 @@ impl AxisState {
                 // q=120 (PreserveWholeNotches) emits whole 120-unit steps and
                 // banks budget until one is affordable; q=1/q=12 mirror the
                 // WASM single-unit budget.
-                out_abs = cap_limited_magnitude(
-                    out_abs,
-                    limit,
-                    p.q,
-                    budget,
-                    &mut p.cap_carry,
-                );
+                out_abs = cap_limited_magnitude(out_abs, limit, p.q, budget, &mut p.cap_carry);
             }
             // Mirror the WASM's per-step output clamp (±480 units). Physics
             // steps were previously unclamped here, so a 25-50 ms frame hitch
@@ -1809,7 +1837,6 @@ impl AxisState {
         let _ = dt_ms;
         MAX_STEP_OUTPUT
     }
-
 }
 
 fn choose_physics(eff: &EffectiveConfig, source: InputSource, acc: &AccelState) -> bool {
@@ -1907,10 +1934,7 @@ mod tests {
         let (rows, total) = run(&s, &[(0.0, -120.0)], 1000.0 / 120.0, 200);
         assert_eq!(total, -144);
         let deltas: Vec<i32> = rows.iter().map(|r| r.1).collect();
-        assert_eq!(
-            deltas,
-            vec![-24, -24, -12, -24, -12, -12, -12, -12, -12]
-        );
+        assert_eq!(deltas, vec![-24, -24, -12, -24, -12, -12, -12, -12, -12]);
         assert!((rows.last().unwrap().0 - 225.0).abs() < 0.2);
     }
 
@@ -1924,8 +1948,8 @@ mod tests {
         let deltas: Vec<i32> = rows.iter().map(|r| r.1).collect();
         // From the real engine at 120 Hz (T=220, tail=5, step=144, Fine).
         let expected = vec![
-            -3, -7, -10, -13, -16, -16, -14, -12, -9, -8, -6, -6, -4, -4, -3, -2, -2, -2, -1,
-            -2, -1, -1, -1, -1,
+            -3, -7, -10, -13, -16, -16, -14, -12, -9, -8, -6, -6, -4, -4, -3, -2, -2, -2, -1, -2,
+            -1, -1, -1, -1,
         ];
         assert_eq!(deltas, expected);
     }
@@ -1958,7 +1982,10 @@ mod tests {
         let mut rev: Vec<(f64, f64)> = (0..4).map(|i| (i as f64 * 50.0, -120.0)).collect();
         rev.extend((0..4).map(|i| (200.0 + i as f64 * 50.0, 120.0)));
         let (_, total) = run(&s, &rev, 1000.0 / 120.0, 400);
-        assert!(total > 0 && total < 1500, "reversal should net positive; total {total}");
+        assert!(
+            total > 0 && total < 1500,
+            "reversal should net positive; total {total}"
+        );
     }
 
     #[test]
@@ -1986,7 +2013,11 @@ mod tests {
         assert_eq!(total, -144);
         let last = rows.last().unwrap().0;
         assert!((last - 191.7).abs() < 20.0, "physics settle {last}");
-        assert!(rows.len() >= 18 && rows.len() <= 26, "physics rows {}", rows.len());
+        assert!(
+            rows.len() >= 18 && rows.len() <= 26,
+            "physics rows {}",
+            rows.len()
+        );
         // First output is close to the real engine's -11.
         assert!((rows[0].1 + 11).abs() <= 2, "first output {}", rows[0].1);
     }
@@ -2062,7 +2093,12 @@ mod tests {
         s.motion_options.precision = Precision::Unit;
         // Down at 0, 50; reversal at 250 (gap 200ms) should be dropped and old
         // travel stopped, then an up event at 300 starts fresh.
-        let events = [(0.0, -120.0), (50.0, -120.0), (250.0, 120.0), (300.0, 120.0)];
+        let events = [
+            (0.0, -120.0),
+            (50.0, -120.0),
+            (250.0, 120.0),
+            (300.0, 120.0),
+        ];
         let (_, total) = run(&s, &events, 1000.0 / 120.0, 400);
         assert!(total < 0, "coast brake should drop reversal; total {total}");
     }
@@ -2252,7 +2288,14 @@ mod tests {
                 eff.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
             }
             let mut engine = ScrollEngine::new();
-            engine.on_wheel(Axis::Vertical, delta, 0.0, &eff, &RouteFlags::default(), source);
+            engine.on_wheel(
+                Axis::Vertical,
+                delta,
+                0.0,
+                &eff,
+                &RouteFlags::default(),
+                source,
+            );
             let mut total = 0;
             let mut steps = 0;
             let mut now = 0.0;
@@ -2271,7 +2314,10 @@ mod tests {
                 "q={q} step={step} delta={delta}: still pending after {steps} steps"
             );
             assert_eq!(total, expected_total, "q={q} step={step} delta={delta}");
-            assert!(steps <= 40, "q={q} step={step} delta={delta}: took {steps} steps");
+            assert!(
+                steps <= 40,
+                "q={q} step={step} delta={delta}: took {steps} steps"
+            );
         }
     }
 
@@ -2284,12 +2330,12 @@ mod tests {
         let s = AppSettings::default(); // Physics 144/260/20/4, Fine (q=1)
         let cases: [(f64, f64, i32); 7] = [
             (1.0, 1.0, -144),
-            (0.35, 1.0, -50),   // Alt precision
-            (0.25, 1.0, -36),   // device speed multiplier 0.25
-            (1.0, 0.85, -122),  // <1080p monitor span
-            (0.35, 0.85, -43),  // combined: 144*0.35*0.85 = 42.84 -> 43
-            (1.5, 1.0, -216),   // >1 still applies
-            (1.0, 1.35, -194),  // >1 span still applies
+            (0.35, 1.0, -50),  // Alt precision
+            (0.25, 1.0, -36),  // device speed multiplier 0.25
+            (1.0, 0.85, -122), // <1080p monitor span
+            (0.35, 0.85, -43), // combined: 144*0.35*0.85 = 42.84 -> 43
+            (1.5, 1.0, -216),  // >1 still applies
+            (1.0, 1.35, -194), // >1 span still applies
         ];
         for (scale, span, expected) in cases {
             let mut eff = effective(&s);
@@ -2298,7 +2344,10 @@ mod tests {
             eff.screen_span_scale = span != 1.0;
             eff.screen_span_factor = span;
             let (rows, total, pending) = run_eff(&eff, &[(0.0, -120.0)], 1000.0 / 120.0, 400);
-            assert!(!pending, "scale={scale} span={span}: pending, rows={rows:?}");
+            assert!(
+                !pending,
+                "scale={scale} span={span}: pending, rows={rows:?}"
+            );
             assert_eq!(total, expected, "scale={scale} span={span} rows={rows:?}");
         }
     }
@@ -2316,18 +2365,46 @@ mod tests {
         s.motion_options.adaptive = true;
         let eff = effective(&s);
         let cases: [(f64, i32, &[i32]); 4] = [
-            (101.0, -337, &[-3, -7, -10, -13, -16, -16, -14, -12, -9, -8, -6, -6, -7, -13, -17, -20, -24, -23, -20, -17, -14, -11, -9, -8, -6, -6, -4, -3, -3, -2, -2, -2, -1, -1, -1, -1, -1, -1]),
-            (102.0, -336, &[-3, -7, -10, -13, -16, -16, -14, -12, -9, -8, -6, -6, -7, -13, -17, -20, -23, -24, -20, -16, -14, -11, -9, -8, -6, -6, -4, -3, -3, -2, -2, -2, -1, -1, -1, -1, -1, -1]),
-            (103.0, -334, &[-3, -7, -10, -13, -16, -16, -14, -12, -9, -8, -6, -6, -7, -13, -17, -20, -23, -23, -20, -16, -14, -11, -9, -8, -6, -6, -4, -3, -3, -2, -2, -2, -1, -1, -1, -1, -1]),
-            (104.0, -333, &[-3, -7, -10, -13, -16, -16, -14, -12, -9, -8, -6, -6, -7, -13, -16, -21, -22, -24, -20, -16, -13, -11, -10, -7, -7, -5, -4, -3, -3, -2, -2, -2, -1, -1, -1, -1, -1]),
+            (
+                101.0,
+                -337,
+                &[
+                    -3, -7, -10, -13, -16, -16, -14, -12, -9, -8, -6, -6, -7, -13, -17, -20, -24,
+                    -23, -20, -17, -14, -11, -9, -8, -6, -6, -4, -3, -3, -2, -2, -2, -1, -1, -1,
+                    -1, -1, -1,
+                ],
+            ),
+            (
+                102.0,
+                -336,
+                &[
+                    -3, -7, -10, -13, -16, -16, -14, -12, -9, -8, -6, -6, -7, -13, -17, -20, -23,
+                    -24, -20, -16, -14, -11, -9, -8, -6, -6, -4, -3, -3, -2, -2, -2, -1, -1, -1,
+                    -1, -1, -1,
+                ],
+            ),
+            (
+                103.0,
+                -334,
+                &[
+                    -3, -7, -10, -13, -16, -16, -14, -12, -9, -8, -6, -6, -7, -13, -17, -20, -23,
+                    -23, -20, -16, -14, -11, -9, -8, -6, -6, -4, -3, -3, -2, -2, -2, -1, -1, -1,
+                    -1, -1,
+                ],
+            ),
+            (
+                104.0,
+                -333,
+                &[
+                    -3, -7, -10, -13, -16, -16, -14, -12, -9, -8, -6, -6, -7, -13, -16, -21, -22,
+                    -24, -20, -16, -13, -11, -10, -7, -7, -5, -4, -3, -3, -2, -2, -2, -1, -1, -1,
+                    -1, -1,
+                ],
+            ),
         ];
         for (gap, expected_total, expected_ys) in cases {
-            let (rows, total, pending) = run_eff(
-                &eff,
-                &[(0.0, -120.0), (gap, -120.0)],
-                1000.0 / 120.0,
-                600,
-            );
+            let (rows, total, pending) =
+                run_eff(&eff, &[(0.0, -120.0), (gap, -120.0)], 1000.0 / 120.0, 600);
             assert!(!pending, "gap={gap}");
             assert_eq!(total, expected_total, "gap={gap}");
             assert!(
@@ -2388,11 +2465,15 @@ mod tests {
         assert_eq!(total, -288);
         assert_eq!(
             rows.iter().map(|r| r.1).collect::<Vec<_>>(),
-            vec![-19, -18, -19, -18, -18, -18, -17, -15, -15, -13, -13, -12, -12, -10, -10, -9, -9, -7, -7, -6, -6, -4, -4, -3, -3, -1, -1, -1]
+            vec![
+                -19, -18, -19, -18, -18, -18, -17, -15, -15, -13, -13, -12, -12, -10, -10, -9, -9,
+                -7, -7, -6, -6, -4, -4, -3, -3, -1, -1, -1
+            ]
         );
 
         // Two notches in one 60 Hz frame: 0 and 10 ms (oracle total -288).
-        let (rows, total, pending) = run_eff(&eff, &[(0.0, -120.0), (10.0, -120.0)], 1000.0 / 60.0, 200);
+        let (rows, total, pending) =
+            run_eff(&eff, &[(0.0, -120.0), (10.0, -120.0)], 1000.0 / 60.0, 200);
         assert!(!pending);
         assert_eq!(total, -288);
         assert_eq!(
@@ -2413,7 +2494,10 @@ mod tests {
         assert_eq!(total, -433);
         assert_eq!(
             rows.iter().map(|r| r.1).collect::<Vec<_>>(),
-            vec![-10, -9, -12, -17, -21, -22, -24, -23, -23, -21, -20, -19, -18, -17, -17, -15, -15, -14, -13, -12, -12, -11, -10, -9, -9, -7, -7, -6, -5, -5, -3, -3, -2, -1, -1]
+            vec![
+                -10, -9, -12, -17, -21, -22, -24, -23, -23, -21, -20, -19, -18, -17, -17, -15, -15,
+                -14, -13, -12, -12, -11, -10, -9, -9, -7, -7, -6, -5, -5, -3, -3, -2, -1, -1
+            ]
         );
     }
 
@@ -2497,7 +2581,7 @@ mod tests {
         // all emit exactly 5 units/frame at 120 Hz: 27 x -5, then 7 x -1, -2
         // (35 rows, total -144). 601 is still identical on this short trace.
         let mut expected = vec![-5i32; 27];
-        expected.extend(std::iter::repeat(-1).take(7));
+        expected.extend(std::iter::repeat_n(-1, 7));
         expected.push(-2);
         for cap in [100.0, 300.0, 500.0, 550.0, 590.0, 600.0, 601.0] {
             let mut eff = base_eff.clone();
@@ -2522,8 +2606,8 @@ mod tests {
         assert_eq!(
             rows.iter().map(|r| r.1).collect::<Vec<_>>(),
             vec![
-                -5, -5, -6, -5, -6, -5, -5, -6, -5, -6, -5, -6, -5, -5, -6, -5, -6, -5, -5, -6,
-                -5, -6, -5, -6, -5, -5, -3, -1
+                -5, -5, -6, -5, -6, -5, -5, -6, -5, -6, -5, -6, -5, -5, -6, -5, -6, -5, -5, -6, -5,
+                -6, -5, -6, -5, -5, -3, -1
             ]
         );
 
@@ -2568,7 +2652,11 @@ mod tests {
             assert_eq!(total, -120, "{name} no-cap");
             assert_eq!(rows.len(), 1, "{name} no-cap rows={rows:?}");
             assert_eq!(rows[0].1, -120);
-            assert!((rows[0].0 - dt).abs() < 1e-6, "{name} no-cap ms={}", rows[0].0);
+            assert!(
+                (rows[0].0 - dt).abs() < 1e-6,
+                "{name} no-cap ms={}",
+                rows[0].0
+            );
 
             // Caps <= 600 floor to 600 px/s: 120 units at 600 px/s = 200 ms,
             // emitted as one whole notch (no -16/-17 chunks).
@@ -2610,8 +2698,7 @@ mod tests {
                 run_eff(&make_eff(s, None), &events, dt, 4000);
             assert!(!uncapped_pending, "{name} uncapped rolling");
             for cap in [500.0, 600.0, 2000.0, 100_000.0] {
-                let (rows, total, pending) =
-                    run_eff(&make_eff(s, Some(cap)), &events, dt, 4000);
+                let (rows, total, pending) = run_eff(&make_eff(s, Some(cap)), &events, dt, 4000);
                 assert!(!pending, "{name} rolling cap={cap}");
                 assert_eq!(total, uncapped_total, "{name} rolling cap={cap}");
                 assert!(
@@ -2674,7 +2761,10 @@ mod tests {
             // Each 240 event rounds to two notches; legacy q=120 emits one
             // 120-unit step per quantum, so two events -> four -120 rows.
             assert_eq!(rows.len(), 4, "{name} 2x240 rows={rows:?}");
-            assert!(rows.iter().all(|r| r.1 == -120), "{name} 2x240 rows={rows:?}");
+            assert!(
+                rows.iter().all(|r| r.1 == -120),
+                "{name} 2x240 rows={rows:?}"
+            );
 
             // Whole-notch + cap budget: 3 rolling notches at cap 600 emit at
             // exactly 200/400/600 ms (24 frames of 5 units each per notch).
@@ -2773,6 +2863,7 @@ mod tests {
         legacy.motion_options.precision = Precision::Unit;
         legacy.motion_options.physics = false;
         legacy.motion_options.adaptive = false;
+        #[allow(clippy::type_complexity)]
         let cases: [(&str, AppSettings, u32, Vec<i32>, Vec<i32>); 4] = [
             ("legacy-unit", legacy.clone(), 1, vec![-25], vec![-21]),
             (
@@ -2833,11 +2924,7 @@ mod tests {
                 "{name} second"
             );
             assert_eq!(deltas(&mut engine, dt, dt), third, "{name} 8.33ms");
-            assert_eq!(
-                deltas(&mut engine, dt, 2.0 * dt),
-                fourth,
-                "{name} 16.67ms"
-            );
+            assert_eq!(deltas(&mut engine, dt, 2.0 * dt), fourth, "{name} 16.67ms");
         }
     }
 
@@ -2860,6 +2947,7 @@ mod tests {
         let s = AppSettings::default();
         let eff = effective(&s);
         let dt = 1000.0 / 120.0;
+        #[allow(clippy::type_complexity)]
         let cases: [(Vec<(f64, f64)>, i32, &[i32]); 4] = [
             (
                 vec![(0.0, -4.0), (2.0, -4.0), (4.0, -4.0), (6.0, -4.0)],

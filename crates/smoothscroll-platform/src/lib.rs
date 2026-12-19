@@ -3,7 +3,7 @@
 //! Everything Win32 lives here so `smoothscroll-core` stays portable and the
 //! UI/runtime in `smoothscroll-app` can be written against plain Rust types.
 //!
-//! See `docs/research/platform-api.md` for the contract. The public items below
+//! See `docs/NATIVE_REWRITE.md` (§1–§2) for the contract. The public items below
 //! are the agreed API between the platform and app crates; the implementation
 //! lives in submodules (`hooks`, `tray`, `hotkey`, `pacer`, `apps`, `input`,
 //! `system`, `util`).
@@ -139,7 +139,10 @@ pub struct RawWheelEvent {
 pub enum TrayEvent {
     LeftClick,
     LeftDoubleClick,
-    RightClick { x: i32, y: i32 },
+    RightClick {
+        x: i32,
+        y: i32,
+    },
     /// Another instance asked us to show the settings window.
     OpenSettings,
     /// The on-demand UI asked the runtime to quit (tray panel "Quit").
@@ -608,6 +611,7 @@ impl Pacer {
     /// start, and flips back to `true` when the ~2 s retry reaches `DwmFlush`
     /// again.
     pub fn is_compositor_active(&self) -> bool {
-        self.compositor_active.load(std::sync::atomic::Ordering::Relaxed)
+        self.compositor_active
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }

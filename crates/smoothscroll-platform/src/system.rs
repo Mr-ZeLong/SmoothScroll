@@ -9,16 +9,16 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
     LPARAM, WPARAM,
 };
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE,
 };
-use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, PostMessageW, SystemParametersInfoW, SW_SHOWNORMAL, SPI_GETCLIENTAREAANIMATION,
+    FindWindowW, PostMessageW, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
@@ -206,7 +206,8 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
                     let quoted = format!("\"{exe}\"");
                     let data = wide(&quoted);
                     let bytes: Vec<u8> = data.iter().flat_map(|u| u.to_le_bytes()).collect();
-                    let err = RegSetValueExW(hkey, PCWSTR(wname.as_ptr()), None, REG_SZ, Some(&bytes));
+                    let err =
+                        RegSetValueExW(hkey, PCWSTR(wname.as_ptr()), None, REG_SZ, Some(&bytes));
                     if err == ERROR_SUCCESS {
                         Ok(())
                     } else {

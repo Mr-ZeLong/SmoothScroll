@@ -347,5 +347,4 @@ impl Shared {
         let line = format!("[{tick}] {msg}\n");
         let _ = crate::config::append_log_line(&path, &line);
     }
-
 }

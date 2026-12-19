@@ -54,11 +54,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadIconW, PostMessageW,
-    PostQuitMessage, PostThreadMessageW, RegisterWindowMessageW, SetTimer, TranslateMessage,
-    HICON, ICONINFO, IDI_APPLICATION, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-    WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE,
-    WNDCLASSEXW, WS_OVERLAPPED, WTS_SESSION_UNLOCK,
+    PostQuitMessage, PostThreadMessageW, RegisterWindowMessageW, SetTimer, TranslateMessage, HICON,
+    ICONINFO, IDI_APPLICATION, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WINDOW_EX_STYLE,
+    WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
+    WS_OVERLAPPED, WTS_SESSION_UNLOCK,
 };
 
 use crate::util::{init_dpi_awareness, lock, register_window_class, wide, win32_error_text};
@@ -116,9 +116,8 @@ fn random_icon_id() -> u32 {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     let counter = ICON_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut x = nanos
-        ^ ((std::process::id() as u64) << 32)
-        ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut x =
+        nanos ^ ((std::process::id() as u64) << 32) ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -336,15 +335,16 @@ fn icon_from_rgba(rgba: &[u8], size: u32) -> Option<HICON> {
         bmi.bmiHeader.biCompression = BI_RGB.0;
 
         let mut bits: *mut c_void = ptr::null_mut();
-        let color: HBITMAP = match CreateDIBSection(hdc_opt, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-            Ok(b) if !b.0.is_null() && !bits.is_null() => b,
-            _ => {
-                if let Some(hdc) = hdc_opt {
-                    let _ = ReleaseDC(None, hdc);
+        let color: HBITMAP =
+            match CreateDIBSection(hdc_opt, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) if !b.0.is_null() && !bits.is_null() => b,
+                _ => {
+                    if let Some(hdc) = hdc_opt {
+                        let _ = ReleaseDC(None, hdc);
+                    }
+                    return None;
                 }
-                return None;
-            }
-        };
+            };
 
         // 32-bpp icons use premultiplied alpha; the mask is all-zero (opaque)
         // because the alpha channel carries transparency.
@@ -476,16 +476,14 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             // Copy what we need out of the shared state, then call the shell
             // without holding the RefCell borrow.
             let payload = TRAY_STATE.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .map(|state| {
-                        (
-                            state.hwnd,
-                            state.icon,
-                            state.icon_id,
-                            lock(&state.tooltips).clone(),
-                        )
-                    })
+                cell.borrow().as_ref().map(|state| {
+                    (
+                        state.hwnd,
+                        state.icon,
+                        state.icon_id,
+                        lock(&state.tooltips).clone(),
+                    )
+                })
             });
             if let Some((state_hwnd, icon, icon_id, tip)) = payload {
                 notify_icon_modify_tip(state_hwnd, icon, &tip, icon_id);
@@ -616,7 +614,9 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     unsafe {
                         let _ = GetCursorPos(&mut pt);
                     }
-                    let _ = state.events.send(TrayEvent::RightClick { x: pt.x, y: pt.y });
+                    let _ = state
+                        .events
+                        .send(TrayEvent::RightClick { x: pt.x, y: pt.y });
                 }
                 _ => {}
             }
@@ -689,7 +689,8 @@ fn run_tray_thread(
         ) {
             Ok(h) if !h.0.is_null() => h,
             Ok(_) => {
-                let _ = ready_tx.send(Err("CreateWindowExW returned NULL for tray host".to_owned()));
+                let _ =
+                    ready_tx.send(Err("CreateWindowExW returned NULL for tray host".to_owned()));
                 return;
             }
             Err(e) => {
@@ -884,9 +885,7 @@ pub(crate) fn stop_tray(icon: &mut TrayIcon) {
         if icon.thread_id != 0 {
             // SAFETY: PostThreadMessageW to the tray thread; failure means it
             // already exited and join returns immediately.
-            let _ = unsafe {
-                PostThreadMessageW(icon.thread_id, WM_QUIT, WPARAM(0), LPARAM(0))
-            };
+            let _ = unsafe { PostThreadMessageW(icon.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
         }
         let _ = join.join();
         icon.thread_id = 0;

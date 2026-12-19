@@ -21,9 +21,9 @@ use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW, GetDC, GetDeviceCaps,
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, DEVMODEW, DISPLAY_DEVICE_ACTIVE,
-    DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, HDC, HMONITOR, LOGPIXELSX, MONITORINFO, MONITORINFOEXW,
-    MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, DEVMODEW, DISPLAY_DEVICEW,
+    DISPLAY_DEVICE_ACTIVE, ENUM_CURRENT_SETTINGS, HDC, HMONITOR, LOGPIXELSX, MONITORINFO,
+    MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::{
@@ -115,8 +115,7 @@ const MONITOR_CACHE_TTL_MS: u64 = 3000;
 /// Cached monitor info plus whether it was built by a full-resolution caller
 /// (friendly device description, refresh rate and DPI filled in). The hook path
 /// only needs identity/geometry and accepts a core entry.
-static MONITOR_CACHE: Mutex<Option<(u64, HashMap<isize, (MonitorInfo, bool)>)>> =
-    Mutex::new(None);
+static MONITOR_CACHE: Mutex<Option<(u64, HashMap<isize, (MonitorInfo, bool)>)>> = Mutex::new(None);
 
 /// Frame-host -> hosted `CoreWindow` resolutions discovered by full-resolution
 /// callers (`foreground_app`, `app_from_hwnd`, `list_running_apps`). The hook
@@ -147,7 +146,11 @@ fn window_title(hwnd: HWND) -> String {
     // SAFETY: `hwnd` is a window handle supplied by Win32; the buffer is owned.
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
-        let cap = if len > 0 { (len as usize).min(2048) + 1 } else { 512 };
+        let cap = if len > 0 {
+            (len as usize).min(2048) + 1
+        } else {
+            512
+        };
         let mut buf = vec![0u16; cap];
         let n = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
         String::from_utf16_lossy(&buf[..n.min(buf.len())])
@@ -309,7 +312,8 @@ fn is_process_elevated(pid: u32) -> bool {
 }
 
 fn path_is_windows_app(path: &str) -> bool {
-    contains_ascii_ignore_case(path, "\\windowsapps\\") || contains_ascii_ignore_case(path, "\\windowsapps")
+    contains_ascii_ignore_case(path, "\\windowsapps\\")
+        || contains_ascii_ignore_case(path, "\\windowsapps")
 }
 
 /// Built-in Windows / Store app heuristics (these already have native smooth
@@ -453,7 +457,11 @@ fn query_creation_time(pid: u32) -> Option<u64> {
 ///
 /// A lazily-resolved entry (hook path) is upgraded in place when a
 /// full-resolution caller asks for the version-resource display name.
-fn process_meta_cache_lookup(pid: u32, resolve_display: bool, now: u64) -> Option<Arc<ProcessMeta>> {
+fn process_meta_cache_lookup(
+    pid: u32,
+    resolve_display: bool,
+    now: u64,
+) -> Option<Arc<ProcessMeta>> {
     let cached = {
         let guard = lock(&PROCESS_CACHE);
         guard.as_ref()?.get(&pid)?.clone()
@@ -525,7 +533,10 @@ fn process_meta(pid: u32, resolve_display: bool) -> Option<Arc<ProcessMeta>> {
         default_display_name(&process_name)
     };
     let elevated = is_process_elevated(pid);
-    let windows_app_path = exe_path.as_deref().map(path_is_windows_app).unwrap_or(false);
+    let windows_app_path = exe_path
+        .as_deref()
+        .map(path_is_windows_app)
+        .unwrap_or(false);
 
     let meta = Arc::new(ProcessMeta {
         process_name,
@@ -871,7 +882,8 @@ fn display_device_string(device_name: &str) -> Option<String> {
             ..Default::default()
         };
         // SAFETY: valid device-name string and sized DISPLAY_DEVICEW out struct.
-        let ok = unsafe { EnumDisplayDevicesW(PCWSTR(wname.as_ptr()), 0, &mut dd, flags) }.as_bool();
+        let ok =
+            unsafe { EnumDisplayDevicesW(PCWSTR(wname.as_ptr()), 0, &mut dd, flags) }.as_bool();
         if ok {
             let s = from_wide(&dd.DeviceString);
             if !s.trim().is_empty() {
@@ -916,10 +928,9 @@ fn refresh_hz_for_device(device_name: &str) -> u32 {
         ..Default::default()
     };
     // SAFETY: valid device name and a sized DEVMODEW out struct.
-    let ok = unsafe {
-        EnumDisplaySettingsW(PCWSTR(wname.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm)
-    }
-    .as_bool();
+    let ok =
+        unsafe { EnumDisplaySettingsW(PCWSTR(wname.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }
+            .as_bool();
     if ok {
         let hz = dm.dmDisplayFrequency;
         if hz > 1 {
@@ -1244,7 +1255,9 @@ fn is_shell_window_class(cls: &str) -> bool {
         "tooltips_class32",
     ];
     SHELL_CLASSES.iter().any(|c| cls.eq_ignore_ascii_case(c))
-        || cls.to_ascii_lowercase().starts_with("xamlexplorerhostislandwindow")
+        || cls
+            .to_ascii_lowercase()
+            .starts_with("xamlexplorerhostislandwindow")
         || cls.eq_ignore_ascii_case("Windows.UI.Composition.DesktopWindowContentBridge")
 }
 

@@ -1,5 +1,5 @@
-//! Frame-exact comparison against the high-resolution input path (input kind
-//! 1) of the real Engine V3 WASM. `research/engine/gen_highres_vectors.mjs`
+//! Frame-exact comparison against the high-resolution input path (input
+//! kind 1) of the real Engine V3 WASM. `research/engine/gen_highres_vectors.mjs`
 //! produces the golden vectors from the patched wrapper (`SMOOTHSCROLL_HIGHRES=1`).
 use serde_json::Value;
 use smoothscroll_core::engine::ScrollEngine;
@@ -39,7 +39,11 @@ fn run_vector(v: &Value) -> (Vec<[i32; 2]>, [i32; 2]) {
         .map(|e| {
             let at = e["at"].as_f64().unwrap_or(0.0);
             let delta = e["delta"].as_i64().unwrap() as i32;
-            let axis = if e["axis"].as_str() == Some("h") { Axis::Horizontal } else { Axis::Vertical };
+            let axis = if e["axis"].as_str() == Some("h") {
+                Axis::Horizontal
+            } else {
+                Axis::Vertical
+            };
             (at, delta, axis)
         })
         .collect();
@@ -53,7 +57,11 @@ fn run_vector(v: &Value) -> (Vec<[i32; 2]>, [i32; 2]) {
         let now = i as f64 * dt;
         while ei < events.len() && events[ei].0 <= now + 1e-9 {
             let (at, delta, axis) = events[ei];
-            let delta = if s.reverse_wheel_direction { -delta } else { delta };
+            let delta = if s.reverse_wheel_direction {
+                -delta
+            } else {
+                delta
+            };
             engine.on_wheel(axis, delta as f64, at, &eff, &RouteFlags::default(), source);
             ei += 1;
         }
@@ -94,26 +102,72 @@ fn compare_highres_vectors() {
             .iter()
             .map(|s| [s[0].as_i64().unwrap() as i32, s[1].as_i64().unwrap() as i32])
             .collect();
-        let exp_total = [exp["total"][0].as_i64().unwrap() as i32, exp["total"][1].as_i64().unwrap() as i32];
+        let exp_total = [
+            exp["total"][0].as_i64().unwrap() as i32,
+            exp["total"][1].as_i64().unwrap() as i32,
+        ];
         let (got_steps, got_total) = run_vector(v);
         let total_ok = got_total == exp_total;
-        if total_ok { totals_ok += 1; }
+        if total_ok {
+            totals_ok += 1;
+        }
         let rows_exact = got_steps == exp_steps;
-        if rows_exact { rows_ok += 1; } else { failed += 1; }
+        if rows_exact {
+            rows_ok += 1;
+        } else {
+            failed += 1;
+        }
         if verbose || !rows_exact || !total_ok {
-            let diff = got_steps.iter().zip(exp_steps.iter()).filter(|(a, b)| a != b).count()
+            let diff = got_steps
+                .iter()
+                .zip(exp_steps.iter())
+                .filter(|(a, b)| a != b)
+                .count()
                 + got_steps.len().abs_diff(exp_steps.len());
             println!(
                 "{id}: total got {:?} exp {:?} {} | rows got {} exp {} diff {}",
-                got_total, exp_total, if total_ok { "OK" } else { "MISMATCH" }, got_steps.len(), exp_steps.len(), diff
+                got_total,
+                exp_total,
+                if total_ok { "OK" } else { "MISMATCH" },
+                got_steps.len(),
+                exp_steps.len(),
+                diff
             );
             if verbose {
-                println!("  got: {:?}", got_steps.iter().flatten().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
-                println!("  exp: {:?}", exp_steps.iter().flatten().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
+                println!(
+                    "  got: {:?}",
+                    got_steps
+                        .iter()
+                        .flatten()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                println!(
+                    "  exp: {:?}",
+                    exp_steps
+                        .iter()
+                        .flatten()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
             }
         }
     }
-    println!("HIGHRES SUMMARY totals {totals_ok}/{} rows exact {rows_ok}/{} (rows mismatched {failed})", vectors.len(), vectors.len());
-    assert_eq!(totals_ok, vectors.len(), "every high-res vector total must match");
-    assert_eq!(rows_ok, vectors.len(), "every high-res vector must match row-for-row");
+    println!(
+        "HIGHRES SUMMARY totals {totals_ok}/{} rows exact {rows_ok}/{} (rows mismatched {failed})",
+        vectors.len(),
+        vectors.len()
+    );
+    assert_eq!(
+        totals_ok,
+        vectors.len(),
+        "every high-res vector total must match"
+    );
+    assert_eq!(
+        rows_ok,
+        vectors.len(),
+        "every high-res vector must match row-for-row"
+    );
 }

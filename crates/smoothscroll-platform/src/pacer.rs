@@ -306,7 +306,8 @@ fn timer_loop<F: FnMut()>(
                 // Wait for either the timer or the stop event, so `stop()` wakes
                 // us immediately instead of waiting out the period.
                 // SAFETY: both handles are valid; slice has two elements.
-                let wait = unsafe { WaitForMultipleObjects(&[timer.0, stop_event], false, INFINITE) };
+                let wait =
+                    unsafe { WaitForMultipleObjects(&[timer.0, stop_event], false, INFINITE) };
                 if wait == WAIT_OBJECT_0 {
                     if stop_requested(stop_event) {
                         return false;

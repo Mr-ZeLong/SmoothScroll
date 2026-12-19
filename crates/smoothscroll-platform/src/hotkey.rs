@@ -8,8 +8,8 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Mutex;
 use std::thread;
 
@@ -258,7 +258,9 @@ fn run_hotkey_thread(events: Sender<()>, ready_tx: mpsc::Sender<Result<(u32, isi
         ) {
             Ok(h) if !h.0.is_null() => h,
             Ok(_) => {
-                let _ = ready_tx.send(Err("CreateWindowExW returned NULL for hotkey host".to_owned()));
+                let _ = ready_tx.send(Err(
+                    "CreateWindowExW returned NULL for hotkey host".to_owned()
+                ));
                 return;
             }
             Err(e) => {
@@ -373,9 +375,11 @@ pub(crate) fn set_hotkey(service: &HotkeyService, accelerator: &str) -> Result<(
         )
     };
     let mut slot = lock(&HOTKEY_REQUEST);
-    let result = slot
-        .take()
-        .and_then(|pending| (pending.cookie == cookie).then_some(pending.result).flatten());
+    let result = slot.take().and_then(|pending| {
+        (pending.cookie == cookie)
+            .then_some(pending.result)
+            .flatten()
+    });
     result.unwrap_or_else(|| Err("hotkey request timed out or was not processed".to_owned()))
 }
 
@@ -386,9 +390,7 @@ pub(crate) fn stop_hotkey(service: &mut HotkeyService) {
         if service.thread_id != 0 {
             // SAFETY: PostThreadMessageW to the hotkey thread; failure means it
             // already exited and join returns immediately.
-            let _ = unsafe {
-                PostThreadMessageW(service.thread_id, WM_QUIT, WPARAM(0), LPARAM(0))
-            };
+            let _ = unsafe { PostThreadMessageW(service.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
         }
         let _ = join.join();
         service.thread_id = 0;

@@ -2,8 +2,8 @@
 //! in-UI A/B motion simulation.
 
 use eframe::egui::{
-    self, Align, Align2, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense,
-    Stroke, Ui, Vec2,
+    self, Align, Align2, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
+    Ui, Vec2,
 };
 use smoothscroll_core::engine::ScrollEngine;
 use smoothscroll_core::routing::{
@@ -117,7 +117,11 @@ pub struct AssignState {
 }
 
 impl AssignState {
-    pub fn new(settings: &AppSettings, current_app: Option<&str>, editing: Option<(String, String)>) -> Self {
+    pub fn new(
+        settings: &AppSettings,
+        current_app: Option<&str>,
+        editing: Option<(String, String)>,
+    ) -> Self {
         let first_profile = settings
             .profiles
             .first()
@@ -129,7 +133,10 @@ impl AssignState {
                 let pid = settings
                     .app_monitor_profiles
                     .iter()
-                    .find(|b| canonical_process_key(&b.process_name) == key && b.device_name.eq_ignore_ascii_case(monitor))
+                    .find(|b| {
+                        canonical_process_key(&b.process_name) == key
+                            && b.device_name.eq_ignore_ascii_case(monitor)
+                    })
                     .map(|b| b.profile_id.clone())
                     .or_else(|| {
                         if monitor.is_empty() || monitor == ALL_MONITORS {
@@ -145,7 +152,11 @@ impl AssignState {
                     .unwrap_or_else(|| PROFILE_DISABLED.to_owned());
                 (
                     display_process_name(process),
-                    if monitor == ALL_MONITORS { String::new() } else { monitor.clone() },
+                    if monitor == ALL_MONITORS {
+                        String::new()
+                    } else {
+                        monitor.clone()
+                    },
                     pid,
                 )
             }
@@ -262,7 +273,12 @@ impl DemoScenario {
                 v.extend((0..5).map(|i| (250.0 + i as f64 * 50.0, 120.0)));
                 v
             }
-            DemoScenario::Flick => vec![(0.0, -120.0), (60.0, -120.0), (100.0, -120.0), (120.0, -120.0)],
+            DemoScenario::Flick => vec![
+                (0.0, -120.0),
+                (60.0, -120.0),
+                (100.0, -120.0),
+                (120.0, -120.0),
+            ],
         }
     }
 }
@@ -282,7 +298,12 @@ fn event_times(events: &[(f64, f64)]) -> Vec<f64> {
 }
 
 /// Run the same engine used for real input at a logical 120 Hz.
-fn simulate(settings: &AppSettings, scenario: DemoScenario, reference: bool, include_advanced: bool) -> SimResult {
+fn simulate(
+    settings: &AppSettings,
+    scenario: DemoScenario,
+    reference: bool,
+    include_advanced: bool,
+) -> SimResult {
     let mut s = settings.clone();
     if reference {
         s.motion_options = MotionOptions::default();
@@ -325,7 +346,14 @@ fn simulate(settings: &AppSettings, scenario: DemoScenario, reference: bool, inc
     for _ in 0..2400 {
         now += dt;
         while ei < events.len() && times[ei] <= now + 1e-9 {
-            engine.on_wheel(Axis::Vertical, events[ei].1, events[ei].0, &eff, &flags, InputSource::Wheel);
+            engine.on_wheel(
+                Axis::Vertical,
+                events[ei].1,
+                events[ei].0,
+                &eff,
+                &flags,
+                InputSource::Wheel,
+            );
             ei += 1;
         }
         let outs = engine.step(dt, now);
@@ -389,11 +417,7 @@ impl AbState {
         self.key = key;
         let a = simulate(settings, self.scenario, true, self.include_advanced);
         let b = simulate(settings, self.scenario, false, self.include_advanced);
-        self.duration_ms = a
-            .settle_ms
-            .max(b.settle_ms)
-            .max(300.0)
-            + 120.0;
+        self.duration_ms = a.settle_ms.max(b.settle_ms).max(300.0) + 120.0;
         self.a = Some(a);
         self.b = Some(b);
         self.playing = false;
@@ -646,7 +670,8 @@ impl SmoothApp {
         let p = self.p;
         let settings = self.settings();
         let id = egui::Id::unique("onboarding_scroll_card");
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 150.0), Sense::hover());
+        let (rect, resp) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 150.0), Sense::hover());
         let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
         let response = ui.interact(rect, id, Sense::hover());
         let _ = (resp, response);
@@ -679,7 +704,11 @@ impl SmoothApp {
                 painter.rect_filled(
                     line,
                     CornerRadius::same(5),
-                    if i % 3 == 0 { p.accent_soft } else { p.card_soft },
+                    if i % 3 == 0 {
+                        p.accent_soft
+                    } else {
+                        p.card_soft
+                    },
                 );
             }
             y += 22.0;
@@ -730,24 +759,112 @@ impl SmoothApp {
                         ui.add_space(6.0);
                         w::hsep(ui, &p);
                         w::section_label(ui, &p, &self.t("tabs.advanced.title"));
-                        w::slider_row(ui, &p, &self.t("settings.step_size.title"), &self.t("settings.step_size.desc"), &mut st.draft.step_size_px, 10.0..=500.0, 1.0, " px", 0, DEFAULT_STYLE_STEP_PX, true);
-                        w::slider_row(ui, &p, &self.t("settings.anim_time.title"), &self.t("settings.anim_time.desc"), &mut st.draft.animation_time_ms, 10.0..=2000.0, 10.0, " ms", 0, DEFAULT_STYLE_ANIMATION_MS, true);
-                        w::slider_row(ui, &p, &self.t("settings.max_velocity.title"), &self.t("settings.max_velocity.desc"), &mut st.draft.max_velocity, 5.0..=50.0, 1.0, "", 0, DEFAULT_STYLE_MAX_VELOCITY, true);
-                        w::slider_row(ui, &p, &self.t("settings.accel_max.title"), &self.t("settings.accel_max.desc"), &mut st.draft.acceleration_max, 1.0..=20.0, 0.5, "×", 1, DEFAULT_STYLE_ACCELERATION_MAX, true);
-                        w::slider_row(ui, &p, &self.t("settings.tail_ratio.title"), &self.t("settings.tail_ratio.desc"), &mut st.draft.tail_to_head_ratio, 1.0..=8.0, 0.1, "", 1, DEFAULT_STYLE_TAIL_RATIO, true);
-                        if let Some(v) = w::toggle_row(ui, &p, &self.t("settings.easing_toggle.title"), Some(&self.t("settings.easing_toggle.desc")), st.draft.animation_easing, true) {
+                        w::slider_row(
+                            ui,
+                            &p,
+                            &self.t("settings.step_size.title"),
+                            &self.t("settings.step_size.desc"),
+                            &mut st.draft.step_size_px,
+                            10.0..=500.0,
+                            1.0,
+                            " px",
+                            0,
+                            DEFAULT_STYLE_STEP_PX,
+                            true,
+                        );
+                        w::slider_row(
+                            ui,
+                            &p,
+                            &self.t("settings.anim_time.title"),
+                            &self.t("settings.anim_time.desc"),
+                            &mut st.draft.animation_time_ms,
+                            10.0..=2000.0,
+                            10.0,
+                            " ms",
+                            0,
+                            DEFAULT_STYLE_ANIMATION_MS,
+                            true,
+                        );
+                        w::slider_row(
+                            ui,
+                            &p,
+                            &self.t("settings.max_velocity.title"),
+                            &self.t("settings.max_velocity.desc"),
+                            &mut st.draft.max_velocity,
+                            5.0..=50.0,
+                            1.0,
+                            "",
+                            0,
+                            DEFAULT_STYLE_MAX_VELOCITY,
+                            true,
+                        );
+                        w::slider_row(
+                            ui,
+                            &p,
+                            &self.t("settings.accel_max.title"),
+                            &self.t("settings.accel_max.desc"),
+                            &mut st.draft.acceleration_max,
+                            1.0..=20.0,
+                            0.5,
+                            "×",
+                            1,
+                            DEFAULT_STYLE_ACCELERATION_MAX,
+                            true,
+                        );
+                        w::slider_row(
+                            ui,
+                            &p,
+                            &self.t("settings.tail_ratio.title"),
+                            &self.t("settings.tail_ratio.desc"),
+                            &mut st.draft.tail_to_head_ratio,
+                            1.0..=8.0,
+                            0.1,
+                            "",
+                            1,
+                            DEFAULT_STYLE_TAIL_RATIO,
+                            true,
+                        );
+                        if let Some(v) = w::toggle_row(
+                            ui,
+                            &p,
+                            &self.t("settings.easing_toggle.title"),
+                            Some(&self.t("settings.easing_toggle.desc")),
+                            st.draft.animation_easing,
+                            true,
+                        ) {
                             st.draft.animation_easing = v;
                         }
                         let easing_opts = [
                             (EasingMode::Linear, self.t("settings.easing_curve.Linear")),
-                            (EasingMode::CubicOut, self.t("settings.easing_curve.CubicOut")),
-                            (EasingMode::QuinticOut, self.t("settings.easing_curve.QuinticOut")),
-                            (EasingMode::ExponentialOut, self.t("settings.easing_curve.ExponentialOut")),
+                            (
+                                EasingMode::CubicOut,
+                                self.t("settings.easing_curve.CubicOut"),
+                            ),
+                            (
+                                EasingMode::QuinticOut,
+                                self.t("settings.easing_curve.QuinticOut"),
+                            ),
+                            (
+                                EasingMode::ExponentialOut,
+                                self.t("settings.easing_curve.ExponentialOut"),
+                            ),
                             (EasingMode::Pulse, self.t("settings.easing_curve.Pulse")),
                         ];
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(self.t("settings.easing_curve.title")).font(regular_font(13.0)).color(p.text));
-                            if let Some(v) = w::select(ui, &p, "profile_easing", &st.draft.easing_mode, &easing_opts, 190.0, true) {
+                            ui.label(
+                                RichText::new(self.t("settings.easing_curve.title"))
+                                    .font(regular_font(13.0))
+                                    .color(p.text),
+                            );
+                            if let Some(v) = w::select(
+                                ui,
+                                &p,
+                                "profile_easing",
+                                &st.draft.easing_mode,
+                                &easing_opts,
+                                190.0,
+                                true,
+                            ) {
                                 st.draft.easing_mode = v;
                             }
                         });
@@ -755,58 +872,194 @@ impl SmoothApp {
                         ui.add_space(6.0);
                         w::hsep(ui, &p);
                         w::section_label(ui, &p, &self.t("section.direction"));
-                        if let Some(v) = w::toggle_row(ui, &p, &self.t("settings.reverse_wheel.title"), Some(&self.t("settings.reverse_wheel.desc")), st.draft.reverse_wheel_direction, true) {
+                        if let Some(v) = w::toggle_row(
+                            ui,
+                            &p,
+                            &self.t("settings.reverse_wheel.title"),
+                            Some(&self.t("settings.reverse_wheel.desc")),
+                            st.draft.reverse_wheel_direction,
+                            true,
+                        ) {
                             st.draft.reverse_wheel_direction = v;
                         }
-                        if let Some(v) = w::toggle_row(ui, &p, &self.t("settings.horizontal_smoothness.title"), Some(&self.t("settings.horizontal_smoothness.desc")), st.draft.horizontal_smoothness, true) {
+                        if let Some(v) = w::toggle_row(
+                            ui,
+                            &p,
+                            &self.t("settings.horizontal_smoothness.title"),
+                            Some(&self.t("settings.horizontal_smoothness.desc")),
+                            st.draft.horizontal_smoothness,
+                            true,
+                        ) {
                             st.draft.horizontal_smoothness = v;
                         }
-                        if let Some(v) = w::toggle_row(ui, &p, &self.t("native.vertical_to_horizontal"), Some(&self.t("native.vertical_to_horizontal_desc")), st.draft.vertical_to_horizontal, true) {
+                        if let Some(v) = w::toggle_row(
+                            ui,
+                            &p,
+                            &self.t("native.vertical_to_horizontal"),
+                            Some(&self.t("native.vertical_to_horizontal_desc")),
+                            st.draft.vertical_to_horizontal,
+                            true,
+                        ) {
                             st.draft.vertical_to_horizontal = v;
                         }
-                        if let Some(v) = w::toggle_row(ui, &p, &self.t("settings.smooth_zoom.title"), Some(&self.t("settings.smooth_zoom.desc")), st.draft.smooth_zoom, true) {
+                        if let Some(v) = w::toggle_row(
+                            ui,
+                            &p,
+                            &self.t("settings.smooth_zoom.title"),
+                            Some(&self.t("settings.smooth_zoom.desc")),
+                            st.draft.smooth_zoom,
+                            true,
+                        ) {
                             st.draft.smooth_zoom = v;
                         }
-                        if let Some(v) = w::toggle_row(ui, &p, &self.t("settings.zoom_invert.title"), Some(&self.t("settings.zoom_invert.desc")), st.draft.zoom_invert, true) {
+                        if let Some(v) = w::toggle_row(
+                            ui,
+                            &p,
+                            &self.t("settings.zoom_invert.title"),
+                            Some(&self.t("settings.zoom_invert.desc")),
+                            st.draft.zoom_invert,
+                            true,
+                        ) {
                             st.draft.zoom_invert = v;
                         }
-                        w::slider_row(ui, &p, &self.t("settings.zoom_sensitivity.title"), &self.t("settings.zoom_sensitivity.desc"), &mut st.draft.zoom_sensitivity, 0.25..=3.0, 0.05, "×", 2, 1.0, true);
+                        w::slider_row(
+                            ui,
+                            &p,
+                            &self.t("settings.zoom_sensitivity.title"),
+                            &self.t("settings.zoom_sensitivity.desc"),
+                            &mut st.draft.zoom_sensitivity,
+                            0.25..=3.0,
+                            0.05,
+                            "×",
+                            2,
+                            1.0,
+                            true,
+                        );
                         ui.add_space(4.0);
                         w::hsep(ui, &p);
                         w::section_label(ui, &p, &self.t("section.behavior"));
                         let shift_opts = [
-                            (ShiftWheelBehavior::Preserve, self.t("settings.shift_wheel_conversion.title")),
-                            (ShiftWheelBehavior::ConvertToHorizontal, self.t("settings.shift_wheel_conversion.title")),
+                            (
+                                ShiftWheelBehavior::Preserve,
+                                self.t("settings.shift_wheel_conversion.title"),
+                            ),
+                            (
+                                ShiftWheelBehavior::ConvertToHorizontal,
+                                self.t("settings.shift_wheel_conversion.title"),
+                            ),
                         ];
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(self.t("settings.shift_wheel_conversion.title")).font(regular_font(13.0)).color(p.text));
-                            if let Some(v) = w::select(ui, &p, "profile_shift", &st.draft.shift_wheel_behavior, &shift_opts, 180.0, true) {
+                            ui.label(
+                                RichText::new(self.t("settings.shift_wheel_conversion.title"))
+                                    .font(regular_font(13.0))
+                                    .color(p.text),
+                            );
+                            if let Some(v) = w::select(
+                                ui,
+                                &p,
+                                "profile_shift",
+                                &st.draft.shift_wheel_behavior,
+                                &shift_opts,
+                                180.0,
+                                true,
+                            ) {
                                 st.draft.shift_wheel_behavior = v;
                             }
                         });
                         let out_opts = [
-                            (WheelOutputMode::SmoothPulses, self.t("settings.wheel_output_mode.smooth")),
-                            (WheelOutputMode::PreserveWholeNotches, self.t("settings.wheel_output_mode.notches")),
-                            (WheelOutputMode::Raw, self.t("settings.wheel_output_mode.raw")),
+                            (
+                                WheelOutputMode::SmoothPulses,
+                                self.t("settings.wheel_output_mode.smooth"),
+                            ),
+                            (
+                                WheelOutputMode::PreserveWholeNotches,
+                                self.t("settings.wheel_output_mode.notches"),
+                            ),
+                            (
+                                WheelOutputMode::Raw,
+                                self.t("settings.wheel_output_mode.raw"),
+                            ),
                         ];
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(self.t("settings.wheel_output_mode.title")).font(regular_font(13.0)).color(p.text));
-                            if let Some(v) = w::select(ui, &p, "profile_out", &st.draft.wheel_output_mode, &out_opts, 190.0, true) {
+                            ui.label(
+                                RichText::new(self.t("settings.wheel_output_mode.title"))
+                                    .font(regular_font(13.0))
+                                    .color(p.text),
+                            );
+                            if let Some(v) = w::select(
+                                ui,
+                                &p,
+                                "profile_out",
+                                &st.draft.wheel_output_mode,
+                                &out_opts,
+                                190.0,
+                                true,
+                            ) {
                                 st.draft.wheel_output_mode = v;
                             }
                         });
-                        if let Some(v) = w::toggle_row(ui, &p, &self.t("settings.coast_brake.title"), Some(&self.t("settings.coast_brake.desc")), st.draft.coast_brake_on_reversal, true) {
+                        if let Some(v) = w::toggle_row(
+                            ui,
+                            &p,
+                            &self.t("settings.coast_brake.title"),
+                            Some(&self.t("settings.coast_brake.desc")),
+                            st.draft.coast_brake_on_reversal,
+                            true,
+                        ) {
                             st.draft.coast_brake_on_reversal = v;
                         }
                         let cap_on = st.draft.max_speed_px_s.is_some();
-                        if let Some(v) = w::toggle_row(ui, &p, &self.t("settings.max_speed_cap.title"), Some(&self.t("settings.max_speed_cap.desc")), cap_on, true) {
+                        if let Some(v) = w::toggle_row(
+                            ui,
+                            &p,
+                            &self.t("settings.max_speed_cap.title"),
+                            Some(&self.t("settings.max_speed_cap.desc")),
+                            cap_on,
+                            true,
+                        ) {
                             st.draft.max_speed_px_s = if v { Some(4000.0) } else { None };
                         }
                         if let Some(cap) = st.draft.max_speed_px_s.as_mut() {
-                            w::slider_row(ui, &p, &self.t("settings.max_speed_cap.title"), "", cap, 600.0..=20000.0, 100.0, " px/s", 0, 4000.0, true);
+                            w::slider_row(
+                                ui,
+                                &p,
+                                &self.t("settings.max_speed_cap.title"),
+                                "",
+                                cap,
+                                600.0..=20000.0,
+                                100.0,
+                                " px/s",
+                                0,
+                                4000.0,
+                                true,
+                            );
                         }
-                        w::slider_row(ui, &p, &self.t("settings.high_res_soft_knee.title"), &self.t("settings.high_res_soft_knee.desc"), &mut st.draft.high_res_soft_knee_boost, 0.0..=4.0, 0.1, "", 2, 0.0, true);
-                        w::slider_row(ui, &p, &self.t("settings.high_res_grab_grace.title"), &self.t("settings.high_res_grab_grace.desc"), &mut st.draft.high_res_grab_grace_ms, 0.0..=1000.0, 25.0, " ms", 0, 0.0, true);
+                        w::slider_row(
+                            ui,
+                            &p,
+                            &self.t("settings.high_res_soft_knee.title"),
+                            &self.t("settings.high_res_soft_knee.desc"),
+                            &mut st.draft.high_res_soft_knee_boost,
+                            0.0..=4.0,
+                            0.1,
+                            "",
+                            2,
+                            0.0,
+                            true,
+                        );
+                        w::slider_row(
+                            ui,
+                            &p,
+                            &self.t("settings.high_res_grab_grace.title"),
+                            &self.t("settings.high_res_grab_grace.desc"),
+                            &mut st.draft.high_res_grab_grace_ms,
+                            0.0..=1000.0,
+                            25.0,
+                            " ms",
+                            0,
+                            0.0,
+                            true,
+                        );
                         ui.add_space(6.0);
                         if let Some(err) = &st.error {
                             ui.label(RichText::new(err).font(regular_font(12.0)).color(p.red));
@@ -892,14 +1145,14 @@ impl SmoothApp {
                 ui.add_space(8.0);
 
                 w::section_label(ui, &p, &self.t("native.profile"));
-                let mut opts: Vec<(String, String)> = vec![(
-                    PROFILE_DISABLED.to_owned(),
-                    self.t("tray.profile_disabled"),
-                )];
+                let mut opts: Vec<(String, String)> =
+                    vec![(PROFILE_DISABLED.to_owned(), self.t("tray.profile_disabled"))];
                 for profile in &settings.profiles {
                     opts.push((profile.id.clone(), profile.name.clone()));
                 }
-                if let Some(sel) = w::select(ui, &p, "assign_profile", &st.profile_id, &opts, 260.0, true) {
+                if let Some(sel) =
+                    w::select(ui, &p, "assign_profile", &st.profile_id, &opts, 260.0, true)
+                {
                     st.profile_id = sel;
                 }
                 if settings.profiles.is_empty() {
@@ -911,10 +1164,8 @@ impl SmoothApp {
                 ui.add_space(8.0);
 
                 w::section_label(ui, &p, &self.t("native.monitor"));
-                let mut mon_opts: Vec<(String, String)> = vec![(
-                    String::new(),
-                    self.t("native.all_monitors"),
-                )];
+                let mut mon_opts: Vec<(String, String)> =
+                    vec![(String::new(), self.t("native.all_monitors"))];
                 for m in &settings.monitor_profiles {
                     let label = if m.friendly_name.trim().is_empty() {
                         m.device_name.clone()
@@ -924,7 +1175,10 @@ impl SmoothApp {
                     mon_opts.push((m.device_name.clone(), label));
                 }
                 for m in platform::list_monitors() {
-                    if !mon_opts.iter().any(|(k, _)| k.eq_ignore_ascii_case(&m.device_name)) {
+                    if !mon_opts
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case(&m.device_name))
+                    {
                         mon_opts.push((
                             m.device_name.clone(),
                             if m.friendly_name.trim().is_empty() {
@@ -935,7 +1189,15 @@ impl SmoothApp {
                         ));
                     }
                 }
-                if let Some(sel) = w::select(ui, &p, "assign_monitor", &st.monitor, &mon_opts, 300.0, true) {
+                if let Some(sel) = w::select(
+                    ui,
+                    &p,
+                    "assign_monitor",
+                    &st.monitor,
+                    &mon_opts,
+                    300.0,
+                    true,
+                ) {
                     st.monitor = sel;
                 }
                 ui.add_space(8.0);
@@ -955,33 +1217,42 @@ impl SmoothApp {
                 let q = st.query.trim().to_ascii_lowercase();
                 let mut picked: Option<String> = None;
                 let mut shown = 0usize;
-                ScrollArea::vertical().max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
-                    for app in st.running.iter() {
-                        let hay = format!("{} {}", app.display_name, app.process_name).to_ascii_lowercase();
-                        if !q.is_empty() && !hay.contains(&q) {
-                            continue;
+                ScrollArea::vertical()
+                    .max_height(150.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for app in st.running.iter() {
+                            let hay = format!("{} {}", app.display_name, app.process_name)
+                                .to_ascii_lowercase();
+                            if !q.is_empty() && !hay.contains(&q) {
+                                continue;
+                            }
+                            shown += 1;
+                            let selected = canonical_process_key(&st.process_name)
+                                == canonical_process_key(&app.process_name);
+                            let label = if app.display_name.trim().is_empty()
+                                || app.display_name.eq_ignore_ascii_case(&app.process_name)
+                            {
+                                app.process_name.clone()
+                            } else {
+                                format!("{}  ·  {}", app.display_name, app.process_name)
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(label)
+                                    .font(regular_font(12.5))
+                                    .color(if selected { p.on_accent } else { p.text }),
+                            )
+                            .fill(if selected { p.accent } else { p.input })
+                            .corner_radius(7)
+                            .min_size(Vec2::new(ui.available_width(), 28.0));
+                            if ui.add(btn).clicked() {
+                                picked = Some(display_process_name(&app.process_name));
+                            }
                         }
-                        shown += 1;
-                        let selected = canonical_process_key(&st.process_name) == canonical_process_key(&app.process_name);
-                        let label = if app.display_name.trim().is_empty() || app.display_name.eq_ignore_ascii_case(&app.process_name) {
-                            app.process_name.clone()
-                        } else {
-                            format!("{}  ·  {}", app.display_name, app.process_name)
-                        };
-                        let btn = egui::Button::new(
-                            RichText::new(label).font(regular_font(12.5)).color(if selected { p.on_accent } else { p.text }),
-                        )
-                        .fill(if selected { p.accent } else { p.input })
-                        .corner_radius(7)
-                        .min_size(Vec2::new(ui.available_width(), 28.0));
-                        if ui.add(btn).clicked() {
-                            picked = Some(display_process_name(&app.process_name));
+                        if st.running.is_empty() {
+                            w::muted(ui, &p, &self.t("common.loading_settings"));
                         }
-                    }
-                    if st.running.is_empty() {
-                        w::muted(ui, &p, &self.t("common.loading_settings"));
-                    }
-                });
+                    });
                 let _ = shown;
                 if let Some(app) = picked {
                     st.process_name = app;
@@ -1001,9 +1272,13 @@ impl SmoothApp {
                 } else if !st.process_name.is_empty() {
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new(format!("{}: {}", self.t("native.process_name"), display_process_name(&st.process_name)))
-                            .font(bold_font(12.0))
-                            .color(p.accent),
+                        RichText::new(format!(
+                            "{}: {}",
+                            self.t("native.process_name"),
+                            display_process_name(&st.process_name)
+                        ))
+                        .font(bold_font(12.0))
+                        .color(p.accent),
                     );
                 }
                 if let Some(err) = &st.error {
@@ -1017,7 +1292,8 @@ impl SmoothApp {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let enabled = !st.process_name.trim().is_empty()
-                            && (st.profile_id == PROFILE_DISABLED || settings.profiles.iter().any(|p| p.id == st.profile_id));
+                            && (st.profile_id == PROFILE_DISABLED
+                                || settings.profiles.iter().any(|p| p.id == st.profile_id));
                         if w::primary_button(ui, &p, &self.t("native.apply"), enabled) {
                             apply = true;
                         }
@@ -1050,7 +1326,9 @@ impl SmoothApp {
                         !(canonical_process_key(&b.process_name) == canonical_process_key(&process)
                             && b.device_name.eq_ignore_ascii_case(&monitor))
                     });
-                    if profile_id != PROFILE_DISABLED && !s.profiles.iter().any(|p| p.id == profile_id) {
+                    if profile_id != PROFILE_DISABLED
+                        && !s.profiles.iter().any(|p| p.id == profile_id)
+                    {
                         err = Some(invalid_msg.clone());
                         return;
                     }
@@ -1083,7 +1361,10 @@ impl SmoothApp {
                         .map(|p| p.name.clone())
                         .unwrap_or_else(|| profile_id.clone())
                 };
-                let msg = self.tf("app_profiles.assigned", &[("name", name.as_str()), ("profile", profile_name.as_str())]);
+                let msg = self.tf(
+                    "app_profiles.assigned",
+                    &[("name", name.as_str()), ("profile", profile_name.as_str())],
+                );
                 self.push_toast(msg, ToastKind::Ok);
             } else if let Some(e) = err {
                 st.error = Some(e);
@@ -1127,26 +1408,34 @@ impl SmoothApp {
                 });
                 ui.add_space(4.0);
                 let q = st.query.trim().to_ascii_lowercase();
-                ScrollArea::vertical().max_height(170.0).auto_shrink([false, true]).show(ui, |ui| {
-                    for app in st.running.iter() {
-                        let hay = format!("{} {}", app.display_name, app.process_name).to_ascii_lowercase();
-                        if !q.is_empty() && !hay.contains(&q) {
-                            continue;
-                        }
-                        let label = if app.display_name.trim().is_empty() || app.display_name.eq_ignore_ascii_case(&app.process_name) {
-                            app.process_name.clone()
-                        } else {
-                            format!("{}  ·  {}", app.display_name, app.process_name)
-                        };
-                        let btn = egui::Button::new(RichText::new(label).font(regular_font(12.5)).color(p.text))
+                ScrollArea::vertical()
+                    .max_height(170.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for app in st.running.iter() {
+                            let hay = format!("{} {}", app.display_name, app.process_name)
+                                .to_ascii_lowercase();
+                            if !q.is_empty() && !hay.contains(&q) {
+                                continue;
+                            }
+                            let label = if app.display_name.trim().is_empty()
+                                || app.display_name.eq_ignore_ascii_case(&app.process_name)
+                            {
+                                app.process_name.clone()
+                            } else {
+                                format!("{}  ·  {}", app.display_name, app.process_name)
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(label).font(regular_font(12.5)).color(p.text),
+                            )
                             .fill(p.input)
                             .corner_radius(7)
                             .min_size(Vec2::new(ui.available_width(), 28.0));
-                        if ui.add(btn).clicked() {
-                            add = Some(canonical_process_key(&app.process_name));
+                            if ui.add(btn).clicked() {
+                                add = Some(canonical_process_key(&app.process_name));
+                            }
                         }
-                    }
-                });
+                    });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add(
@@ -1154,7 +1443,12 @@ impl SmoothApp {
                             .hint_text(self.t("excluded.dialog.manual"))
                             .desired_width(280.0),
                     );
-                    if w::primary_button(ui, &p, &self.t("excluded.dialog.manual_button"), !st.manual.trim().is_empty()) {
+                    if w::primary_button(
+                        ui,
+                        &p,
+                        &self.t("excluded.dialog.manual_button"),
+                        !st.manual.trim().is_empty(),
+                    ) {
                         add = Some(canonical_process_key(&st.manual));
                     }
                 });
@@ -1178,7 +1472,11 @@ impl SmoothApp {
                 return;
             }
             self.patch(|s| {
-                if !s.excluded_apps.iter().any(|a| canonical_process_key(a) == key) {
+                if !s
+                    .excluded_apps
+                    .iter()
+                    .any(|a| canonical_process_key(a) == key)
+                {
                     s.excluded_apps.push(format!("{key}.exe"));
                 }
             });
@@ -1222,23 +1520,40 @@ impl SmoothApp {
                                     .color(p.red),
                             );
                             let body = match lock.kind {
-                                crate::config::WriteLockKind::NewerSchema => self.t("native.write_locked_newer"),
-                                crate::config::WriteLockKind::Corrupt => self.t("native.write_locked_corrupt"),
+                                crate::config::WriteLockKind::NewerSchema => {
+                                    self.t("native.write_locked_newer")
+                                }
+                                crate::config::WriteLockKind::Corrupt => {
+                                    self.t("native.write_locked_corrupt")
+                                }
                             };
                             ui.label(RichText::new(body).font(regular_font(12.0)).color(p.text));
                             if let Some(backup) = &lock.backup {
                                 ui.label(
-                                    RichText::new(self.tf("backup.write_locked_backup", &[("path", backup.to_string_lossy().as_ref())]))
-                                        .font(regular_font(11.5))
-                                        .color(p.muted),
+                                    RichText::new(self.tf(
+                                        "backup.write_locked_backup",
+                                        &[("path", backup.to_string_lossy().as_ref())],
+                                    ))
+                                    .font(regular_font(11.5))
+                                    .color(p.muted),
                                 );
                             }
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                if w::secondary_button(ui, &p, &self.t("backup.unlock_keep_current"), true) {
+                                if w::secondary_button(
+                                    ui,
+                                    &p,
+                                    &self.t("backup.unlock_keep_current"),
+                                    true,
+                                ) {
                                     unlock_keep = true;
                                 }
-                                if w::danger_button(ui, &p, &self.t("backup.reset_and_unlock"), true) {
+                                if w::danger_button(
+                                    ui,
+                                    &p,
+                                    &self.t("backup.reset_and_unlock"),
+                                    true,
+                                ) {
                                     unlock_reset = true;
                                 }
                             });
@@ -1252,7 +1567,12 @@ impl SmoothApp {
                             .desired_width(400.0)
                             .font(regular_font(12.0)),
                     );
-                    if w::primary_button(ui, &p, &self.t("backup.export"), !st.path_input.trim().is_empty()) {
+                    if w::primary_button(
+                        ui,
+                        &p,
+                        &self.t("backup.export"),
+                        !st.path_input.trim().is_empty(),
+                    ) {
                         export = true;
                     }
                 });
@@ -1261,7 +1581,14 @@ impl SmoothApp {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut st.import_path)
-                            .hint_text(self.t("native.export_ok").split("{{").next().unwrap_or("path").trim().to_owned())
+                            .hint_text(
+                                self.t("native.export_ok")
+                                    .split("{{")
+                                    .next()
+                                    .unwrap_or("path")
+                                    .trim()
+                                    .to_owned(),
+                            )
                             .desired_width(400.0)
                             .font(regular_font(12.0)),
                     );
@@ -1275,11 +1602,11 @@ impl SmoothApp {
                 }
                 if let Some((ok, msg)) = &st.status {
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(msg)
-                            .font(regular_font(12.0))
-                            .color(if *ok { p.green } else { p.red }),
-                    );
+                    ui.label(RichText::new(msg).font(regular_font(12.0)).color(if *ok {
+                        p.green
+                    } else {
+                        p.red
+                    }));
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -1331,7 +1658,10 @@ impl SmoothApp {
             })();
             match res {
                 Ok(()) => {
-                    let msg = self.tf("native.export_ok", &[("path", path.to_string_lossy().as_ref())]);
+                    let msg = self.tf(
+                        "native.export_ok",
+                        &[("path", path.to_string_lossy().as_ref())],
+                    );
                     st.status = Some((true, msg.clone()));
                     st.import_path = path.to_string_lossy().into_owned();
                     self.push_toast(msg, ToastKind::Ok);

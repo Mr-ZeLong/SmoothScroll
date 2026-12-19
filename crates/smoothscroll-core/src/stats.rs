@@ -59,7 +59,11 @@ impl DailyStats {
         }
         self.total_scroll_distance_px += pixels;
         let key = canonical_process_key(process);
-        let key = if key.is_empty() { "unknown".to_owned() } else { key };
+        let key = if key.is_empty() {
+            "unknown".to_owned()
+        } else {
+            key
+        };
         *self.app_distances.entry(key).or_insert(0.0) += pixels;
     }
 

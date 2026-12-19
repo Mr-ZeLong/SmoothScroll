@@ -288,7 +288,7 @@ impl Default for ModifierPassthrough {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceProfile {
     pub device_key: String,
@@ -306,24 +306,6 @@ pub struct DeviceProfile {
     pub high_res_threshold: Option<f64>,
     pub high_res_soft_knee_boost: Option<f64>,
     pub high_res_grab_grace_ms: Option<f64>,
-}
-
-impl Default for DeviceProfile {
-    fn default() -> Self {
-        Self {
-            device_key: String::new(),
-            name: String::new(),
-            enabled: None,
-            step_size_px: None,
-            speed_multiplier: None,
-            animation_time_ms: None,
-            reverse_wheel_direction: None,
-            horizontal_smoothness: None,
-            high_res_threshold: None,
-            high_res_soft_knee_boost: None,
-            high_res_grab_grace_ms: None,
-        }
-    }
 }
 
 /// Named scroll profile. The Tauri core's `ScrollProfile` serializes 22 fields;
@@ -385,7 +367,7 @@ impl Default for ScrollProfile {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MonitorProfile {
     pub device_name: String,
@@ -393,34 +375,13 @@ pub struct MonitorProfile {
     pub profile_id: String,
 }
 
-impl Default for MonitorProfile {
-    fn default() -> Self {
-        Self {
-            device_name: String::new(),
-            friendly_name: String::new(),
-            profile_id: String::new(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppMonitorProfile {
     pub process_name: String,
     pub device_name: String,
     pub friendly_name: String,
     pub profile_id: String,
-}
-
-impl Default for AppMonitorProfile {
-    fn default() -> Self {
-        Self {
-            process_name: String::new(),
-            device_name: String::new(),
-            friendly_name: String::new(),
-            profile_id: String::new(),
-        }
-    }
 }
 
 pub fn default_known_games() -> Vec<String> {
@@ -623,8 +584,7 @@ impl AppSettings {
             .app_profiles
             .iter()
             .filter(|(key, value)| {
-                canonical_process_key(key) == "weixin"
-                    && value.as_str() == PROFILE_DISABLED
+                canonical_process_key(key) == "weixin" && value.as_str() == PROFILE_DISABLED
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -784,7 +744,11 @@ impl AppSettings {
     /// Derive the active motion mode exactly like the Tauri frontend did:
     /// Adaptive > Physics > Pulse (easing_mode Pulse with easing enabled) > Legacy.
     pub fn motion_mode(&self) -> MotionMode {
-        self.motion_mode_for(&self.motion_options, self.easing_mode, self.animation_easing)
+        self.motion_mode_for(
+            &self.motion_options,
+            self.easing_mode,
+            self.animation_easing,
+        )
     }
 
     pub fn motion_mode_for(
@@ -827,17 +791,14 @@ impl AppSettings {
             clamp_finite(self.touchpad_pixel_multiplier, 0.5, 3.0, 1.0);
         self.touchpad_acceleration_factor =
             clamp_finite(self.touchpad_acceleration_factor, 0.0, 3.0, 1.0);
-        self.high_res_soft_knee_boost =
-            clamp_finite(self.high_res_soft_knee_boost, 0.0, 4.0, 0.0);
-        self.high_res_grab_grace_ms =
-            clamp_finite(self.high_res_grab_grace_ms, 0.0, 2000.0, 0.0);
+        self.high_res_soft_knee_boost = clamp_finite(self.high_res_soft_knee_boost, 0.0, 4.0, 0.0);
+        self.high_res_grab_grace_ms = clamp_finite(self.high_res_grab_grace_ms, 0.0, 2000.0, 0.0);
         self.edge_scroll_zone_px = clamp_finite(self.edge_scroll_zone_px, 1.0, 500.0, 40.0);
         self.edge_scroll_max_notches_per_sec =
             clamp_finite(self.edge_scroll_max_notches_per_sec, 0.1, 30.0, 5.0);
         self.precise_scroll_multiplier =
             clamp_finite(self.precise_scroll_multiplier, 0.05, 2.0, 0.35);
-        self.quick_scroll_multiplier =
-            clamp_finite(self.quick_scroll_multiplier, 1.0, 10.0, 2.5);
+        self.quick_scroll_multiplier = clamp_finite(self.quick_scroll_multiplier, 1.0, 10.0, 2.5);
         if let Some(cap) = self.max_speed_px_s {
             // The V3 engine floors the effective cap at 600 px/s (matches the
             // v1.41 slider minimum); keep the stored value consistent.
@@ -1008,8 +969,7 @@ fn sanitize_profile(profile: &mut ScrollProfile) {
     profile.zoom_sensitivity = clamp_finite(profile.zoom_sensitivity, 0.25, 4.0, 1.0);
     profile.high_res_soft_knee_boost =
         clamp_finite(profile.high_res_soft_knee_boost, 0.0, 4.0, 0.0);
-    profile.high_res_grab_grace_ms =
-        clamp_finite(profile.high_res_grab_grace_ms, 0.0, 2000.0, 0.0);
+    profile.high_res_grab_grace_ms = clamp_finite(profile.high_res_grab_grace_ms, 0.0, 2000.0, 0.0);
     if let Some(cap) = profile.max_speed_px_s {
         profile.max_speed_px_s = Some(clamp_finite(cap, 600.0, 100_000.0, 5000.0));
     }
@@ -1166,9 +1126,9 @@ fn parse_vk(name: &str) -> Option<u32> {
 
 pub fn vk_to_name(vk: u32) -> String {
     match vk {
-        0x30..=0x39 | 0x41..=0x5A => {
-            char::from_u32(vk).map(|c| c.to_string()).unwrap_or_default()
-        }
+        0x30..=0x39 | 0x41..=0x5A => char::from_u32(vk)
+            .map(|c| c.to_string())
+            .unwrap_or_default(),
         0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
         0x20 => "Space".to_owned(),
         0x09 => "Tab".to_owned(),
@@ -1301,7 +1261,10 @@ mod tests {
         assert_eq!(settings.app_profile_entry("MicrosoftEdge.exe"), None);
         settings.set_app_profile("msedge", PROFILE_DISABLED);
         assert_eq!(settings.app_profiles.len(), 1);
-        assert_eq!(settings.app_profiles.get("msedge").map(String::as_str), Some(PROFILE_DISABLED));
+        assert_eq!(
+            settings.app_profiles.get("msedge").map(String::as_str),
+            Some(PROFILE_DISABLED)
+        );
         settings.remove_app_profile("MSEDGE.EXE");
         assert!(settings.app_profile_entry("msedge").is_none());
     }
@@ -1378,7 +1341,7 @@ mod tests {
     #[test]
     fn removed_preset_configs_migrate_once_to_default_style() {
         for (preset, params) in REMOVED_PRESETS {
-            let mut s = old_config_with_style(*params, "Pulse".into());
+            let mut s = old_config_with_style(*params, "Pulse");
             assert_eq!(s.style_default_version, 0);
             let migration = s.migrate_default_style();
             assert!(migration.changed, "{preset}");
@@ -1404,9 +1367,16 @@ mod tests {
             assert!(s.horizontal_smoothness, "{preset}");
             assert!(s.compositor_pacing, "{preset}");
             assert!(!s.suspend_v3_motion, "{preset}");
-            assert_eq!(s.wheel_output_mode, WheelOutputMode::SmoothPulses, "{preset}");
+            assert_eq!(
+                s.wheel_output_mode,
+                WheelOutputMode::SmoothPulses,
+                "{preset}"
+            );
             // Unrelated preferences survive the migration.
-            assert_eq!(s.shift_wheel_behavior, ShiftWheelBehavior::ConvertToHorizontal);
+            assert_eq!(
+                s.shift_wheel_behavior,
+                ShiftWheelBehavior::ConvertToHorizontal
+            );
             assert_eq!(s.excluded_apps, vec!["game.exe".to_owned()]);
             assert!(s.app_profiles.is_empty(), "{preset}");
             // Idempotent.
@@ -1505,7 +1475,7 @@ mod tests {
 
     #[test]
     fn custom_style_config_is_kept_by_migration() {
-        let mut s = old_config_with_style([111.0, 333.0, 7.0, 3.0], "ExponentialOut".into());
+        let mut s = old_config_with_style([111.0, 333.0, 7.0, 3.0], "ExponentialOut");
         let before = (
             s.step_size_px,
             s.animation_time_ms,
@@ -1546,7 +1516,8 @@ mod tests {
         // elsewhere, so v4 removes that default binding again.
         let mut s = AppSettings::default();
         s.style_default_version = 3;
-        s.app_profiles.insert("weixin".to_owned(), PROFILE_DISABLED.to_owned());
+        s.app_profiles
+            .insert("weixin".to_owned(), PROFILE_DISABLED.to_owned());
         let migration = s.migrate_default_style();
         assert!(migration.changed);
         assert_eq!(migration.replaced_preset, None);
@@ -1570,7 +1541,8 @@ mod tests {
     fn v3_custom_wechat_profile_is_kept() {
         let mut s = AppSettings::default();
         s.style_default_version = 3;
-        s.app_profiles.insert("Weixin.exe".to_owned(), "game".to_owned());
+        s.app_profiles
+            .insert("Weixin.exe".to_owned(), "game".to_owned());
         let migration = s.migrate_default_style();
         assert!(migration.changed);
         assert!(!migration.removed_passthrough_apps);
@@ -1582,7 +1554,8 @@ mod tests {
     fn v3_disabled_binding_under_alias_key_is_also_removed() {
         let mut s = AppSettings::default();
         s.style_default_version = 3;
-        s.app_profiles.insert("Weixin.EXE".to_owned(), PROFILE_DISABLED.to_owned());
+        s.app_profiles
+            .insert("Weixin.EXE".to_owned(), PROFILE_DISABLED.to_owned());
         let migration = s.migrate_default_style();
         assert!(migration.removed_passthrough_apps);
         assert!(s.app_profiles.is_empty());
@@ -1593,30 +1566,68 @@ mod tests {
         // The v4 revert only removes the built-in `weixin -> Disabled` binding
         // when the feel is still the stock v3 default. Any custom style keeps
         // the binding (it may be a deliberate user opt-out).
+        #[allow(clippy::type_complexity)]
         let mutations: Vec<(&str, Box<dyn Fn(&mut AppSettings)>)> = vec![
             ("step_size_px", Box::new(|s| s.step_size_px = 200.0)),
-            ("animation_time_ms", Box::new(|s| s.animation_time_ms = 230.0)),
+            (
+                "animation_time_ms",
+                Box::new(|s| s.animation_time_ms = 230.0),
+            ),
             ("max_velocity", Box::new(|s| s.max_velocity = 25.0)),
             ("acceleration_max", Box::new(|s| s.acceleration_max = 6.0)),
-            ("easing_mode", Box::new(|s| s.easing_mode = EasingMode::Linear)),
+            (
+                "easing_mode",
+                Box::new(|s| s.easing_mode = EasingMode::Linear),
+            ),
             ("animation_easing", Box::new(|s| s.animation_easing = false)),
-            ("precision", Box::new(|s| s.motion_options.precision = Precision::Twelve)),
+            (
+                "precision",
+                Box::new(|s| s.motion_options.precision = Precision::Twelve),
+            ),
             ("physics", Box::new(|s| s.motion_options.physics = false)),
             ("adaptive", Box::new(|s| s.motion_options.adaptive = true)),
-            ("flick_momentum", Box::new(|s| s.motion_options.flick_momentum = true)),
-            ("detent_cadence", Box::new(|s| s.motion_options.detent_cadence = true)),
-            ("cancel_on_reversal", Box::new(|s| s.motion_options.cancel_on_reversal = true)),
-            ("horizontal_smoothness", Box::new(|s| s.horizontal_smoothness = false)),
-            ("compositor_pacing", Box::new(|s| s.compositor_pacing = false)),
-            ("animation_time_enabled", Box::new(|s| s.animation_time_enabled = false)),
-            ("engine_timing", Box::new(|s| s.engine_timing = EngineTiming::Legacy)),
-            ("suspend_v3_motion", Box::new(|s| s.suspend_v3_motion = true)),
-            ("wheel_output_mode", Box::new(|s| s.wheel_output_mode = WheelOutputMode::Raw)),
+            (
+                "flick_momentum",
+                Box::new(|s| s.motion_options.flick_momentum = true),
+            ),
+            (
+                "detent_cadence",
+                Box::new(|s| s.motion_options.detent_cadence = true),
+            ),
+            (
+                "cancel_on_reversal",
+                Box::new(|s| s.motion_options.cancel_on_reversal = true),
+            ),
+            (
+                "horizontal_smoothness",
+                Box::new(|s| s.horizontal_smoothness = false),
+            ),
+            (
+                "compositor_pacing",
+                Box::new(|s| s.compositor_pacing = false),
+            ),
+            (
+                "animation_time_enabled",
+                Box::new(|s| s.animation_time_enabled = false),
+            ),
+            (
+                "engine_timing",
+                Box::new(|s| s.engine_timing = EngineTiming::Legacy),
+            ),
+            (
+                "suspend_v3_motion",
+                Box::new(|s| s.suspend_v3_motion = true),
+            ),
+            (
+                "wheel_output_mode",
+                Box::new(|s| s.wheel_output_mode = WheelOutputMode::Raw),
+            ),
         ];
         for (name, mutate) in mutations {
             let mut s = AppSettings::default();
             s.style_default_version = 3;
-            s.app_profiles.insert("weixin".to_owned(), PROFILE_DISABLED.to_owned());
+            s.app_profiles
+                .insert("weixin".to_owned(), PROFILE_DISABLED.to_owned());
             mutate(&mut s);
             let migration = s.migrate_default_style();
             assert!(migration.changed, "{name}");
@@ -1635,7 +1646,8 @@ mod tests {
         let mut s = AppSettings::default();
         s.style_default_version = 3;
         s.animation_time_ms = 230.0;
-        s.app_profiles.insert("Weixin.EXE".to_owned(), PROFILE_DISABLED.to_owned());
+        s.app_profiles
+            .insert("Weixin.EXE".to_owned(), PROFILE_DISABLED.to_owned());
         let migration = s.migrate_default_style();
         assert!(!migration.removed_passthrough_apps);
         assert_eq!(s.app_profile_entry("weixin"), Some(PROFILE_DISABLED));
@@ -1652,9 +1664,12 @@ mod tests {
         }
         let mut s = AppSettings::default();
         s.profiles = vec![profile("p_app"), profile("p_mon")];
-        s.app_profiles.insert("Chrome.exe".to_owned(), "p_app".to_owned());
-        s.app_profiles.insert("edge".to_owned(), "deleted".to_owned());
-        s.app_profiles.insert("weixin".to_owned(), PROFILE_DISABLED.to_owned());
+        s.app_profiles
+            .insert("Chrome.exe".to_owned(), "p_app".to_owned());
+        s.app_profiles
+            .insert("edge".to_owned(), "deleted".to_owned());
+        s.app_profiles
+            .insert("weixin".to_owned(), PROFILE_DISABLED.to_owned());
         s.monitor_profiles.push(MonitorProfile {
             device_name: r"\\.\DISPLAY1".into(),
             friendly_name: "Primary".into(),
@@ -1716,15 +1731,20 @@ mod tests {
             .app_monitor_profiles
             .iter()
             .any(|b| b.process_name == "firefox" && b.profile_id == "p_app"));
-        assert!(s.app_monitor_profiles.iter().any(|b| {
-            b.process_name == "chrome" && b.profile_id == PROFILE_DISABLED
-        }));
+        assert!(s
+            .app_monitor_profiles
+            .iter()
+            .any(|b| { b.process_name == "chrome" && b.profile_id == PROFILE_DISABLED }));
 
         // Unknown references are pruned even when the profile list is empty;
         // the disabled sentinel is always kept.
         let mut empty = AppSettings::default();
-        empty.app_profiles.insert("chrome".to_owned(), "deleted".to_owned());
-        empty.app_profiles.insert("weixin".to_owned(), PROFILE_DISABLED.to_owned());
+        empty
+            .app_profiles
+            .insert("chrome".to_owned(), "deleted".to_owned());
+        empty
+            .app_profiles
+            .insert("weixin".to_owned(), PROFILE_DISABLED.to_owned());
         empty.monitor_profiles.push(MonitorProfile {
             device_name: r"\\.\DISPLAY1".into(),
             friendly_name: "Primary".into(),
@@ -1792,7 +1812,7 @@ mod tests {
 
     #[test]
     fn apply_default_style_restores_the_built_in_feel() {
-        let mut s = old_config_with_style([100.0, 500.0, 15.0, 6.0], "Pulse".into());
+        let mut s = old_config_with_style([100.0, 500.0, 15.0, 6.0], "Pulse");
         s.apply_default_style();
         let d = AppSettings::default();
         assert_eq!(s.step_size_px, d.step_size_px);
@@ -1807,14 +1827,17 @@ mod tests {
         assert_eq!(s.wheel_output_mode, d.wheel_output_mode);
         assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
         // Still a user preference.
-        assert_eq!(s.shift_wheel_behavior, ShiftWheelBehavior::ConvertToHorizontal);
+        assert_eq!(
+            s.shift_wheel_behavior,
+            ShiftWheelBehavior::ConvertToHorizontal
+        );
     }
 
     #[test]
     fn hotkey_roundtrip() {
         let parsed = parse_hotkey("Ctrl+Alt+S").unwrap();
-        assert_eq!(parsed.ctrl, true);
-        assert_eq!(parsed.alt, true);
+        assert!(parsed.ctrl);
+        assert!(parsed.alt);
         assert_eq!(parsed.vk, 'S' as u32);
         assert_eq!(parsed.to_accelerator(), "Ctrl+Alt+S");
         assert_eq!(parse_hotkey("Ctrl+Shift+F12").unwrap().vk, 0x7B);

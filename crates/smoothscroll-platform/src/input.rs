@@ -31,9 +31,9 @@ use std::sync::Mutex;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM};
 use windows::Win32::UI::Input::{
     GetRawInputData, GetRawInputDeviceInfoW, GetRawInputDeviceList, RegisterRawInputDevices,
-    HRAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICELIST, RAWINPUTHEADER, RIDI_DEVICEINFO, RIDI_DEVICENAME,
-    RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RID_DEVICE_INFO, RID_DEVICE_INFO_TYPE, RIM_TYPEHID,
-    RIM_TYPEMOUSE,
+    HRAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICELIST, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE,
+    RIDI_DEVICEINFO, RIDI_DEVICENAME, RID_DEVICE_INFO, RID_DEVICE_INFO_TYPE, RID_INPUT,
+    RIM_TYPEHID, RIM_TYPEMOUSE,
 };
 
 use crate::util::{from_wide, lock};
@@ -253,7 +253,12 @@ fn hid_info(info: &RID_DEVICE_INFO) -> Option<(u32, u32, u16, u16)> {
     if info.dwType == RIM_TYPEHID {
         // SAFETY: union member matches dwType (HID).
         let hid = unsafe { info.Anonymous.hid };
-        Some((hid.dwVendorId, hid.dwProductId, hid.usUsagePage, hid.usUsage))
+        Some((
+            hid.dwVendorId,
+            hid.dwProductId,
+            hid.usUsagePage,
+            hid.usUsage,
+        ))
     } else {
         None
     }
@@ -261,7 +266,9 @@ fn hid_info(info: &RID_DEVICE_INFO) -> Option<(u32, u32, u16, u16)> {
 
 fn info_is_touchpad(info: &RID_DEVICE_INFO) -> bool {
     match hid_info(info) {
-        Some((_, _, page, usage)) => page == USAGE_PAGE_DIGITIZER && usage == USAGE_DIGITIZER_TOUCHPAD,
+        Some((_, _, page, usage)) => {
+            page == USAGE_PAGE_DIGITIZER && usage == USAGE_DIGITIZER_TOUCHPAD
+        }
         None => false,
     }
 }
@@ -571,13 +578,8 @@ pub(crate) fn unregister_input() {
 fn enumerate_raw_devices() -> Vec<RawDevice> {
     let mut count = 0u32;
     // SAFETY: size query form (NULL list).
-    let ret = unsafe {
-        GetRawInputDeviceList(
-            None,
-            &mut count,
-            size_of::<RAWINPUTDEVICELIST>() as u32,
-        )
-    };
+    let ret =
+        unsafe { GetRawInputDeviceList(None, &mut count, size_of::<RAWINPUTDEVICELIST>() as u32) };
     if ret == u32::MAX || count == 0 || count > 4096 {
         return Vec::new();
     }
@@ -644,10 +646,9 @@ pub fn list_input_devices() -> Vec<InputDevice> {
             let Some(identity) = dev.touchpad.as_ref() else {
                 continue;
             };
-            if !identities
-                .iter()
-                .any(|t| t.key == identity.key || (t.prefix.is_some() && t.prefix == identity.prefix))
-            {
+            if !identities.iter().any(|t| {
+                t.key == identity.key || (t.prefix.is_some() && t.prefix == identity.prefix)
+            }) {
                 identities.push(identity.clone());
             }
         }

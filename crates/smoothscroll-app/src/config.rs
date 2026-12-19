@@ -248,7 +248,12 @@ fn interpret_settings_text(
     log_paths: &AppPaths,
     now: u64,
 ) -> LoadedSettings {
-    interpret_parsed(path, serde_json::from_str::<AppSettings>(text), log_paths, now)
+    interpret_parsed(
+        path,
+        serde_json::from_str::<AppSettings>(text),
+        log_paths,
+        now,
+    )
 }
 
 fn interpret_parsed(
@@ -278,9 +283,8 @@ fn interpret_parsed(
                         None if migration.removed_passthrough_apps => log_paths.log(
                             "default migration: removed WeChat pass-through (reverted to Physics)",
                         ),
-                        None => log_paths.log(
-                            "default style migration: custom style kept, marker updated",
-                        ),
+                        None => log_paths
+                            .log("default style migration: custom style kept, marker updated"),
                     }
                     if let Err(err) = save_settings(path, &settings) {
                         log_paths.log(&format!(
@@ -383,10 +387,7 @@ fn unique_tmp_path(path: &Path) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let base = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     path.with_file_name(format!(".{base}.tmp-{pid}-{nanos:x}-{seq:x}"))
 }
 
@@ -528,7 +529,11 @@ pub fn generate_runtime_cookie() -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
-    if z == 0 { 1 } else { z }
+    if z == 0 {
+        1
+    } else {
+        z
+    }
 }
 
 /// Write the runtime cookie atomically (`runtime-cookie`, 16 hex digits).
@@ -552,7 +557,10 @@ pub fn remove_runtime_cookie(paths: &AppPaths) {
 /// tray runtime and the on-demand UI child compute the same name, so only one
 /// process at a time read-modify-writes `settings.json`.
 pub fn settings_lock_name(config_dir: &Path) -> String {
-    format!("Local\\SmoothScrollSettings_{}", instance_hash_hex(config_dir))
+    format!(
+        "Local\\SmoothScrollSettings_{}",
+        instance_hash_hex(config_dir)
+    )
 }
 
 /// Stable per-config-dir instance key: suffix for the tray host window class
@@ -1033,10 +1041,8 @@ mod tests {
     use super::*;
 
     fn tmp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "smoothscroll-test-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("smoothscroll-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -1094,7 +1100,10 @@ mod tests {
         assert_eq!(parse_imported_settings(&raw).unwrap().step_size_px, 111.0);
         let wrapped = dir.join("wrapped.json");
         fs::write(&wrapped, r#"{"settings": {"step_size_px": 222}}"#).unwrap();
-        assert_eq!(parse_imported_settings(&wrapped).unwrap().step_size_px, 222.0);
+        assert_eq!(
+            parse_imported_settings(&wrapped).unwrap().step_size_px,
+            222.0
+        );
         let bad = dir.join("bad.json");
         fs::write(&bad, r#"{"hello": 1}"#).unwrap();
         assert!(parse_imported_settings(&bad).is_err());
@@ -1108,11 +1117,28 @@ mod tests {
         let s = &loaded.settings;
         assert!(!loaded.loaded_from_disk);
         assert_eq!(s.style_default_version, 4);
-        assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 260.0, 20.0, 4.0));
-        assert_eq!(s.easing_mode, smoothscroll_core::settings::EasingMode::QuinticOut);
-        assert_eq!(s.motion_options.precision, smoothscroll_core::settings::Precision::Unit);
+        assert_eq!(
+            (
+                s.step_size_px,
+                s.animation_time_ms,
+                s.max_velocity,
+                s.acceleration_max
+            ),
+            (144.0, 260.0, 20.0, 4.0)
+        );
+        assert_eq!(
+            s.easing_mode,
+            smoothscroll_core::settings::EasingMode::QuinticOut
+        );
+        assert_eq!(
+            s.motion_options.precision,
+            smoothscroll_core::settings::Precision::Unit
+        );
         assert!(s.motion_options.physics);
-        assert_eq!(s.motion_mode(), smoothscroll_core::settings::MotionMode::Physics);
+        assert_eq!(
+            s.motion_mode(),
+            smoothscroll_core::settings::MotionMode::Physics
+        );
         assert!(s.horizontal_smoothness);
         assert!(s.compositor_pacing);
         assert!(s.app_profiles.is_empty());
@@ -1144,15 +1170,32 @@ mod tests {
         let loaded = load_settings(&paths.settings, &paths);
         let s = &loaded.settings;
         assert_eq!(s.style_default_version, 4);
-        assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 260.0, 20.0, 4.0));
-        assert_eq!(s.easing_mode, smoothscroll_core::settings::EasingMode::QuinticOut);
-        assert_eq!(s.motion_options.precision, smoothscroll_core::settings::Precision::Unit);
+        assert_eq!(
+            (
+                s.step_size_px,
+                s.animation_time_ms,
+                s.max_velocity,
+                s.acceleration_max
+            ),
+            (144.0, 260.0, 20.0, 4.0)
+        );
+        assert_eq!(
+            s.easing_mode,
+            smoothscroll_core::settings::EasingMode::QuinticOut
+        );
+        assert_eq!(
+            s.motion_options.precision,
+            smoothscroll_core::settings::Precision::Unit
+        );
         assert!(s.motion_options.physics);
         assert!(s.horizontal_smoothness);
         assert!(s.compositor_pacing);
         assert!(!s.suspend_v3_motion);
         // User preferences are retained.
-        assert_eq!(s.shift_wheel_behavior, smoothscroll_core::settings::ShiftWheelBehavior::ConvertToHorizontal);
+        assert_eq!(
+            s.shift_wheel_behavior,
+            smoothscroll_core::settings::ShiftWheelBehavior::ConvertToHorizontal
+        );
         assert_eq!(s.onboarding_completed_at, Some(123));
         assert_eq!(s.excluded_apps, vec!["foo.exe".to_owned()]);
         assert!(s.app_profiles.is_empty());
@@ -1166,7 +1209,9 @@ mod tests {
         assert_eq!(on_disk["step_size_px"], 144.0);
         assert_eq!(on_disk["motion_options"]["physics"], true);
         assert_eq!(on_disk["shift_wheel_behavior"], "ConvertToHorizontal");
-        assert!(fs::read_to_string(&paths.log_file).unwrap().contains("old preset 'mac_like'"));
+        assert!(fs::read_to_string(&paths.log_file)
+            .unwrap()
+            .contains("old preset 'mac_like'"));
 
         // Loading again is a no-op (migration runs once).
         let again = load_settings(&paths.settings, &paths);
@@ -1194,15 +1239,28 @@ mod tests {
         let loaded = load_settings(&paths.settings, &paths);
         let s = &loaded.settings;
         assert_eq!(s.style_default_version, 4);
-        assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (111.0, 333.0, 7.0, 3.0));
-        assert_eq!(s.easing_mode, smoothscroll_core::settings::EasingMode::ExponentialOut);
+        assert_eq!(
+            (
+                s.step_size_px,
+                s.animation_time_ms,
+                s.max_velocity,
+                s.acceleration_max
+            ),
+            (111.0, 333.0, 7.0, 3.0)
+        );
+        assert_eq!(
+            s.easing_mode,
+            smoothscroll_core::settings::EasingMode::ExponentialOut
+        );
         assert!(!s.horizontal_smoothness);
         assert!(!s.compositor_pacing);
         let on_disk: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
         assert_eq!(on_disk["style_default_version"], 4);
         assert_eq!(on_disk["step_size_px"], 111.0);
-        assert!(fs::read_to_string(&paths.log_file).unwrap().contains("custom style kept"));
+        assert!(fs::read_to_string(&paths.log_file)
+            .unwrap()
+            .contains("custom style kept"));
     }
 
     #[test]
@@ -1217,8 +1275,14 @@ mod tests {
         .unwrap();
         let imported = parse_imported_settings(&raw).unwrap();
         assert_eq!(imported.style_default_version, 4);
-        assert_eq!((imported.step_size_px, imported.animation_time_ms), (144.0, 260.0));
-        assert_eq!(imported.easing_mode, smoothscroll_core::settings::EasingMode::QuinticOut);
+        assert_eq!(
+            (imported.step_size_px, imported.animation_time_ms),
+            (144.0, 260.0)
+        );
+        assert_eq!(
+            imported.easing_mode,
+            smoothscroll_core::settings::EasingMode::QuinticOut
+        );
         assert!(imported.motion_options.physics);
     }
 
@@ -1247,18 +1311,34 @@ mod tests {
         let loaded = load_settings(&paths.settings, &paths);
         let s = &loaded.settings;
         assert_eq!(s.style_default_version, 4);
-        assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 260.0, 20.0, 4.0));
+        assert_eq!(
+            (
+                s.step_size_px,
+                s.animation_time_ms,
+                s.max_velocity,
+                s.acceleration_max
+            ),
+            (144.0, 260.0, 20.0, 4.0)
+        );
         assert!(s.motion_options.physics);
-        assert_eq!(s.motion_options.precision, smoothscroll_core::settings::Precision::Unit);
+        assert_eq!(
+            s.motion_options.precision,
+            smoothscroll_core::settings::Precision::Unit
+        );
         assert!(!s.motion_options.flick_momentum);
         assert!(!s.motion_options.detent_cadence);
-        assert_eq!(s.motion_mode(), smoothscroll_core::settings::MotionMode::Physics);
+        assert_eq!(
+            s.motion_mode(),
+            smoothscroll_core::settings::MotionMode::Physics
+        );
         let on_disk: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
         assert_eq!(on_disk["style_default_version"], 4);
         assert_eq!(on_disk["animation_time_ms"], 260.0);
         assert_eq!(on_disk["motion_options"]["physics"], true);
-        assert!(fs::read_to_string(&paths.log_file).unwrap().contains("v1 Legacy default -> Physics"));
+        assert!(fs::read_to_string(&paths.log_file)
+            .unwrap()
+            .contains("v1 Legacy default -> Physics"));
     }
 
     #[test]
@@ -1283,7 +1363,9 @@ mod tests {
         assert_eq!(s.animation_time_ms, 230.0);
         assert_eq!(s.acceleration_max, 8.0);
         assert!(!s.motion_options.physics);
-        assert!(fs::read_to_string(&paths.log_file).unwrap().contains("custom style kept"));
+        assert!(fs::read_to_string(&paths.log_file)
+            .unwrap()
+            .contains("custom style kept"));
     }
 
     #[test]
@@ -1311,7 +1393,15 @@ mod tests {
         let s = &loaded.settings;
         assert_eq!(s.style_default_version, 4);
         // Feel stays Physics 144/260/20/4.
-        assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 260.0, 20.0, 4.0));
+        assert_eq!(
+            (
+                s.step_size_px,
+                s.animation_time_ms,
+                s.max_velocity,
+                s.acceleration_max
+            ),
+            (144.0, 260.0, 20.0, 4.0)
+        );
         assert!(s.motion_options.physics);
         // The default pass-through binding is removed; WeChat is back on Physics.
         assert!(s.app_profile_entry("weixin").is_none());
@@ -1320,7 +1410,9 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
         assert_eq!(on_disk["style_default_version"], 4);
         assert_eq!(on_disk["app_profiles"], serde_json::json!({}));
-        assert!(fs::read_to_string(&paths.log_file).unwrap().contains("removed WeChat pass-through"));
+        assert!(fs::read_to_string(&paths.log_file)
+            .unwrap()
+            .contains("removed WeChat pass-through"));
     }
 
     #[test]
@@ -1333,7 +1425,10 @@ mod tests {
         )
         .unwrap();
         let err = parse_imported_settings(&newer).unwrap_err();
-        assert!(err.contains("newer than supported"), "unexpected error: {err}");
+        assert!(
+            err.contains("newer than supported"),
+            "unexpected error: {err}"
+        );
         let wrapped = dir.join("wrapped-newer.json");
         fs::write(
             &wrapped,
@@ -1347,7 +1442,10 @@ mod tests {
             r#"{"settings_schema_version": 3, "step_size_px": 150}"#,
         )
         .unwrap();
-        assert_eq!(parse_imported_settings(&current).unwrap().step_size_px, 150.0);
+        assert_eq!(
+            parse_imported_settings(&current).unwrap().step_size_px,
+            150.0
+        );
     }
 
     #[test]
@@ -1381,7 +1479,10 @@ mod tests {
         let marker = target.join("keep").join("marker");
         fs::write(&marker, "keep").unwrap();
         assert!(write_file_atomic(&target, b"{}").is_err());
-        assert!(marker.exists(), "destination contents were removed on failed save");
+        assert!(
+            marker.exists(),
+            "destination contents were removed on failed save"
+        );
         let names: Vec<String> = fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -1438,10 +1539,7 @@ mod tests {
             &dir
         ));
         assert!(!is_live_config_target(&dir.join("backup.json"), &dir));
-        assert!(!is_live_config_target(
-            &other.join("settings.json"),
-            &dir
-        ));
+        assert!(!is_live_config_target(&other.join("settings.json"), &dir));
         assert!(is_custom_config_dir(&dir));
         assert!(!is_custom_config_dir(&default_config_dir()));
         assert!(same_directory(&dir, &dir.join(".")));
@@ -1638,14 +1736,21 @@ mod tests {
         let dir = tmp_dir("file-lock");
         let held = SettingsLock::acquire_file_lock_timeout(&dir, Duration::from_millis(500))
             .expect("first file lock");
-        assert!(dir.join("settings.lock").exists(), "settings.lock should exist");
+        assert!(
+            dir.join("settings.lock").exists(),
+            "settings.lock should exist"
+        );
         let probe_dir = dir.clone();
         let probe = std::thread::spawn(move || {
             // While `held` is alive the second thread must time out, not steal
             // the lock (this is the file-lock fallback path).
-            SettingsLock::acquire_file_lock_timeout(&probe_dir, Duration::from_millis(150)).is_some()
+            SettingsLock::acquire_file_lock_timeout(&probe_dir, Duration::from_millis(150))
+                .is_some()
         });
-        assert!(!probe.join().expect("probe thread"), "second thread must not acquire while held");
+        assert!(
+            !probe.join().expect("probe thread"),
+            "second thread must not acquire while held"
+        );
         drop(held);
         // RAII drop released the lock: it must be reacquirable (lock file kept).
         let again = SettingsLock::acquire_file_lock_timeout(&dir, Duration::from_millis(500));

@@ -72,7 +72,7 @@ pub fn classify_input_source(delta: i32, is_touchpad_device: bool) -> InputSourc
         return InputSource::Touchpad;
     }
     let abs = delta.unsigned_abs();
-    if abs == 0 || abs % 120 == 0 {
+    if abs.is_multiple_of(120) {
         InputSource::Wheel
     } else {
         InputSource::HighResWheel
@@ -356,12 +356,18 @@ fn choice_from_id<'a>(settings: &'a AppSettings, profile_id: &str) -> Option<Pro
     if profile_id == PROFILE_DISABLED {
         Some(ProfileChoice::Disabled)
     } else {
-        settings.profile_by_id(profile_id).map(ProfileChoice::Profile)
+        settings
+            .profile_by_id(profile_id)
+            .map(ProfileChoice::Profile)
     }
 }
 
 /// Name shown in the tray panel for the selected profile.
-pub fn profile_label(settings: &AppSettings, process_name: &str, monitor_device_name: &str) -> String {
+pub fn profile_label(
+    settings: &AppSettings,
+    process_name: &str,
+    monitor_device_name: &str,
+) -> String {
     match resolve_profile_choice(settings, process_name, monitor_device_name) {
         ProfileChoice::Global => "Default (global)".to_owned(),
         ProfileChoice::Profile(p) => p.name.clone(),
@@ -429,7 +435,8 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
     }
 
     // Resolve profile (app+monitor > app > monitor > global).
-    let profile_choice = resolve_profile_choice(settings, input.process_name, input.monitor_device_name);
+    let profile_choice =
+        resolve_profile_choice(settings, input.process_name, input.monitor_device_name);
     match profile_choice {
         ProfileChoice::Disabled if !device_forced => {
             return RouteDecision::pass(effective, PassReason::AppProfileDisabled, input);
@@ -444,9 +451,7 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
         }
         // Device force-enabled overrides disabled bindings; Global has no
         // profile overlay.
-        ProfileChoice::Global
-        | ProfileChoice::Disabled
-        | ProfileChoice::MonitorDisabled => {}
+        ProfileChoice::Global | ProfileChoice::Disabled | ProfileChoice::MonitorDisabled => {}
     }
 
     // Per-device overrides (except mode, handled above).
@@ -524,7 +529,9 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
             // Plain vertical wheel (possibly Shift / Alt / quick modifier). A
             // quick-scroll chord falls through here so the configured quick
             // modifier is not stolen by zoom or passthrough.
-            if mods.shift && effective.shift_wheel_behavior == ShiftWheelBehavior::ConvertToHorizontal {
+            if mods.shift
+                && effective.shift_wheel_behavior == ShiftWheelBehavior::ConvertToHorizontal
+            {
                 flags.shift_converted = true;
                 move_axis_to_horizontal = true;
             } else if vertical_to_horizontal {
@@ -586,8 +593,7 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
     // and peels other speed factors separately; keep it as its own factor.
     if effective.screen_span_scale && input.monitor_height_px > 0.0 {
         let ref_height = 1080.0;
-        effective.screen_span_factor =
-            (input.monitor_height_px / ref_height).clamp(0.85, 1.35);
+        effective.screen_span_factor = (input.monitor_height_px / ref_height).clamp(0.85, 1.35);
     }
 
     // Output mode / compatibility switches.
@@ -668,7 +674,11 @@ fn overlay_profile(effective: &mut EffectiveConfig, profile: &ScrollProfile) {
     effective.animation_easing = profile.animation_easing;
     effective.easing_mode = profile.easing_mode;
     effective.motion_options = profile.motion_options.clone();
-    effective.motion_mode = motion_mode_for(&profile.motion_options, profile.easing_mode, profile.animation_easing);
+    effective.motion_mode = motion_mode_for(
+        &profile.motion_options,
+        profile.easing_mode,
+        profile.animation_easing,
+    );
     effective.shift_wheel_behavior = profile.shift_wheel_behavior;
     effective.wheel_output_mode = profile.wheel_output_mode;
     effective.reverse_wheel_direction = profile.reverse_wheel_direction;
@@ -695,7 +705,10 @@ fn motion_mode_for(
     }
 }
 
-fn selected_profile<'a>(settings: &'a AppSettings, input: &RouteInput<'_>) -> Option<&'a ScrollProfile> {
+fn selected_profile<'a>(
+    settings: &'a AppSettings,
+    input: &RouteInput<'_>,
+) -> Option<&'a ScrollProfile> {
     match resolve_profile_choice(settings, input.process_name, input.monitor_device_name) {
         ProfileChoice::Profile(p) => Some(p),
         _ => None,
@@ -722,7 +735,11 @@ fn effective_profile_smooth_zoom(
         .unwrap_or(settings.smooth_zoom)
 }
 
-fn effective_profile_zoom(settings: &AppSettings, _effective: &EffectiveConfig, input: &RouteInput<'_>) -> (bool, f64) {
+fn effective_profile_zoom(
+    settings: &AppSettings,
+    _effective: &EffectiveConfig,
+    input: &RouteInput<'_>,
+) -> (bool, f64) {
     match selected_profile(settings, input) {
         Some(p) => (p.zoom_invert, p.zoom_sensitivity),
         None => (settings.zoom_invert, settings.zoom_sensitivity),
@@ -731,7 +748,11 @@ fn effective_profile_zoom(settings: &AppSettings, _effective: &EffectiveConfig, 
 
 /// Find the binding for a process/monitor as a display string, used by the
 /// tray panel and app list.
-pub fn app_assignment_label(settings: &AppSettings, process_name: &str, monitor: Option<&str>) -> String {
+pub fn app_assignment_label(
+    settings: &AppSettings,
+    process_name: &str,
+    monitor: Option<&str>,
+) -> String {
     let wanted = canonical_process_key(process_name);
     if let Some(monitor) = monitor {
         if let Some(binding) = settings.app_monitor_profiles.iter().find(|p| {
@@ -1131,13 +1152,7 @@ mod tests {
         let d = resolve_route(&s, &base_input());
         assert_eq!(d.effective.step_size_px, 200.0);
 
-        set_app_monitor_profile(
-            &mut s,
-            "chrome.exe",
-            r"\\.\DISPLAY1",
-            "Primary",
-            "p_appmon",
-        );
+        set_app_monitor_profile(&mut s, "chrome.exe", r"\\.\DISPLAY1", "Primary", "p_appmon");
         let d = resolve_route(&s, &base_input());
         assert_eq!(d.effective.step_size_px, 400.0);
 
@@ -1262,7 +1277,10 @@ mod tests {
         let d = resolve_route(&s, &input);
         assert!(d.capture);
         assert!(d.flags.discrete_wheel);
-        assert_eq!(d.effective.wheel_output_mode, WheelOutputMode::PreserveWholeNotches);
+        assert_eq!(
+            d.effective.wheel_output_mode,
+            WheelOutputMode::PreserveWholeNotches
+        );
     }
 
     #[test]

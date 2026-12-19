@@ -121,7 +121,12 @@ fn parse_raw(locale: &str) -> Value {
         .iter()
         .find(|(loc, _)| *loc == locale)
         .map(|(_, raw)| *raw)
-        .or_else(|| LOCALE_RAW.iter().find(|(loc, _)| *loc == "en").map(|(_, raw)| *raw))
+        .or_else(|| {
+            LOCALE_RAW
+                .iter()
+                .find(|(loc, _)| *loc == "en")
+                .map(|(_, raw)| *raw)
+        })
         .unwrap_or("{}");
     serde_json::from_str(raw).unwrap_or(Value::Null)
 }

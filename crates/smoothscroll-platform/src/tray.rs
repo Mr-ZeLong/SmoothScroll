@@ -898,3 +898,43 @@ impl Drop for TrayIcon {
         stop_tray(self);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn window_class_names_default_or_sanitized_instance() {
+        // Empty/fully-invalid instances fall back to the default class.
+        assert_eq!(window_class(""), crate::TRAY_WINDOW_CLASS);
+        assert_eq!(window_class(".."), crate::TRAY_WINDOW_CLASS);
+        assert_eq!(window_class("配置 /"), crate::TRAY_WINDOW_CLASS);
+
+        // Hex config ids pass through; invalid characters are dropped.
+        assert_eq!(
+            window_class("prb1234a"),
+            "SmoothScrollTrayHostNative_prb1234a"
+        );
+        assert_eq!(
+            window_class("A-b_9/../x y"),
+            "SmoothScrollTrayHostNative_A-b_9xy"
+        );
+
+        // The suffix is capped at 64 chars (class name stays well below 256).
+        let long = "x".repeat(100);
+        let class = window_class(&long);
+        assert_eq!(
+            class,
+            format!("SmoothScrollTrayHostNative_{}", "x".repeat(64))
+        );
+        assert_eq!(class.len(), crate::TRAY_WINDOW_CLASS.len() + 1 + 64);
+    }
+
+    #[test]
+    fn random_icon_ids_are_nonzero_and_distinct() {
+        let ids: HashSet<u32> = (0..64).map(|_| random_icon_id()).collect();
+        assert_eq!(ids.len(), 64, "icon ids must be distinct: {ids:?}");
+        assert!(!ids.contains(&0), "icon id 0 is reserved/invalid");
+    }
+}

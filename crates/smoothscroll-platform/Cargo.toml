@@ -6,10 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 description = "Windows platform layer: hooks, wheel emission, tray, hotkeys, pacing"
 
-[[bin]]
-name = "platform_probe"
-path = "src/bin/platform_probe.rs"
-
 [dependencies]
 smoothscroll-core.workspace = true
 serde.workspace = true

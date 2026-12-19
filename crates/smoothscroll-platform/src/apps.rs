@@ -1393,3 +1393,68 @@ pub fn list_running_apps() -> Vec<RunningApp> {
     });
     apps
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_and_builtin_process_classification_helpers() {
+        // Shell windows: exact class names (case-insensitive), the XAML island
+        // prefix and the composition bridge; regular app windows are not shell.
+        assert!(is_shell_window_class("Progman"));
+        assert!(is_shell_window_class("shell_traywnd"));
+        assert!(is_shell_window_class("XamlExplorerHostIslandWindow_1234"));
+        assert!(is_shell_window_class(
+            "Windows.UI.Composition.DesktopWindowContentBridge"
+        ));
+        assert!(!is_shell_window_class("Chrome_WidgetWin_1"));
+        assert!(!is_shell_window_class(""));
+
+        // Shell/OS host processes (case-insensitive) are filtered from pickers;
+        // user apps are not.
+        assert!(is_shell_host_process("SearchHost.exe"));
+        assert!(is_shell_host_process("applicationframehost.exe"));
+        assert!(is_shell_host_process("DWM.EXE"));
+        assert!(!is_shell_host_process("chrome.exe"));
+        assert!(!is_shell_host_process("smoothscroll-native.exe"));
+
+        // WebView2's internal `wv_<digits>` helper window is filtered only for
+        // msedgewebview2.exe; real titles/other owners are kept.
+        assert!(is_internal_webview_window("msedgewebview2.exe", "wv_123"));
+        assert!(is_internal_webview_window("MSEDGEWEBVIEW2.EXE", " wv_42 "));
+        assert!(!is_internal_webview_window("msedgewebview2.exe", "wv_"));
+        assert!(!is_internal_webview_window("msedgewebview2.exe", "wv_abc"));
+        assert!(!is_internal_webview_window("msedgewebview2.exe", "My App"));
+        assert!(!is_internal_webview_window("chrome.exe", "wv_123"));
+
+        // WindowsApps/UWP paths and built-in app names are recognized
+        // case-insensitively; ordinary apps are not.
+        assert!(path_is_windows_app(
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.0\CalculatorApp.exe"
+        ));
+        assert!(path_is_windows_app(
+            r"c:\program files\windowsapps\foo\app.exe"
+        ));
+        assert!(!path_is_windows_app(
+            r"C:\Program Files\Google\Chrome\chrome.exe"
+        ));
+        assert!(is_builtin_windows_app_name("Notepad.exe"));
+        assert!(is_builtin_windows_app_name("calculatorapp.exe"));
+        assert!(is_builtin_windows_app_name("microsoft.photos.exe"));
+        assert!(!is_builtin_windows_app_name("chrome.exe"));
+
+        // Executable basename extraction + display-name default mapping.
+        assert_eq!(
+            file_name_lower(r"C:\Program Files\Google\Chrome\Application\Chrome.EXE"),
+            Some("chrome.exe".to_owned())
+        );
+        assert_eq!(
+            file_name_lower("C:/Apps/App.exe"),
+            Some("app.exe".to_owned())
+        );
+        assert_eq!(file_name_lower(r"C:\"), None);
+        assert_eq!(default_display_name("notepad.exe"), "Notepad");
+        assert_eq!(default_display_name("chrome.exe"), "chrome");
+    }
+}

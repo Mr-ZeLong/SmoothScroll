@@ -111,3 +111,36 @@ pub fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
     h.windows(n.len())
         .any(|w| w.iter().zip(n).all(|(a, b)| a.eq_ignore_ascii_case(b)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contains_ascii_ignore_case_matches_windows_paths() {
+        assert!(contains_ascii_ignore_case(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"\program files\google"
+        ));
+        assert!(contains_ascii_ignore_case(
+            r"C:\Windows\System32",
+            "WINDOWS"
+        ));
+        assert!(contains_ascii_ignore_case(
+            r"C:\Apps\WinStore.App.exe",
+            ".app.EXE"
+        ));
+        // An empty needle matches anything (useful for optional filters).
+        assert!(contains_ascii_ignore_case("anything", ""));
+
+        assert!(!contains_ascii_ignore_case(
+            r"C:\Apps\chrome.exe",
+            "firefox"
+        ));
+        assert!(!contains_ascii_ignore_case(
+            "short.exe",
+            "shorter-than-the-haystack"
+        ));
+        assert!(!contains_ascii_ignore_case("", "x"));
+    }
+}

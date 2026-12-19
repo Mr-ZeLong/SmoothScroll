@@ -827,4 +827,24 @@ mod tests {
         activate_raw_window(0, true);
         activate_raw_window(0, false);
     }
+
+    #[test]
+    fn normalize_exe_path_handles_quotes_slashes_case_and_verbatim_prefix() {
+        let expected = r"c:\program files\smoothscroll\smoothscroll-native.exe";
+        assert_eq!(
+            normalize_exe_path(r#""C:\Program Files\SmoothScroll\smoothscroll-native.exe""#),
+            expected
+        );
+        assert_eq!(
+            normalize_exe_path("  C:/Program Files/SmoothScroll/smoothscroll-native.exe  "),
+            expected
+        );
+        assert_eq!(
+            normalize_exe_path(r"\\?\C:\PROGRAM FILES\SmoothScroll\SmoothScroll-Native.EXE"),
+            expected
+        );
+        // A verbatim prefix is stripped even without quotes/whitespace.
+        assert_eq!(strip_verbatim(r"\\?\C:\Apps\app.exe"), r"C:\Apps\app.exe");
+        assert_eq!(strip_verbatim(r"C:\Apps\app.exe"), r"C:\Apps\app.exe");
+    }
 }

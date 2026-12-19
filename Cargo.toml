@@ -4,6 +4,7 @@ members = [
   "crates/smoothscroll-core",
   "crates/smoothscroll-platform",
   "crates/smoothscroll-app",
+  "crates/smoothscroll-probe",
 ]
 default-members = ["crates/smoothscroll-app"]
 

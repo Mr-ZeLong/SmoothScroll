@@ -3,12 +3,14 @@
 //! lightweight tray process stays resident.
 
 pub mod dialogs;
+pub mod logic;
+pub mod sync;
 pub mod tabs;
 pub mod theme;
 pub mod tray;
 pub mod widgets;
 
-use eframe::egui::{self, Color32, Frame, Key, Margin, Pos2, RichText, Sense, Vec2};
+use eframe::egui::{self, Color32, Frame, Key, Margin, RichText, Sense, Vec2};
 use smoothscroll_core::settings::{AppSettings, Theme};
 use smoothscroll_platform as platform;
 use smoothscroll_platform::RunningApp;
@@ -19,6 +21,9 @@ use crate::i18n::I18n;
 use crate::shared::{Shared, Tab, UiRequest};
 use dialogs::OnboardingState;
 use theme::Palette;
+
+pub use logic::{accelerator_key_name, resolve_dark, tray_position, TrayGeom, TRAY_H, TRAY_W};
+pub(crate) use sync::file_mtime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiMode {
@@ -39,21 +44,8 @@ pub struct Toast {
     pub born: Instant,
 }
 
-#[derive(Clone, Debug)]
-pub struct TrayGeom {
-    pub cursor: (i32, i32),
-    pub work: (i32, i32, i32, i32),
-    pub dpi: u32,
-}
-
-pub const TRAY_W: f32 = 384.0;
-pub const TRAY_H: f32 = 492.0;
 pub const SETTINGS_W: f32 = 1040.0;
 pub const SETTINGS_H: f32 = 720.0;
-/// Short settings-lock wait for UI-thread saves: the frame thread never blocks
-/// for the full startup/cleanup budget; failures retry via the debounced dirty
-/// save with backoff.
-const CLIENT_SAVE_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub struct SmoothApp {
     pub shared: Arc<Shared>,
@@ -262,204 +254,10 @@ impl SmoothApp {
             }
             changed
         };
-        if changed && self.direct_save {
-            let locked = self.shared.lock().write_lock.is_some();
-            if !locked {
-                self.client_dirty = true;
-                self.client_dirty_since = Some(Instant::now());
-                // A fresh edit gets a fresh debounce window even if the
-                // previous save attempt is still in backoff.
-                self.client_retry_at = None;
-            }
+        if changed {
+            self.mark_client_dirty();
         }
         changed
-    }
-
-    /// Persist settings from the UI child process: under the cross-process
-    /// settings mutex, reload the latest disk settings and merge the UI's diff
-    /// (`client_base` → current) onto them, so a runtime `enabled` toggle or
-    /// other concurrent edit is preserved. Then atomically save and update the
-    /// base snapshot.
-    pub fn flush_client_save(&mut self) {
-        if !self.direct_save || !self.client_dirty {
-            return;
-        }
-        let (edited, dir, locked, base) = {
-            let inner = self.shared.lock();
-            (
-                inner.settings.clone(),
-                inner.config_dir.clone(),
-                inner.write_lock.is_some(),
-                self.client_base.clone(),
-            )
-        };
-        if locked {
-            return;
-        }
-        let base = base.unwrap_or_else(|| edited.clone());
-        let paths = crate::config::AppPaths::resolve(Some(dir.to_string_lossy().as_ref()));
-        let outcome = crate::config::update_settings_timeout(
-            &paths,
-            &base,
-            |latest| {
-                *latest = crate::config::merge_settings_diff(&base, &edited, latest);
-            },
-            CLIENT_SAVE_LOCK_TIMEOUT,
-        );
-        match outcome {
-            Ok(crate::config::SettingsSaveOutcome::Saved { settings, mtime }) => {
-                let language = settings.language.clone();
-                let theme = settings.theme;
-                {
-                    let mut inner = self.shared.lock();
-                    inner.settings = settings.clone();
-                    inner.write_lock = None;
-                }
-                self.language = language;
-                self.theme_pref = theme;
-                self.client_base = Some(settings.clone());
-                self.client_dirty = false;
-                self.client_save_failures = 0;
-                self.client_dirty_since = None;
-                self.client_retry_at = None;
-                self.last_settings_mtime = mtime;
-                self.shared.log(&format!(
-                    "ui child saved settings enabled={} (merged)",
-                    settings.enabled
-                ));
-            }
-            Ok(crate::config::SettingsSaveOutcome::WriteLocked { write_lock }) => {
-                // Disk cannot be written until the user unlocks: keep the edits
-                // visible in memory, show the locked banner, and stop retrying.
-                self.shared.lock().write_lock = write_lock;
-                self.client_dirty = false;
-                self.client_save_failures = 0;
-                self.client_dirty_since = None;
-                self.client_retry_at = None;
-                self.shared
-                    .log("ui child save skipped: settings file is write-locked");
-            }
-            Err(err) => {
-                self.client_save_failures = self.client_save_failures.saturating_add(1);
-                let backoff = crate::config::save_retry_backoff(self.client_save_failures);
-                self.client_retry_at = Some(Instant::now() + backoff);
-                self.shared.log(&format!(
-                    "ui child save failed (attempt {}): {err}; retrying in {} ms",
-                    self.client_save_failures,
-                    backoff.as_millis()
-                ));
-                if self.client_save_failures == 1 {
-                    // One toast per failure streak: persistent errors (disk
-                    // full/read-only) must not flash a new toast every retry.
-                    self.push_toast(
-                        format!("{}: {err}", self.t("native.save_failed")),
-                        ToastKind::Error,
-                    );
-                }
-            }
-        }
-    }
-
-    /// In the UI child process, pull changes made by the tray runtime (hotkey
-    /// or tray toggle, current app, runtime status) and refresh the window.
-    pub fn poll_client_files(&mut self, ctx: &egui::Context) {
-        if !self.direct_save {
-            return;
-        }
-        // Keep the 220 ms file-poll cadence alive even when the current tab
-        // would otherwise repaint only every 500-800 ms (egui keeps the
-        // smallest requested delay, so this only tightens the schedule).
-        ctx.request_repaint_after(Duration::from_millis(220));
-        if self.last_file_poll.elapsed() < Duration::from_millis(220) {
-            return;
-        }
-        self.last_file_poll = Instant::now();
-        let dir = self.shared.lock().config_dir.clone();
-        let paths = crate::config::AppPaths::resolve(Some(dir.to_string_lossy().as_ref()));
-
-        // Forwarded cross-process UI request (second launch / tray activation
-        // while this window is already open): switch/focus this window.
-        let req_mtime = file_mtime(&paths.ui_request);
-        if req_mtime.is_some() && req_mtime != self.last_ui_request_mtime {
-            if let Some(req) = crate::shared::UiRequestFile::read(&paths.ui_request) {
-                self.last_ui_request_mtime = req_mtime;
-                let req = req.into_request();
-                let label = match &req {
-                    UiRequest::ShowSettings => "settings",
-                    UiRequest::ShowTray { .. } => "tray",
-                };
-                self.shared
-                    .log(&format!("ui child applying forwarded request: {label}"));
-                self.shared.request_ui(req);
-                // One-shot: remove it so a later UI open cannot replay a stale
-                // request (the runtime also clears it on startup/child exit).
-                let _ = std::fs::remove_file(&paths.ui_request);
-                ctx.request_repaint();
-            } else {
-                self.shared
-                    .log("ui child: could not read forwarded ui request");
-            }
-        }
-
-        // Runtime snapshot (current app, hook/hotkey/pacing status).
-        let rt_path = paths.config_dir.join("ui-runtime.json");
-        let rt_mtime = file_mtime(&rt_path);
-        if rt_mtime != self.last_runtime_mtime {
-            self.last_runtime_mtime = rt_mtime;
-            if let Some(rt) = crate::shared::RuntimeFile::read(&rt_path) {
-                crate::runtime::apply_runtime_file(&self.shared, &rt);
-            }
-        }
-
-        // Settings written by the runtime (tray left-click, hotkey toggle).
-        let set_mtime = file_mtime(&paths.settings);
-        if set_mtime != self.last_settings_mtime && !self.client_dirty {
-            // Missing file or transient read error: keep our state and leave
-            // `last_settings_mtime` unchanged so the next poll retries.
-            if let Some(loaded) = crate::config::load_settings_for_poll(&paths.settings, &paths) {
-                self.last_settings_mtime = set_mtime;
-                // Disk is the new merge base for subsequent UI edits.
-                self.client_base = Some(loaded.settings.clone());
-                let changed = {
-                    let mut inner = self.shared.lock();
-                    let changed =
-                        inner.settings != loaded.settings || inner.write_lock != loaded.write_lock;
-                    inner.settings = loaded.settings;
-                    inner.write_lock = loaded.write_lock;
-                    self.language = inner.settings.language.clone();
-                    self.theme_pref = inner.settings.theme;
-                    changed
-                };
-                if changed {
-                    self.client_dirty = false;
-                    self.client_save_failures = 0;
-                    self.client_dirty_since = None;
-                    self.client_retry_at = None;
-                    self.shared.log("ui child loaded settings from runtime");
-                    ctx.request_repaint();
-                }
-            }
-        }
-
-        // Live stats refresh while the UI is open (runtime saves stats.json
-        // atomically; local reset still shows zero immediately and gets the
-        // runtime's persisted zero on the next poll).
-        let stats_mtime = file_mtime(&paths.stats);
-        if stats_mtime.is_some() && stats_mtime != self.last_stats_mtime {
-            if let Ok(text) = std::fs::read_to_string(&paths.stats) {
-                if let Ok(mut stats) =
-                    serde_json::from_str::<smoothscroll_core::stats::DailyStats>(&text)
-                {
-                    let today = platform::local_date_string();
-                    if stats.date != today {
-                        stats = smoothscroll_core::stats::DailyStats::new(today);
-                    }
-                    self.last_stats_mtime = stats_mtime;
-                    self.shared.lock().stats = stats;
-                    ctx.request_repaint();
-                }
-            }
-        }
     }
 
     pub fn settings(&self) -> AppSettings {
@@ -519,57 +317,11 @@ impl SmoothApp {
         }
     }
 
-    /// Reset today's stats locally and, in the on-demand UI child, ask the
-    /// runtime (the only `stats.json` writer) to clear and persist them so the
-    /// reset is not overwritten by the runtime's next stats save.
-    pub fn reset_stats_from_ui(&mut self) -> bool {
-        self.shared.reset_stats();
-        if !self.direct_save {
-            return true;
-        }
-        let path = { self.shared.lock().config_dir.join("stats-reset.request") };
-        let now = SmoothApp::now_unix_ms();
-        match crate::config::write_file_atomic(&path, now.to_string().as_bytes()) {
-            Ok(()) => {
-                self.shared.log("ui child requested stats reset");
-                true
-            }
-            Err(err) => {
-                self.shared
-                    .log(&format!("ui child failed to request stats reset: {err}"));
-                self.push_toast(
-                    format!("{}: {err}", self.t("native.save_failed")),
-                    ToastKind::Error,
-                );
-                false
-            }
-        }
-    }
-
     pub fn now_unix_ms() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0)
-    }
-
-    pub fn request_quit(&mut self, ctx: &egui::Context) {
-        self.quit_requested = true;
-        if self.direct_save {
-            self.flush_client_save();
-            let config_dir = self.shared.lock().config_dir.clone();
-            let paths =
-                crate::config::AppPaths::resolve(Some(config_dir.to_string_lossy().as_ref()));
-            let instance = crate::config::tray_instance_key(&paths.config_dir);
-            // New tray hosts only accept the cookieed message; also post the
-            // legacy zero-cookie message so older/anonymous hosts still quit.
-            if let Some(cookie) = crate::config::read_runtime_cookie(&paths) {
-                let _ = platform::signal_runtime_quit_with_cookie_and_instance(cookie, &instance);
-            }
-            let _ = platform::signal_runtime_quit_with_cookie(0);
-            let _ = platform::signal_runtime_quit();
-        }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     pub fn close_self(&mut self, ctx: &egui::Context) {
@@ -737,18 +489,6 @@ impl SmoothApp {
         }
     }
 
-    pub fn on_settings_external_change(&mut self) {
-        // If the runtime updated the hotkey registration, surface errors once.
-        let err = self.shared.lock().runtime.hotkey_error.clone();
-        if err.is_some() && err != self.last_hotkey_error {
-            if let Some(err) = &err {
-                let msg = self.tf("native.hotkey_error", &[("error", err)]);
-                self.push_toast(msg, ToastKind::Error);
-            }
-        }
-        self.last_hotkey_error = err;
-    }
-
     pub fn render_toasts(&mut self, ctx: &egui::Context) {
         self.toasts
             .retain(|t| t.born.elapsed() < Duration::from_millis(4200));
@@ -850,10 +590,7 @@ fn run_inner(shared: Arc<Shared>, direct_save: bool) {
     shared.log(&format!(
         "ui {} start request={:?}",
         if direct_save { "child" } else { "thread" },
-        match &request {
-            UiRequest::ShowSettings => "settings",
-            UiRequest::ShowTray { .. } => "tray",
-        }
+        logic::ui_request_label(&request)
     ));
     let options = build_options(&request);
     let shared_for_app = shared.clone();
@@ -875,10 +612,6 @@ fn run_inner(shared: Arc<Shared>, direct_save: bool) {
         Err(err) => shared.log(&format!("eframe run_native failed: {err}")),
     }
     shared.clear_ui_ctx();
-}
-
-fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
-    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
 fn build_options(request: &UiRequest) -> eframe::NativeOptions {
@@ -941,75 +674,6 @@ fn build_options(request: &UiRequest) -> eframe::NativeOptions {
     }
 }
 
-/// Logical (egui-point) position for the tray panel near the click, clamped
-/// to the monitor work area.
-pub fn tray_position(geom: &TrayGeom, size: Vec2) -> Pos2 {
-    let scale = (geom.dpi as f32 / 96.0).max(1.0);
-    let cx = geom.cursor.0 as f32 / scale;
-    let cy = geom.cursor.1 as f32 / scale;
-    let wx = geom.work.0 as f32 / scale;
-    let wy = geom.work.1 as f32 / scale;
-    let ww = geom.work.2 as f32 / scale;
-    let wh = geom.work.3 as f32 / scale;
-    let x = (cx - size.x - 10.0).clamp(wx + 8.0, (wx + ww - size.x - 8.0).max(wx + 8.0));
-    let y = (cy - size.y - 14.0).clamp(wy + 8.0, (wy + wh - size.y - 8.0).max(wy + 8.0));
-    Pos2::new(x, y)
-}
-
-pub fn resolve_dark(theme: Theme, ctx: &egui::Context) -> bool {
-    match theme {
-        Theme::Light => false,
-        Theme::Dark => true,
-        Theme::System => match ctx.system_theme() {
-            Some(egui::Theme::Dark) => true,
-            Some(egui::Theme::Light) => false,
-            None => true,
-        },
-    }
-}
-
-/// Map egui keys to the accelerator names accepted by `parse_hotkey`.
-pub fn accelerator_key_name(key: Key) -> Option<String> {
-    let name = key.name();
-    let mapped = match name {
-        "Escape" => "Esc".to_owned(),
-        "Up" => "Up".to_owned(),
-        "Down" => "Down".to_owned(),
-        "Left" => "Left".to_owned(),
-        "Right" => "Right".to_owned(),
-        "Space" => "Space".to_owned(),
-        "Enter" => "Enter".to_owned(),
-        "Tab" => "Tab".to_owned(),
-        "Backspace" => "Backspace".to_owned(),
-        "Delete" => "Delete".to_owned(),
-        "Insert" => "Insert".to_owned(),
-        "Home" => "Home".to_owned(),
-        "End" => "End".to_owned(),
-        "PageUp" => "PageUp".to_owned(),
-        "PageDown" => "PageDown".to_owned(),
-        other => {
-            if other.len() == 1 {
-                let ch = other.chars().next().unwrap();
-                if ch.is_ascii_alphanumeric() {
-                    ch.to_ascii_uppercase().to_string()
-                } else {
-                    return None;
-                }
-            } else if let Some(rest) = other.strip_prefix('F') {
-                let n: u8 = rest.parse().ok()?;
-                if (1..=24).contains(&n) {
-                    other.to_owned()
-                } else {
-                    return None;
-                }
-            } else {
-                return None;
-            }
-        }
-    };
-    Some(mapped)
-}
-
 fn activate_native(frame: &mut eframe::Frame, topmost: bool) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(handle) = frame.window_handle() else {
@@ -1044,26 +708,7 @@ impl eframe::App for SmoothApp {
             self.shared.log("ui: close_requested");
             self.flush_client_save();
         }
-        if self.direct_save && self.client_dirty {
-            let debounce_ready = self
-                .client_dirty_since
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(150));
-            let retry_ready = self.client_retry_at.is_none_or(|t| Instant::now() >= t);
-            if debounce_ready && retry_ready {
-                self.flush_client_save();
-            } else {
-                let retry_wait = self
-                    .client_retry_at
-                    .map(|t| t.saturating_duration_since(Instant::now()))
-                    .unwrap_or(Duration::from_millis(80));
-                let debounce_wait = self
-                    .client_dirty_since
-                    .map(|t| Duration::from_millis(150).saturating_sub(t.elapsed()))
-                    .unwrap_or(Duration::ZERO);
-                let wait = retry_wait.max(debounce_wait).max(Duration::from_millis(40));
-                ctx.request_repaint_after(wait);
-            }
-        }
+        self.drive_client_save(ctx);
 
         // Tray panel: close when focus is lost after it had focus, and close
         // on Escape. `--no-auto-close`/`--topmost` keeps it open for tests.

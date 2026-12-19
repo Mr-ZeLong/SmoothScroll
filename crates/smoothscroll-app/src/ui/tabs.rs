@@ -24,6 +24,8 @@ use super::widgets as w;
 use super::{SmoothApp, ToastKind};
 use crate::shared::Tab;
 
+pub use super::logic::{format_distance, format_duration, format_int};
+
 impl SmoothApp {
     pub(crate) fn sidebar_ui(&mut self, ui: &mut Ui) {
         let p = self.p;
@@ -1307,22 +1309,6 @@ impl SmoothApp {
                 settings.touchpad_smoothing_enabled,
             ) {
                 self.patch(|s| s.touchpad_pixel_multiplier = mult);
-            }
-            let mut acc = settings.touchpad_acceleration_factor;
-            if w::slider_row(
-                ui,
-                &p,
-                &self.t("settings.touchpad.acceleration.title"),
-                &self.t("settings.touchpad.acceleration.desc"),
-                &mut acc,
-                0.0..=2.0,
-                0.05,
-                "",
-                2,
-                0.0,
-                settings.touchpad_smoothing_enabled,
-            ) {
-                self.patch(|s| s.touchpad_acceleration_factor = acc);
             }
         });
         ui.add_space(10.0);
@@ -2780,45 +2766,5 @@ fn upsert_device(
         };
         f(&mut d);
         s.device_profiles.push(d);
-    }
-}
-
-pub fn format_int(v: f64) -> String {
-    let n = v.round() as i64;
-    let s = n.abs().to_string();
-    let mut out = String::new();
-    let bytes = s.as_bytes();
-    for (i, b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(*b as char);
-    }
-    if n < 0 {
-        format!("-{out}")
-    } else {
-        out
-    }
-}
-
-pub fn format_distance(px: f64) -> String {
-    if px >= 1_000_000.0 {
-        format!("{:.2} M px", px / 1_000_000.0)
-    } else {
-        format!("{} px", format_int(px))
-    }
-}
-
-pub fn format_duration(ms: u64) -> String {
-    let secs = ms / 1000;
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    if h > 0 {
-        format!("{h}h {m:02}m")
-    } else if m > 0 {
-        format!("{m}m {s:02}s")
-    } else {
-        format!("{s}s")
     }
 }

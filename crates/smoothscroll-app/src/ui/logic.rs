@@ -1,0 +1,1145 @@
+//! Pure UI logic extracted from the immediate-mode views: tray placement,
+//! theme resolution, hotkey key names, statistics formatting, the on-demand
+//! UI-child sync state machine, and the in-UI A/B motion demo simulation.
+//!
+//! Nothing here owns a window handle or `SmoothApp` state, so the behavior is
+//! unit-tested deterministically on the cross-built Windows test binary.
+
+use eframe::egui::{self, Key, Pos2, Vec2};
+use smoothscroll_core::engine::ScrollEngine;
+use smoothscroll_core::routing::{
+    resolve_route, Axis, EffectiveConfig, InputSource, RouteFlags, RouteInput,
+};
+use smoothscroll_core::settings::{AppSettings, MotionOptions, Precision, Theme};
+use smoothscroll_core::stats::DailyStats;
+use std::time::{Duration, Instant};
+
+use crate::shared::UiRequest;
+
+// ---------------------------------------------------------------------------
+// Tray panel placement
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct TrayGeom {
+    pub cursor: (i32, i32),
+    pub work: (i32, i32, i32, i32),
+    pub dpi: u32,
+}
+
+pub const TRAY_W: f32 = 384.0;
+pub const TRAY_H: f32 = 492.0;
+
+/// Logical (egui-point) position for the tray panel near the click, clamped
+/// to the monitor work area.
+pub fn tray_position(geom: &TrayGeom, size: Vec2) -> Pos2 {
+    let scale = (geom.dpi as f32 / 96.0).max(1.0);
+    let cx = geom.cursor.0 as f32 / scale;
+    let cy = geom.cursor.1 as f32 / scale;
+    let wx = geom.work.0 as f32 / scale;
+    let wy = geom.work.1 as f32 / scale;
+    let ww = geom.work.2 as f32 / scale;
+    let wh = geom.work.3 as f32 / scale;
+    let x = (cx - size.x - 10.0).clamp(wx + 8.0, (wx + ww - size.x - 8.0).max(wx + 8.0));
+    let y = (cy - size.y - 14.0).clamp(wy + 8.0, (wy + wh - size.y - 8.0).max(wy + 8.0));
+    Pos2::new(x, y)
+}
+
+// ---------------------------------------------------------------------------
+// Theme resolution
+// ---------------------------------------------------------------------------
+
+/// Resolve the effective dark-mode flag from the persisted preference and the
+/// OS theme reported by egui. Unknown/undetected system theme follows the
+/// historical default (dark).
+pub fn resolve_dark_pref(theme: Theme, system: Option<egui::Theme>) -> bool {
+    match theme {
+        Theme::Light => false,
+        Theme::Dark => true,
+        Theme::System => match system {
+            Some(egui::Theme::Dark) => true,
+            Some(egui::Theme::Light) => false,
+            None => true,
+        },
+    }
+}
+
+pub fn resolve_dark(theme: Theme, ctx: &egui::Context) -> bool {
+    resolve_dark_pref(theme, ctx.system_theme())
+}
+
+// ---------------------------------------------------------------------------
+// Hotkey key names
+// ---------------------------------------------------------------------------
+
+/// Map egui keys to the accelerator names accepted by `parse_hotkey`.
+pub fn accelerator_key_name(key: Key) -> Option<String> {
+    let name = key.name();
+    let mapped = match name {
+        "Escape" => "Esc".to_owned(),
+        "Up" => "Up".to_owned(),
+        "Down" => "Down".to_owned(),
+        "Left" => "Left".to_owned(),
+        "Right" => "Right".to_owned(),
+        "Space" => "Space".to_owned(),
+        "Enter" => "Enter".to_owned(),
+        "Tab" => "Tab".to_owned(),
+        "Backspace" => "Backspace".to_owned(),
+        "Delete" => "Delete".to_owned(),
+        "Insert" => "Insert".to_owned(),
+        "Home" => "Home".to_owned(),
+        "End" => "End".to_owned(),
+        "PageUp" => "PageUp".to_owned(),
+        "PageDown" => "PageDown".to_owned(),
+        other => {
+            if other.len() == 1 {
+                let ch = other.chars().next().unwrap();
+                if ch.is_ascii_alphanumeric() {
+                    ch.to_ascii_uppercase().to_string()
+                } else {
+                    return None;
+                }
+            } else if let Some(rest) = other.strip_prefix('F') {
+                let n: u8 = rest.parse().ok()?;
+                if (1..=24).contains(&n) {
+                    other.to_owned()
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(mapped)
+}
+
+// ---------------------------------------------------------------------------
+// Statistics formatting
+// ---------------------------------------------------------------------------
+
+pub fn format_int(v: f64) -> String {
+    let n = v.round() as i64;
+    let s = n.abs().to_string();
+    let mut out = String::new();
+    let bytes = s.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(*b as char);
+    }
+    if n < 0 {
+        format!("-{out}")
+    } else {
+        out
+    }
+}
+
+pub fn format_distance(px: f64) -> String {
+    if px >= 1_000_000.0 {
+        format!("{:.2} M px", px / 1_000_000.0)
+    } else {
+        format!("{} px", format_int(px))
+    }
+}
+
+pub fn format_duration(ms: u64) -> String {
+    let secs = ms / 1000;
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// On-demand UI-child file sync helpers
+// ---------------------------------------------------------------------------
+
+/// Interval between UI-child file polls; also the repaint cadence that keeps
+/// runtime→UI latency below the per-tab repaint schedule.
+pub const CLIENT_POLL_INTERVAL: Duration = Duration::from_millis(220);
+/// Short settings-lock wait for frame-thread saves: the frame thread never
+/// blocks for the full startup/cleanup budget; failures retry via the debounced
+/// dirty save with backoff.
+pub const CLIENT_SAVE_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
+/// Debounce window that coalesces rapid UI edits before writing settings.
+pub const CLIENT_SAVE_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Floor for the repaint wait while a debounced/retried save is pending.
+pub const CLIENT_SAVE_MIN_WAIT: Duration = Duration::from_millis(40);
+/// Fallback wake-up when the debounce window is not ready yet and no retry
+/// deadline is set.
+const CLIENT_SAVE_RETRY_POLL: Duration = Duration::from_millis(80);
+
+/// What the UI frame should do about a dirty direct-save settings snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientSaveAction {
+    /// Debounce elapsed and no retry backoff is pending: persist now.
+    SaveNow,
+    /// Repaint after this delay and re-evaluate the save state.
+    Wait(Duration),
+}
+
+/// Decide whether the debounced direct save should run now or when the frame
+/// should wake up next. Callers only invoke this while `client_dirty` is set.
+pub fn client_save_action(
+    now: Instant,
+    dirty_since: Option<Instant>,
+    retry_at: Option<Instant>,
+) -> ClientSaveAction {
+    let debounce_ready =
+        dirty_since.is_none_or(|t| now.saturating_duration_since(t) >= CLIENT_SAVE_DEBOUNCE);
+    let retry_ready = retry_at.is_none_or(|t| now >= t);
+    if debounce_ready && retry_ready {
+        return ClientSaveAction::SaveNow;
+    }
+    let retry_wait = retry_at
+        .map(|t| t.saturating_duration_since(now))
+        .unwrap_or(CLIENT_SAVE_RETRY_POLL);
+    let debounce_wait = dirty_since
+        .map(|t| CLIENT_SAVE_DEBOUNCE.saturating_sub(now.saturating_duration_since(t)))
+        .unwrap_or(Duration::ZERO);
+    ClientSaveAction::Wait(retry_wait.max(debounce_wait).max(CLIENT_SAVE_MIN_WAIT))
+}
+
+/// True when the 220 ms UI-child file poll is due.
+pub fn client_poll_due(last_poll: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_poll) >= CLIENT_POLL_INTERVAL
+}
+
+/// Reset live stats to the new local day when `stats.json` is stale. The
+/// runtime's next save overwrites the file with the same zeroed day.
+pub fn normalize_daily_stats(stats: DailyStats, today: &str) -> DailyStats {
+    if stats.date != today {
+        DailyStats::new(today.to_owned())
+    } else {
+        stats
+    }
+}
+
+/// Short label used in logs when a forwarded cross-process UI request is
+/// applied by the already-open UI child.
+pub fn ui_request_label(request: &UiRequest) -> &'static str {
+    match request {
+        UiRequest::ShowSettings => "settings",
+        UiRequest::ShowTray { .. } => "tray",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A/B comparison state and pure simulation
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoScenario {
+    Single,
+    Rolling,
+    Reversal,
+    Flick,
+}
+
+impl DemoScenario {
+    pub const ALL: [DemoScenario; 4] = [
+        DemoScenario::Single,
+        DemoScenario::Rolling,
+        DemoScenario::Reversal,
+        DemoScenario::Flick,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            DemoScenario::Single => "demo_single",
+            DemoScenario::Rolling => "demo_rolling",
+            DemoScenario::Reversal => "demo_reversal",
+            DemoScenario::Flick => "demo_flick",
+        }
+    }
+
+    fn events(self) -> Vec<(f64, f64)> {
+        match self {
+            DemoScenario::Single => vec![(0.0, -120.0)],
+            DemoScenario::Rolling => (0..12).map(|i| (i as f64 * 50.0, -120.0)).collect(),
+            DemoScenario::Reversal => {
+                let mut v: Vec<(f64, f64)> = (0..5).map(|i| (i as f64 * 50.0, -120.0)).collect();
+                v.extend((0..5).map(|i| (250.0 + i as f64 * 50.0, 120.0)));
+                v
+            }
+            DemoScenario::Flick => vec![
+                (0.0, -120.0),
+                (60.0, -120.0),
+                (100.0, -120.0),
+                (120.0, -120.0),
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SimResult {
+    /// Cumulative emitted output at each simulation tick (time ms, cumulative units).
+    pub series: Vec<(f64, f64)>,
+    pub total: f64,
+    pub first_output: Option<i32>,
+    pub settle_ms: f64,
+    pub n_rows: usize,
+}
+
+fn event_times(events: &[(f64, f64)]) -> Vec<f64> {
+    events.iter().map(|(t, _)| *t).collect()
+}
+
+/// Run the same engine used for real input at a logical 120 Hz.
+pub fn simulate(
+    settings: &AppSettings,
+    scenario: DemoScenario,
+    reference: bool,
+    include_advanced: bool,
+) -> SimResult {
+    let mut s = settings.clone();
+    if reference {
+        s.motion_options = MotionOptions::default();
+        // Reference is the old engine path: legacy ease/precision, no V3.
+    } else if !include_advanced {
+        s.motion_options.precision = Precision::Legacy;
+        s.motion_options.detent_cadence = false;
+        s.motion_options.flick_momentum = false;
+        s.motion_options.cancel_on_reversal = true;
+    }
+    s.enabled = true;
+    let input = RouteInput {
+        process_name: "abi-demo.exe",
+        monitor_device_name: "",
+        monitor_height_px: 1080.0,
+        device_key: None,
+        modifiers: smoothscroll_core::routing::Modifiers::default(),
+        axis: Axis::Vertical,
+        source: InputSource::Wheel,
+        delta: -120,
+        target_elevated: false,
+        target_windows_app: false,
+        os_reduce_motion: false,
+        own_window: false,
+    };
+    let decision = resolve_route(&s, &input);
+    let eff: EffectiveConfig = decision.effective;
+    let events = scenario.events();
+    let times = event_times(&events);
+    let mut engine = ScrollEngine::new();
+    let dt = 1000.0 / 120.0;
+    let mut now = 0.0f64;
+    let mut ei = 0usize;
+    let mut emitted = 0.0f64;
+    let mut series = Vec::new();
+    let mut first_output = None;
+    let mut last_output_ms = 0.0f64;
+    let mut rows = 0usize;
+    let flags = RouteFlags::default();
+    for _ in 0..2400 {
+        now += dt;
+        while ei < events.len() && times[ei] <= now + 1e-9 {
+            engine.on_wheel(
+                Axis::Vertical,
+                events[ei].1,
+                events[ei].0,
+                &eff,
+                &flags,
+                InputSource::Wheel,
+            );
+            ei += 1;
+        }
+        let outs = engine.step(dt, now);
+        for o in &outs {
+            if first_output.is_none() && o.delta != 0 {
+                first_output = Some(o.delta);
+            }
+            emitted += o.delta as f64;
+            rows += 1;
+            last_output_ms = now;
+        }
+        series.push((now, emitted));
+        if ei == events.len() && !engine.has_pending() {
+            break;
+        }
+    }
+    SimResult {
+        series,
+        total: emitted,
+        first_output,
+        settle_ms: last_output_ms,
+        n_rows: rows,
+    }
+}
+
+pub struct AbState {
+    pub scenario: DemoScenario,
+    pub include_advanced: bool,
+    pub playing: bool,
+    pub started: Option<Instant>,
+    key: String,
+    pub a: Option<SimResult>,
+    pub b: Option<SimResult>,
+    pub duration_ms: f64,
+}
+
+impl AbState {
+    pub fn new() -> Self {
+        Self {
+            scenario: DemoScenario::Rolling,
+            include_advanced: true,
+            playing: false,
+            started: None,
+            key: String::new(),
+            a: None,
+            b: None,
+            duration_ms: 1000.0,
+        }
+    }
+
+    pub fn sync(&mut self, settings: &AppSettings) {
+        let key = format!(
+            "{}|{}|{}",
+            self.scenario.key(),
+            self.include_advanced,
+            serde_json::to_string(settings).unwrap_or_default()
+        );
+        if key == self.key && self.a.is_some() && self.b.is_some() {
+            return;
+        }
+        self.key = key;
+        let a = simulate(settings, self.scenario, true, self.include_advanced);
+        let b = simulate(settings, self.scenario, false, self.include_advanced);
+        self.duration_ms = a.settle_ms.max(b.settle_ms).max(300.0) + 120.0;
+        self.a = Some(a);
+        self.b = Some(b);
+        self.playing = false;
+        self.started = None;
+    }
+
+    pub fn play(&mut self) {
+        self.playing = true;
+        self.started = Some(Instant::now());
+    }
+
+    pub fn reset(&mut self) {
+        self.playing = false;
+        self.started = None;
+    }
+
+    /// Playback position (ms) and whether still playing.
+    pub fn playhead(&mut self) -> (f64, bool) {
+        if !self.playing {
+            return (0.0, false);
+        }
+        let elapsed = self
+            .started
+            .map(|s| s.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        self.playhead_at(elapsed)
+    }
+
+    /// Deterministic core of [`Self::playhead`]: map an elapsed playback time
+    /// to `(position_ms, still_playing)`, stopping at `duration_ms`.
+    fn playhead_at(&mut self, elapsed_ms: f64) -> (f64, bool) {
+        if !self.playing {
+            return (0.0, false);
+        }
+        if elapsed_ms >= self.duration_ms {
+            self.playing = false;
+            (self.duration_ms, false)
+        } else {
+            (elapsed_ms, true)
+        }
+    }
+
+    pub fn value_at(sim: &SimResult, t_ms: f64) -> f64 {
+        if sim.series.is_empty() {
+            return 0.0;
+        }
+        if t_ms <= sim.series[0].0 {
+            return sim.series[0].1;
+        }
+        let last = sim.series[sim.series.len() - 1];
+        if t_ms >= last.0 {
+            return last.1;
+        }
+        let idx = sim.series.partition_point(|(t, _)| *t <= t_ms);
+        if idx == 0 {
+            return sim.series[0].1;
+        }
+        let (t0, v0) = sim.series[idx - 1];
+        let (t1, v1) = sim.series[idx];
+        if (t1 - t0).abs() < 1e-9 {
+            v1
+        } else {
+            v0 + (v1 - v0) * ((t_ms - t0) / (t1 - t0))
+        }
+    }
+}
+
+impl Default for AbState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::Tab;
+    use crate::shared::UiRequestFile;
+
+    const ALL_TABS: [Tab; 8] = [
+        Tab::Scroll,
+        Tab::Advanced,
+        Tab::Apps,
+        Tab::Devices,
+        Tab::GameMode,
+        Tab::Behavior,
+        Tab::Stats,
+        Tab::About,
+    ];
+
+    fn assert_pos(actual: Pos2, x: f32, y: f32) {
+        assert!(
+            (actual.x - x).abs() < 1e-3 && (actual.y - y).abs() < 1e-3,
+            "expected ({x}, {y}), got ({}, {})",
+            actual.x,
+            actual.y
+        );
+    }
+
+    fn abs_time(ms: i64) -> Instant {
+        // Instant has no absolute epoch; build a reference point and offset.
+        let base = Instant::now();
+        if ms >= 0 {
+            base + Duration::from_millis(ms as u64)
+        } else {
+            base - Duration::from_millis((-ms) as u64)
+        }
+    }
+
+    // -- tray_position -----------------------------------------------------
+
+    #[test]
+    fn tray_position_places_panel_above_left_of_cursor() {
+        let geom = TrayGeom {
+            cursor: (1800, 1060),
+            work: (0, 0, 1920, 1080),
+            dpi: 96,
+        };
+        // x = 1800 - 384 - 10 = 1406; y = 1060 - 492 - 14 = 554.
+        assert_pos(
+            tray_position(&geom, Vec2::new(TRAY_W, TRAY_H)),
+            1406.0,
+            554.0,
+        );
+    }
+
+    #[test]
+    fn tray_position_clamps_to_top_left_work_area_margin() {
+        let geom = TrayGeom {
+            cursor: (5, 5),
+            work: (0, 0, 1920, 1080),
+            dpi: 96,
+        };
+        assert_pos(tray_position(&geom, Vec2::new(TRAY_W, TRAY_H)), 8.0, 8.0);
+    }
+
+    #[test]
+    fn tray_position_clamps_to_bottom_right_work_area_margin() {
+        let geom = TrayGeom {
+            cursor: (2500, 2000),
+            work: (0, 0, 1920, 1080),
+            dpi: 96,
+        };
+        // max x = 1920 - 384 - 8 = 1528; max y = 1080 - 492 - 8 = 580.
+        assert_pos(
+            tray_position(&geom, Vec2::new(TRAY_W, TRAY_H)),
+            1528.0,
+            580.0,
+        );
+    }
+
+    #[test]
+    fn tray_position_scales_physical_geometry_by_dpi() {
+        // 150% DPI: physical 2880x1620 work area -> logical 1920x1080.
+        let geom = TrayGeom {
+            cursor: (1833, 1033),
+            work: (0, 0, 2880, 1620),
+            dpi: 144,
+        };
+        // logical cursor = (1222, 688.667); pos = (828, 182.667).
+        assert_pos(
+            tray_position(&geom, Vec2::new(TRAY_W, TRAY_H)),
+            828.0,
+            688.666_7 - TRAY_H - 14.0,
+        );
+    }
+
+    #[test]
+    fn tray_position_keeps_multi_monitor_work_offset() {
+        // Secondary monitor starts at x=1920; cursor near its right edge.
+        let geom = TrayGeom {
+            cursor: (3700, 100),
+            work: (1920, 0, 1920, 1080),
+            dpi: 96,
+        };
+        // x = 3700 - 384 - 10 = 3306 (within [1928, 3448]); y clamps to 8.
+        assert_pos(tray_position(&geom, Vec2::new(TRAY_W, TRAY_H)), 3306.0, 8.0);
+    }
+
+    #[test]
+    fn tray_position_floors_scale_at_100_percent() {
+        // dpi 48 -> 0.5 raw scale, floored to 1.0 like the original code.
+        let geom = TrayGeom {
+            cursor: (1800, 1060),
+            work: (0, 0, 1920, 1080),
+            dpi: 48,
+        };
+        assert_pos(
+            tray_position(&geom, Vec2::new(TRAY_W, TRAY_H)),
+            1406.0,
+            554.0,
+        );
+    }
+
+    #[test]
+    fn tray_position_handles_work_area_smaller_than_panel() {
+        let geom = TrayGeom {
+            cursor: (150, 150),
+            work: (0, 0, 300, 300),
+            dpi: 96,
+        };
+        // Upper clamp collapses to the min clamp: both axes pin to +8.
+        assert_pos(tray_position(&geom, Vec2::new(TRAY_W, TRAY_H)), 8.0, 8.0);
+    }
+
+    // -- theme resolution --------------------------------------------------
+
+    #[test]
+    fn resolve_dark_pref_honours_explicit_theme() {
+        assert!(!resolve_dark_pref(Theme::Light, Some(egui::Theme::Dark)));
+        assert!(!resolve_dark_pref(Theme::Light, None));
+        assert!(resolve_dark_pref(Theme::Dark, Some(egui::Theme::Light)));
+        assert!(resolve_dark_pref(Theme::Dark, None));
+    }
+
+    #[test]
+    fn resolve_dark_pref_system_follows_os_with_dark_default() {
+        assert!(resolve_dark_pref(Theme::System, Some(egui::Theme::Dark)));
+        assert!(!resolve_dark_pref(Theme::System, Some(egui::Theme::Light)));
+        assert!(resolve_dark_pref(Theme::System, None));
+    }
+
+    #[test]
+    fn resolve_dark_wrapper_uses_context_system_theme() {
+        let ctx = egui::Context::default();
+        assert!(!resolve_dark(Theme::Light, &ctx));
+        assert!(resolve_dark(Theme::Dark, &ctx));
+        // A fresh context reports no system theme -> dark fallback.
+        assert!(resolve_dark(Theme::System, &ctx));
+    }
+
+    // -- accelerator_key_name ---------------------------------------------
+
+    #[test]
+    fn accelerator_key_name_maps_special_keys() {
+        assert_eq!(accelerator_key_name(Key::Escape).as_deref(), Some("Esc"));
+        assert_eq!(accelerator_key_name(Key::ArrowUp).as_deref(), Some("Up"));
+        assert_eq!(
+            accelerator_key_name(Key::ArrowDown).as_deref(),
+            Some("Down")
+        );
+        assert_eq!(
+            accelerator_key_name(Key::ArrowLeft).as_deref(),
+            Some("Left")
+        );
+        assert_eq!(
+            accelerator_key_name(Key::ArrowRight).as_deref(),
+            Some("Right")
+        );
+        assert_eq!(accelerator_key_name(Key::Space).as_deref(), Some("Space"));
+        assert_eq!(accelerator_key_name(Key::Enter).as_deref(), Some("Enter"));
+        assert_eq!(accelerator_key_name(Key::Tab).as_deref(), Some("Tab"));
+        assert_eq!(
+            accelerator_key_name(Key::Backspace).as_deref(),
+            Some("Backspace")
+        );
+        assert_eq!(accelerator_key_name(Key::Delete).as_deref(), Some("Delete"));
+        assert_eq!(accelerator_key_name(Key::Insert).as_deref(), Some("Insert"));
+        assert_eq!(accelerator_key_name(Key::Home).as_deref(), Some("Home"));
+        assert_eq!(accelerator_key_name(Key::End).as_deref(), Some("End"));
+        assert_eq!(accelerator_key_name(Key::PageUp).as_deref(), Some("PageUp"));
+        assert_eq!(
+            accelerator_key_name(Key::PageDown).as_deref(),
+            Some("PageDown")
+        );
+    }
+
+    #[test]
+    fn accelerator_key_name_maps_letters_digits_and_function_keys() {
+        assert_eq!(accelerator_key_name(Key::A).as_deref(), Some("A"));
+        assert_eq!(accelerator_key_name(Key::S).as_deref(), Some("S"));
+        assert_eq!(accelerator_key_name(Key::Num0).as_deref(), Some("0"));
+        assert_eq!(accelerator_key_name(Key::Num7).as_deref(), Some("7"));
+        assert_eq!(accelerator_key_name(Key::F1).as_deref(), Some("F1"));
+        assert_eq!(accelerator_key_name(Key::F12).as_deref(), Some("F12"));
+        assert_eq!(accelerator_key_name(Key::F24).as_deref(), Some("F24"));
+    }
+
+    #[test]
+    fn accelerator_key_name_rejects_unmapped_keys() {
+        // Punctuation, out-of-range function keys and media keys are not
+        // valid accelerators in `parse_hotkey`.
+        assert_eq!(accelerator_key_name(Key::Comma), None);
+        assert_eq!(accelerator_key_name(Key::Slash), None);
+        assert_eq!(accelerator_key_name(Key::Minus), None);
+        assert_eq!(accelerator_key_name(Key::F25), None);
+        assert_eq!(accelerator_key_name(Key::BrowserBack), None);
+        assert_eq!(accelerator_key_name(Key::MediaPlayPause), None);
+        assert_eq!(accelerator_key_name(Key::ShiftLeft), None);
+    }
+
+    // -- Tab::parse/id round-trip -----------------------------------------
+
+    #[test]
+    fn tab_ids_round_trip_through_parse() {
+        for tab in ALL_TABS {
+            assert_eq!(Tab::parse(tab.id()), tab, "round-trip for {tab:?}");
+        }
+        // Every id is unique.
+        for (i, a) in ALL_TABS.iter().enumerate() {
+            for b in &ALL_TABS[i + 1..] {
+                assert_ne!(a.id(), b.id());
+            }
+        }
+    }
+
+    #[test]
+    fn tab_parse_accepts_legacy_alias_and_falls_back_to_scroll() {
+        assert_eq!(Tab::parse("game_mode"), Tab::GameMode);
+        assert_eq!(Tab::parse("gamemode"), Tab::GameMode);
+        assert_eq!(Tab::parse("unknown"), Tab::Scroll);
+        assert_eq!(Tab::parse(""), Tab::Scroll);
+        assert_eq!(Tab::parse("SCROLL"), Tab::Scroll);
+    }
+
+    // -- format_* helpers --------------------------------------------------
+
+    #[test]
+    fn format_int_groups_thousands_and_rounds() {
+        assert_eq!(format_int(0.0), "0");
+        assert_eq!(format_int(999.0), "999");
+        assert_eq!(format_int(1000.0), "1,000");
+        assert_eq!(format_int(1234567.0), "1,234,567");
+        assert_eq!(format_int(-1234.0), "-1,234");
+        assert_eq!(format_int(999.6), "1,000");
+        assert_eq!(format_int(-0.4), "0");
+    }
+
+    #[test]
+    fn format_distance_switches_to_megapixels() {
+        assert_eq!(format_distance(0.0), "0 px");
+        assert_eq!(format_distance(999_999.0), "999,999 px");
+        assert_eq!(format_distance(1_000_000.0), "1.00 M px");
+        assert_eq!(format_distance(1_234_567.0), "1.23 M px");
+        assert_eq!(format_distance(2_000_000.0), "2.00 M px");
+    }
+
+    #[test]
+    fn format_duration_picks_seconds_minutes_or_hours() {
+        assert_eq!(format_duration(0), "0s");
+        assert_eq!(format_duration(999), "0s");
+        assert_eq!(format_duration(59_999), "59s");
+        assert_eq!(format_duration(60_000), "1m 00s");
+        assert_eq!(format_duration(125_000), "2m 05s");
+        assert_eq!(format_duration(3_600_000), "1h 00m");
+        assert_eq!(format_duration(3_725_000), "1h 02m");
+        assert_eq!(format_duration(86_400_000), "24h 00m");
+    }
+
+    // -- sync state machine helpers ---------------------------------------
+
+    #[test]
+    fn client_save_action_debounces_fresh_edits() {
+        let now = abs_time(1_000);
+        // Fresh edit (<150 ms, no retry deadline): wake when debounce expires.
+        assert_eq!(
+            client_save_action(now, Some(now - Duration::from_millis(20)), None),
+            ClientSaveAction::Wait(Duration::from_millis(130))
+        );
+        // Mid-debounce (>80 ms from ready): the 80 ms fallback poll wins.
+        assert_eq!(
+            client_save_action(now, Some(now - Duration::from_millis(100)), None),
+            ClientSaveAction::Wait(Duration::from_millis(80))
+        );
+        // Debounce window just elapsed but no retry pending: save now.
+        assert_eq!(
+            client_save_action(now, Some(now - Duration::from_millis(150)), None),
+            ClientSaveAction::SaveNow
+        );
+        // Missing dirty timestamp is treated as debounce-ready.
+        assert_eq!(
+            client_save_action(now, None, None),
+            ClientSaveAction::SaveNow
+        );
+    }
+
+    #[test]
+    fn client_save_action_respects_retry_backoff_and_minimum_wait() {
+        let now = abs_time(5_000);
+        // Failure backoff far in the future wins over the debounce window.
+        assert_eq!(
+            client_save_action(
+                now,
+                Some(now - Duration::from_millis(1_000)),
+                Some(now + Duration::from_millis(500)),
+            ),
+            ClientSaveAction::Wait(Duration::from_millis(500))
+        );
+        // Backoff already elapsed and debounce done: save now.
+        assert_eq!(
+            client_save_action(
+                now,
+                Some(now - Duration::from_millis(1_000)),
+                Some(now - Duration::from_millis(1)),
+            ),
+            ClientSaveAction::SaveNow
+        );
+        // Backoff elapsed while debounce still pending: debounce wait wins.
+        assert_eq!(
+            client_save_action(
+                now,
+                Some(now - Duration::from_millis(140)),
+                Some(now - Duration::from_millis(10)),
+            ),
+            ClientSaveAction::Wait(Duration::from_millis(40))
+        );
+        // Retry deadline 10 ms away: clamp up to the 40 ms minimum repaint wait.
+        assert_eq!(
+            client_save_action(
+                now,
+                Some(now - Duration::from_millis(1_000)),
+                Some(now + Duration::from_millis(10)),
+            ),
+            ClientSaveAction::Wait(Duration::from_millis(40))
+        );
+    }
+
+    #[test]
+    fn client_poll_due_uses_220ms_boundary() {
+        assert_eq!(CLIENT_POLL_INTERVAL, Duration::from_millis(220));
+        let last = abs_time(0);
+        assert!(!client_poll_due(last, last));
+        assert!(!client_poll_due(last, last + Duration::from_millis(219)));
+        assert!(client_poll_due(last, last + Duration::from_millis(220)));
+        assert!(client_poll_due(last, last + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn sync_timing_constants_match_documented_budgets() {
+        assert_eq!(CLIENT_SAVE_LOCK_TIMEOUT, Duration::from_millis(250));
+        assert_eq!(CLIENT_SAVE_DEBOUNCE, Duration::from_millis(150));
+        assert_eq!(CLIENT_SAVE_MIN_WAIT, Duration::from_millis(40));
+    }
+
+    #[test]
+    fn normalize_daily_stats_keeps_same_day_and_resets_stale_day() {
+        let mut stats = DailyStats::new("2026-12-18");
+        stats.total_notches = 7;
+        stats.total_scroll_distance_px = 123.0;
+        stats.record_distance("notepad.exe", 50.0);
+
+        let same = normalize_daily_stats(stats.clone(), "2026-12-18");
+        assert_eq!(same, stats);
+
+        let rolled = normalize_daily_stats(stats, "2026-12-19");
+        assert_eq!(rolled.date, "2026-12-19");
+        assert_eq!(rolled.total_notches, 0);
+        assert_eq!(rolled.total_scroll_distance_px, 0.0);
+        assert!(rolled.app_distances.is_empty());
+    }
+
+    #[test]
+    fn ui_request_label_covers_both_requests() {
+        assert_eq!(ui_request_label(&UiRequest::ShowSettings), "settings");
+        assert_eq!(
+            ui_request_label(&UiRequest::ShowTray {
+                cursor: (10, 20),
+                work: (0, 0, 1920, 1080),
+                dpi: 96,
+            }),
+            "tray"
+        );
+    }
+
+    #[test]
+    fn ui_request_file_round_trips_through_memory_and_json() {
+        let settings = UiRequestFile::from_request(&UiRequest::ShowSettings);
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap(),
+            serde_json::json!({ "kind": "settings" })
+        );
+        assert!(matches!(settings.into_request(), UiRequest::ShowSettings));
+
+        let tray = UiRequestFile::from_request(&UiRequest::ShowTray {
+            cursor: (11, 22),
+            work: (1, 2, 3, 4),
+            dpi: 144,
+        });
+        let json = serde_json::to_string(&tray).unwrap();
+        let back: UiRequestFile = serde_json::from_str(&json).unwrap();
+        match back.into_request() {
+            UiRequest::ShowTray { cursor, work, dpi } => {
+                assert_eq!((cursor, work, dpi), ((11, 22), (1, 2, 3, 4), 144));
+            }
+            UiRequest::ShowSettings => panic!("tray request decoded as settings"),
+        }
+    }
+
+    #[test]
+    fn ui_request_file_write_and_read_round_trip() {
+        let path = std::env::temp_dir().join(format!(
+            "smoothscroll-ui-request-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let request = UiRequestFile::from_request(&UiRequest::ShowSettings);
+        assert!(request.write(&path));
+        let read = UiRequestFile::read(&path).expect("written request readable");
+        assert!(matches!(read.into_request(), UiRequest::ShowSettings));
+        let raw = std::fs::read_to_string(&path).expect("read request file");
+        let parsed: UiRequestFile = serde_json::from_str(&raw).expect("parse request file");
+        assert!(matches!(parsed.into_request(), UiRequest::ShowSettings));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // -- A/B demo simulation ----------------------------------------------
+
+    #[test]
+    fn demo_scenario_events_are_monotonic_and_deterministic() {
+        let single = DemoScenario::Single.events();
+        assert_eq!(single, vec![(0.0, -120.0)]);
+        let rolling = DemoScenario::Rolling.events();
+        assert_eq!(rolling.len(), 12);
+        assert!(rolling.windows(2).all(|w| w[1].0 > w[0].0));
+        assert!(rolling.iter().all(|(_, d)| *d == -120.0));
+        let flick = DemoScenario::Flick.events();
+        assert_eq!(
+            flick,
+            vec![
+                (0.0, -120.0),
+                (60.0, -120.0),
+                (100.0, -120.0),
+                (120.0, -120.0)
+            ]
+        );
+        let reversal = DemoScenario::Reversal.events();
+        assert_eq!(reversal.len(), 10);
+        assert!(reversal[..5].iter().all(|(_, d)| *d < 0.0));
+        assert!(reversal[5..].iter().all(|(_, d)| *d > 0.0));
+        assert!(reversal.windows(2).all(|w| w[1].0 > w[0].0));
+        assert_eq!(
+            DemoScenario::ALL.map(|s| s.key()),
+            ["demo_single", "demo_rolling", "demo_reversal", "demo_flick"]
+        );
+    }
+
+    #[test]
+    fn simulate_is_deterministic_and_series_is_consistent() {
+        let settings = AppSettings::default();
+        for scenario in DemoScenario::ALL {
+            for reference in [true, false] {
+                let a = simulate(&settings, scenario, reference, true);
+                let b = simulate(&settings, scenario, reference, true);
+                assert_eq!(a, b, "simulation must be deterministic ({scenario:?})");
+                assert!(!a.series.is_empty());
+                assert!(a.n_rows > 0);
+                assert!(
+                    a.series.windows(2).all(|w| w[1].0 > w[0].0),
+                    "series time must strictly increase"
+                );
+                assert!((a.series[0].0 - 1000.0 / 120.0).abs() < 1e-9);
+                assert!((a.total - a.series.last().unwrap().1).abs() < 1e-9);
+                assert!(a.settle_ms <= a.series.last().unwrap().0 + 1e-9);
+                // first_output is the first non-zero emitted tick delta.
+                let mut first_nonzero = None;
+                let mut prev = 0.0;
+                for (_, value) in &a.series {
+                    let delta = value - prev;
+                    if delta != 0.0 {
+                        first_nonzero = Some(delta.round() as i32);
+                        break;
+                    }
+                    prev = *value;
+                }
+                assert_eq!(a.first_output, first_nonzero);
+                // Every demo starts with a downward notch.
+                assert!(a.first_output.is_some_and(|d| d < 0));
+            }
+        }
+    }
+
+    #[test]
+    fn simulate_reference_and_advanced_paths_differ() {
+        let settings = AppSettings::default();
+        for scenario in DemoScenario::ALL {
+            let reference = simulate(&settings, scenario, true, true);
+            let advanced = simulate(&settings, scenario, false, true);
+            let basic = simulate(&settings, scenario, false, false);
+            assert!(reference.total.abs() > 0.0);
+            assert!(advanced.total.abs() > 0.0);
+            assert!(basic.total.abs() > 0.0);
+            // Reference resets motion options to legacy; the advanced path keeps
+            // the settings' V3 physics, so their series must not be identical.
+            assert_ne!(
+                reference.series, advanced.series,
+                "reference and advanced must use different engine paths ({scenario:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn simulate_rolling_scrolls_further_than_single_notch() {
+        let settings = AppSettings::default();
+        for reference in [true, false] {
+            let single = simulate(&settings, DemoScenario::Single, reference, true);
+            let rolling = simulate(&settings, DemoScenario::Rolling, reference, true);
+            assert!(
+                rolling.total.abs() > single.total.abs(),
+                "12 rolling notches must travel further than one (reference={reference})"
+            );
+            assert!(rolling.settle_ms > single.settle_ms);
+        }
+    }
+
+    #[test]
+    fn simulate_ignores_disabled_setting() {
+        let mut settings = AppSettings::default();
+        settings.enabled = false;
+        let reference = simulate(&settings, DemoScenario::Single, true, true);
+        let advanced = simulate(&settings, DemoScenario::Single, false, true);
+        assert!(reference.total.abs() > 0.0);
+        assert!(advanced.total.abs() > 0.0);
+    }
+
+    #[test]
+    fn ab_state_sync_caches_until_inputs_change() {
+        let settings = AppSettings::default();
+        let mut ab = AbState::new();
+        assert_eq!(ab.scenario, DemoScenario::Rolling);
+        assert!(ab.include_advanced);
+        assert!(!ab.playing);
+        assert!(ab.a.is_none() && ab.b.is_none());
+        assert_eq!(ab.duration_ms, 1000.0);
+
+        ab.sync(&settings);
+        let a = ab.a.clone().expect("A simulated");
+        let b = ab.b.clone().expect("B simulated");
+        let expected_duration = a.settle_ms.max(b.settle_ms).max(300.0) + 120.0;
+        assert!((ab.duration_ms - expected_duration).abs() < 1e-9);
+        assert!(!ab.playing);
+        assert!(ab.started.is_none());
+        assert!(!ab.key.is_empty());
+
+        // Same inputs: cached result is kept (playback state is preserved).
+        ab.play();
+        assert!(ab.playing);
+        ab.sync(&settings);
+        assert!(ab.playing);
+        assert_eq!(ab.a.as_ref(), Some(&a));
+        assert_eq!(ab.b.as_ref(), Some(&b));
+
+        // Changing the scenario invalidates the cache and stops playback.
+        ab.scenario = DemoScenario::Single;
+        ab.sync(&settings);
+        assert!(!ab.playing);
+        assert!(ab.started.is_none());
+        assert_ne!(ab.key, String::new());
+        let single_a = ab.a.clone().expect("A resimulated");
+        assert_ne!(single_a.series, a.series);
+    }
+
+    #[test]
+    fn ab_state_include_advanced_toggle_resimulates() {
+        let settings = AppSettings::default();
+        let mut ab = AbState::new();
+        ab.sync(&settings);
+        let advanced_b = ab.b.clone().expect("B simulated");
+        ab.include_advanced = false;
+        ab.sync(&settings);
+        let basic_b = ab.b.clone().expect("B resimulated");
+        // Disabling advanced options forces legacy precision / no detent cadence.
+        assert!(!basic_b.series.is_empty());
+        assert!(advanced_b.total.abs() > 0.0);
+        assert!(basic_b.total.abs() > 0.0);
+        assert_ne!(advanced_b, basic_b);
+    }
+
+    #[test]
+    fn ab_state_playhead_clamps_and_stops_at_duration() {
+        let mut ab = AbState::new();
+        // Idle state always reads position 0 and not playing.
+        assert_eq!(ab.playhead(), (0.0, false));
+        assert_eq!(ab.playhead_at(50.0), (0.0, false));
+
+        ab.duration_ms = 500.0;
+        ab.play();
+        assert_eq!(ab.playhead_at(0.0), (0.0, true));
+        assert_eq!(ab.playhead_at(250.0), (250.0, true));
+        assert!(ab.playing);
+        // Reaching or exceeding the duration clamps to the end and stops.
+        assert_eq!(ab.playhead_at(500.0), (500.0, false));
+        assert!(!ab.playing);
+        // Once stopped, later reads report position 0.
+        assert_eq!(ab.playhead_at(600.0), (0.0, false));
+
+        // reset() clears playback without touching the cached results.
+        ab.play();
+        ab.reset();
+        assert!(!ab.playing);
+        assert!(ab.started.is_none());
+        assert_eq!(ab.playhead(), (0.0, false));
+    }
+
+    #[test]
+    fn ab_value_at_interpolates_and_clamps() {
+        let sim = SimResult {
+            series: vec![(10.0, 0.0), (110.0, 10.0), (210.0, 10.0)],
+            total: 10.0,
+            first_output: Some(1),
+            settle_ms: 210.0,
+            n_rows: 3,
+        };
+        // Empty series reads zero.
+        assert_eq!(AbState::value_at(&SimResult::default(), 50.0), 0.0);
+        // Before the first sample clamps to the first value.
+        assert_eq!(AbState::value_at(&sim, 0.0), 0.0);
+        assert_eq!(AbState::value_at(&sim, 10.0), 0.0);
+        // Linear interpolation between samples.
+        assert!((AbState::value_at(&sim, 60.0) - 5.0).abs() < 1e-9);
+        assert_eq!(AbState::value_at(&sim, 110.0), 10.0);
+        // After the last sample clamps to the final value.
+        assert_eq!(AbState::value_at(&sim, 5_000.0), 10.0);
+
+        // Duplicate timestamps take the later sample instead of dividing by 0.
+        let flat = SimResult {
+            series: vec![(0.0, 1.0), (50.0, 2.0), (50.0, 9.0), (100.0, 9.0)],
+            ..SimResult::default()
+        };
+        assert_eq!(AbState::value_at(&flat, 50.0), 9.0);
+    }
+}

@@ -1,29 +1,27 @@
-//! Modal dialogs, onboarding wizard, profile editor/assignment and the pure
-//! in-UI A/B motion simulation.
+//! Modal dialogs, onboarding wizard, profile editor/assignment. The pure A/B
+//! motion simulation lives in `ui/logic.rs` and is re-exported here.
 
 use eframe::egui::{
     self, Align, Align2, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
     Ui, Vec2,
 };
-use smoothscroll_core::engine::ScrollEngine;
-use smoothscroll_core::routing::{
-    resolve_route, Axis, EffectiveConfig, InputSource, RouteFlags, RouteInput,
-};
 use smoothscroll_core::settings::{
-    canonical_process_key, display_process_name, AppSettings, EasingMode, MotionOptions, Precision,
-    ScrollProfile, ShiftWheelBehavior, WheelOutputMode, ALL_MONITORS,
-    DEFAULT_STYLE_ACCELERATION_MAX, DEFAULT_STYLE_ANIMATION_MS, DEFAULT_STYLE_MAX_VELOCITY,
-    DEFAULT_STYLE_STEP_PX, DEFAULT_STYLE_TAIL_RATIO, PROFILE_DISABLED,
+    canonical_process_key, display_process_name, AppSettings, EasingMode, ScrollProfile,
+    ShiftWheelBehavior, WheelOutputMode, ALL_MONITORS, DEFAULT_STYLE_ACCELERATION_MAX,
+    DEFAULT_STYLE_ANIMATION_MS, DEFAULT_STYLE_MAX_VELOCITY, DEFAULT_STYLE_STEP_PX,
+    DEFAULT_STYLE_TAIL_RATIO, PROFILE_DISABLED,
 };
 use smoothscroll_platform as platform;
 use smoothscroll_platform::RunningApp;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::theme::{bold_font, regular_font};
 use super::widgets as w;
 use super::{file_mtime, SmoothApp, ToastKind};
 use crate::shared::Tab;
+
+pub use super::logic::{AbState, DemoScenario};
 
 /// Short settings-lock wait for explicit unlock/reset actions so the frame
 /// thread never stalls for the full 5 s startup budget; on timeout the user gets
@@ -236,247 +234,6 @@ impl BackupState {
             path_input: export.to_string_lossy().into_owned(),
             status: None,
             import_path: String::new(),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// A/B comparison state and pure simulation
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DemoScenario {
-    Single,
-    Rolling,
-    Reversal,
-    Flick,
-}
-
-impl DemoScenario {
-    pub const ALL: [DemoScenario; 4] = [
-        DemoScenario::Single,
-        DemoScenario::Rolling,
-        DemoScenario::Reversal,
-        DemoScenario::Flick,
-    ];
-
-    pub fn key(self) -> &'static str {
-        match self {
-            DemoScenario::Single => "demo_single",
-            DemoScenario::Rolling => "demo_rolling",
-            DemoScenario::Reversal => "demo_reversal",
-            DemoScenario::Flick => "demo_flick",
-        }
-    }
-
-    fn events(self) -> Vec<(f64, f64)> {
-        match self {
-            DemoScenario::Single => vec![(0.0, -120.0)],
-            DemoScenario::Rolling => (0..12).map(|i| (i as f64 * 50.0, -120.0)).collect(),
-            DemoScenario::Reversal => {
-                let mut v: Vec<(f64, f64)> = (0..5).map(|i| (i as f64 * 50.0, -120.0)).collect();
-                v.extend((0..5).map(|i| (250.0 + i as f64 * 50.0, 120.0)));
-                v
-            }
-            DemoScenario::Flick => vec![
-                (0.0, -120.0),
-                (60.0, -120.0),
-                (100.0, -120.0),
-                (120.0, -120.0),
-            ],
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct SimResult {
-    /// Cumulative emitted output at each simulation tick (time ms, cumulative units).
-    pub series: Vec<(f64, f64)>,
-    pub total: f64,
-    pub first_output: Option<i32>,
-    pub settle_ms: f64,
-    pub n_rows: usize,
-}
-
-fn event_times(events: &[(f64, f64)]) -> Vec<f64> {
-    events.iter().map(|(t, _)| *t).collect()
-}
-
-/// Run the same engine used for real input at a logical 120 Hz.
-fn simulate(
-    settings: &AppSettings,
-    scenario: DemoScenario,
-    reference: bool,
-    include_advanced: bool,
-) -> SimResult {
-    let mut s = settings.clone();
-    if reference {
-        s.motion_options = MotionOptions::default();
-        // Reference is the old engine path: legacy ease/precision, no V3.
-    } else if !include_advanced {
-        s.motion_options.precision = Precision::Legacy;
-        s.motion_options.detent_cadence = false;
-        s.motion_options.flick_momentum = false;
-        s.motion_options.cancel_on_reversal = true;
-    }
-    s.enabled = true;
-    let input = RouteInput {
-        process_name: "abi-demo.exe",
-        monitor_device_name: "",
-        monitor_height_px: 1080.0,
-        device_key: None,
-        modifiers: smoothscroll_core::routing::Modifiers::default(),
-        axis: Axis::Vertical,
-        source: InputSource::Wheel,
-        delta: -120,
-        target_elevated: false,
-        target_windows_app: false,
-        os_reduce_motion: false,
-        own_window: false,
-    };
-    let decision = resolve_route(&s, &input);
-    let eff: EffectiveConfig = decision.effective;
-    let events = scenario.events();
-    let times = event_times(&events);
-    let mut engine = ScrollEngine::new();
-    let dt = 1000.0 / 120.0;
-    let mut now = 0.0f64;
-    let mut ei = 0usize;
-    let mut emitted = 0.0f64;
-    let mut series = Vec::new();
-    let mut first_output = None;
-    let mut last_output_ms = 0.0f64;
-    let mut rows = 0usize;
-    let flags = RouteFlags::default();
-    for _ in 0..2400 {
-        now += dt;
-        while ei < events.len() && times[ei] <= now + 1e-9 {
-            engine.on_wheel(
-                Axis::Vertical,
-                events[ei].1,
-                events[ei].0,
-                &eff,
-                &flags,
-                InputSource::Wheel,
-            );
-            ei += 1;
-        }
-        let outs = engine.step(dt, now);
-        for o in &outs {
-            if first_output.is_none() && o.delta != 0 {
-                first_output = Some(o.delta);
-            }
-            emitted += o.delta as f64;
-            rows += 1;
-            last_output_ms = now;
-        }
-        series.push((now, emitted));
-        if ei == events.len() && !engine.has_pending() {
-            break;
-        }
-    }
-    SimResult {
-        series,
-        total: emitted,
-        first_output,
-        settle_ms: last_output_ms,
-        n_rows: rows,
-    }
-}
-
-pub struct AbState {
-    pub scenario: DemoScenario,
-    pub include_advanced: bool,
-    pub playing: bool,
-    pub started: Option<Instant>,
-    key: String,
-    pub a: Option<SimResult>,
-    pub b: Option<SimResult>,
-    pub duration_ms: f64,
-}
-
-impl AbState {
-    pub fn new() -> Self {
-        Self {
-            scenario: DemoScenario::Rolling,
-            include_advanced: true,
-            playing: false,
-            started: None,
-            key: String::new(),
-            a: None,
-            b: None,
-            duration_ms: 1000.0,
-        }
-    }
-
-    pub fn sync(&mut self, settings: &AppSettings) {
-        let key = format!(
-            "{}|{}|{}",
-            self.scenario.key(),
-            self.include_advanced,
-            serde_json::to_string(settings).unwrap_or_default()
-        );
-        if key == self.key && self.a.is_some() && self.b.is_some() {
-            return;
-        }
-        self.key = key;
-        let a = simulate(settings, self.scenario, true, self.include_advanced);
-        let b = simulate(settings, self.scenario, false, self.include_advanced);
-        self.duration_ms = a.settle_ms.max(b.settle_ms).max(300.0) + 120.0;
-        self.a = Some(a);
-        self.b = Some(b);
-        self.playing = false;
-        self.started = None;
-    }
-
-    pub fn play(&mut self) {
-        self.playing = true;
-        self.started = Some(Instant::now());
-    }
-
-    pub fn reset(&mut self) {
-        self.playing = false;
-        self.started = None;
-    }
-
-    /// Playback position (ms) and whether still playing.
-    pub fn playhead(&mut self) -> (f64, bool) {
-        if !self.playing {
-            return (0.0, false);
-        }
-        let elapsed = self
-            .started
-            .map(|s| s.elapsed().as_secs_f64() * 1000.0)
-            .unwrap_or(0.0);
-        if elapsed >= self.duration_ms {
-            self.playing = false;
-            (self.duration_ms, false)
-        } else {
-            (elapsed, true)
-        }
-    }
-
-    pub fn value_at(sim: &SimResult, t_ms: f64) -> f64 {
-        if sim.series.is_empty() {
-            return 0.0;
-        }
-        if t_ms <= sim.series[0].0 {
-            return sim.series[0].1;
-        }
-        let last = sim.series[sim.series.len() - 1];
-        if t_ms >= last.0 {
-            return last.1;
-        }
-        let idx = sim.series.partition_point(|(t, _)| *t <= t_ms);
-        if idx == 0 {
-            return sim.series[0].1;
-        }
-        let (t0, v0) = sim.series[idx - 1];
-        let (t1, v1) = sim.series[idx];
-        if (t1 - t0).abs() < 1e-9 {
-            v1
-        } else {
-            v0 + (v1 - v0) * ((t_ms - t0) / (t1 - t0))
         }
     }
 }

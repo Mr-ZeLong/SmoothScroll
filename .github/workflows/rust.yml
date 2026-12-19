@@ -53,5 +53,7 @@ jobs:
           workspaces: '.'
       - name: Workspace check (all targets)
         run: cargo check --workspace --all-targets --locked
+      - name: Platform unit tests (mutex / file lock / process / window helpers)
+        run: cargo test -p smoothscroll-platform --lib --locked -- --test-threads=1
       - name: App unit tests (config / lock / runtime)
         run: cargo test -p smoothscroll-app --locked -- --test-threads=1

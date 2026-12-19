@@ -432,7 +432,8 @@ and `scripts/windows-env.sh`.
 source scripts/windows-env.sh
 cargo build --release                # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
 cargo test -p smoothscroll-core      # 81 unit tests + 174 vectors, native Linux
-cargo test -p smoothscroll-app       # 31 app unit tests (Windows)
+cargo test -p smoothscroll-platform --lib   # 4 platform primitive tests (Windows)
+cargo test -p smoothscroll-app       # 32 app unit tests (Windows)
 cargo build --release -p smoothscroll-platform --bin platform_probe
 # deploy/run helper (copies to E:\SmoothScrollTest\<name>, screenshots, memory, stops exact PID):
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
@@ -443,6 +444,16 @@ On Windows with a Rust toolchain, `cargo build --release` also works directly
 `panic = "unwind"` (so the `catch_unwind` guards around hook/tray/hotkey/UI
 callbacks stay effective; +0.35% size vs thin+abort). The bundled toolchain is
 pinned to 1.100.1 and the effective MSRV is 1.95 (eframe/egui 0.38.1).
+
+`crates/smoothscroll-app/build.rs` embeds the PE resources: `app.ico`
+(32/64/128 px, generated from the RGBA assets by `scripts/gen-app-ico.py`),
+VERSIONINFO (2.0.0) and the manifest (`asInvoker`, PerMonitorV2,
+`longPathAware`, supportedOS 7–11). It uses `windres` for the GNU cross build
+(wrapping the available `gcc-posix` with `-E -x c` as its preprocessor) and
+auto-detects `rc.exe` from the Windows SDK for MSVC; if neither is available
+the build warns and links without resources. Verify with
+`objdump -h` (`.rsrc`) and PowerShell `(Get-Item exe).VersionInfo` /
+`ExtractAssociatedIcon`.
 
 ### CLI flags
 
@@ -494,6 +505,17 @@ accept/ignore paths, random icon-id callback validation, per-instance tray
 class isolation, display/power notification events, hook liveness probe
 (zero-delta then net-zero ±1 fallback) and slow-callback telemetry, and
 slow-double-click suppression.
+
+**Platform unit tests — 4/4 pass** (`cargo test -p smoothscroll-platform
+--lib`): named-mutex acquire/timeout/release, file-lock contention/timeout,
+`process_alive` (self/0/absent), and best-effort foreground/window helpers.
+**App unit tests — 32/32 pass** on Windows: settings load/save/merge/lock
+(including short-timeout WouldBlock), poll two-tick corrupt handling,
+write-lock/migration, i18n, runtime PID helpers.
+
+The app crate has no `windows` dependency or raw Win32 FFI: settings lock,
+`process_alive`, `allow_any_foreground` and window activation call the
+platform crate; only `raw-window-handle`/`winit` remain for the egui window.
 
 **End-to-end on Windows** (real `smoothscroll-app.exe`, deployed build,
 injected wheel into a purpose-built `WM_MOUSEWHEEL` target named `cs2.exe` so

@@ -149,7 +149,8 @@ source scripts/windows-env.sh
 cargo build --release --locked
 # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
 CARGO_BUILD_TARGET= cargo test -p smoothscroll-core --locked  # 81 unit tests + 174 golden vectors (Linux host)
-cargo test -p smoothscroll-app --locked                       # 31 app unit tests (run on Windows)
+cargo test -p smoothscroll-platform --lib --locked            # 4 platform unit tests (run on Windows)
+cargo test -p smoothscroll-app --locked                       # 32 app unit tests (run on Windows)
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
 ```
 
@@ -166,6 +167,14 @@ Rust CI (`.github/workflows/rust.yml`) runs `cargo fmt --check`,
 Windows artifacts. The platform probe (`cargo run --release -p
 smoothscroll-platform --bin platform_probe`) and the scripts in `scripts/` are
 manual release gates: they need an unlocked desktop / running runtime.
+
+The executable embeds an app icon (`assets/icons/app.ico`, regenerated from
+the raw RGBA assets with `scripts/gen-app-ico.py`), VERSIONINFO (2.0.0) and a
+manifest (`asInvoker`, PerMonitorV2 DPI, `longPathAware`, Windows 7–11
+`supportedOS`). `crates/smoothscroll-app/build.rs` compiles them with
+`windres` (GNU cross build; uses the `gcc-posix` preprocessor) or `rc.exe`
+(MSVC, auto-detected from the Windows SDK); if neither is found the build
+warns and links without resources.
 
 The config directory defaults to `%APPDATA%\SmoothScroll\SmoothScroll\config`
 and can be overridden with `--config-dir <path>`. Useful flags: `--minimized`,

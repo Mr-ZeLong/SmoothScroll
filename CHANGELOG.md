@@ -37,6 +37,15 @@ Tauri history.
   scratch deploy/report harness, `scripts/win-capture.ps1`.
 - Rust CI (core tests + fmt + clippy on Linux, workspace check + app tests on
   Windows) and tag-driven Windows release zip + `SHA256SUMS`; `v2.0.0` tag.
+- Windows PE resources via `crates/smoothscroll-app/build.rs` (windres for
+  GNU, auto-detected `rc.exe` for MSVC): multi-size app icon (`app.ico`,
+  generated from the RGBA assets by `scripts/gen-app-ico.py`), VERSIONINFO
+  (2.0.0, product/file description, original filename) and a manifest
+  (`asInvoker`, PerMonitorV2 DPI, `longPathAware`, Windows 7–11
+  `supportedOS`).
+- Platform primitives + unit tests (`NamedMutex`/`FileLock`/`process_alive`/
+  foreground/window activation helpers): 4 platform tests run on Windows CI;
+  app tests now 32.
 
 ### Changed
 - Default feel is the single Xiaomi-tuned Physics profile; WeChat uses the
@@ -49,6 +58,13 @@ Tauri history.
   temporary `%LOCALAPPDATA%\Programs\SmoothScroll` relocation was reverted by
   user preference); HKCU Run is reconciled automatically to the current exe.
   `scripts/uninstall.ps1` backs up config before removal.
+- App crate no longer depends on the `windows` crate or raw Win32 FFI
+  (settings lock, process check and window activation live in the platform
+  crate); dead in-process UI event channel/write-only state removed. UI
+  saves/dialogs use a 250 ms settings-lock timeout (runtime toggle 300 ms) and
+  defer to existing retry/backoff instead of blocking; settings polling is
+  non-blocking with two-tick corrupt-file confirmation (no half-write backup
+  churn).
 
 ### Fixed
 - System-wide idle freezes from continuous 160 Hz `DwmFlush` (idle-gated pacer

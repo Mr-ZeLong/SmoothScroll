@@ -1,8 +1,10 @@
 //! Notification-area icon on a dedicated thread.
 //!
 //! The tray host is a hidden top-level window whose class is
-//! [`crate::TRAY_WINDOW_CLASS`]; that class is how a second instance finds the
-//! running app (`FindWindowW` + `TRAY_SHOW_SETTINGS_MESSAGE`).
+//! [`crate::TRAY_WINDOW_CLASS`] (or `SmoothScrollTrayHostNative_<instance>` for
+//! a per-config-dir instance, see [`spawn_tray_with_cookie_and_instance`]); the
+//! class is how a second instance / the UI child finds the running app
+//! (`FindWindowW` + `TRAY_SHOW_SETTINGS_MESSAGE`).
 //!
 //! Classic (non-`NOTIFYICON_VERSION_4`) callback messages are handled:
 //! * `WM_LBUTTONUP` arms a timer sized to the system double-click time
@@ -10,6 +12,8 @@
 //! * `WM_LBUTTONDBLCLK` cancels the timer, emits `LeftDoubleClick` and ignores
 //!   the trailing `WM_LBUTTONUP` that Windows sends after a double click.
 //! * `WM_RBUTTONUP` emits `RightClick { x, y }` from `GetCursorPos`.
+//!   Callbacks are accepted only when `wParam` equals this launch's random
+//!   icon id (see [`crate::TrayIcon::icon_id`]); other ids are ignored.
 //! * `TaskbarCreated` (Explorer restart) re-adds the icon.
 //! * `TRAY_SHOW_SETTINGS_MESSAGE` emits `OpenSettings`; `TRAY_QUIT_MESSAGE`
 //!   emits `Quit`. Both are accepted only when `wParam` equals the cookie the
@@ -17,22 +21,30 @@
 //!   uses cookie 0, so it accepts only `wParam == 0`). A mismatched cookie is
 //!   ignored silently — a forged `Quit`/`OpenSettings` post from another
 //!   process needs the per-launch cookie.
+//! * System notifications (best-effort WTS registration + default broadcast
+//!   messages): `WM_WTSSESSION_CHANGE` unlock → `SessionUnlocked`;
+//!   `WM_DISPLAYCHANGE` → `DisplayChanged`; `WM_POWERBROADCAST` resume
+//!   (`PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`) → `SystemResume`.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::core::{BOOL, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::core::{BOOL, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{
+    FreeLibrary, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::{
@@ -42,15 +54,16 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadIconW, PostMessageW,
-    PostQuitMessage, PostThreadMessageW, RegisterWindowMessageW, SetTimer, TranslateMessage, HICON,
-    ICONINFO, IDI_APPLICATION, MSG, WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    PostQuitMessage, PostThreadMessageW, RegisterWindowMessageW, SetTimer, TranslateMessage,
+    HICON, ICONINFO, IDI_APPLICATION, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE,
+    WNDCLASSEXW, WS_OVERLAPPED, WTS_SESSION_UNLOCK,
 };
 
 use crate::util::{init_dpi_awareness, lock, register_window_class, wide, win32_error_text};
 use crate::{TrayEvent, TrayIcon};
 
-const TRAY_ICON_ID: u32 = 0x5343;
 /// Callback message for the classic tray notifications (WM_APP + 0x53).
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 0x53;
 /// Internal: `set_tooltip` posts this to the tray thread.
@@ -63,6 +76,118 @@ const MAX_LEFT_CLICK_DELAY_MS: u32 = 2000;
 /// Extra margin beyond the system double-click time so the shell's
 /// `WM_LBUTTONDBLCLK` always reaches us before the single-click timer fires.
 const LEFT_CLICK_MARGIN_MS: u32 = 15;
+/// `NOTIFY_FOR_THIS_SESSION` for `WTSRegisterSessionNotification`.
+const WTS_NOTIFY_FOR_THIS_SESSION: u32 = 0;
+
+/// Counter mixed into [`random_icon_id`] so two icons spawned in the same
+/// clock tick / process still differ.
+static ICON_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Window class for a tray instance: the default class when `instance` is
+/// empty, otherwise `SmoothScrollTrayHostNative_<instance>`.
+///
+/// `instance` is expected to be a short hex/config identifier from the app;
+/// characters outside ASCII alphanumeric / `_` / `-` are dropped and the suffix
+/// is capped at 64 chars so a bad config value cannot produce an invalid or
+/// oversized window class. An instance that sanitizes to empty falls back to
+/// the default class.
+pub(crate) fn window_class(instance: &str) -> String {
+    let suffix: String = instance
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(64)
+        .collect();
+    if suffix.is_empty() {
+        crate::TRAY_WINDOW_CLASS.to_owned()
+    } else {
+        format!("{}_{}", crate::TRAY_WINDOW_CLASS, suffix)
+    }
+}
+
+/// Per-launch random non-zero tray icon id (`NOTIFYICONDATA.uID`).
+///
+/// Seeded from the wall clock (nanos), process id and a monotonic counter, then
+/// mixed with splitmix64 so icons in one process/launch differ; never zero.
+/// Used both as the shell icon id and as the value the classic callback
+/// carries in `wParam` (mismatches are ignored).
+fn random_icon_id() -> u32 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let counter = ICON_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut x = nanos
+        ^ ((std::process::id() as u64) << 32)
+        ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let id = (x as u32) ^ ((x >> 32) as u32);
+    if id == 0 {
+        1
+    } else {
+        id
+    }
+}
+
+type WtsRegisterSessionFn = unsafe extern "system" fn(HWND, u32) -> i32;
+type WtsUnregisterSessionFn = unsafe extern "system" fn(HWND) -> i32;
+
+/// Resolve an export from a dynamically loaded `wtsapi32.dll`; `None` when the
+/// DLL or export is unavailable. Caller must `FreeLibrary` the returned module
+/// after calling the function.
+fn wts_load_proc(name: &[u8]) -> Option<(HMODULE, unsafe extern "system" fn() -> isize)> {
+    // SAFETY: the DLL name is NUL-terminated and the returned module stays
+    // loaded until the caller frees it; the proc pointer is used only while the
+    // module is loaded.
+    unsafe {
+        let dll = wide("wtsapi32.dll");
+        let module = LoadLibraryW(PCWSTR(dll.as_ptr())).ok()?;
+        if module.0.is_null() {
+            return None;
+        }
+        match GetProcAddress(module, PCSTR(name.as_ptr())) {
+            Some(proc) => Some((module, proc)),
+            None => {
+                let _ = FreeLibrary(module);
+                None
+            }
+        }
+    }
+}
+
+/// Best-effort `WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION)`.
+///
+/// `wtsapi32.dll` is loaded dynamically (no link-time dependency): if it or the
+/// export is unavailable, unlock notifications simply never arrive while
+/// everything else works. Returns true when registration succeeded.
+fn wts_register_session_notification(hwnd: HWND) -> bool {
+    // SAFETY: the resolved export has the documented signature and the module
+    // is kept loaded across the call (the registration is kernel-side).
+    unsafe {
+        let Some((module, proc)) = wts_load_proc(b"WTSRegisterSessionNotification\0") else {
+            return false;
+        };
+        let register: WtsRegisterSessionFn = std::mem::transmute(proc);
+        let ok = register(hwnd, WTS_NOTIFY_FOR_THIS_SESSION) != 0;
+        let _ = FreeLibrary(module);
+        ok
+    }
+}
+
+/// Best-effort `WTSUnRegisterSessionNotification(hwnd)` (mirrors registration).
+fn wts_unregister_session_notification(hwnd: HWND) {
+    // SAFETY: same contract as `wts_register_session_notification`.
+    unsafe {
+        let Some((module, proc)) = wts_load_proc(b"WTSUnRegisterSessionNotification\0") else {
+            return;
+        };
+        let unregister: WtsUnregisterSessionFn = std::mem::transmute(proc);
+        let _ = unregister(hwnd);
+        let _ = FreeLibrary(module);
+    }
+}
 
 /// Delay before a single left click is emitted as `LeftClick`.
 ///
@@ -89,6 +214,9 @@ struct TrayState {
     hwnd: HWND,
     icon: HICON,
     icon_owned: bool,
+    /// Per-launch random icon id: `NOTIFYICONDATA.uID` and the value classic
+    /// tray callbacks must carry in `wParam`.
+    icon_id: u32,
     events: Sender<TrayEvent>,
     /// Shared latest tooltip text (updated by `TrayIcon::set_tooltip`).
     tooltips: Arc<Mutex<String>>,
@@ -96,6 +224,8 @@ struct TrayState {
     /// Per-launch cookie that `TRAY_SHOW_SETTINGS_MESSAGE` / `TRAY_QUIT_MESSAGE`
     /// must carry in `wParam` (0 for the legacy `spawn_tray` entry point).
     cookie: u64,
+    /// True when `WTSRegisterSessionNotification` succeeded (unregister on teardown).
+    wts_registered: bool,
     /// True after `WM_LBUTTONDBLCLK` so the trailing `WM_LBUTTONUP` is ignored.
     ignore_next_lbuttonup: bool,
 }
@@ -118,11 +248,11 @@ fn set_tip_field(nid: &mut NOTIFYICONDATAW, tip: &str) {
     nid.szTip[nid.szTip.len() - 1] = 0;
 }
 
-fn make_nid(hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
+fn make_nid(hwnd: HWND, icon: HICON, tip: &str, icon_id: u32) -> NOTIFYICONDATAW {
     let mut nid = NOTIFYICONDATAW::default();
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
-    nid.uID = TRAY_ICON_ID;
+    nid.uID = icon_id;
     let mut flags = NIF_MESSAGE | NIF_TIP;
     if !icon.0.is_null() {
         flags |= NIF_ICON;
@@ -134,8 +264,8 @@ fn make_nid(hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
     nid
 }
 
-fn notify_icon_add(hwnd: HWND, icon: HICON, tip: &str) -> Result<(), String> {
-    let nid = make_nid(hwnd, icon, tip);
+fn notify_icon_add(hwnd: HWND, icon: HICON, tip: &str, icon_id: u32) -> Result<(), String> {
+    let nid = make_nid(hwnd, icon, tip, icon_id);
     // SAFETY: `nid` is a fully initialised NOTIFYICONDATAW (cbSize set).
     let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
     if ok {
@@ -153,8 +283,8 @@ fn notify_icon_add(hwnd: HWND, icon: HICON, tip: &str) -> Result<(), String> {
     }
 }
 
-fn notify_icon_modify_tip(hwnd: HWND, icon: HICON, tip: &str) {
-    let mut nid = make_nid(hwnd, icon, tip);
+fn notify_icon_modify_tip(hwnd: HWND, icon: HICON, tip: &str, icon_id: u32) {
+    let mut nid = make_nid(hwnd, icon, tip, icon_id);
     nid.uFlags = NIF_TIP;
     nid.hIcon = HICON(ptr::null_mut());
     nid.uCallbackMessage = 0;
@@ -168,8 +298,11 @@ fn destroy_tray_state(state: TrayState) {
     // SAFETY: state is owned by the tray thread; handles are valid until closed.
     unsafe {
         let _ = KillTimer(Some(state.hwnd), TIMER_LEFT_CLICK);
+        if state.wts_registered {
+            wts_unregister_session_notification(state.hwnd);
+        }
         let tip = lock(&state.tooltips).clone();
-        let nid = make_nid(state.hwnd, state.icon, &tip);
+        let nid = make_nid(state.hwnd, state.icon, &tip, state.icon_id);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         let _ = DestroyWindow(state.hwnd);
         if state.icon_owned {
@@ -289,6 +422,15 @@ fn create_tray_icon(rgba: &[u8], size: u32) -> (HICON, bool) {
 // Tray window proc
 // ---------------------------------------------------------------------------
 
+/// Best-effort event send from the tray thread (receiver gone = ignored).
+fn send_tray_event(event: TrayEvent) {
+    TRAY_STATE.with(|cell| {
+        if let Some(state) = cell.borrow().as_ref() {
+            let _ = state.events.send(event);
+        }
+    });
+}
+
 /// `catch_unwind` wrapper: a panic inside the tray window proc must never unwind
 /// across the FFI boundary (it would abort the process).
 unsafe extern "system" fn tray_wndproc(
@@ -336,10 +478,17 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             let payload = TRAY_STATE.with(|cell| {
                 cell.borrow()
                     .as_ref()
-                    .map(|state| (state.hwnd, state.icon, lock(&state.tooltips).clone()))
+                    .map(|state| {
+                        (
+                            state.hwnd,
+                            state.icon,
+                            state.icon_id,
+                            lock(&state.tooltips).clone(),
+                        )
+                    })
             });
-            if let Some((state_hwnd, icon, tip)) = payload {
-                notify_icon_modify_tip(state_hwnd, icon, &tip);
+            if let Some((state_hwnd, icon, icon_id, tip)) = payload {
+                notify_icon_modify_tip(state_hwnd, icon, &tip, icon_id);
             }
             return LRESULT(0);
         }
@@ -365,6 +514,32 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             unsafe { PostQuitMessage(0) };
             return LRESULT(0);
         }
+        // Session unlock (requires the best-effort WTS registration done when
+        // the tray starts; a post with the unlock code is still honoured).
+        WM_WTSSESSION_CHANGE => {
+            if wparam.0 as u32 == WTS_SESSION_UNLOCK {
+                send_tray_event(TrayEvent::SessionUnlocked);
+            }
+            return LRESULT(0);
+        }
+        // Display mode/resolution/DPI/monitor topology changed.
+        WM_DISPLAYCHANGE => {
+            send_tray_event(TrayEvent::DisplayChanged);
+            return LRESULT(0);
+        }
+        // Resume from sleep/hibernate: PBT_APMRESUMEAUTOMATIC (0x12) or
+        // PBT_APMRESUMESUSPEND (0x7). Other power events (suspend etc.) are
+        // left to the default handler and emit nothing.
+        WM_POWERBROADCAST => {
+            let event = wparam.0 as u32;
+            if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
+                send_tray_event(TrayEvent::SystemResume);
+                // Returning TRUE tells the system the app handled the resume.
+                return LRESULT(1);
+            }
+            // SAFETY: default handler for non-resume power broadcasts.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
         _ => {}
     }
 
@@ -375,12 +550,17 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
         let guard = cell.borrow();
         guard.as_ref().and_then(|state| {
             (state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg).then(|| {
-                (state.hwnd, state.icon, lock(&state.tooltips).clone())
+                (
+                    state.hwnd,
+                    state.icon,
+                    state.icon_id,
+                    lock(&state.tooltips).clone(),
+                )
             })
         })
     });
-    if let Some((state_hwnd, icon, tip)) = taskbar {
-        let nid = make_nid(state_hwnd, icon, &tip);
+    if let Some((state_hwnd, icon, icon_id, tip)) = taskbar {
+        let nid = make_nid(state_hwnd, icon, &tip, icon_id);
         // SAFETY: valid NOTIFYICONDATAW tied to this thread's window.
         unsafe {
             if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
@@ -395,6 +575,11 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
         let handled = TRAY_STATE.with(|cell| {
             let mut guard = cell.borrow_mut();
             let state = guard.as_mut()?;
+            // Classic tray callbacks carry the icon's `uID` in `wParam`; ignore
+            // messages for any other id (a forged post or a stale/recycled id).
+            if wparam.0 as u32 != state.icon_id {
+                return Some(LRESULT(0));
+            }
             match mouse_msg {
                 WM_LBUTTONDOWN => {
                     // A fresh click resets any pending double-click suppression.
@@ -458,6 +643,8 @@ fn run_tray_thread(
     tooltips: Arc<Mutex<String>>,
     events: Sender<TrayEvent>,
     cookie: u64,
+    icon_id: u32,
+    class_name: String,
     ready_tx: mpsc::Sender<Result<(u32, isize), String>>,
 ) {
     init_dpi_awareness();
@@ -473,7 +660,7 @@ fn run_tray_thread(
         };
         let hinst = HINSTANCE::from(hmod);
 
-        let class_w = wide(crate::TRAY_WINDOW_CLASS);
+        let class_w = wide(&class_name);
         let title_w = wide("SmoothScroll");
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -516,7 +703,7 @@ fn run_tray_thread(
 
         let (icon, icon_owned) = create_tray_icon(&icon_rgba, size);
         let initial_tip = lock(&tooltips).clone();
-        if let Err(e) = notify_icon_add(hwnd, icon, &initial_tip) {
+        if let Err(e) = notify_icon_add(hwnd, icon, &initial_tip, icon_id) {
             if icon_owned {
                 let _ = DestroyIcon(icon);
             }
@@ -524,6 +711,10 @@ fn run_tray_thread(
             let _ = ready_tx.send(Err(e));
             return;
         }
+
+        // Session unlock notifications are best-effort: wtsapi32 is loaded
+        // dynamically; if registration fails, unlock events just never arrive.
+        let wts_registered = wts_register_session_notification(hwnd);
 
         let tb_w = wide("TaskbarCreated");
         let taskbar_created_msg = RegisterWindowMessageW(PCWSTR(tb_w.as_ptr()));
@@ -534,10 +725,12 @@ fn run_tray_thread(
                 hwnd,
                 icon,
                 icon_owned,
+                icon_id,
                 events,
                 tooltips,
                 taskbar_created_msg,
                 cookie,
+                wts_registered,
                 ignore_next_lbuttonup: false,
             });
         });
@@ -581,7 +774,7 @@ pub fn spawn_tray(
     size: u32,
     tooltip: &str,
 ) -> Result<(TrayIcon, Receiver<TrayEvent>), String> {
-    spawn_tray_with_cookie(icon_rgba, size, tooltip, 0)
+    spawn_tray_with_cookie_and_instance(icon_rgba, size, tooltip, 0, "")
 }
 
 /// Create the notification-area icon on a dedicated thread. Returns once the
@@ -598,6 +791,28 @@ pub fn spawn_tray_with_cookie(
     tooltip: &str,
     cookie: u64,
 ) -> Result<(TrayIcon, Receiver<TrayEvent>), String> {
+    spawn_tray_with_cookie_and_instance(icon_rgba, size, tooltip, cookie, "")
+}
+
+/// Create the notification-area icon on a dedicated thread for a specific
+/// instance, with a per-launch cookie and a random per-launch icon id.
+///
+/// `instance` selects the hidden tray host window class: empty uses the default
+/// [`crate::TRAY_WINDOW_CLASS`], otherwise `SmoothScrollTrayHostNative_<instance>`
+/// (sanitized to ASCII alphanumeric/`_`/`-`, max 64 chars). This isolates
+/// signal lookups between runtimes that use different config directories.
+/// `cookie` gates `TRAY_SHOW_SETTINGS_MESSAGE`/`TRAY_QUIT_MESSAGE` (see
+/// [`spawn_tray_with_cookie`]); the random icon id gates tray callbacks and is
+/// available via [`crate::TrayIcon::icon_id`].
+pub fn spawn_tray_with_cookie_and_instance(
+    icon_rgba: Vec<u8>,
+    size: u32,
+    tooltip: &str,
+    cookie: u64,
+    instance: &str,
+) -> Result<(TrayIcon, Receiver<TrayEvent>), String> {
+    let class_name = window_class(instance);
+    let icon_id = random_icon_id();
     let shared_tooltip = Arc::new(Mutex::new(tooltip.to_owned()));
     let shared_thread = shared_tooltip.clone();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, isize), String>>();
@@ -606,7 +821,16 @@ pub fn spawn_tray_with_cookie(
     let join = thread::Builder::new()
         .name("smoothscroll-tray".to_owned())
         .spawn(move || {
-            run_tray_thread(icon_rgba, size, shared_thread, event_tx, cookie, ready_tx);
+            run_tray_thread(
+                icon_rgba,
+                size,
+                shared_thread,
+                event_tx,
+                cookie,
+                icon_id,
+                class_name,
+                ready_tx,
+            );
         })
         .map_err(|e| format!("failed to spawn tray thread: {e}"))?;
 
@@ -615,6 +839,7 @@ pub fn spawn_tray_with_cookie(
             TrayIcon {
                 hwnd,
                 thread_id,
+                icon_id,
                 shared: shared_tooltip,
                 join: Some(join),
             },

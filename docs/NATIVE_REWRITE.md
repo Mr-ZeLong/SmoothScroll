@@ -431,8 +431,8 @@ and `scripts/windows-env.sh`.
 ```bash
 source scripts/windows-env.sh
 cargo build --release                # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
-cargo test -p smoothscroll-core      # 80 unit tests + 174 vectors, native Linux
-cargo test -p smoothscroll-app       # 28 app unit tests (Windows)
+cargo test -p smoothscroll-core      # 81 unit tests + 174 vectors, native Linux
+cargo test -p smoothscroll-app       # 31 app unit tests (Windows)
 cargo build --release -p smoothscroll-platform --bin platform_probe
 # deploy/run helper (copies to E:\SmoothScrollTest\<name>, screenshots, memory, stops exact PID):
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
@@ -462,7 +462,7 @@ On Windows with a Rust toolchain, `cargo build --release` also works directly
 
 ## 8. Verification performed
 
-**Core tests — 80 unit tests + oracle vector suite pass:** settings
+**Core tests — 81 unit tests + oracle vector suite pass:** settings
 defaults/sanitize/hotkeys, profile resolution & assignments, input
 classification, V3 gating, easing curves vs frontend values, default-style
 migration (old presets, v1 default, v3 WeChat pass-through revert custom/stock, custom), stats, Legacy/Pulse single & multi
@@ -475,11 +475,12 @@ termination, factors < 1, MAX_STEP clamp, same-frame coalescing, reset; plus
 replaying all 104 high-resolution-input vectors (**104/104 totals, 104/104
 traces exact**; see `docs/evidence/oracle-vector-report.md`).
 
-**Platform probe — 45/45 checks pass** (release, `docs/evidence/platform-probe.log`,
+**Platform probe — 55/55 checks pass** (release, `docs/evidence/platform-probe.log`,
 desktop unlocked, production runtime stopped); `--pacer-only` passes 5/5
 (`docs/evidence/pacer-gate-probe.log`; idle 0 ticks, 160 Hz wake, 0 late ticks,
 stop 0 ms, forced compositor failure → timer → compositor retry). The full probe
-now refuses to run while a `SmoothScrollTrayHostNative` window exists:
+now refuses to run while any tray host window exists (default or
+`SmoothScrollTrayHostNative_<instance>`):
 monitors/DPI/work area/refresh (160 Hz, 168 dpi), cursor/foreground/
 under-cursor/running-apps/UWP resolution, 3 input devices, tray add/click
 timing/double-click/right-click/tooltip/OpenSettings/stop, single-instance
@@ -487,7 +488,10 @@ acquire/release/signal, hotkey register/duplicate/invalid/swap/restore/disable/
 re-enable/real injected WM_HOTKEY, pacer timer (58 Hz) and compositor
 (160 Hz), `emit_wheel_post`, hook capture/swallow/stop/reinstall, injected
 marker detection, hook activity count for non-wheel cursor moves, tray cookie
-accept/ignore paths, and slow-double-click suppression.
+accept/ignore paths, random icon-id callback validation, per-instance tray
+class isolation, display/power notification events, hook liveness probe
+(zero-delta then net-zero ±1 fallback) and slow-callback telemetry, and
+slow-double-click suppression.
 
 **End-to-end on Windows** (real `smoothscroll-app.exe`, deployed build,
 injected wheel into a purpose-built `WM_MOUSEWHEEL` target named `cs2.exe` so
@@ -579,11 +583,19 @@ through the tray panel), and DWM-unavailable fallbacks.
   backup/removal, test-dir removal and stats reset. Remaining known
   limitations: merge falls back unlocked if the mutex cannot be created;
   hook cold path still does lightweight lookups and silent-drop detection
-  needs later cursor movement; tray callback/tooltip messages are not
-  cookie-gated; display/session handling is poll-based; whole-notch rolling
-  acceleration can emit multiple notches per event; tiny same-frame
-  micro-delta middle rows approximate oracle (totals exact); WeChat 公众号
-  remains WeChat's own behaviour; `scripts/uninstall.ps1` is not run by CI.
+  now also has a liveness probe (zero-delta wheel is not delivered by
+  WH_MOUSE_LL on this Windows build, so it falls back to a net-zero ±1 marker
+  pair; repeated false is required before reinstall); tray callback messages
+  are now icon-id validated and SHOW/QUIT cookie-gated, while tooltip/
+  TaskbarCreated remain harmless fixed messages; display/session/power
+  notifications are event-driven (WTS dynamic load best-effort) with polling
+  fallback; whole-notch rolling now preserves input notch count without
+  acceleration (legacy compatibility output); tiny same-frame micro-delta
+  middle rows remain approximate (totals/first rows exact; WASM ramp/decay
+  for in-frame micro-deltas not fully reverse-engineered); WeChat 公众号
+  remains WeChat's own behaviour; `scripts/uninstall.ps1` and run scripts were
+  exercised in isolated E2E (not CI), and the ±1 liveness pair may be seen as
+  a tiny wheel tick by apps that treat any nonzero wheel as a notch.
 * The A/B panel is a simulation in the UI process; it does not capture live
   input or persist anything.
 * **All 174 golden vectors are now row-for-row exact** (70 normal + 104

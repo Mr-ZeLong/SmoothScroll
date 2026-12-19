@@ -1,0 +1,11 @@
+[1797682559] startup: schema=3 loaded_from_disk=true write_locked=false
+[1797682559] autostart: skipped HKCU Run reconciliation (custom --config-dir E:\SmoothScrollTest\app-audit12\cfg-hotkey)
+[1797682559] mouse hook installed
+[1797682559] pacer start: mode=compositor refresh_hz=160 source=primary
+[1797682559] hotkey registered: Ctrl+Alt+Shift+F11
+[1797682562] settings reloaded from disk
+[1797682563] settings reloaded from disk
+[1797682563] hotkey registered: Ctrl+Alt+Shift+F10
+[1797682565] tray quit requested
+[1797682565] shutdown: stopping runtime
+[1797682565] shutdown complete

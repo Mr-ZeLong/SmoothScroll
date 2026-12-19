@@ -172,23 +172,36 @@ mkdir -p "$TMP_DIR" "$OUT_DIR"
 ARGS_JSON="$TMP_DIR/app-args-${NAME}-$$.json"
 python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' ${FINAL_ARGS[@]+"${FINAL_ARGS[@]}"} > "$ARGS_JSON"
 ARGS_JSON_WIN="$(wslpath -w "$ARGS_JSON")"
+# Passing structured data via a JSON file path (not env vars) is required:
+# WSL does not forward arbitrary Linux env vars to Windows processes.
+LAUNCH_CFG="$TMP_DIR/launch-cfg-${NAME}-$$.json"
+python3 - "$LAUNCH_CFG" "$DEPLOY_EXE" "$EXE_WIN" "$CONFIG_DIR" "$SEED_WIN" "$EXPECT_WINDOW" "$SETTLE_MS" "$ARGS_JSON_WIN" <<'PY'
+import json, sys
+out, deploy, src, cfg, seed, expect, settle, args = sys.argv[1:9]
+with open(out, "w", encoding="utf-8") as f:
+    json.dump({"deployExe": deploy, "src": src, "cfgDir": cfg, "seed": seed,
+               "expectWindow": int(expect), "settleMs": int(settle), "argsPath": args}, f)
+PY
+LAUNCH_CFG_WIN="$(wslpath -w "$LAUNCH_CFG")"
 
 # --- 1. deploy + launch + wait for main window + sample memory ------------------------
 LAUNCH_PS="$TMP_DIR/launch-${NAME}-$$.ps1"
 cat > "$LAUNCH_PS" <<'PSEOF'
+param([string]$ConfigPath)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 $PSStyle.OutputRendering = 'PlainText'
-$deployExe = $env:SMOOTHSCROLL_DEPLOY_EXE
-$src = $env:SMOOTHSCROLL_SRC
-$cfgDir = $env:SMOOTHSCROLL_CFG
-$seed = $env:SMOOTHSCROLL_SEED
-$expectWindow = [int]$env:SMOOTHSCROLL_EXPECT_WINDOW
-$settleMs = [int]$env:SMOOTHSCROLL_SETTLE_MS
+$lc = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+$deployExe = [string]$lc.deployExe
+$src = [string]$lc.src
+$cfgDir = [string]$lc.cfgDir
+$seed = [string]$lc.seed
+$expectWindow = [int]$lc.expectWindow
+$settleMs = [int]$lc.settleMs
 $exeName = [System.IO.Path]::GetFileName($deployExe)
 $argList = @()
-$argsPath = $env:SMOOTHSCROLL_ARGS_JSON
+$argsPath = [string]$lc.argsPath
 if ($argsPath -and (Test-Path -LiteralPath $argsPath)) {
     $rawArgs = Get-Content -LiteralPath $argsPath -Raw
     if ($null -ne $rawArgs -and $rawArgs.Trim() -ne '') {
@@ -209,8 +222,15 @@ if ($seed -ne '') {
     Set-Content -LiteralPath $dst -Value $fixed -Encoding utf8NoBOM -NoNewline
     "seeded_config=$dst start_with_os=false"
 }
-if ($argList.Count -gt 0) {
-    $rt = Start-Process -FilePath $deployExe -ArgumentList $argList -PassThru
+function ConvertTo-QuotedArg([string]$a) {
+    if ($a -notmatch '[\s"]') { return $a }
+    $escaped = $a -replace '"', '\"'
+    if ($escaped -match '\\+$') { $escaped = $escaped + $Matches[0] }
+    return '"' + $escaped + '"'
+}
+$argLine = (@($argList) | ForEach-Object { ConvertTo-QuotedArg ([string]$_) }) -join ' '
+if ($argLine -ne '') {
+    $rt = Start-Process -FilePath $deployExe -ArgumentList $argLine -PassThru
 } else {
     $rt = Start-Process -FilePath $deployExe -PassThru
 }
@@ -265,17 +285,9 @@ if ($winPid -ne 0) {
 PSEOF
 
 echo "== deploy + launch =="
-LAUNCH_OUT="$(env \
-  SMOOTHSCROLL_DEPLOY_EXE="$DEPLOY_EXE" \
-  SMOOTHSCROLL_SRC="$EXE_WIN" \
-  SMOOTHSCROLL_CFG="$CONFIG_DIR" \
-  SMOOTHSCROLL_SEED="$SEED_WIN" \
-  SMOOTHSCROLL_EXPECT_WINDOW="$EXPECT_WINDOW" \
-  SMOOTHSCROLL_SETTLE_MS="$SETTLE_MS" \
-  SMOOTHSCROLL_ARGS_JSON="$ARGS_JSON_WIN" \
-  pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(wslpath -w "$LAUNCH_PS")" 2>&1)"
+LAUNCH_OUT="$(pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(wslpath -w "$LAUNCH_PS")" "$LAUNCH_CFG_WIN" 2>&1)"
 LAUNCH_RC=$?
-rm -f "$LAUNCH_PS" "$ARGS_JSON"
+rm -f "$LAUNCH_PS" "$ARGS_JSON" "$LAUNCH_CFG"
 echo "$LAUNCH_OUT"
 if [ $LAUNCH_RC -ne 0 ]; then
   echo "run-on-windows.sh: launch/wait failed (rc=$LAUNCH_RC)" >&2
@@ -312,11 +324,21 @@ fi
 
 # --- 3. stop the runtime + its UI child (or keep both) --------------------------------
 STOP_PS="$TMP_DIR/stop-${NAME}-$$.ps1"
+STOP_CFG="$TMP_DIR/stop-cfg-${NAME}-$$.json"
+python3 - "$STOP_CFG" "$DEPLOY_EXE" "$CHILD_PID" "$KEEP" <<'PY'
+import json, sys
+out, exe, rt, keep = sys.argv[1:5]
+with open(out, "w", encoding="utf-8") as f:
+    json.dump({"deployExe": exe, "rtPid": int(rt), "keep": int(keep)}, f)
+PY
+STOP_CFG_WIN="$(wslpath -w "$STOP_CFG")"
 cat > "$STOP_PS" <<'PSEOF'
+param([string]$ConfigPath)
 $ErrorActionPreference = 'SilentlyContinue'
-$exe = $env:SMOOTHSCROLL_DEPLOY_EXE
-$rtPid = [int]$env:SMOOTHSCROLL_RT_PID
-$keep = $env:SMOOTHSCROLL_KEEP -eq '1'
+$sc = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+$exe = [string]$sc.deployExe
+$rtPid = [int]$sc.rtPid
+$keep = [int]$sc.keep -eq 1
 $exeName = [System.IO.Path]::GetFileName($exe)
 function Get-DeployProcs {
     @(Get-CimInstance Win32_Process -Filter "Name='$exeName'" |
@@ -343,13 +365,9 @@ $after = @(Get-DeployProcs)
 "stopped_pids=$($pids -join ',') remaining_pids=$($after | ForEach-Object { $_.ProcessId } -join ',')"
 PSEOF
 echo "== stop =="
-STOP_OUT="$(env \
-  SMOOTHSCROLL_DEPLOY_EXE="$DEPLOY_EXE" \
-  SMOOTHSCROLL_RT_PID="$CHILD_PID" \
-  SMOOTHSCROLL_KEEP="$KEEP" \
-  pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(wslpath -w "$STOP_PS")" 2>&1)"
+STOP_OUT="$(pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(wslpath -w "$STOP_PS")" "$STOP_CFG_WIN" 2>&1)"
 STOP_RC=$?
-rm -f "$STOP_PS"
+rm -f "$STOP_PS" "$STOP_CFG"
 echo "${STOP_OUT:-stop failed (rc=$STOP_RC)}"
 
 echo "== done =="

@@ -43,6 +43,9 @@ use std::thread::JoinHandle;
 /// hook can ignore them.
 pub const WHEEL_MARKER: usize = 0x534D_4F4F; // "SMOO"
 
+/// Default tray host window class. Per-config-dir instance trays use
+/// `SmoothScrollTrayHostNative_<instance>` (see
+/// [`spawn_tray_with_cookie_and_instance`]).
 pub const TRAY_WINDOW_CLASS: &str = "SmoothScrollTrayHostNative";
 /// Posted to the tray host to ask it to show settings. `wParam` must equal the
 /// cookie the tray was spawned with (`spawn_tray_with_cookie`; 0 for the legacy
@@ -141,6 +144,16 @@ pub enum TrayEvent {
     OpenSettings,
     /// The on-demand UI asked the runtime to quit (tray panel "Quit").
     Quit,
+    /// Display mode / resolution / DPI / monitor topology changed
+    /// (`WM_DISPLAYCHANGE` on the tray host).
+    DisplayChanged,
+    /// The Windows session was unlocked (`WM_WTSSESSION_CHANGE` with
+    /// `WTS_SESSION_UNLOCK`; requires the best-effort WTS registration done by
+    /// the tray host).
+    SessionUnlocked,
+    /// The system resumed from sleep/hibernate (`WM_POWERBROADCAST` with
+    /// `PBT_APMRESUMEAUTOMATIC` or `PBT_APMRESUMESUSPEND`).
+    SystemResume,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +174,9 @@ pub struct MouseHook {
 pub struct TrayIcon {
     pub(crate) hwnd: isize,
     pub(crate) thread_id: u32,
+    /// Per-launch random non-zero icon id (`NOTIFYICONDATA.uID`); classic tray
+    /// callbacks carry it in `wParam` and mismatches are ignored.
+    pub(crate) icon_id: u32,
     /// Latest tooltip text, shared with the tray thread (for `NIM_MODIFY` and
     /// `TaskbarCreated` re-adds).
     pub(crate) shared: Arc<Mutex<String>>,
@@ -294,12 +310,25 @@ pub fn signal_existing_instance_with_cookie(cookie: u64) -> bool {
     system::signal_existing_instance_with_cookie(cookie)
 }
 
+/// Like [`signal_existing_instance_with_cookie`], but addresses the tray host
+/// for `instance` (`SmoothScrollTrayHostNative_<instance>`; `""` = default
+/// class). Use this when runtimes are isolated by config directory.
+pub fn signal_existing_instance_with_cookie_and_instance(cookie: u64, instance: &str) -> bool {
+    system::signal_existing_instance_with_cookie_and_instance(cookie, instance)
+}
+
 /// Ask the running tray host to quit gracefully, authenticating with the
 /// per-launch `cookie`. Used by the on-demand UI child process when the user
 /// chooses "Quit SmoothScroll" in the tray panel. Returns true when a tray host
 /// window was found and the message was posted; the host ignores a wrong cookie.
 pub fn signal_runtime_quit_with_cookie(cookie: u64) -> bool {
     system::signal_runtime_quit_with_cookie(cookie)
+}
+
+/// Like [`signal_runtime_quit_with_cookie`], but addresses the tray host for
+/// `instance` (`SmoothScrollTrayHostNative_<instance>`; `""` = default class).
+pub fn signal_runtime_quit_with_cookie_and_instance(cookie: u64, instance: &str) -> bool {
+    system::signal_runtime_quit_with_cookie_and_instance(cookie, instance)
 }
 
 /// Legacy cookie-0 wrapper: only reaches a tray host spawned with `spawn_tray`
@@ -372,6 +401,43 @@ pub fn hook_event_count() -> u64 {
     hooks::hook_event_count()
 }
 
+/// Count of hook callbacks whose target resolution + user callback took at
+/// least 50 ms (process-wide, monotonic; not reset on hook reinstall).
+///
+/// A rising count means the hook thread is approaching the OS
+/// `LowLevelHooksTimeout` (where Windows silently removes the hook): check the
+/// app callback and target-resolution cost. No logging happens on the hook
+/// thread; poll this from the runtime.
+pub fn hook_slow_callback_count() -> u64 {
+    hooks::hook_slow_callback_count()
+}
+
+/// All-time maximum observed hook callback duration (target resolution + user
+/// callback) in whole milliseconds. Process-wide, monotonic. `0` means every
+/// callback so far completed in under 1 ms.
+pub fn hook_max_callback_ms() -> u32 {
+    hooks::hook_max_callback_ms()
+}
+
+/// Round-trip liveness probe for the low-level mouse hook.
+///
+/// Sends a marker wheel carrying [`WHEEL_MARKER`] at the cursor and returns
+/// `true` iff [`hook_event_count`] advances within ~250 ms. It first tries a
+/// **zero-delta** wheel (marker fast path, no target resolution; runtime passes
+/// it through; a delta-0 `WM_MOUSEWHEEL` is a no-op). Current Windows builds
+/// drop zero-delta wheel input before `WH_MOUSE_LL` (even though `SendInput`
+/// succeeds), so when that is not observed the probe falls back to a minimal
+/// `+1` then `-1` marker pair — net zero wheel travel, each 1/120 notch: apps
+/// that require a full notch ignore/accumulate it, others receive `+1` then
+/// `-1` (net zero). Markers skip target/device/modifier resolution and the
+/// runtime passes them through. `false` means the hook is gone/removed — or
+/// that the injection itself was blocked (e.g. an elevated foreground window
+/// under UIPI) — so only repeated `false` results should be treated as an
+/// unhealthy hook.
+pub fn probe_mouse_hook_alive() -> bool {
+    hooks::probe_mouse_hook_alive()
+}
+
 /// Inject a wheel event at the current cursor position with `SendInput`.
 /// Uses `WHEEL_MARKER` in `dwExtraInfo`. Returns true on success.
 pub fn emit_wheel(axis: Axis, delta: i32) -> bool {
@@ -421,7 +487,35 @@ pub fn spawn_tray_with_cookie(
     tray::spawn_tray_with_cookie(icon_rgba, size, tooltip, cookie)
 }
 
+/// Create the notification-area icon on a dedicated thread for a specific
+/// `instance`, with a per-launch `cookie` and a random per-launch icon id.
+///
+/// `instance` selects the tray host window class: `""` uses the default
+/// [`TRAY_WINDOW_CLASS`]; otherwise the class is
+/// `SmoothScrollTrayHostNative_<instance>` (sanitized to ASCII alphanumeric /
+/// `_` / `-`, max 64 chars). This keeps `FindWindowW`-based signalling isolated
+/// between runtimes using different config directories. The cookie gates
+/// `TRAY_SHOW_SETTINGS_MESSAGE` / `TRAY_QUIT_MESSAGE`; the random icon id gates
+/// tray callbacks (see [`TrayIcon::icon_id`]).
+pub fn spawn_tray_with_cookie_and_instance(
+    icon_rgba: Vec<u8>,
+    size: u32,
+    tooltip: &str,
+    cookie: u64,
+    instance: &str,
+) -> Result<(TrayIcon, Receiver<TrayEvent>), String> {
+    tray::spawn_tray_with_cookie_and_instance(icon_rgba, size, tooltip, cookie, instance)
+}
+
 impl TrayIcon {
+    /// Random per-launch non-zero tray icon id (`NOTIFYICONDATA.uID`). Classic
+    /// tray callback messages carry this id in `wParam`; the tray host ignores
+    /// callbacks with any other id. Useful for tests/simulations that post tray
+    /// callback messages.
+    pub fn icon_id(&self) -> u32 {
+        self.icon_id
+    }
+
     /// Update the hover tooltip (best-effort; truncated to the 127-character
     /// `NOTIFYICONDATAW.szTip` limit).
     pub fn set_tooltip(&self, tooltip: &str) {

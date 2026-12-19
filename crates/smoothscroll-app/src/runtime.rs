@@ -57,6 +57,11 @@ const HOOK_HEALTH_INTERVAL: Duration = Duration::from_millis(1000);
 const DISPLAY_REFRESH_INTERVAL: Duration = Duration::from_millis(2000);
 const HOOK_REINSTALL_COOLDOWN: Duration = Duration::from_millis(5000);
 const HOOK_MISSING_RETRY: Duration = Duration::from_millis(5000);
+/// Silently-dropped hooks are also detected without cursor movement: when no
+/// hook events have arrived for a few seconds, send a zero-delta marker wheel
+/// (harmless pass-through) and verify the hook's activity counter advanced.
+const HOOK_ALIVE_PROBE_IDLE: Duration = Duration::from_secs(5);
+const HOOK_ALIVE_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 
 pub fn run(args: Args) -> i32 {
     if args.ui_child {
@@ -172,6 +177,12 @@ pub fn run(args: Args) -> i32 {
         last_health_check: Instant::now(),
         last_hook_event_count: platform::hook_event_count(),
         last_cursor_pos: platform::cursor_position(),
+        last_hook_activity_count: platform::hook_event_count(),
+        last_hook_activity_at: Instant::now(),
+        last_hook_alive_probe: Instant::now(),
+        last_slow_hook_count: platform::hook_slow_callback_count(),
+        last_hook_max_callback_ms: platform::hook_max_callback_ms(),
+        hook_alive_failures: 0,
         hook_stall_checks: 0,
         hook_last_reinstall: Instant::now() - HOOK_REINSTALL_COOLDOWN,
         hook_last_install: Instant::now() - HOOK_MISSING_RETRY,
@@ -428,6 +439,12 @@ struct Runtime {
     last_health_check: Instant,
     last_hook_event_count: u64,
     last_cursor_pos: (i32, i32),
+    last_hook_activity_count: u64,
+    last_hook_activity_at: Instant,
+    last_hook_alive_probe: Instant,
+    last_slow_hook_count: u64,
+    last_hook_max_callback_ms: u32,
+    hook_alive_failures: u8,
     hook_stall_checks: u8,
     hook_last_reinstall: Instant,
     hook_last_install: Instant,
@@ -479,7 +496,14 @@ impl Runtime {
         // --- tray icon -----------------------------------------------------
         let tooltip = tray_tooltip(&settings);
         let icon: &'static [u8] = include_bytes!("../../../assets/icons/icon-32.rgba");
-        match platform::spawn_tray_with_cookie(icon.to_vec(), 32, &tooltip, self.cookie) {
+        let instance = config::tray_instance_key(&self.paths.config_dir);
+        match platform::spawn_tray_with_cookie_and_instance(
+            icon.to_vec(),
+            32,
+            &tooltip,
+            self.cookie,
+            &instance,
+        ) {
             Ok((tray, tray_rx)) => {
                 self.tray = Some(tray);
                 self.tray_rx = Some(tray_rx);
@@ -535,6 +559,10 @@ impl Runtime {
         self.hook_stall_checks = 0;
         self.last_hook_event_count = platform::hook_event_count();
         self.last_cursor_pos = platform::cursor_position();
+        self.last_hook_activity_count = self.last_hook_event_count;
+        self.last_hook_activity_at = Instant::now();
+        self.last_hook_alive_probe = Instant::now();
+        self.hook_alive_failures = 0;
         match hook_result {
             Ok(hook) => {
                 self.hook = Some(hook);
@@ -701,6 +729,21 @@ impl Runtime {
                     TrayEvent::Quit => {
                         self.paths.log("tray quit requested");
                         quit = true;
+                    }
+                    TrayEvent::DisplayChanged => {
+                        self.paths.log("display change notification; refreshing pacer");
+                        if self.wheel_tx.is_some() {
+                            let compositor = self.pacer_compositor;
+                            self.start_pacer(compositor);
+                        }
+                    }
+                    TrayEvent::SessionUnlocked => {
+                        self.session_locked = false;
+                        self.refresh_hook_and_pacer("session unlocked (event)");
+                    }
+                    TrayEvent::SystemResume => {
+                        self.session_locked = false;
+                        self.refresh_hook_and_pacer("system resumed");
                     }
                 }
             }
@@ -976,9 +1019,11 @@ impl Runtime {
     /// reach our hook, so stall detection is paused; on unlock both hook and
     /// pacer are refreshed.
     fn check_hook_and_session_health(&mut self) {
-        let locked = platform::foreground_app()
+        let fg = platform::foreground_app();
+        let locked = fg
             .as_ref()
             .is_some_and(|app| is_lock_screen_process(&app.process_name));
+        let fg_elevated = fg.as_ref().is_some_and(|app| app.is_elevated);
         if locked != self.session_locked {
             self.session_locked = locked;
             if locked {
@@ -986,15 +1031,7 @@ impl Runtime {
                     .log("session locked; pausing hook health checks until unlock");
                 self.hook_stall_checks = 0;
             } else {
-                self.paths
-                    .log("session unlocked; refreshing hook and pacer");
-                self.install_hook("session unlock");
-                if self.wheel_tx.is_some() {
-                    let compositor = self.shared.settings().compositor_pacing;
-                    self.start_pacer(compositor);
-                }
-                self.last_hook_event_count = platform::hook_event_count();
-                self.last_cursor_pos = platform::cursor_position();
+                self.refresh_hook_and_pacer("session unlocked");
                 return;
             }
         }
@@ -1023,10 +1060,78 @@ impl Runtime {
                     "hook health: cursor moved but hook_event_count stayed {count} for 2 checks; reinstalling hook"
                 ));
                 self.install_hook("stalled");
+                return;
             } else {
                 self.hook_stall_checks = 0;
             }
         }
+        // Slow-callback telemetry (target resolution + callback > 50 ms).
+        let slow = platform::hook_slow_callback_count();
+        if slow != self.last_slow_hook_count {
+            let delta = slow.saturating_sub(self.last_slow_hook_count);
+            self.last_slow_hook_count = slow;
+            self.paths.log(&format!(
+                "hook health: {delta} slow callback(s) (>50 ms) detected; max={} ms",
+                platform::hook_max_callback_ms()
+            ));
+        }
+        let max_ms = platform::hook_max_callback_ms();
+        if max_ms > self.last_hook_max_callback_ms {
+            self.last_hook_max_callback_ms = max_ms;
+            self.paths.log(&format!(
+                "hook health: new max callback time {max_ms} ms"
+            ));
+        }
+        // Liveness probe without cursor movement: while idle, send a zero
+        // delta marker wheel and check the hook's activity counter advanced.
+        // If the hook was silently removed, SendInput passes the zero wheel to
+        // the target harmlessly but the counter stays put.
+        let now = Instant::now();
+        if count != self.last_hook_activity_count {
+            self.last_hook_activity_count = count;
+            self.last_hook_activity_at = now;
+        } else if !fg_elevated
+            && now.duration_since(self.last_hook_activity_at) >= HOOK_ALIVE_PROBE_IDLE
+            && now.duration_since(self.last_hook_alive_probe) >= HOOK_ALIVE_PROBE_INTERVAL
+        {
+            self.last_hook_alive_probe = now;
+            if platform::probe_mouse_hook_alive() {
+                self.hook_alive_failures = 0;
+            } else {
+                // False can also mean the synthetic wheel was UIPI-blocked or
+                // swallowed by the foreground app; require two consecutive
+                // misses before reinstalling.
+                self.hook_alive_failures = self.hook_alive_failures.saturating_add(1);
+                if self.hook_alive_failures >= 2
+                    && self.hook_last_reinstall.elapsed() >= HOOK_REINSTALL_COOLDOWN
+                {
+                    self.paths.log(
+                        "hook health: liveness probe got no hook event twice; reinstalling hook",
+                    );
+                    self.install_hook("liveness");
+                }
+            }
+        }
+    }
+
+    /// Reinstall the hook and restart the pacer after session unlock / system
+    /// resume (the OS may have dropped the low-level hook or changed the
+    /// display mode while locked/asleep).
+    fn refresh_hook_and_pacer(&mut self, reason: &str) {
+        self.paths.log(&format!("{reason}; refreshing hook and pacer"));
+        self.install_hook(reason);
+        if self.wheel_tx.is_some() {
+            let compositor = self.shared.settings().compositor_pacing;
+            self.start_pacer(compositor);
+        }
+        self.last_hook_event_count = platform::hook_event_count();
+        self.last_cursor_pos = platform::cursor_position();
+        self.last_hook_activity_count = self.last_hook_event_count;
+        self.last_hook_activity_at = Instant::now();
+        self.last_hook_alive_probe = Instant::now();
+        self.hook_alive_failures = 0;
+        self.hook_stall_checks = 0;
+        self.last_display_check = Instant::now();
     }
 
     /// Poll display refresh every ~2 s: timer pacing follows the monitor under
@@ -1182,6 +1287,15 @@ impl Runtime {
             }
             if inner.no_auto_close {
                 cmd.arg("--no-auto-close");
+            }
+            // Propagate navigation/screenshot args so `--tab` and `--scroll`
+            // work with the real on-demand UI child (which starts with argv
+            // containing only what we pass here).
+            cmd.arg("--tab").arg(inner.active_tab.id());
+            let scroll = inner.initial_scroll;
+            drop(inner);
+            if scroll > 0.0 {
+                cmd.arg("--scroll").arg(scroll.to_string());
             }
         }
         match cmd.spawn() {
@@ -1364,8 +1478,9 @@ fn pacer_label(compositor: bool, hz: u32) -> String {
 /// `runtime-cookie` when present (new tray hosts validate it), and also post the
 /// legacy uncookied message (ignored by cookie hosts, accepted by older ones).
 fn signal_existing_runtime(paths: &AppPaths) {
+    let instance = config::tray_instance_key(&paths.config_dir);
     if let Some(cookie) = config::read_runtime_cookie(paths) {
-        let _ = platform::signal_existing_instance_with_cookie(cookie);
+        let _ = platform::signal_existing_instance_with_cookie_and_instance(cookie, &instance);
     }
     let _ = platform::signal_existing_instance();
 }

@@ -69,7 +69,14 @@ the Engine V3 motion engine is preserved.
   silent-drop reinstall, lock/unlock + display-refresh refresh, timer→
   compositor retry, per-wheel trace opt-in, log rotation, stats live refresh,
   a user-profile install path with user-only ACL, old-Tauri cleanup, and an
-  uninstaller (`scripts/uninstall.ps1`). Remaining known risks are documented
+  uninstaller (`scripts/uninstall.ps1`). A third pass closed the remaining
+  edges: settings `LockFileEx` fallback + multi-thread contention stress,
+  zero-/±1-delta hook liveness probe + slow-callback telemetry, random tray
+  icon id + per-config-dir tray window class, event-driven display/session/
+  power notifications, whole-notch rolling notch-count preservation (no
+  acceleration amplification), end-to-end tested run/uninstall scripts, and
+  live-verified stats refresh + hotkey-change-only re-registration. Remaining
+  known risks are documented
   in
   [docs/research/audit-2026-12-19.md](docs/research/audit-2026-12-19.md).
 - **Engine V3** — Legacy/Pulse/Physics/Adaptive motion modes, Fine/Legacy/V3
@@ -114,8 +121,8 @@ Cross-build from WSL2 (Ubuntu) with the bundled toolchain (see
 source scripts/windows-env.sh
 cargo build --release
 # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
-cargo test -p smoothscroll-core          # 80 unit tests + 174 golden vectors (native Linux)
-cargo test -p smoothscroll-app           # 28 app unit tests (Windows)
+cargo test -p smoothscroll-core          # 81 unit tests + 174 golden vectors (native Linux)
+cargo test -p smoothscroll-app           # 31 app unit tests (Windows)
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
 ```
 
@@ -144,10 +151,12 @@ and can be overridden with `--config-dir <path>`. Useful flags: `--minimized`,
 - [docs/research/xiaomi-feel.md](docs/research/xiaomi-feel.md) — Xiaomi/HyperOS
   scroll-feel research, Android-vs-iOS momentum evidence, and why the single
   default is `144 px / 260 ms / Physics / Fine / accel 4`.
-- [docs/evidence/platform-probe.log](docs/evidence/platform-probe.log) — 45/45
+- [docs/evidence/platform-probe.log](docs/evidence/platform-probe.log) — 55/55
   platform self-test checks (release build on Windows 11, desktop unlocked,
   runtime stopped; includes tray cookie, hook activity/reinstall, pacer
-  fallback retry and slow-double-click checks).
+  fallback retry, slow-double-click, hook liveness probe + slow-callback
+  telemetry, random tray icon id, tray instance-class isolation and
+  display/power notification checks).
 - [docs/research/audit-2026-12-19.md](docs/research/audit-2026-12-19.md) —
   full project hazard audit: root cause of the system-wide freeze, fixed
   findings, and remaining known risks; pacer/live evidence in

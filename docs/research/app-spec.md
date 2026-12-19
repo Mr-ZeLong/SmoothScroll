@@ -144,7 +144,7 @@ Default provenance: `[docs]` landing docs defaults; `[CL]` bundled changelog; `[
 | `reverse_wheel_direction` | bool · `false` [docs] | — | `false` | Scroll › Reverse direction; profile editor |
 | `horizontal_smoothness` | bool · `false` [docs; CL 1.34 turned off by default] | — | `true` | Advanced › Direction › Smooth horizontal wheel; profile editor |
 | `shift_wheel_behavior` | enum · `Preserve` [docs "Off"; core] | `Preserve`, `ConvertToHorizontal` | `ConvertToHorizontal` | Advanced › Direction › Convert Shift + Wheel to horizontal; profile editor |
-| `wheel_output_mode` | enum · `SmoothPulses` [docs/core] | `SmoothPulses`, `PreserveWholeNotches`, `Raw` | `SmoothPulses` | Advanced › Advanced scroll › Wheel compatibility; profile editor |
+| `wheel_output_mode` | enum · `SmoothPulses` [docs/core] | `SmoothPulses`, `PreserveWholeNotches`, `Raw` | `SmoothPulses` | Advanced › Advanced scroll › Wheel compatibility; profile editor. **Native update 2026-12-19:** `PreserveWholeNotches` is the legacy compatibility output (V3 off, no acceleration/flick), preserves input notch count (3 rolling notches → exactly three 120-unit steps), emits whole 120 multiples and clears pending; default `SmoothPulses`/Physics unchanged. |
 | `horizontal_invert` | bool · `false` [docs] | — | `false` | Advanced › Direction › Invert horizontal direction (global only) |
 | `smooth_zoom` | bool · `false` [docs; CL 1.34 off by default] | — | `false` | Advanced › Direction › Smooth zoom; profile editor |
 | `zoom_invert` | bool · `false` [docs] | — | `false` | Advanced › Direction › Invert zoom direction; profile editor |

@@ -14,9 +14,10 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -50,6 +51,22 @@ static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// count unchanged") and reinstall it. Wraps only after 2^64 events; reset only
 /// by process restart (it is not per-hook and is not cleared on reinstall).
 static HOOK_EVENT_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Callback-latency telemetry (threshold 50 ms): number of hook callbacks whose
+/// target resolution + user callback took at least [`SLOW_CALLBACK_MS`], and
+/// the all-time maximum observed duration in milliseconds. Process-wide,
+/// monotonic, no logging from the hook thread (callers poll these).
+const SLOW_CALLBACK_MS: u32 = 50;
+static HOOK_SLOW_CALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
+static HOOK_MAX_CALLBACK_MS: AtomicU32 = AtomicU32::new(0);
+
+/// How long `probe_mouse_hook_alive` waits in total for its marker wheel(s) to
+/// show up in [`HOOK_EVENT_COUNT`].
+const PROBE_ROUNDTRIP_TIMEOUT_MS: u64 = 250;
+/// How long the harmless zero-delta attempt is given before falling back to the
+/// minimal +/-1 marker pair (current Windows builds drop zero-delta wheel input
+/// before WH_MOUSE_LL; see `probe_mouse_hook_alive`).
+const PROBE_ZERO_DELTA_WAIT_MS: u64 = 50;
 
 struct ActiveGuard;
 impl Drop for ActiveGuard {
@@ -102,6 +119,15 @@ fn read_modifiers() -> Modifiers {
     }
 }
 
+/// Record one measured callback duration (milliseconds, already truncated).
+fn record_callback_latency(elapsed: Duration) {
+    let ms = elapsed.as_millis().min(u32::MAX as u128) as u32;
+    HOOK_MAX_CALLBACK_MS.fetch_max(ms, Ordering::Relaxed);
+    if ms >= SLOW_CALLBACK_MS {
+        HOOK_SLOW_CALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Low-level mouse hook callback. Runs on the hook thread.
 unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // Count every invocation before any filtering: this is the liveness signal
@@ -132,6 +158,10 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     let x = info.pt.x;
     let y = info.pt.y;
     let time_ms = crate::monotonic_ms();
+    // Callback-latency telemetry: measured around target/device/modifier
+    // resolution and the user callback (the only non-trivial work here). Early
+    // non-wheel returns above are not measured.
+    let started = Instant::now();
 
     // Our own injected frames (`WHEEL_MARKER`) are reported to the callback with
     // only the cheap fields; the runtime uses `extra_info` to pass them through
@@ -177,6 +207,7 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         // Re-entrant event while the callback is running: pass through.
         Err(_) => false,
     });
+    record_callback_latency(started.elapsed());
 
     if swallow {
         // Returning non-zero swallows the event.
@@ -195,6 +226,75 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
 /// removed hook and reinstall it (drop the old `MouseHook`, spawn a new one).
 pub(crate) fn hook_event_count() -> u64 {
     HOOK_EVENT_COUNT.load(Ordering::Relaxed)
+}
+
+/// Count of hook callbacks whose resolution + user callback took >= 50 ms.
+///
+/// Process-wide and monotonic (never reset on hook reinstall). A rising count
+/// means the hook thread is at risk of the OS `LowLevelHooksTimeout` (which
+/// silently removes the hook): inspect the app callback / target resolution.
+pub(crate) fn hook_slow_callback_count() -> u64 {
+    HOOK_SLOW_CALLBACK_COUNT.load(Ordering::Relaxed)
+}
+
+/// All-time maximum observed hook callback duration (target resolution + user
+/// callback), in whole milliseconds. Process-wide, monotonic.
+pub(crate) fn hook_max_callback_ms() -> u32 {
+    HOOK_MAX_CALLBACK_MS.load(Ordering::Relaxed)
+}
+
+fn wait_event_count_change(baseline: u64, deadline: Instant) -> bool {
+    loop {
+        if hook_event_count() != baseline {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Inject a marker wheel at the cursor and report whether the low-level hook
+/// saw it, i.e. whether the hook is alive.
+///
+/// Preferred frame: a **zero-delta** vertical wheel carrying [`WHEEL_MARKER`]
+/// (marker fast path, no target resolution; the runtime passes it through; the
+/// window under the cursor receives a harmless `WM_MOUSEWHEEL` with delta 0).
+/// Current Windows builds do not deliver zero-delta wheel input to
+/// `WH_MOUSE_LL` at all (`SendInput` still reports success), so if the
+/// zero-delta attempt is not observed within [`PROBE_ZERO_DELTA_WAIT_MS`] the
+/// probe falls back to a minimal marker pair: delta `+1` then `-1` (each
+/// 1/120 notch, net wheel travel zero). Apps that honour sub-notch deltas get
+/// `+1` then `-1`; apps that require a full notch ignore/accumulate them. Both
+/// frames take the marker fast path (no target/device/modifier work) and are
+/// passed through by the runtime.
+///
+/// Returns `true` iff [`hook_event_count`] advances within
+/// [`PROBE_ROUNDTRIP_TIMEOUT_MS`]; `false` when the hook is gone/removed or when
+/// `SendInput` itself was blocked (e.g. an elevated foreground window / UIPI),
+/// so callers should only treat repeated `false` as unhealthy.
+pub fn probe_mouse_hook_alive() -> bool {
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(PROBE_ROUNDTRIP_TIMEOUT_MS);
+
+    // 1) Zero-delta marker wheel (harmless; delivered on some builds/drivers).
+    let before_zero = hook_event_count();
+    if emit_wheel(Axis::Vertical, 0) {
+        let zero_deadline = (start + Duration::from_millis(PROBE_ZERO_DELTA_WAIT_MS)).min(deadline);
+        if wait_event_count_change(before_zero, zero_deadline) {
+            return true;
+        }
+    }
+
+    // 2) Minimal +/-1 marker pair: net zero wheel travel, observable delivery.
+    let before_pair = hook_event_count();
+    if emit_wheel(Axis::Vertical, 1) && emit_wheel(Axis::Vertical, -1) {
+        if wait_event_count_change(before_pair, deadline) {
+            return true;
+        }
+    }
+    false
 }
 
 fn run_hook_thread<F>(on_event: F, ready_tx: mpsc::Sender<Result<u32, String>>)

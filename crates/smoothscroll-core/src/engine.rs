@@ -20,9 +20,12 @@
 //! * `max_speed_px_s` caps emitted output speed (carrying the remaining travel
 //!   to later frames; the WASM/frontend floor is 600 px/s, see
 //!   [`MIN_SPEED_CAP_PX_S`]) and `MAX_STEP_OUTPUT` mirrors the WASM ±480 clamp;
-//! * `PreserveWholeNotches` emits only 120-unit steps; under a speed cap the
-//!   budget accumulates until a whole notch is affordable, so the total is
-//!   preserved and the output stays whole-notch;
+//! * `PreserveWholeNotches` is a compatibility output (V3 off, legacy motion)
+//!   that emits only whole 120-unit steps and preserves the input notch count:
+//!   acceleration is skipped and each event's unaccelerated distance is rounded
+//!   to whole notches (minimum one). Under a speed cap the rate budget
+//!   accumulates until a whole notch is affordable, so the total is preserved
+//!   and output stays whole-notch;
 //! * events delivered before the next tick are coalesced into the pending
 //!   target (retargets use the velocity at the last completed step), matching
 //!   the WASM's same-frame behaviour.
@@ -847,9 +850,14 @@ impl AxisState {
         // `suspend_v3_motion` (or any non-V3 route) forces the legacy engine
         // even when Physics/Adaptive was selected: default QuinticOut with
         // legacy 12-unit output, ignoring Fine precision and Pulse easing.
+        // `PreserveWholeNotches` is a compatibility output for discrete-wheel
+        // apps (DAWs/CAD): routing keeps it on the legacy engine with V3 off.
+        // Normalise here too so direct engine users get the same contract:
+        // legacy easing, whole 120-unit steps, no V3 acceleration/hand-off.
+        let whole_notch = eff.wheel_output_mode == WheelOutputMode::PreserveWholeNotches;
         let mut legacy_norm;
-        let eff = if !eff.v3_active
-            && (eff.motion_options.physics || eff.motion_options.adaptive)
+        let eff = if whole_notch
+            || (!eff.v3_active && (eff.motion_options.physics || eff.motion_options.adaptive))
         {
             legacy_norm = eff.clone();
             legacy_norm.motion_options.physics = false;
@@ -949,7 +957,12 @@ impl AxisState {
         let legacy_skip_accel = direction_changed
             || reversal_pending
             || !gap_prev.is_finite()
-            || gap_prev > 499.0;
+            || gap_prev > 499.0
+            // Whole-notch compatibility output must preserve the input notch
+            // count: no acceleration amplification and no per-event rounding
+            // of accelerated distances (3 rolling notches stay 3 notches, not
+            // 4-5 whole steps).
+            || whole_notch;
         let gap = if gap_prev.is_finite() && gap_prev > 0.0 {
             gap_prev.clamp(8.0, 500.0)
         } else {
@@ -2216,14 +2229,17 @@ mod tests {
         // q=1: step 100/120 + high-res delta 1 -> D=0.83/1.0 <= 1;
         // q=1: touchpad delta 0.5 at step 144 -> D=0.6;
         // q=12 (Legacy/Twelve): delta 10 at step 144 -> D=12 == q;
-        // q=120 (whole notch): delta 1 -> D=1.2 (emits nothing) and
-        // delta 60 -> D=72 (emits one 120 quantum).
+        // q=120 (whole notch, legacy compatibility path): delta 1 -> one
+        // whole-notch compatibility step (-120) and delta 60 -> -120 too.
+        // Tiny cold Physics targets are covered by the q=1/q=12 cases above
+        // (whole-notch mode routes to the legacy engine with V3 off, matching
+        // the routing layer).
         let cases: [(u32, f64, f64, InputSource, i32); 6] = [
             (1, 100.0, -1.0, InputSource::HighResWheel, -1),
             (1, 120.0, -1.0, InputSource::HighResWheel, -1),
             (1, 144.0, -0.5, InputSource::Touchpad, -1),
             (12, 144.0, -10.0, InputSource::HighResWheel, -12),
-            (120, 144.0, -1.0, InputSource::HighResWheel, 0),
+            (120, 144.0, -1.0, InputSource::HighResWheel, -120),
             (120, 144.0, -60.0, InputSource::HighResWheel, -120),
         ];
         let dt = 1000.0 / 120.0;
@@ -2611,6 +2627,77 @@ mod tests {
     }
 
     #[test]
+    fn whole_notch_preserves_notch_count_without_acceleration() {
+        // PreserveWholeNotches is the discrete-wheel compatibility output:
+        // V3 off, no acceleration amplification, one input notch -> one whole
+        // 120-unit notch (multi-notch and sub-notch events round to nearest
+        // whole notch with a one-notch minimum). Under cap 600 the rate budget
+        // emits exactly 600 px/s: rolling notches at 200/400/600 ms.
+        let dt = 1000.0 / 120.0;
+        let mut legacy = AppSettings::default();
+        legacy.motion_options.precision = Precision::Unit;
+        legacy.motion_options.physics = false;
+        let mut physics_cfg = AppSettings::default();
+        physics_cfg.motion_options.physics = true;
+        for (name, mut s) in [("legacy", legacy), ("physics-config", physics_cfg)] {
+            s.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+            let mut eff = effective(&s);
+            eff.quantum = 120;
+            eff.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+
+            // Three rolling notches @50 ms: exactly three -120 rows (the old
+            // accelerated path emitted -480 legacy / -600 physics).
+            let events = [(0.0, -120.0), (50.0, -120.0), (100.0, -120.0)];
+            let (rows, total, pending) = run_eff(&eff, &events, dt, 2000);
+            assert!(!pending, "{name}");
+            assert_eq!(total, -360, "{name}");
+            assert_eq!(
+                rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                vec![-120, -120, -120],
+                "{name} rows={rows:?}"
+            );
+
+            // Four notches -> four rows; two double-notches -> two rows.
+            let ev4 = [
+                (0.0, -120.0),
+                (50.0, -120.0),
+                (100.0, -120.0),
+                (150.0, -120.0),
+            ];
+            let (_, t4, p4) = run_eff(&eff, &ev4, dt, 2000);
+            assert!(!p4, "{name} 4x");
+            assert_eq!(t4, -480, "{name} 4x");
+            let ev2 = [(0.0, -240.0), (50.0, -240.0)];
+            let (rows, t2, p2) = run_eff(&eff, &ev2, dt, 2000);
+            assert!(!p2, "{name} 2x240");
+            assert_eq!(t2, -480, "{name} 2x240");
+            // Each 240 event rounds to two notches; legacy q=120 emits one
+            // 120-unit step per quantum, so two events -> four -120 rows.
+            assert_eq!(rows.len(), 4, "{name} 2x240 rows={rows:?}");
+            assert!(rows.iter().all(|r| r.1 == -120), "{name} 2x240 rows={rows:?}");
+
+            // Whole-notch + cap budget: 3 rolling notches at cap 600 emit at
+            // exactly 200/400/600 ms (24 frames of 5 units each per notch).
+            let mut capped = eff.clone();
+            capped.max_speed_px_s = Some(600.0);
+            let (rows, tc, pc) = run_eff(&capped, &events, dt, 2000);
+            assert!(!pc, "{name} capped");
+            assert_eq!(tc, -360, "{name} capped");
+            assert_eq!(
+                rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                vec![-120, -120, -120],
+                "{name} capped rows={rows:?}"
+            );
+            for (i, r) in rows.iter().enumerate() {
+                assert!(
+                    (r.0 - 200.0 * (i + 1) as f64).abs() < 1e-6,
+                    "{name} capped ms={rows:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn dt_zero_first_step_emits_baseline_quantum_like_oracle() {
         fn deltas(engine: &mut ScrollEngine, dt: f64, now: f64) -> Vec<i32> {
             engine.step(dt, now).iter().map(|o| o.delta).collect()
@@ -2758,12 +2845,18 @@ mod tests {
     fn same_frame_tiny_deltas_preserve_totals_known_residual() {
         // Same-frame clusters with tiny per-event targets (4-10 units) match
         // the WASM in total and first-frame output, but middle rows can drift
-        // by up to ~1 unit/frame: the exact WASM ramp/decay parameters for
-        // in-frame coalesced micro-deltas are not fully reverse-engineered
-        // (e.g. four -4 @0/2/4/6 ms: oracle -2,-1,-2,-1,... vs core
-        // -2,-1,-1,...; total -19 both). Lock total, first rows and direction
-        // so a future change cannot regress them; the residual is documented
-        // in the audit report.
+        // by up to ~2 units/frame. Probe results show the WASM's same-frame
+        // retarget is timestamp-sensitive for micro-deltas: the fitted cold
+        // velocity is 103 px/s (base) vs 117 for 3x-4 @0/2/4, 140 vs 151/174
+        // for 4x-4 variants, 177 vs 208/228 for 5x-4 variants; all-equal
+        // timestamps take the base path, while later timestamps (e.g. last at
+        // >=4-6 ms) can run faster (4x-4 @0/0/0/0 and @0/2/4/6 differ; four
+        // -10 @0/2/4/6 matches but @0/5/10/15 differs). This is not reachable
+        // by the cold-V model (no single-distance V fits the 4x-4 fast trace)
+        // and needs the WASM's timestamp-dependent retarget internals, so it
+        // is left as a documented residual rather than risking the 174
+        // row-exact oracle vectors. Lock total, first rows and direction so a
+        // future change cannot regress them; see the audit report.
         let s = AppSettings::default();
         let eff = effective(&s);
         let dt = 1000.0 / 120.0;

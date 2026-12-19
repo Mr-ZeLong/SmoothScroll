@@ -1,0 +1,19 @@
+=== Part A: hotkey re-register ===
+rtA_pid=16740
+hotkey_lines_after_start=1 [[1797682559] hotkey registered: Ctrl+Alt+Shift+F11]
+[PASS] A: hotkey registered once on startup 
+[PASS] A: unrelated reload happened 
+[PASS] A: hotkey NOT re-registered for unrelated setting count=1
+hotkey_lines_after_change=2 [[1797682559] hotkey registered: Ctrl+Alt+Shift+F11 | [1797682563] hotkey registered: Ctrl+Alt+Shift+F10]
+[PASS] A: hotkey re-registered once after accelerator change 
+[PASS] A: clean quit via cookie 
+=== Part B: UI-child stats live refresh ===
+rtB_pid=12280
+stats_window_pid=12520
+[PASS] B: UI child window found 
+before_hash=D30FAB1A9D28351088D75DE8A0A2010D5D786C35AAF23330721FAD73D8F27FC0
+after_hash=B37E56185563FAB55A75AC63AE9335956389C739DEFE0A9FCED4CBC0C60DA38A
+[PASS] B: stats refresh repainted UI (screenshot changed) before=D30FAB1A9D28 after=B37E56185563
+stats_child_log_has_tab=True
+[PASS] B: runtime + UI child exited (no orphan) 
+=== live verify summary: failures=0 ===

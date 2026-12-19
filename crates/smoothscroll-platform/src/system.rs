@@ -339,14 +339,17 @@ pub fn acquire_single_instance(name: &str) -> Option<SingleInstance> {
     })
 }
 
-/// Post `msg` with `cookie` in `wParam` to the running tray host window.
+/// Post `msg` with `cookie` in `wParam` to the running tray host window for
+/// `instance` (the same instance string passed to
+/// `spawn_tray_with_cookie_and_instance`; empty = default class).
 ///
 /// Returns true when the hidden tray host window was found and `PostMessageW`
 /// succeeded. Posting success does not mean the host accepted the message: it
 /// only acts on it when `wParam` equals the cookie it was spawned with
 /// (`spawn_tray_with_cookie`), so a wrong cookie is delivered and ignored.
-fn post_tray_message(msg: u32, cookie: u64) -> bool {
-    let class = wide(crate::TRAY_WINDOW_CLASS);
+fn post_tray_message(msg: u32, cookie: u64, instance: &str) -> bool {
+    let class_name = crate::tray::window_class(instance);
+    let class = wide(&class_name);
     // SAFETY: FindWindowW returns a borrowed window handle or null; no
     // allocation or ownership is transferred.
     let found = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) };
@@ -362,12 +365,18 @@ fn post_tray_message(msg: u32, cookie: u64) -> bool {
 }
 
 /// Ask the running tray host to quit gracefully, authenticating with `cookie`
+/// and addressing `instance`. Empty `instance` = the default tray window class.
+pub fn signal_runtime_quit_with_cookie_and_instance(cookie: u64, instance: &str) -> bool {
+    post_tray_message(crate::TRAY_QUIT_MESSAGE, cookie, instance)
+}
+
+/// Ask the running tray host to quit gracefully, authenticating with `cookie`
 /// (the value passed to `spawn_tray_with_cookie`). Returns true when a tray
 /// host window was found and the message was posted; the host ignores it if
 /// the cookie does not match. Used by the on-demand UI child process when the
 /// user chooses "Quit SmoothScroll".
 pub fn signal_runtime_quit_with_cookie(cookie: u64) -> bool {
-    post_tray_message(crate::TRAY_QUIT_MESSAGE, cookie)
+    signal_runtime_quit_with_cookie_and_instance(cookie, "")
 }
 
 /// Ask the running tray host to quit gracefully. Legacy cookie-0 wrapper; only
@@ -376,12 +385,20 @@ pub fn signal_runtime_quit() -> bool {
     signal_runtime_quit_with_cookie(0)
 }
 
+/// Ask the already-running tray host for `instance` to show settings,
+/// authenticating with `cookie`. Empty `instance` = the default tray window
+/// class. Returns true when a tray host window was found and the message was
+/// posted; the host ignores it if the cookie does not match.
+pub fn signal_existing_instance_with_cookie_and_instance(cookie: u64, instance: &str) -> bool {
+    post_tray_message(crate::TRAY_SHOW_SETTINGS_MESSAGE, cookie, instance)
+}
+
 /// Ask the already-running tray host to show settings, authenticating with
 /// `cookie` (the value passed to `spawn_tray_with_cookie`). Returns true when a
 /// tray host window was found and the message was posted; the host ignores it
 /// if the cookie does not match. Used by a second launch of the app.
 pub fn signal_existing_instance_with_cookie(cookie: u64) -> bool {
-    post_tray_message(crate::TRAY_SHOW_SETTINGS_MESSAGE, cookie)
+    signal_existing_instance_with_cookie_and_instance(cookie, "")
 }
 
 /// Ask the already-running tray host to show settings. Legacy cookie-0 wrapper;

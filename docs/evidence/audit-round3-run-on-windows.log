@@ -1,0 +1,21 @@
+== deploy + launch ==
+deployed=E:\SmoothScrollTest\round3-audit\smoothscroll-app.exe bytes=264072896
+seeded_config=E:\SmoothScrollTest\round3-audit\config\settings.json start_with_os=false
+PID=15940
+UI_PID=9740
+window_ready=True hwnd=527248 title=[SmoothScroll]
+mem_ws_private_MB=[28.9/2.9 28.9/2.9 28.9/2.9]
+ui_mem_ws_private_MB=[106.1/65 106.1/65]
+runtime_pid=15940 ui_child_pid=9740 config_dir=E:\SmoothScrollTest\round3-audit\config
+== capture ==
+full=E:\SmoothScrollTest\shots\round3-audit-full.png size=2194x1234 foreground=[SmoothScroll]
+proc pid=9740 name=smoothscroll-app hwnd=527248 rect=577,257,1631,1014 wsMB=106 privateMB=64.7 title=[SmoothScroll]
+window=E:\SmoothScrollTest\shots\round3-audit-window.png size=1054x757
+copied=.research/tmp/app-audit/round3/shots/round3-audit-full.png
+copied=.research/tmp/app-audit/round3/shots/round3-audit-window.png
+== stop ==
+stopped_pids=15940,9740 remaining_pids=
+== done ==
+deployed exe : E:\SmoothScrollTest\round3-audit\smoothscroll-app.exe  (WSL: /home/zelon/projects/SmoothScroll/target/x86_64-pc-windows-gnu/debug/smoothscroll-app.exe)
+config dir   : E:\SmoothScrollTest\round3-audit\config (scratch; autostart reconciliation disabled)
+screenshots  : .research/tmp/app-audit/round3/shots/round3-audit-full.png, .research/tmp/app-audit/round3/shots/round3-audit-window.png

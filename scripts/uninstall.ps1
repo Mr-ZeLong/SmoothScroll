@@ -2,8 +2,11 @@
 #
 # What it does (current user only, no admin required):
 #   1. Stops SmoothScroll processes for the installed executable (the tray
-#      runtime and its on-demand UI child share the same exe path).
-#   2. Removes the HKCU\...\Run\SmoothScroll autostart value.
+#      runtime and its on-demand UI child share the same exe path). Processes
+#      are matched ONLY by exact executable path (-ExePath or the path in the
+#      Run entry); the script never stops processes by name.
+#   2. Removes the HKCU\...\Run\SmoothScroll autostart value (unless
+#      -KeepAutostart, which is useful for isolated testing).
 #   3. Backs up the config directory (settings.json, stats.json, logs/,
 #      backups/) to a sibling `uninstall-backup-<timestamp>` directory, then
 #      removes the config directory. Use -KeepConfig to skip both.
@@ -17,13 +20,18 @@
 #   pwsh -NoProfile -File scripts/uninstall.ps1
 #   pwsh -NoProfile -File scripts/uninstall.ps1 -KeepConfig
 #   pwsh -NoProfile -File scripts/uninstall.ps1 -RemoveBinary
+#   pwsh -NoProfile -File scripts/uninstall.ps1 -KeepAutostart -ExePath 'E:\test\app.exe' -ConfigDir 'E:\test\config' -BackupRoot 'E:\test\backups'
 #   pwsh -NoProfile -File scripts/uninstall.ps1 -ConfigDir 'D:\portable\config' -ExePath 'D:\portable\smoothscroll-native.exe' -RemoveBinary
 #
 # Parameters:
 #   -ConfigDir <path>    Config directory (default: %APPDATA%\SmoothScroll\SmoothScroll\config)
 #   -ExePath <path>      Installed exe (default: path parsed from the HKCU Run entry)
 #   -BackupRoot <path>   Where to create the uninstall backup (default: sibling of ConfigDir)
+#   -RunValue <name>     HKCU Run value name (default: SmoothScroll; override only for
+#                        isolated tests so the production entry is never touched)
 #   -KeepConfig          Do not back up or remove the config directory
+#   -KeepAutostart       Do not remove the HKCU Run entry (process stop stays scoped
+#                        to -ExePath / the Run entry's exe path)
 #   -RemoveBinary        Also delete the installed executable (default: keep)
 #   -WhatIf              Preview every action without changing anything
 #   -Confirm:$false      Skip the confirmation prompt
@@ -39,7 +47,9 @@ param(
     [string]$ConfigDir = (Join-Path $env:APPDATA 'SmoothScroll\SmoothScroll\config'),
     [string]$ExePath = '',
     [string]$BackupRoot = '',
+    [string]$RunValue = 'SmoothScroll',
     [switch]$KeepConfig,
+    [switch]$KeepAutostart,
     [switch]$RemoveBinary
 )
 
@@ -49,11 +59,10 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 $PSStyle.OutputRendering = 'PlainText'
 
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$runValue = 'SmoothScroll'
 
 function Get-RunEntry {
     try {
-        return (Get-ItemProperty -Path $runKey -Name $runValue -ErrorAction Stop).$runValue
+        return (Get-ItemProperty -Path $runKey -Name $RunValue -ErrorAction Stop).$RunValue
     } catch {
         return $null
     }
@@ -67,15 +76,13 @@ function Get-ExeFromRunEntry([string]$entry) {
 }
 
 function Get-TargetProcesses([string]$exe) {
+    # Process stop is ALWAYS scoped to an exact executable path. Without one we
+    # do not guess by process name (that could kill a portable/scratch copy or
+    # another installation).
+    if ([string]::IsNullOrWhiteSpace($exe)) { return @() }
+    $name = [System.IO.Path]::GetFileName($exe)
     $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
-    if ($exe) {
-        $name = [System.IO.Path]::GetFileName($exe)
-        return @($all | Where-Object { $_.Name -ieq $name -and $_.ExecutablePath -ieq $exe })
-    }
-    return @($all | Where-Object {
-        $_.Name -in @('smoothscroll-native.exe', 'smoothscroll-app.exe') -and
-        $_.ExecutablePath -notlike '*\SmoothScrollTest\*'
-    })
+    return @($all | Where-Object { $_.Name -ieq $name -and $_.ExecutablePath -ieq $exe })
 }
 
 "== SmoothScroll uninstall =="
@@ -83,13 +90,15 @@ function Get-TargetProcesses([string]$exe) {
 
 $runEntry = Get-RunEntry
 $runExe = Get-ExeFromRunEntry ([string]$runEntry)
-"autostart  : $(if ($runEntry) { "[$runEntry]" } else { '(none)' })"
+"autostart  : $(if ($runEntry) { "[$runEntry]" } else { '(none)' }) (value: $RunValue)"
 if (-not $ExePath -and $runExe) { $ExePath = $runExe }
 if ($ExePath) { "exe        : $ExePath" } else { "exe        : (not determined; pass -ExePath for binary removal)" }
 
 # --- 1. stop the runtime and its UI child ---------------------------------------------
 $targets = @(Get-TargetProcesses $ExePath)
-if ($targets.Count -eq 0) {
+if (-not $ExePath) {
+    "processes  : skipped (exe path unknown; pass -ExePath; never stop by process name)"
+} elseif ($targets.Count -eq 0) {
     "processes  : none running"
 } else {
     $stopped = @()
@@ -119,14 +128,16 @@ if ($targets.Count -eq 0) {
     }
 }
 
-# --- 2. remove the HKCU Run autostart value -------------------------------------------
-if ($null -ne $runEntry) {
-    if ($PSCmdlet.ShouldProcess("HKCU\Software\Microsoft\Windows\CurrentVersion\Run\$runValue", 'Remove autostart entry')) {
-        Remove-ItemProperty -Path $runKey -Name $runValue -ErrorAction Stop
-        "autostart  : removed"
+# --- 2. remove the HKCU Run autostart value (unless -KeepAutostart) -------------------
+if ($KeepAutostart) {
+    "autostart  : kept (-KeepAutostart); Run value '$RunValue' left untouched"
+} elseif ($null -ne $runEntry) {
+    if ($PSCmdlet.ShouldProcess("HKCU\Software\Microsoft\Windows\CurrentVersion\Run\$RunValue", 'Remove autostart entry')) {
+        Remove-ItemProperty -Path $runKey -Name $RunValue -ErrorAction Stop
+        "autostart  : removed ($RunValue)"
     }
 } else {
-    "autostart  : nothing to remove"
+    "autostart  : nothing to remove ($RunValue)"
 }
 
 # --- 3. backup + remove config dir (settings, stats, logs, backups) -------------------
@@ -179,7 +190,7 @@ if ($RemoveBinary) {
         "binary     : not found ($ExePath)"
     } else {
         $stillRunning = @(Get-TargetProcesses $ExePath)
-        if ($stillRunning.Count -gt 0) {
+        if ($stillRunning.Count -gt 0 -and -not $WhatIfPreference) {
             "binary     : skipped (still running: $($stillRunning.ProcessId -join ','))"
         } elseif ($PSCmdlet.ShouldProcess($ExePath, 'Remove executable')) {
             Remove-Item -LiteralPath $ExePath -Force

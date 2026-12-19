@@ -282,6 +282,19 @@ dropped `WH_MOUSE_LL`; and tray SHOW_SETTINGS/QUIT messages are gated by a
 per-runtime cookie. The speed cap floor (600 px/s) is now aligned across
 engine, sanitize and UI sliders.
 
+Round 3 added: a hook liveness probe (zero-delta wheel is dropped by the OS
+here, so a net-zero ±1 marker pair is used; two consecutive misses + idle/elevated
+guards before reinstall) and slow-callback telemetry; random tray icon id +
+per-config-dir tray window class; event-driven display/session/power
+notifications (WTS dynamic, best-effort); settings `LockFileEx` fallback with
+multi-thread contention stress; and a cleaner whole-notch contract:
+`PreserveWholeNotches` is the legacy compatibility output (V3 off, no
+acceleration) and preserves input notch count (3 rolling notches → exactly
+three 120-unit steps; single −120 unchanged; cap still emits whole 120 chunks
+with exact total). Tiny same-frame micro-delta middle-row timing remains the
+only documented engine approximation (totals/first rows exact, ≥30-unit deltas
+row-exact).
+
 ## 8. Caveats
 
 - No Xiaomi-published scroll curve, duration or deceleration number was found.

@@ -33,7 +33,7 @@ use smoothscroll_core::routing::Axis;
 use smoothscroll_core::settings::parse_hotkey;
 use smoothscroll_platform as platform;
 
-use windows::core::PCWSTR;
+use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -43,16 +43,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, PeekMessageW,
-    PM_REMOVE, PostMessageW, RegisterClassExW, RegisterWindowMessageW, TranslateMessage,
-    WINDOW_EX_STYLE, WM_APP,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONUP,
-    WNDCLASSEXW, WNDPROC, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
+    GetClassNameW, PeekMessageW,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PM_REMOVE, PostMessageW,
+    RegisterClassExW, RegisterWindowMessageW, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
+    WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WNDPROC,
+    WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 // Keep in sync with `tray.rs` (private internals the probe simulates).
 const TRAY_CALLBACK_MSG: u32 = WM_APP + 0x53;
-const TRAY_ICON_ID: u32 = 0x5343;
 
 // ---------------------------------------------------------------------------
 // Logging / checks
@@ -119,6 +120,39 @@ fn find_window(class: &str) -> Option<HWND> {
         Ok(h) if !h.0.is_null() => Some(h),
         _ => None,
     }
+}
+
+/// True when any SmoothScroll tray host window exists: the default class or a
+/// per-config-dir instance class (`SmoothScrollTrayHostNative_<instance>`).
+fn any_tray_host_running() -> bool {
+    struct Search {
+        found: bool,
+    }
+    unsafe extern "system" fn proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: lparam is our `&mut Search` for the duration of EnumWindows.
+        let state = unsafe { &mut *(lparam.0 as *mut Search) };
+        let mut buf = [0u16; 256];
+        // SAFETY: valid HWND and buffer; returns copied UTF-16 length.
+        let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if n > 0 {
+            let class = String::from_utf16_lossy(&buf[..n as usize]);
+            let suffix = format!("{}_", platform::TRAY_WINDOW_CLASS);
+            if class == platform::TRAY_WINDOW_CLASS || class.starts_with(&suffix) {
+                state.found = true;
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    let mut state = Search { found: false };
+    // SAFETY: callback and state pointer are valid for the call.
+    let _ = unsafe {
+        EnumWindows(
+            Some(proc),
+            LPARAM(&mut state as *mut Search as isize),
+        )
+    };
+    state.found
 }
 
 // ---------------------------------------------------------------------------
@@ -367,11 +401,11 @@ fn make_probe_icon(size: u32) -> Vec<u8> {
     rgba
 }
 
-fn tray_icon_rect(hwnd: HWND) -> String {
+fn tray_icon_rect(hwnd: HWND, icon_id: u32) -> String {
     let ident = NOTIFYICONIDENTIFIER {
         cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
         hWnd: hwnd,
-        uID: TRAY_ICON_ID,
+        uID: icon_id,
         ..Default::default()
     };
     match unsafe { Shell_NotifyIconGetRect(&ident) } {
@@ -406,21 +440,28 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
     // open settings / quit the host.
     let cookie: u64 = 0x5343_0000_0000_C0DE ^ ((std::process::id() as u64) << 8);
     let icon = make_probe_icon(32);
-    let (tray, rx) = match platform::spawn_tray_with_cookie(
+    let (tray, rx) = match platform::spawn_tray_with_cookie_and_instance(
         icon,
         32,
         "SmoothScroll platform_probe",
         cookie,
+        "",
     ) {
         Ok(v) => v,
         Err(e) => {
-            checks.check(log, "spawn_tray_with_cookie", false, format!("error: {e}"));
+            checks.check(
+                log,
+                "spawn_tray_with_cookie_and_instance",
+                false,
+                format!("error: {e}"),
+            );
             let _ = first.map(|i| i.release());
             return;
         }
     };
+    let icon_id = tray.icon_id();
     log.line(format!(
-        "tray: spawn_tray_with_cookie ok (cookie=0x{cookie:016X}; RGBA 32x32 icon; stock fallback if CreateIconIndirect failed)"
+        "tray: spawn_tray_with_cookie_and_instance ok (instance=\"\", cookie=0x{cookie:016X}, icon_id=0x{icon_id:08X}; RGBA 32x32 icon; stock fallback if CreateIconIndirect failed)"
     ));
 
     let hwnd = find_window(platform::TRAY_WINDOW_CLASS);
@@ -437,9 +478,14 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
     };
 
     thread::sleep(Duration::from_millis(250));
-    let rect = tray_icon_rect(hwnd);
+    let rect = tray_icon_rect(hwnd, icon_id);
     log.line(format!("tray: Shell_NotifyIconGetRect {rect} (informational; overflow may hide it)"));
-    checks.check(log, "tray icon added", rect.starts_with("rect="), format!("{rect}"));
+    checks.check(
+        log,
+        "tray icon added + non-zero random icon id",
+        icon_id != 0 && rect.starts_with("rect="),
+        format!("icon_id=0x{icon_id:08X} {rect}"),
+    );
 
     // --- cookie validation: OpenSettings only with the matching cookie -----------
     while rx.try_recv().is_ok() {}
@@ -480,11 +526,39 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
 
     // --- simulated classic tray callbacks ---------------------------------------
     let post_cb = |msg: u32| {
-        // Simulate the shell's classic callback message: lParam = mouse message.
+        // Simulate the shell's classic callback message: wParam = icon id,
+        // lParam = mouse message.
         let _ = unsafe {
-            PostMessageW(Some(hwnd), TRAY_CALLBACK_MSG, WPARAM(0), LPARAM(msg as isize))
+            PostMessageW(
+                Some(hwnd),
+                TRAY_CALLBACK_MSG,
+                WPARAM(icon_id as usize),
+                LPARAM(msg as isize),
+            )
         };
     };
+    let post_cb_id = |id: u32, msg: u32| {
+        let _ = unsafe {
+            PostMessageW(Some(hwnd), TRAY_CALLBACK_MSG, WPARAM(id as usize), LPARAM(msg as isize))
+        };
+    };
+
+    // Wrong icon id: classic callbacks with a mismatched wParam must be ignored
+    // (no toggle/open even for a full click + double-click sequence).
+    let wrong_id = icon_id.wrapping_add(1);
+    post_cb_id(wrong_id, WM_LBUTTONDOWN);
+    post_cb_id(wrong_id, WM_LBUTTONUP);
+    post_cb_id(wrong_id, WM_LBUTTONDBLCLK);
+    post_cb_id(wrong_id, WM_LBUTTONUP);
+    let wrong_ev = rx.recv_timeout(Duration::from_millis(450)).ok();
+    checks.check(
+        log,
+        "tray callback with wrong icon id ignored",
+        wrong_ev.is_none(),
+        format!(
+            "icon_id=0x{icon_id:08X} wrong_id=0x{wrong_id:08X} event_after_450ms={wrong_ev:?}"
+        ),
+    );
 
     // Single click: expected only after the system double-click time (+margin),
     // never before it.
@@ -563,7 +637,7 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
     // --- tooltip update ----------------------------------------------------------
     tray.set_tooltip("SmoothScroll platform_probe (tooltip updated)");
     thread::sleep(Duration::from_millis(150));
-    let rect_after = tray_icon_rect(hwnd);
+    let rect_after = tray_icon_rect(hwnd, icon_id);
     checks.check(
         log,
         "set_tooltip (NIM_MODIFY) keeps icon alive",
@@ -577,7 +651,7 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
     let rect_tb = if tb_msg != 0 {
         let _ = unsafe { PostMessageW(Some(hwnd), tb_msg, WPARAM(0), LPARAM(0)) };
         thread::sleep(Duration::from_millis(220));
-        tray_icon_rect(hwnd)
+        tray_icon_rect(hwnd, icon_id)
     } else {
         "RegisterWindowMessageW(TaskbarCreated) returned 0".to_owned()
     };
@@ -588,6 +662,91 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
         format!("msg=0x{tb_msg:X} {rect_tb}"),
     );
 
+    // --- event-driven system notifications ---------------------------------------
+    // Posted to the probe's own tray host to exercise the wndproc handling (the
+    // OS broadcasts WM_DISPLAYCHANGE / WM_POWERBROADCAST to top-level windows).
+    // WTS registration is best-effort, so the unlock path is verified by posting
+    // WM_WTSSESSION_CHANGE directly; real lock/unlock delivery is OS-driven.
+    while rx.try_recv().is_ok() {}
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_DISPLAYCHANGE, WPARAM(0), LPARAM(0)) };
+    let display_ev = rx.recv_timeout(Duration::from_millis(800)).ok();
+    checks.check(
+        log,
+        "tray WM_DISPLAYCHANGE -> DisplayChanged",
+        display_ev == Some(platform::TrayEvent::DisplayChanged),
+        format!("event={display_ev:?}"),
+    );
+
+    while rx.try_recv().is_ok() {}
+    let _ = unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_POWERBROADCAST,
+            WPARAM(PBT_APMRESUMEAUTOMATIC as usize),
+            LPARAM(0),
+        )
+    };
+    let resume_auto = rx.recv_timeout(Duration::from_millis(800)).ok();
+    let _ = unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_POWERBROADCAST,
+            WPARAM(PBT_APMRESUMESUSPEND as usize),
+            LPARAM(0),
+        )
+    };
+    let resume_suspend = rx.recv_timeout(Duration::from_millis(800)).ok();
+    checks.check(
+        log,
+        "tray WM_POWERBROADCAST resume (0x12/0x07) -> SystemResume",
+        resume_auto == Some(platform::TrayEvent::SystemResume)
+            && resume_suspend == Some(platform::TrayEvent::SystemResume),
+        format!("resume_automatic={resume_auto:?} resume_suspend={resume_suspend:?}"),
+    );
+
+    while rx.try_recv().is_ok() {}
+    let _ = unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_POWERBROADCAST,
+            WPARAM(PBT_APMSUSPEND as usize),
+            LPARAM(0),
+        )
+    };
+    let suspend_ev = rx.recv_timeout(Duration::from_millis(300)).ok();
+    checks.check(
+        log,
+        "tray WM_POWERBROADCAST non-resume ignored",
+        suspend_ev.is_none(),
+        format!("suspend_event={suspend_ev:?}"),
+    );
+
+    while rx.try_recv().is_ok() {}
+    let _ = unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_WTSSESSION_CHANGE,
+            WPARAM(WTS_SESSION_UNLOCK as usize),
+            LPARAM(0),
+        )
+    };
+    let unlock_ev = rx.recv_timeout(Duration::from_millis(800)).ok();
+    let _ = unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_WTSSESSION_CHANGE,
+            WPARAM(WTS_SESSION_LOCK as usize),
+            LPARAM(0),
+        )
+    };
+    let lock_ev = rx.recv_timeout(Duration::from_millis(300)).ok();
+    checks.check(
+        log,
+        "tray WM_WTSSESSION_CHANGE unlock -> SessionUnlocked (lock ignored)",
+        unlock_ev == Some(platform::TrayEvent::SessionUnlocked) && lock_ev.is_none(),
+        format!("unlock_event={unlock_ev:?} lock_event={lock_ev:?}"),
+    );
+
     // --- stop / cleanup -----------------------------------------------------------
     let t0 = Instant::now();
     tray.stop();
@@ -595,7 +754,7 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
     thread::sleep(Duration::from_millis(120));
     let gone = find_window(platform::TRAY_WINDOW_CLASS).is_none();
     let signal_after = platform::signal_existing_instance();
-    let rect_stopped = tray_icon_rect(hwnd);
+    let rect_stopped = tray_icon_rect(hwnd, icon_id);
     let icon_removed = !rect_stopped.starts_with("rect=");
     checks.check(
         log,
@@ -638,6 +797,95 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
                 "tray cookie 0: legacy wrappers accepted, non-zero cookie ignored",
                 false,
                 format!("spawn_tray(cookie 0) error: {e}"),
+            );
+        }
+    }
+
+    // --- per-config instance classes: isolation + unique icon ids ----------------
+    // Two tray hosts in different instance classes must not cross-signal each
+    // other; the default class must stay unused; each spawn gets its own random
+    // icon id.
+    let inst_a = format!("prb{:x}a", std::process::id() & 0xFFFF);
+    let inst_b = format!("prb{:x}b", std::process::id() & 0xFFFF);
+    let cookie_a: u64 = 0xC0DE_0000_0000_00A1;
+    let cookie_b: u64 = 0xC0DE_0000_0000_00B2;
+    let spawn_inst = |inst: &str, c: u64| {
+        platform::spawn_tray_with_cookie_and_instance(
+            make_probe_icon(32),
+            32,
+            "SmoothScroll platform_probe instance",
+            c,
+            inst,
+        )
+    };
+    match (spawn_inst(&inst_a, cookie_a), spawn_inst(&inst_b, cookie_b)) {
+        (Ok((tray_a, rx_a)), Ok((tray_b, rx_b))) => {
+            let class_a = format!("{}_{}", platform::TRAY_WINDOW_CLASS, inst_a);
+            let class_b = format!("{}_{}", platform::TRAY_WINDOW_CLASS, inst_b);
+            let hwnd_a = find_window(&class_a);
+            let hwnd_b = find_window(&class_b);
+            let default_absent = find_window(platform::TRAY_WINDOW_CLASS).is_none();
+            let icon_a = tray_a.icon_id();
+            let icon_b = tray_b.icon_id();
+            while rx_a.try_recv().is_ok() {}
+            while rx_b.try_recv().is_ok() {}
+
+            // A's cookie posted to B's instance class: delivered to B and ignored
+            // (cookie mismatch); A (different class) never sees it.
+            let cross_wrong =
+                platform::signal_existing_instance_with_cookie_and_instance(cookie_a, &inst_b);
+            let a_none_1 = rx_a.recv_timeout(Duration::from_millis(250)).ok();
+            let b_none_1 = rx_b.recv_timeout(Duration::from_millis(250)).ok();
+            // Correct instance + cookie: only A gets OpenSettings.
+            let hit_a =
+                platform::signal_existing_instance_with_cookie_and_instance(cookie_a, &inst_a);
+            let a_open = rx_a.recv_timeout(Duration::from_millis(800)).ok();
+            let b_none_2 = rx_b.recv_timeout(Duration::from_millis(200)).ok();
+            // Default-class signal must not find an instance-class tray.
+            let default_sig = platform::signal_existing_instance();
+            // Quit: correct instance + cookie: only B gets Quit.
+            let hit_b_quit =
+                platform::signal_runtime_quit_with_cookie_and_instance(cookie_b, &inst_b);
+            let b_quit = rx_b.recv_timeout(Duration::from_millis(800)).ok();
+            let a_none_3 = rx_a.recv_timeout(Duration::from_millis(200)).ok();
+            let ok = hwnd_a.is_some()
+                && hwnd_b.is_some()
+                && hwnd_a != hwnd_b
+                && default_absent
+                && icon_a != 0
+                && icon_b != 0
+                && icon_a != icon_b
+                && cross_wrong
+                && a_none_1.is_none()
+                && b_none_1.is_none()
+                && hit_a
+                && a_open == Some(platform::TrayEvent::OpenSettings)
+                && b_none_2.is_none()
+                && !default_sig
+                && hit_b_quit
+                && b_quit == Some(platform::TrayEvent::Quit)
+                && a_none_3.is_none();
+            tray_a.stop();
+            tray_b.stop();
+            checks.check(
+                log,
+                "tray instance classes isolate signalling + per-launch icon ids differ",
+                ok,
+                format!(
+                    "inst_a={inst_a} inst_b={inst_b} hwnd_a={hwnd_a:?} hwnd_b={hwnd_b:?} default_absent={default_absent} icon_a=0x{icon_a:08X} icon_b=0x{icon_b:08X} cross_wrong_posted={cross_wrong} cross_wrong_events=({a_none_1:?},{b_none_1:?}) hit_a={hit_a} a_event={a_open:?} b_after_a={b_none_2:?} default_posted={default_sig} hit_b_quit={hit_b_quit} b_quit={b_quit:?} a_after_b={a_none_3:?}"
+                ),
+            );
+        }
+        (a, b) => {
+            let msg = match (a, b) {
+                (Err(e), _) | (_, Err(e)) => e,
+                _ => "unreachable".to_owned(),
+            };
+            checks.check(
+                log,
+                "tray instance classes isolate signalling + per-launch icon ids differ",
+                false,
+                format!("spawn_tray_with_cookie_and_instance failed: {msg}"),
             );
         }
     }
@@ -1367,6 +1615,17 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
     let seen_cb = Arc::clone(&seen);
     let swallow_cb = Arc::clone(&swallow);
 
+    // Callback telemetry must start at zero in this fresh process / before any
+    // hook event (the probe has not installed a hook yet; no runtime is active).
+    let slow_start = platform::hook_slow_callback_count();
+    let max_start = platform::hook_max_callback_ms();
+    checks.check(
+        log,
+        "hook callback telemetry starts at 0 (slow count / max ms)",
+        slow_start == 0 && max_start == 0,
+        format!("slow_count={slow_start} max_callback_ms={max_start}"),
+    );
+
     let hook = match platform::spawn_mouse_hook(move |ev| {
         let rec = HookRecord {
             axis: ev.axis,
@@ -1533,6 +1792,73 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
         );
     }
 
+    // --- hook liveness probe: marker wheel roundtrip ------------------------------
+    // Drain any leftover records (the probe callback records marker frames),
+    // then let `probe_mouse_hook_alive` inject its marker wheel(s): the hook
+    // must count them (event counter advances) and the fast path must deliver
+    // them as injected marker frames with no target/device work.
+    //
+    // `probe_mouse_hook_alive` first tries a zero-delta wheel (harmless no-op);
+    // current Windows builds drop zero-delta wheel input before WH_MOUSE_LL, so
+    // it falls back to a minimal +1/-1 marker pair: each is 1/120 notch and the
+    // pair has net zero wheel travel (apps that require a full notch ignore or
+    // accumulate it; others get +1 then -1). Either way the delivered marker
+    // deltas must have |delta| <= 1 and sum to 0.
+    while seen.lock().map(|mut g| g.drain(..).count()).unwrap_or(0) > 0 {}
+    let before_alive = platform::hook_event_count();
+    let alive_with_hook = platform::probe_mouse_hook_alive();
+    let after_alive = platform::hook_event_count();
+    let wait_start = Instant::now();
+    let alive_records: Vec<HookRecord> = loop {
+        {
+            let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+            let has_marker = guard
+                .iter()
+                .any(|r| r.injected && r.extra_info == platform::WHEEL_MARKER);
+            if has_marker || wait_start.elapsed() >= Duration::from_millis(500) {
+                break guard.drain(..).collect();
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    let marker: Vec<&HookRecord> = alive_records
+        .iter()
+        .filter(|r| r.injected && r.extra_info == platform::WHEEL_MARKER)
+        .collect();
+    let deltas: Vec<i32> = marker.iter().map(|r| r.delta).collect();
+    let net_zero = !deltas.is_empty()
+        && deltas.iter().all(|d| d.abs() <= 1)
+        && deltas.iter().sum::<i32>() == 0;
+    let fast_path = !marker.is_empty()
+        && marker.iter().all(|r| {
+            r.target_pid.is_none()
+                && r.target_process.is_none()
+                && r.device_key.is_none()
+                && !r.touchpad
+        });
+    checks.check(
+        log,
+        "probe_mouse_hook_alive() true (marker wheel roundtrip; zero-delta or net-zero +/-1 pair; target skipped)",
+        alive_with_hook && after_alive > before_alive && net_zero && fast_path,
+        format!(
+            "alive={alive_with_hook} hook_events={before_alive}->{after_alive} marker_deltas={deltas:?} net_zero={net_zero} fast_path={fast_path}"
+        ),
+    );
+
+    // Telemetry after the probe's events: all of them used the marker fast path
+    // (no target resolution), so there must be no slow callbacks and the max
+    // callback time stays well under the 50 ms threshold.
+    let slow_after = platform::hook_slow_callback_count();
+    let max_after = platform::hook_max_callback_ms();
+    checks.check(
+        log,
+        "hook callback telemetry: no slow callbacks (<50ms) in probe, max recorded",
+        slow_after == 0 && max_after < 50,
+        format!(
+            "slow_count={slow_after} max_callback_ms={max_after} (threshold 50ms; marker fast path only)"
+        ),
+    );
+
     // --- stop latency / cleanup ---------------------------------------------------
     let t_stop = Instant::now();
     hook.stop();
@@ -1544,16 +1870,34 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
         format!("stop={stop_ms}ms"),
     );
 
+    // After unhook the liveness probe must report false: the zero-delta wheel is
+    // still injected (harmless, delta 0) but no hook callback runs, so the event
+    // counter does not advance.
+    let alive_without_hook = platform::probe_mouse_hook_alive();
+    checks.check(
+        log,
+        "probe_mouse_hook_alive() false after hook stopped",
+        !alive_without_hook,
+        format!(
+            "alive={alive_without_hook} hook_events={}",
+            platform::hook_event_count()
+        ),
+    );
+
     // Re-install should work (single-active guard released after the join).
     let t_re = Instant::now();
     match platform::spawn_mouse_hook(|_| false) {
         Ok(h2) => {
+            let re_alive = platform::probe_mouse_hook_alive();
             h2.stop();
             checks.check(
                 log,
                 "MouseHook re-install after stop",
-                true,
-                format!("second install+stop ok in {}ms", t_re.elapsed().as_millis()),
+                re_alive,
+                format!(
+                    "second install+stop ok in {}ms; liveness probe={re_alive}",
+                    t_re.elapsed().as_millis()
+                ),
             );
         }
         Err(e) => {
@@ -1587,10 +1931,11 @@ fn run(log: &mut Logger, pacer_only: bool) -> i32 {
     // OpenSettings/tray-callback messages to the live tray host (same window
     // class) and synthesize keystrokes in the desktop. Refuse instead of
     // disturbing the running app; `--pacer-only` stays live-safe.
-    if find_window(platform::TRAY_WINDOW_CLASS).is_some() {
+    if any_tray_host_running() {
         let msg = format!(
-            "refusing to run the full probe: a SmoothScroll tray host ({}) is already running; \
+            "refusing to run the full probe: a SmoothScroll tray host ({} or {}_<instance>) is already running; \
              stop it first or run with --pacer-only",
+            platform::TRAY_WINDOW_CLASS,
             platform::TRAY_WINDOW_CLASS
         );
         log.line(&msg);

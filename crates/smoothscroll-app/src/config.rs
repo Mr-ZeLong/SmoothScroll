@@ -7,7 +7,7 @@ use smoothscroll_core::settings::{AppSettings, CURRENT_SCHEMA_VERSION};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Rotate the runtime log once it reaches this size; keep the last
 /// [`LOG_ROTATIONS`] generations as `smoothscroll.log.1` … `.3`.
@@ -497,6 +497,7 @@ pub fn is_live_config_target(path: &Path, config_dir: &Path) -> bool {
             | "stats-reset.request"
             | "ui-request.json"
             | "runtime-cookie"
+            | "settings.lock"
     ) {
         return false;
     }
@@ -551,6 +552,17 @@ pub fn remove_runtime_cookie(paths: &AppPaths) {
 /// tray runtime and the on-demand UI child compute the same name, so only one
 /// process at a time read-modify-writes `settings.json`.
 pub fn settings_lock_name(config_dir: &Path) -> String {
+    format!("Local\\SmoothScrollSettings_{}", instance_hash_hex(config_dir))
+}
+
+/// Stable per-config-dir instance key: suffix for the tray host window class
+/// (`SmoothScrollTrayHostNative_<key>`), so two runtimes using different config
+/// dirs do not signal/target each other's tray host.
+pub fn tray_instance_key(config_dir: &Path) -> String {
+    instance_hash_hex(config_dir)
+}
+
+fn instance_hash_hex(config_dir: &Path) -> String {
     let norm = normalize_path(config_dir)
         .to_string_lossy()
         .to_ascii_lowercase();
@@ -560,24 +572,96 @@ pub fn settings_lock_name(config_dir: &Path) -> String {
         hash ^= *byte as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("Local\\SmoothScrollSettings_{hash:016x}")
+    format!("{hash:016x}")
 }
 
-/// Guard holding the cross-process settings mutex (see [`settings_lock_name`]).
+/// How long the file-lock fallback waits for the exclusive lock before giving
+/// up (bounded so a stuck holder cannot hang the UI/runtime forever).
+pub const SETTINGS_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const SETTINGS_LOCK_RETRY: Duration = Duration::from_millis(10);
+
+/// Guard holding the cross-process settings lock.
+///
+/// Primary mechanism on Windows: a named Win32 mutex ([`settings_lock_name`]).
+/// If `CreateMutexW` fails (exotic/non-Windows conditions), or when the caller
+/// explicitly asks for the fallback, an exclusive byte-range lock is taken on
+/// `<config_dir>/settings.lock` (`LockFileEx` on Windows, `flock` on Unix) with
+/// bounded retries. The lock file is a stable, never-deleted sentinel so
+/// waiters cannot end up locking separate unlinked inodes.
+///
 /// Recursive only within the same thread; callers must not nest acquisitions.
 pub struct SettingsLock {
+    inner: SettingsLockInner,
+}
+
+enum SettingsLockInner {
     #[cfg(windows)]
-    handle: *mut core::ffi::c_void,
-    #[cfg(not(windows))]
-    _private: (),
+    Mutex(*mut core::ffi::c_void),
+    File(std::fs::File),
 }
 
 impl SettingsLock {
-    /// Acquire the settings mutex for `config_dir`. Returns `None` if the OS
-    /// refuses to create/open the mutex; callers then proceed unlocked (the
-    /// merge logic still limits clobbering, but a race becomes possible).
-    #[cfg(windows)]
+    /// Acquire the settings lock for `config_dir`: Win32 mutex first, falling
+    /// back to the exclusive `settings.lock` file lock if the mutex cannot be
+    /// created. Returns `None` if both mechanisms time out/fail; callers then
+    /// proceed unlocked (the merge logic still limits clobbering).
     pub fn acquire(config_dir: &Path) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            match Self::acquire_mutex(config_dir) {
+                MutexAttempt::Acquired(lock) => return Some(lock),
+                // CreateMutexW itself failed (exotic conditions): use the file lock.
+                MutexAttempt::Unavailable => {}
+                // The named mutex exists but is held too long/errored: do NOT
+                // bypass it via a different lock the holder does not own.
+                MutexAttempt::TimedOut => return None,
+            }
+            Self::acquire_file_lock(config_dir)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::acquire_file_lock(config_dir)
+        }
+    }
+
+    /// Fallback (and direct-test) path: exclusive lock on
+    /// `<config_dir>/settings.lock` with the default bounded timeout.
+    pub fn acquire_file_lock(config_dir: &Path) -> Option<Self> {
+        Self::acquire_file_lock_timeout(config_dir, SETTINGS_LOCK_TIMEOUT)
+    }
+
+    /// Exclusive `settings.lock` acquisition with an explicit timeout. Retries
+    /// every 10 ms until `timeout` expires; RAII drop unlocks/releases.
+    pub fn acquire_file_lock_timeout(config_dir: &Path, timeout: Duration) -> Option<Self> {
+        let lock_path = config_dir.join("settings.lock");
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock_path)
+            .ok()?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if try_lock_file(&file) {
+                return Some(Self {
+                    inner: SettingsLockInner::File(file),
+                });
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(SETTINGS_LOCK_RETRY);
+        }
+    }
+
+    /// Primary path: named Win32 mutex keyed by the config directory hash.
+    #[cfg(windows)]
+    fn acquire_mutex(config_dir: &Path) -> MutexAttempt {
         use std::os::windows::ffi::OsStrExt;
         // Raw kernel32 FFI keeps the lock app-only (no new windows-rs feature).
         #[link(name = "kernel32")]
@@ -592,7 +676,9 @@ impl SettingsLock {
         }
         const WAIT_OBJECT_0: u32 = 0;
         const WAIT_ABANDONED: u32 = 0x80;
-        const INFINITE: u32 = 0xFFFF_FFFF;
+        const WAIT_TIMEOUT: u32 = 0x102;
+        // Bounded wait: mutex wait timeout matches the file-lock fallback bound.
+        const WAIT_MS: u32 = 5000;
         let wide: Vec<u16> = std::ffi::OsStr::new(&settings_lock_name(config_dir))
             .encode_wide()
             .chain(std::iter::once(0))
@@ -602,37 +688,166 @@ impl SettingsLock {
         unsafe {
             let handle = CreateMutexW(std::ptr::null_mut(), 0, wide.as_ptr());
             if handle.is_null() {
-                return None;
+                return MutexAttempt::Unavailable;
             }
-            let wait = WaitForSingleObject(handle, INFINITE);
+            let wait = WaitForSingleObject(handle, WAIT_MS);
             if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
-                Some(Self { handle })
+                MutexAttempt::Acquired(Self {
+                    inner: SettingsLockInner::Mutex(handle),
+                })
             } else {
                 let _ = CloseHandle(handle);
-                None
+                let _ = WAIT_TIMEOUT;
+                MutexAttempt::TimedOut
             }
         }
-    }
-
-    #[cfg(not(windows))]
-    pub fn acquire(_config_dir: &Path) -> Option<Self> {
-        Some(Self { _private: () })
     }
 }
 
 #[cfg(windows)]
+enum MutexAttempt {
+    Acquired(SettingsLock),
+    Unavailable,
+    TimedOut,
+}
+
+/// Non-blocking exclusive lock attempt on one byte at offset 0 of `file`.
+#[cfg(windows)]
+fn try_lock_file(file: &fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut core::ffi::c_void,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            file: *mut core::ffi::c_void,
+            flags: u32,
+            reserved: u32,
+            bytes_low: u32,
+            bytes_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+    let mut ov = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        h_event: std::ptr::null_mut(),
+    };
+    // SAFETY: valid file handle, one-byte range at offset 0, stack OVERLAPPED
+    // valid for the duration of the synchronous call.
+    unsafe {
+        LockFileEx(
+            file.as_raw_handle() as *mut core::ffi::c_void,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut ov,
+        ) != 0
+    }
+}
+
+#[cfg(windows)]
+fn unlock_file(file: &fs::File) {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut core::ffi::c_void,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn UnlockFileEx(
+            file: *mut core::ffi::c_void,
+            reserved: u32,
+            bytes_low: u32,
+            bytes_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+    let mut ov = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        h_event: std::ptr::null_mut(),
+    };
+    // SAFETY: same handle/range as the successful LockFileEx.
+    unsafe {
+        let _ = UnlockFileEx(
+            file.as_raw_handle() as *mut core::ffi::c_void,
+            0,
+            1,
+            0,
+            &mut ov,
+        );
+    }
+}
+
+#[cfg(unix)]
+fn try_lock_file(file: &fs::File) -> bool {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    // SAFETY: valid file descriptor; non-blocking exclusive advisory lock.
+    unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 }
+}
+
+#[cfg(unix)]
+fn unlock_file(file: &fs::File) {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_UN: i32 = 8;
+    // SAFETY: valid file descriptor unlocked on the owning path.
+    unsafe {
+        let _ = flock(file.as_raw_fd(), LOCK_UN);
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn try_lock_file(_file: &fs::File) -> bool {
+    false
+}
+
+#[cfg(not(any(windows, unix)))]
+fn unlock_file(_file: &fs::File) {}
+
 impl Drop for SettingsLock {
     fn drop(&mut self) {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn ReleaseMutex(handle: *mut core::ffi::c_void) -> i32;
-            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
-        }
-        // SAFETY: handle was obtained from CreateMutexW and is owned by this
-        // guard; ReleaseMutex is called on the acquiring thread.
-        unsafe {
-            let _ = ReleaseMutex(self.handle);
-            let _ = CloseHandle(self.handle);
+        match &mut self.inner {
+            #[cfg(windows)]
+            SettingsLockInner::Mutex(handle) => {
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn ReleaseMutex(handle: *mut core::ffi::c_void) -> i32;
+                    fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+                }
+                // SAFETY: handle was obtained from CreateMutexW and is owned by
+                // this guard; ReleaseMutex runs on the acquiring thread.
+                unsafe {
+                    let _ = ReleaseMutex(*handle);
+                    let _ = CloseHandle(*handle);
+                }
+            }
+            SettingsLockInner::File(file) => unlock_file(file),
         }
     }
 }
@@ -727,7 +942,25 @@ pub fn update_settings<F>(
 where
     F: FnOnce(&mut AppSettings),
 {
-    let _guard = SettingsLock::acquire(&paths.config_dir);
+    update_settings_with(paths, fallback, update, SettingsLock::acquire)
+}
+
+/// Shared implementation behind [`update_settings`], taking the lock-acquire
+/// function explicitly so tests can exercise the file-lock fallback path
+/// (`SettingsLock::acquire_file_lock`) directly on every platform.
+fn update_settings_with<F>(
+    paths: &AppPaths,
+    fallback: &AppSettings,
+    update: F,
+    acquire_lock: fn(&Path) -> Option<SettingsLock>,
+) -> io::Result<SettingsSaveOutcome>
+where
+    F: FnOnce(&mut AppSettings),
+{
+    let _guard = acquire_lock(&paths.config_dir);
+    if _guard.is_none() {
+        paths.log("settings lock: mutex + file lock unavailable; proceeding unlocked");
+    }
     let latest = match load_settings_for_poll(&paths.settings, paths) {
         Some(loaded) => {
             if let Some(write_lock) = loaded.write_lock {
@@ -1194,6 +1427,7 @@ mod tests {
         let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
         assert!(is_live_config_target(&paths.settings, &dir));
         assert!(is_live_config_target(&paths.stats, &dir));
+        assert!(is_live_config_target(&dir.join("settings.lock"), &dir));
         assert!(is_live_config_target(&dir.join("settings.json"), &dir));
         assert!(is_live_config_target(
             &dir.join("backups").join("..").join("settings.json"),
@@ -1397,5 +1631,100 @@ mod tests {
         assert_eq!(settings_lock_name(&dir), settings_lock_name(&dir));
         assert_ne!(settings_lock_name(&dir), settings_lock_name(&other));
         assert!(SettingsLock::acquire(&dir).is_some());
+    }
+
+    #[test]
+    fn file_lock_fallback_serializes_and_times_out() {
+        let dir = tmp_dir("file-lock");
+        let held = SettingsLock::acquire_file_lock_timeout(&dir, Duration::from_millis(500))
+            .expect("first file lock");
+        assert!(dir.join("settings.lock").exists(), "settings.lock should exist");
+        let probe_dir = dir.clone();
+        let probe = std::thread::spawn(move || {
+            // While `held` is alive the second thread must time out, not steal
+            // the lock (this is the file-lock fallback path).
+            SettingsLock::acquire_file_lock_timeout(&probe_dir, Duration::from_millis(150)).is_some()
+        });
+        assert!(!probe.join().expect("probe thread"), "second thread must not acquire while held");
+        drop(held);
+        // RAII drop released the lock: it must be reacquirable (lock file kept).
+        let again = SettingsLock::acquire_file_lock_timeout(&dir, Duration::from_millis(500));
+        assert!(again.is_some(), "lock must be reacquirable after RAII drop");
+        drop(again);
+    }
+
+    fn concurrent_updates(acquire: fn(&Path) -> Option<SettingsLock>, tag: &str) {
+        let dir = tmp_dir(tag);
+        let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+        let base = AppSettings::default();
+        save_settings(&paths.settings, &base).unwrap();
+        let iters = 30u32;
+
+        // Thread 1 simulates the UI child: each iteration changes step_size_px
+        // and diff-merges onto the latest disk settings (preserving runtime fields).
+        let paths_ui = paths.clone();
+        let base_ui = base.clone();
+        let t_ui = std::thread::spawn(move || {
+            for i in 0..iters {
+                let mut edited = base_ui.clone();
+                edited.step_size_px = 100.0 + i as f64;
+                let out = update_settings_with(
+                    &paths_ui,
+                    &base_ui,
+                    |s| *s = merge_settings_diff(&base_ui, &edited, s),
+                    acquire,
+                )
+                .expect("ui update");
+                assert!(
+                    matches!(out, SettingsSaveOutcome::Saved { .. }),
+                    "ui update must save"
+                );
+            }
+        });
+        // Thread 2 simulates the runtime: overlays `enabled` on the latest disk settings.
+        let paths_rt = paths.clone();
+        let base_rt = base.clone();
+        let t_rt = std::thread::spawn(move || {
+            for i in 0..iters {
+                let desired = i % 2 == 0;
+                let out = update_settings_with(
+                    &paths_rt,
+                    &base_rt,
+                    |s| {
+                        s.enabled = desired;
+                    },
+                    acquire,
+                )
+                .expect("runtime update");
+                assert!(
+                    matches!(out, SettingsSaveOutcome::Saved { .. }),
+                    "runtime update must save"
+                );
+            }
+        });
+        t_ui.join().expect("ui thread must not panic");
+        t_rt.join().expect("runtime thread must not panic");
+
+        let final_settings = load_settings(&paths.settings, &paths).settings;
+        assert_eq!(
+            final_settings.step_size_px,
+            100.0 + (iters - 1) as f64,
+            "UI's last step_size edit must survive runtime toggles"
+        );
+        assert_eq!(
+            final_settings.enabled,
+            (iters - 1) % 2 == 0,
+            "runtime's last enabled toggle must survive UI merges"
+        );
+    }
+
+    #[test]
+    fn concurrent_update_settings_serializes_default_lock() {
+        concurrent_updates(SettingsLock::acquire, "stress-default");
+    }
+
+    #[test]
+    fn concurrent_update_settings_serializes_file_lock_fallback() {
+        concurrent_updates(SettingsLock::acquire_file_lock, "stress-file");
     }
 }

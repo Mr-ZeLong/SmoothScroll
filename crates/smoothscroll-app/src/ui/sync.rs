@@ -5,18 +5,35 @@
 
 use eframe::egui;
 use smoothscroll_platform as platform;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::logic::{
-    self, normalize_daily_stats, ui_request_label, ClientSaveAction, CLIENT_POLL_INTERVAL,
-    CLIENT_SAVE_LOCK_TIMEOUT,
+    self, normalize_daily_stats, ui_request_label, ClientSaveAction, CLIENT_SAVE_LOCK_TIMEOUT,
 };
 use super::{SmoothApp, ToastKind};
+
+/// Idle fallback repaint interval for the UI child's runtime→UI file poll.
+///
+/// Runtime-originated changes (settings save/reload, stats save/reset,
+/// `ui-runtime.json` snapshot, forwarded request) signal the named UI wake
+/// event and refresh immediately; this timer only bounds how long a missed
+/// signal can go unnoticed. The 220 ms [`logic::CLIENT_POLL_INTERVAL`] still
+/// gates the actual file checks when frames run for other reasons.
+pub const CLIENT_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(1000);
 
 /// Read a file's modification time, treating a missing/unreadable file as
 /// "unknown" so the caller retries on the next poll.
 pub(crate) fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+/// Whether the UI child runs its runtime→UI file checks on this frame: a named
+/// wake event (`woken`) bypasses the 220 ms poll gate so runtime-originated
+/// changes apply on the very next frame, otherwise the gate paces checks. The
+/// idle fallback repaint from [`CLIENT_IDLE_POLL_INTERVAL`] is what eventually
+/// runs them when nothing else wakes the UI.
+fn client_poll_should_run(woken: bool, last_poll: Instant, now: Instant) -> bool {
+    woken || logic::client_poll_due(last_poll, now)
 }
 
 impl SmoothApp {
@@ -154,17 +171,21 @@ impl SmoothApp {
         if !self.direct_save {
             return;
         }
-        // Keep the 220 ms file-poll cadence alive even when the current tab
-        // would otherwise repaint only every 500-800 ms (egui keeps the
-        // smallest requested delay, so this only tightens the schedule).
-        ctx.request_repaint_after(CLIENT_POLL_INTERVAL);
+        // Idle fallback only: runtime-originated changes arrive through the
+        // named UI wake event and request an immediate repaint (`wake_ui`),
+        // including settings/stats save/reload writes. This ~1 s timer bounds
+        // missed-signal latency without waking the idle UI 4–5x/s; the 220 ms
+        // check gate below still paces file checks on frames run for any other
+        // reason (egui keeps the smallest requested delay).
+        ctx.request_repaint_after(CLIENT_IDLE_POLL_INTERVAL);
         let now = Instant::now();
         // The runtime signals the named UI wake event when `ui-runtime.json`
-        // changes or a UI request is forwarded; consume that wake here so the
-        // frame refreshes the files immediately instead of waiting for the
-        // 220 ms gate (which remains the fallback when no event arrives).
+        // changes, a UI request is forwarded, or runtime-generated settings /
+        // stats writes land; consume that wake here so this frame refreshes the
+        // files immediately instead of waiting for the 220 ms gate (which
+        // remains the fallback when no event arrives).
         let woken = self.shared.take_wake_pending();
-        if !woken && !logic::client_poll_due(self.last_file_poll, now) {
+        if !client_poll_should_run(woken, self.last_file_poll, now) {
             return;
         }
         self.last_file_poll = now;
@@ -314,5 +335,40 @@ impl SmoothApp {
             }
         }
         self.last_hotkey_error = err;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::logic::CLIENT_POLL_INTERVAL;
+
+    #[test]
+    fn named_wake_bypasses_the_220ms_poll_gate() {
+        let last = Instant::now();
+        // A runtime wake runs the file checks even right after a poll.
+        assert!(client_poll_should_run(true, last, last));
+        // Without a wake, checks stay paced by the 220 ms gate.
+        assert!(!client_poll_should_run(false, last, last));
+        assert!(!client_poll_should_run(
+            false,
+            last,
+            last + Duration::from_millis(219)
+        ));
+        assert!(client_poll_should_run(
+            false,
+            last,
+            last + Duration::from_millis(220)
+        ));
+    }
+
+    #[test]
+    fn idle_poll_fallback_is_one_second() {
+        assert_eq!(CLIENT_IDLE_POLL_INTERVAL, Duration::from_millis(1000));
+        assert_eq!(CLIENT_POLL_INTERVAL, Duration::from_millis(220));
+        assert!(
+            CLIENT_IDLE_POLL_INTERVAL > CLIENT_POLL_INTERVAL,
+            "the idle fallback repaint must be slower than the 220 ms check gate"
+        );
     }
 }

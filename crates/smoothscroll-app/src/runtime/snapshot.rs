@@ -68,7 +68,7 @@ impl Runtime {
             self.last_runtime_json = json;
             // Snapshot actually changed: wake the UI child immediately so it
             // refreshes current-app/runtime status on its next frame instead
-            // of waiting for its 220 ms fallback poll.
+            // of waiting for its idle fallback poll (1 s).
             self.signal_ui_wake();
         }
     }

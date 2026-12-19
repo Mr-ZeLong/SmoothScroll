@@ -114,6 +114,10 @@ impl Runtime {
         if settings.compositor_pacing != self.pacer_compositor && self.wheel_tx.is_some() {
             self.start_pacer(settings.compositor_pacing);
         }
+        // Disk settings changed (UI child save merge or external edit): wake
+        // the live UI child so it re-reads immediately instead of waiting for
+        // its ~1 s fallback poll.
+        self.signal_ui_wake();
     }
 
     pub(super) fn toggle_smoothing(&mut self) {
@@ -153,6 +157,10 @@ impl Runtime {
                 self.dirty_since = None;
                 self.save_failures = 0;
                 self.paths.log(&format!("toggle smoothing -> {desired}"));
+                // The saved toggle is visible to the live UI child's status
+                // pill/toggle: wake it so it refreshes immediately instead of
+                // waiting for its idle fallback poll.
+                self.signal_ui_wake();
             }
             Ok(SettingsSaveOutcome::WriteLocked { write_lock }) => {
                 // Disk is write-locked: keep the toggle in memory only.
@@ -223,6 +231,9 @@ impl Runtime {
         }
         if config::write_stats(&self.paths.stats, &snapshot).is_ok() {
             self.last_stats_saved = snapshot;
+            // Persisted stats are visible in the UI child's Stats tab: wake it
+            // so the new totals render immediately instead of on its idle poll.
+            self.signal_ui_wake();
         }
     }
 
@@ -245,6 +256,9 @@ impl Runtime {
                 self.last_stats_saved = snapshot;
                 self.paths
                     .log("stats reset requested by UI; cleared and saved");
+                // The persisted zero is the canonical reset state: wake the UI
+                // child so it re-reads stats.json and drops stale totals.
+                self.signal_ui_wake();
             } else {
                 self.paths
                     .log("stats reset requested by UI, but saving stats.json failed");

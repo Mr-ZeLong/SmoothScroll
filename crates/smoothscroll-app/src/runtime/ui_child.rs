@@ -76,7 +76,7 @@ pub(super) fn run_ui_child(args: Args) -> i32 {
     let ui_wake =
         platform::WakeEvent::open_or_create(&config::ui_wake_event_name(&paths.config_dir));
     if ui_wake.is_none() {
-        paths.log("ui child: ui wake event unavailable; relying on 220 ms file poll");
+        paths.log("ui child: ui wake event unavailable; relying on 1 s idle file poll");
     }
     // Open the runtime's main wake event under the same process-wide slot so
     // `platform::signal_main_wake()` calls from this child (settings save,
@@ -118,7 +118,7 @@ pub(super) fn run_ui_child(args: Args) -> i32 {
 /// the frame loop to repaint on every signal from the runtime (snapshot change
 /// or forwarded request). The thread lives until the process exits; the
 /// `wake_ui` repaint is backed by `Shared::take_wake_pending` so the frame
-/// also bypasses the 220 ms file-poll gate.
+/// also bypasses the file-poll gate (checks run at most every 220 ms).
 fn spawn_ui_wake_waiter(event: platform::WakeEvent, shared: Arc<Shared>) {
     let _ = std::thread::Builder::new()
         .name("smoothscroll-ui-wake".to_owned())
@@ -224,7 +224,7 @@ impl Runtime {
                             .log("failed to forward ui request to existing child");
                     }
                     // Wake the child so it applies `ui-request.json` on its
-                    // next frame; its 220 ms poll remains the fallback.
+                    // next frame; its 1 s idle poll remains the fallback.
                     if forwarded {
                         self.signal_ui_wake();
                     }

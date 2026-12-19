@@ -101,7 +101,7 @@ impl Runtime {
     }
 
     /// Signal the live UI child's named wake event, if present (best effort;
-    /// the child's 220 ms file poll remains the fallback).
+    /// the child's 1 s idle file poll remains the fallback).
     pub(super) fn signal_ui_wake(&self) {
         if let Some(wake) = &self.ui_wake {
             wake.signal();

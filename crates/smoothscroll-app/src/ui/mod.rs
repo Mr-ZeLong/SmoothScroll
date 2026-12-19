@@ -47,6 +47,19 @@ pub struct Toast {
 pub const SETTINGS_W: f32 = 1040.0;
 pub const SETTINGS_H: f32 = 720.0;
 
+/// Idle fallback repaint cadences for the frame loop tail in `logic()`.
+///
+/// Runtime-originated writes (settings save/reload, stats save/reset,
+/// `ui-runtime.json` snapshot, forwarded request) wake the UI child
+/// immediately through the named UI wake event and `Shared::wake_ui`; these
+/// timers only bound missed-signal latency. Toasts/onboarding keep the
+/// clock/animation cadence, data-backed tabs (Stats/About) and the tray panel
+/// fall back at ~1.25 fps, and the remaining settings screens idle at ~1 fps.
+const UI_REPAINT_CLOCK_INTERVAL: Duration = Duration::from_millis(250);
+const UI_REPAINT_DATA_INTERVAL: Duration = Duration::from_millis(800);
+const UI_REPAINT_SETTINGS_INTERVAL: Duration = Duration::from_millis(1000);
+const UI_REPAINT_TRAY_INTERVAL: Duration = Duration::from_millis(800);
+
 pub struct SmoothApp {
     pub shared: Arc<Shared>,
     pub i18n: I18n,
@@ -783,17 +796,22 @@ impl eframe::App for SmoothApp {
             }
         }
 
-        // Keep the clock-sensitive screens (toasts, stats, onboarding) alive.
-        if !self.toasts.is_empty()
-            || self.onboarding.is_some()
-            || (self.mode == UiMode::Settings && self.tab == Tab::Stats)
-            || (self.mode == UiMode::Settings && self.tab == Tab::About)
-        {
-            ctx.request_repaint_after(Duration::from_millis(250));
+        // Idle fallback repaint schedule. Runtime writes (settings save/reload,
+        // stats save/reset, runtime snapshot, forwarded request) wake the UI
+        // immediately and event paths refresh their own data; these timers keep
+        // clock/animation overlays smooth while letting idle screens rest at
+        // ~1–1.25 fps. egui input, toggle animations, A/B playback and pending
+        // saves still request their own repaints.
+        if !self.toasts.is_empty() || self.onboarding.is_some() {
+            ctx.request_repaint_after(UI_REPAINT_CLOCK_INTERVAL);
         } else if self.mode == UiMode::Settings {
-            ctx.request_repaint_after(Duration::from_millis(800));
+            if matches!(self.tab, Tab::Stats | Tab::About) {
+                ctx.request_repaint_after(UI_REPAINT_DATA_INTERVAL);
+            } else {
+                ctx.request_repaint_after(UI_REPAINT_SETTINGS_INTERVAL);
+            }
         } else {
-            ctx.request_repaint_after(Duration::from_millis(500));
+            ctx.request_repaint_after(UI_REPAINT_TRAY_INTERVAL);
         }
     }
 

@@ -1,6 +1,7 @@
 //! Advanced tab for the settings window.
 
 use super::*;
+use crate::ui::logic::SimResult;
 
 impl SmoothApp {
     pub(crate) fn tab_advanced(&mut self, ui: &mut Ui) {
@@ -678,19 +679,36 @@ impl SmoothApp {
                 self.ab.reset();
             }
             self.ab.sync(settings);
+            // A settings-only change inside the coalescing window is simulated
+            // on a later frame; wake up when the window elapses so the final
+            // slider value is rendered even after dragging stops.
+            if self.ab.needs_sync(settings) {
+                let wait = self.ab.coalesce_delay();
+                if wait.is_zero() {
+                    ui.ctx().request_repaint();
+                } else {
+                    // Round up to at least 1 ms so the wake-up lands at/after
+                    // the window boundary rather than just before it.
+                    ui.ctx()
+                        .request_repaint_after(wait.max(Duration::from_millis(1)));
+                }
+            }
             // Playback controls.
             let (playhead, playing) = self.ab.playhead();
             if playing {
                 ui.ctx().request_repaint_after(Duration::from_millis(16));
             }
             ui.add_space(4.0);
-            let a = self.ab.a.clone().unwrap_or_default();
-            let b = self.ab.b.clone().unwrap_or_default();
+            // Borrow the cached simulations instead of cloning the series Vec
+            // on every frame; before the first sync render empty defaults.
+            let empty = SimResult::default();
+            let a = self.ab.a.as_ref().unwrap_or(&empty);
+            let b = self.ab.b.as_ref().unwrap_or(&empty);
             let max_abs = a.total.abs().max(b.total.abs()).max(1.0);
             let bar_w = (ui.available_width() - 150.0).max(120.0);
             for (label, sim, color_soft, color) in [
-                (self.t("motion_v3.side_a"), &a, p.card_soft, p.muted),
-                (self.t("motion_v3.side_b"), &b, p.accent_soft, p.accent),
+                (self.t("motion_v3.side_a"), a, p.card_soft, p.muted),
+                (self.t("motion_v3.side_b"), b, p.accent_soft, p.accent),
             ] {
                 let value = AbState::value_at(sim, playhead);
                 let frac = (value.abs() / max_abs).clamp(0.0, 1.0) as f32;
@@ -739,7 +757,7 @@ impl SmoothApp {
             let gap = 10.0;
             let cell_w =
                 ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).max(70.0);
-            for (side, sim) in [("A", &a), ("B", &b)] {
+            for (side, sim) in [("A", a), ("B", b)] {
                 let first = sim
                     .first_output
                     .map(|v| format!("{v}"))
@@ -806,7 +824,18 @@ impl SmoothApp {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if w::primary_button(ui, &p, &self.t("motion_v3.play"), true) {
+                    // Flush a coalesced slider edit first so playback starts
+                    // from the values currently shown instead of being reset
+                    // by the immediate resimulation on the next frame.
+                    if self.ab.needs_sync(settings) {
+                        self.ab.sync_now(settings);
+                    }
                     self.ab.play();
+                    // Start playback on the next frame immediately: the 16 ms
+                    // `playing` repaint request above ran before this click,
+                    // so without this the first playback frame can wait a
+                    // full repaint interval.
+                    ui.ctx().request_repaint();
                 }
                 if w::secondary_button(ui, &p, &self.t("motion_v3.reset_preview"), true) {
                     self.ab.reset();

@@ -386,7 +386,7 @@ impl Runtime {
         ));
         if ui_wake.is_none() {
             self.paths
-                .log("ui wake event unavailable; UI child relies on its 220 ms file poll");
+                .log("ui wake event unavailable; UI child relies on its 1 s idle file poll");
         }
         self.ui_wake = ui_wake;
 

@@ -372,12 +372,29 @@ pub fn simulate(
     }
 }
 
+/// Coalescing window for settings-only A/B resimulations while a slider is
+/// dragged. Structural changes (first sync, scenario, advanced toggle) and
+/// changes while a preview is playing bypass the window.
+pub const AB_SETTINGS_COALESCE: Duration = Duration::from_millis(80);
+
+/// Inputs that produced the cached A/B results. Compared by value each frame
+/// instead of serialising the whole settings tree.
+#[derive(Clone, Debug)]
+struct SyncedInputs {
+    settings: AppSettings,
+    scenario: DemoScenario,
+    include_advanced: bool,
+}
+
 pub struct AbState {
     pub scenario: DemoScenario,
     pub include_advanced: bool,
     pub playing: bool,
     pub started: Option<Instant>,
-    key: String,
+    /// Inputs that produced the cached `a`/`b`; `None` before the first sync.
+    synced: Option<SyncedInputs>,
+    /// When the cached results were last simulated (coalescing clock).
+    last_resim: Option<Instant>,
     pub a: Option<SimResult>,
     pub b: Option<SimResult>,
     pub duration_ms: f64,
@@ -390,31 +407,105 @@ impl AbState {
             include_advanced: true,
             playing: false,
             started: None,
-            key: String::new(),
+            synced: None,
+            last_resim: None,
             a: None,
             b: None,
             duration_ms: 1000.0,
         }
     }
 
+    /// Recompute A and B when the inputs changed. The common path (unchanged
+    /// inputs) is a plain value comparison and does no simulation or cloning.
+    ///
+    /// Rapid settings-only edits (slider drags) while idle are coalesced to at
+    /// most one resimulation per [`AB_SETTINGS_COALESCE`]; the view wakes up
+    /// after [`Self::coalesce_delay`] to render the final value.
     pub fn sync(&mut self, settings: &AppSettings) {
-        let key = format!(
-            "{}|{}|{}",
-            self.scenario.key(),
-            self.include_advanced,
-            serde_json::to_string(settings).unwrap_or_default()
-        );
-        if key == self.key && self.a.is_some() && self.b.is_some() {
+        self.sync_at(settings, Instant::now());
+    }
+
+    /// Deterministic core of [`Self::sync`] with an injected clock.
+    pub fn sync_at(&mut self, settings: &AppSettings, now: Instant) {
+        self.resimulate(settings, now, false);
+    }
+
+    /// Resimulate immediately, bypassing the coalescing window. Used when the
+    /// user starts playback while a slider edit is still pending, so Play
+    /// always runs against the values currently shown.
+    pub fn sync_now(&mut self, settings: &AppSettings) {
+        self.resimulate(settings, Instant::now(), true);
+    }
+
+    fn resimulate(&mut self, settings: &AppSettings, now: Instant, force: bool) {
+        if !self.needs_sync(settings) {
             return;
         }
-        self.key = key;
+        // Structural changes (including the very first sync) and changes while
+        // a preview is playing resimulate immediately; idle settings-only
+        // changes wait for the coalescing window unless forced.
+        let structural = self.synced.as_ref().is_none_or(|s| {
+            s.scenario != self.scenario || s.include_advanced != self.include_advanced
+        });
+        if !force && !structural && !self.playing {
+            if let Some(last) = self.last_resim {
+                if now.saturating_duration_since(last) < AB_SETTINGS_COALESCE {
+                    return;
+                }
+            }
+        }
         let a = simulate(settings, self.scenario, true, self.include_advanced);
         let b = simulate(settings, self.scenario, false, self.include_advanced);
         self.duration_ms = a.settle_ms.max(b.settle_ms).max(300.0) + 120.0;
         self.a = Some(a);
         self.b = Some(b);
+        // Clone the inputs only when we actually resimulated, so subsequent
+        // frames can detect changes without serialising or cloning settings.
+        self.synced = Some(SyncedInputs {
+            settings: settings.clone(),
+            scenario: self.scenario,
+            include_advanced: self.include_advanced,
+        });
+        self.last_resim = Some(now);
         self.playing = false;
         self.started = None;
+    }
+
+    /// True when the cached A/B results do not match these inputs. A true
+    /// result does not guarantee the next [`Self::sync`] resimulates right
+    /// away: an idle settings-only change may still be inside the coalescing
+    /// window (see [`Self::coalesce_delay`]).
+    pub fn needs_sync(&self, settings: &AppSettings) -> bool {
+        match &self.synced {
+            None => true,
+            Some(s) => {
+                s.scenario != self.scenario
+                    || s.include_advanced != self.include_advanced
+                    || s.settings != *settings
+            }
+        }
+    }
+
+    /// Remaining wait before a pending idle settings-only change may
+    /// resimulate. Zero when a resimulation would run immediately (first sync,
+    /// structural change, or playing); only meaningful while
+    /// [`Self::needs_sync`] is true.
+    pub fn coalesce_delay(&self) -> Duration {
+        self.coalesce_delay_at(Instant::now())
+    }
+
+    /// Deterministic core of [`Self::coalesce_delay`].
+    pub fn coalesce_delay_at(&self, now: Instant) -> Duration {
+        let Some(last) = self.last_resim else {
+            return Duration::ZERO;
+        };
+        let structural = self.synced.as_ref().is_none_or(|s| {
+            s.scenario != self.scenario || s.include_advanced != self.include_advanced
+        });
+        if structural || self.playing {
+            return Duration::ZERO;
+        }
+        AB_SETTINGS_COALESCE.saturating_sub(now.saturating_duration_since(last))
     }
 
     pub fn play(&mut self) {
@@ -1032,6 +1123,13 @@ mod tests {
         assert!(advanced.total.abs() > 0.0);
     }
 
+    fn settings_with_anim(animation_time_ms: f64) -> AppSettings {
+        AppSettings {
+            animation_time_ms,
+            ..AppSettings::default()
+        }
+    }
+
     #[test]
     fn ab_state_sync_caches_until_inputs_change() {
         let settings = AppSettings::default();
@@ -1041,6 +1139,7 @@ mod tests {
         assert!(!ab.playing);
         assert!(ab.a.is_none() && ab.b.is_none());
         assert_eq!(ab.duration_ms, 1000.0);
+        assert!(ab.needs_sync(&settings), "first sync is always pending");
 
         ab.sync(&settings);
         let a = ab.a.clone().expect("A simulated");
@@ -1049,22 +1148,32 @@ mod tests {
         assert!((ab.duration_ms - expected_duration).abs() < 1e-9);
         assert!(!ab.playing);
         assert!(ab.started.is_none());
-        assert!(!ab.key.is_empty());
+        assert!(!ab.needs_sync(&settings));
+        let last_resim = ab.last_resim;
+        assert!(last_resim.is_some());
 
         // Same inputs: cached result is kept (playback state is preserved).
         ab.play();
         assert!(ab.playing);
         ab.sync(&settings);
         assert!(ab.playing);
+        assert_eq!(
+            ab.last_resim, last_resim,
+            "unchanged inputs must not resimulate"
+        );
         assert_eq!(ab.a.as_ref(), Some(&a));
         assert_eq!(ab.b.as_ref(), Some(&b));
 
         // Changing the scenario invalidates the cache and stops playback.
         ab.scenario = DemoScenario::Single;
+        assert!(
+            ab.needs_sync(&settings),
+            "scenario change invalidates the cache"
+        );
         ab.sync(&settings);
         assert!(!ab.playing);
         assert!(ab.started.is_none());
-        assert_ne!(ab.key, String::new());
+        assert!(!ab.needs_sync(&settings));
         let single_a = ab.a.clone().expect("A resimulated");
         assert_ne!(single_a.series, a.series);
     }
@@ -1083,6 +1192,207 @@ mod tests {
         assert!(advanced_b.total.abs() > 0.0);
         assert!(basic_b.total.abs() > 0.0);
         assert_ne!(advanced_b, basic_b);
+    }
+
+    #[test]
+    fn ab_state_unchanged_settings_skip_resimulation() {
+        let settings = AppSettings::default();
+        let t0 = abs_time(1_000);
+        let mut ab = AbState::new();
+
+        // Before the first sync every input set is pending, and the first sync
+        // resimulates immediately even though there is no coalescing clock yet.
+        assert!(ab.needs_sync(&settings));
+        assert_eq!(ab.coalesce_delay_at(t0), Duration::ZERO);
+        ab.sync_at(&settings, t0);
+        let a = ab.a.clone().expect("A simulated");
+        let b = ab.b.clone().expect("B simulated");
+        assert_eq!(ab.last_resim, Some(t0));
+        assert!(!ab.needs_sync(&settings));
+
+        // Same inputs on a much later frame: no resimulation, playback kept.
+        ab.play();
+        assert!(ab.playing);
+        ab.sync_at(&settings, t0 + Duration::from_secs(5));
+        assert!(ab.playing);
+        assert_eq!(
+            ab.last_resim,
+            Some(t0),
+            "unchanged inputs must not resimulate"
+        );
+        assert_eq!(ab.a.as_ref(), Some(&a));
+        assert_eq!(ab.b.as_ref(), Some(&b));
+        assert!(!ab.needs_sync(&settings));
+    }
+
+    #[test]
+    fn ab_state_changed_settings_mark_pending_and_resimulate() {
+        let settings = AppSettings::default();
+        let changed = settings_with_anim(500.0);
+        let t0 = abs_time(2_000);
+        let mut ab = AbState::new();
+        ab.sync_at(&settings, t0);
+        let first_a = ab.a.clone().expect("A simulated");
+
+        // A settings-only change is visible to `needs_sync` immediately, and
+        // the next sync past the coalescing window resimulates with it.
+        assert!(ab.needs_sync(&changed));
+        let t1 = t0 + AB_SETTINGS_COALESCE;
+        assert_eq!(ab.coalesce_delay_at(t1), Duration::ZERO);
+        ab.sync_at(&changed, t1);
+        assert!(!ab.needs_sync(&changed));
+        assert_eq!(ab.last_resim, Some(t1));
+        let a = ab.a.as_ref().expect("A resimulated");
+        let b = ab.b.as_ref().expect("B resimulated");
+        assert_ne!(a, &first_a, "changed settings must change A's simulation");
+        assert_eq!(a, &simulate(&changed, DemoScenario::Rolling, true, true));
+        assert_eq!(b, &simulate(&changed, DemoScenario::Rolling, false, true));
+    }
+
+    #[test]
+    fn ab_state_coalesces_rapid_settings_changes_while_idle() {
+        assert_eq!(AB_SETTINGS_COALESCE, Duration::from_millis(80));
+        let settings = AppSettings::default();
+        let t0 = abs_time(3_000);
+        let mut ab = AbState::new();
+        ab.sync_at(&settings, t0);
+        let first_a = ab.a.clone().expect("A simulated");
+        let first_b = ab.b.clone().expect("B simulated");
+
+        // Slider tick 10 ms after the last resimulation: inside the window, so
+        // the cached results stay and the new inputs remain pending.
+        let v1 = settings_with_anim(360.0);
+        let t1 = t0 + Duration::from_millis(10);
+        assert!(ab.needs_sync(&v1));
+        ab.sync_at(&v1, t1);
+        assert!(
+            ab.needs_sync(&v1),
+            "settings-only change inside the window stays pending"
+        );
+        assert_eq!(ab.a.as_ref(), Some(&first_a));
+        assert_eq!(ab.b.as_ref(), Some(&first_b));
+        assert_eq!(ab.last_resim, Some(t0));
+        assert_eq!(ab.coalesce_delay_at(t1), Duration::from_millis(70));
+
+        // More slider ticks inside the window: still throttled, remaining wait
+        // shrinks, and the newest value is the one that will be rendered.
+        let v2 = settings_with_anim(420.0);
+        for ms in [20u64, 40, 60, 79] {
+            let now = t0 + Duration::from_millis(ms);
+            ab.sync_at(&v2, now);
+            assert!(ab.needs_sync(&v2), "still pending at {ms} ms");
+            assert_eq!(ab.a.as_ref(), Some(&first_a), "no resim at {ms} ms");
+            assert_eq!(ab.coalesce_delay_at(now), Duration::from_millis(80 - ms));
+        }
+
+        // Once the window elapses the newest settings are simulated exactly.
+        let t_done = t0 + AB_SETTINGS_COALESCE;
+        assert_eq!(ab.coalesce_delay_at(t_done), Duration::ZERO);
+        ab.sync_at(&v2, t_done);
+        assert!(!ab.needs_sync(&v2));
+        assert_eq!(ab.last_resim, Some(t_done));
+        let a = ab.a.as_ref().expect("A resimulated");
+        assert_ne!(a, &first_a);
+        assert_eq!(a, &simulate(&v2, DemoScenario::Rolling, true, true));
+        assert_eq!(
+            ab.b.as_ref(),
+            Some(&simulate(&v2, DemoScenario::Rolling, false, true))
+        );
+    }
+
+    #[test]
+    fn ab_state_sync_now_flushes_pending_drag_edit() {
+        let settings = AppSettings::default();
+        let changed = settings_with_anim(500.0);
+        let t0 = abs_time(0);
+        let mut ab = AbState::new();
+        ab.sync_at(&settings, t0);
+        let first_a = ab.a.clone().expect("A simulated");
+
+        // A slider tick right after the resim is throttled...
+        ab.sync_at(&changed, t0 + Duration::from_millis(10));
+        assert!(ab.needs_sync(&changed));
+        assert_eq!(ab.a.as_ref(), Some(&first_a));
+
+        // ...but Play flushes it immediately, so playback starts from the
+        // values currently shown instead of being stopped on the next frame.
+        ab.sync_now(&changed);
+        assert!(!ab.needs_sync(&changed));
+        assert!(ab.last_resim.is_some());
+        assert_eq!(
+            ab.a.as_ref(),
+            Some(&simulate(&changed, DemoScenario::Rolling, true, true))
+        );
+        ab.play();
+        assert!(ab.playing);
+        ab.sync(&changed);
+        assert!(ab.playing, "playback survives an unchanged-settings sync");
+    }
+
+    #[test]
+    fn ab_state_structural_and_playing_changes_bypass_coalesce() {
+        let settings = AppSettings::default();
+        let changed = settings_with_anim(500.0);
+        let changed_again = settings_with_anim(700.0);
+        let t0 = abs_time(4_000);
+        let mut ab = AbState::new();
+        ab.sync_at(&settings, t0);
+        let first_a = ab.a.clone().expect("A simulated");
+
+        // A settings-only change 2 ms after the resim is throttled...
+        let t_pending = t0 + Duration::from_millis(2);
+        ab.sync_at(&changed, t_pending);
+        assert!(ab.needs_sync(&changed));
+        assert_eq!(ab.a.as_ref(), Some(&first_a));
+        assert_eq!(ab.coalesce_delay_at(t_pending), Duration::from_millis(78));
+
+        // ...but a scenario change during the window resimulates immediately
+        // with the pending settings applied.
+        let t1 = t0 + Duration::from_millis(5);
+        ab.scenario = DemoScenario::Single;
+        assert!(ab.needs_sync(&changed));
+        assert_eq!(ab.coalesce_delay_at(t1), Duration::ZERO);
+        ab.sync_at(&changed, t1);
+        assert!(!ab.needs_sync(&changed));
+        assert_eq!(ab.last_resim, Some(t1));
+        assert_eq!(
+            ab.a.as_ref(),
+            Some(&simulate(&changed, DemoScenario::Single, true, true))
+        );
+        assert_eq!(
+            ab.b.as_ref(),
+            Some(&simulate(&changed, DemoScenario::Single, false, true))
+        );
+
+        // Toggling the advanced options also bypasses the window.
+        let t2 = t1 + Duration::from_millis(5);
+        ab.include_advanced = false;
+        assert!(ab.needs_sync(&changed));
+        assert_eq!(ab.coalesce_delay_at(t2), Duration::ZERO);
+        ab.sync_at(&changed, t2);
+        assert!(!ab.needs_sync(&changed));
+        assert_eq!(ab.last_resim, Some(t2));
+        assert_eq!(
+            ab.b.as_ref(),
+            Some(&simulate(&changed, DemoScenario::Single, false, false))
+        );
+
+        // A settings change while the preview is playing is immediate too and
+        // resets playback, matching the historical settings-change behavior.
+        let t3 = t2 + Duration::from_millis(5);
+        ab.play();
+        assert!(ab.playing);
+        assert!(ab.needs_sync(&changed_again));
+        assert_eq!(ab.coalesce_delay_at(t3), Duration::ZERO);
+        ab.sync_at(&changed_again, t3);
+        assert!(!ab.needs_sync(&changed_again));
+        assert!(!ab.playing);
+        assert!(ab.started.is_none());
+        assert_eq!(ab.last_resim, Some(t3));
+        assert_eq!(
+            ab.a.as_ref(),
+            Some(&simulate(&changed_again, DemoScenario::Single, true, false))
+        );
     }
 
     #[test]

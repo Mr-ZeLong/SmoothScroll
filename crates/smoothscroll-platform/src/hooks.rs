@@ -1,0 +1,406 @@
+//! Low-level mouse hook (`WH_MOUSE_LL`) thread + wheel event emission.
+//!
+//! The hook is installed on a dedicated thread that owns a hidden top-level
+//! window and pumps messages. The hidden window is also the Raw Input sink
+//! (`RIDEV_INPUTSINK`) used to track the last device (key + touchpad flag).
+//!
+//! The hook callback resolves the target window/process (cached) for physical
+//! events only, asks the user closure whether to swallow the event, and returns
+//! `1` to swallow or `CallNextHookEx` to pass it through. If the closure
+//! panics, the event is passed through (never let a panic cross the FFI
+//! boundary).
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL,
+    MOUSEINPUT, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    PostMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSLLHOOKSTRUCT, MSG, WH_MOUSE_LL,
+    WINDOW_EX_STYLE, WM_INPUT, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPED,
+};
+
+use smoothscroll_core::routing::{Axis, Modifiers};
+use crate::util::{init_dpi_awareness, register_window_class, wide};
+use crate::{MouseHook, RawWheelEvent, WHEEL_MARKER};
+
+const HOOK_WINDOW_CLASS: &str = "SmoothScrollHookHostNative";
+
+/// Only one low-level mouse hook per process is supported; this guards the
+/// thread-local callback slot from being clobbered by a second spawn.
+static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct ActiveGuard;
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        HOOK_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    /// User callback for the hook thread. `try_borrow` in the hook proc keeps a
+    /// re-entrant event (e.g. callback pumps messages) from panicking.
+    static HOOK_CALLBACK: RefCell<Option<Box<dyn Fn(RawWheelEvent) -> bool>>> = const { RefCell::new(None) };
+}
+
+// ---------------------------------------------------------------------------
+// Hook thread
+// ---------------------------------------------------------------------------
+
+/// Window proc for the hook thread's hidden window: only `WM_INPUT` matters
+/// (Raw Input sink); everything else goes to `DefWindowProcW`.
+unsafe extern "system" fn hook_host_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_INPUT {
+        crate::input::note_raw_input(lparam);
+    }
+    // SAFETY: DefWindowProcW is the documented default handler (and is required
+    // for WM_INPUT cleanup).
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn key_down(vk: i32) -> bool {
+    // SAFETY: GetAsyncKeyState takes a virtual-key code and has no preconditions.
+    unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+fn read_modifiers() -> Modifiers {
+    Modifiers {
+        ctrl: key_down(VK_CONTROL.0 as i32),
+        alt: key_down(VK_MENU.0 as i32),
+        shift: key_down(VK_SHIFT.0 as i32),
+        win: key_down(VK_LWIN.0 as i32) || key_down(VK_RWIN.0 as i32),
+    }
+}
+
+/// Low-level mouse hook callback. Runs on the hook thread.
+unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: `CallNextHookEx` may be called with any code/params; it forwards
+    // to the next hook in the chain.
+    let pass_through = || unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    if code < 0 || lparam.0 == 0 {
+        return pass_through();
+    }
+    let msg = (wparam.0 & 0xFFFF) as u32;
+    if msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL {
+        return pass_through();
+    }
+    // SAFETY: for WH_MOUSE_LL with code >= 0, lparam points to a valid
+    // MSLLHOOKSTRUCT valid for the duration of the callback.
+    let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+
+    let axis = if msg == WM_MOUSEWHEEL {
+        Axis::Vertical
+    } else {
+        Axis::Horizontal
+    };
+    // Wheel delta is the high-order word of mouseData, signed.
+    let delta = ((info.mouseData >> 16) as u16 as i16) as i32;
+    let injected = (info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0;
+    let x = info.pt.x;
+    let y = info.pt.y;
+
+    // Resolve the window/app under the event's screen coordinates. The target
+    // cache in `apps` makes repeat events (including our own injected output)
+    // cheap, and injected events get a target too so `--allow-injected`
+    // synthetic end-to-end tests have routing metadata.
+    let target = crate::apps::app_under_point(x, y);
+    let (device_key, touchpad_device) = crate::input::last_device();
+
+    let event = RawWheelEvent {
+        axis,
+        delta,
+        x,
+        y,
+        time_ms: crate::monotonic_ms(),
+        modifiers: read_modifiers(),
+        injected,
+        extra_info: info.dwExtraInfo,
+        target,
+        device_key,
+        touchpad_device,
+    };
+
+    let swallow = HOOK_CALLBACK.with(|cell| match cell.try_borrow() {
+        Ok(borrow) => match borrow.as_ref() {
+            Some(cb) => {
+                // A panic in the user closure must not unwind across the FFI
+                // boundary; treat it as "pass the physical event through".
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(event))).unwrap_or(false)
+            }
+            None => false,
+        },
+        // Re-entrant event while the callback is running: pass through.
+        Err(_) => false,
+    });
+
+    if swallow {
+        // Returning non-zero swallows the event.
+        LRESULT(1)
+    } else {
+        pass_through()
+    }
+}
+
+fn run_hook_thread<F>(on_event: F, ready_tx: mpsc::Sender<Result<u32, String>>)
+where
+    F: Fn(RawWheelEvent) -> bool + Send + 'static,
+{
+    init_dpi_awareness();
+
+    // SAFETY: everything below is Win32 setup/teardown; every early return
+    // cleans up what was created up to that point.
+    unsafe {
+        let hmod = match GetModuleHandleW(None) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("GetModuleHandleW failed: {}", e.message())));
+                return;
+            }
+        };
+        let hinst = HINSTANCE::from(hmod);
+
+        let class_w = wide(HOOK_WINDOW_CLASS);
+        let title_w = wide("SmoothScroll hook host");
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(hook_host_wndproc),
+            hInstance: hinst,
+            lpszClassName: PCWSTR(class_w.as_ptr()),
+            ..Default::default()
+        };
+        if let Err(e) = register_window_class(&wc) {
+            let _ = ready_tx.send(Err(e));
+            return;
+        }
+        let hwnd = match CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst),
+            None,
+        ) {
+            Ok(h) if !h.0.is_null() => h,
+            Ok(_) => {
+                let _ = ready_tx.send(Err("CreateWindowExW returned NULL for hook host".to_owned()));
+                return;
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("CreateWindowExW(hook host) failed: {}", e.message())));
+                return;
+            }
+        };
+
+        // Raw Input is best-effort device tracking; the hook itself is still
+        // useful without it (device_key/touchpad_device then stay None/false).
+        let _ = crate::input::register_input(hwnd);
+
+        let hhook = match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), Some(hinst), 0) {
+            Ok(h) if !h.0.is_null() => h,
+            Ok(_) => {
+                let _ = crate::input::unregister_input();
+                let _ = DestroyWindow(hwnd);
+                let _ = ready_tx.send(Err("SetWindowsHookExW(WH_MOUSE_LL) returned NULL".to_owned()));
+                return;
+            }
+            Err(e) => {
+                let _ = crate::input::unregister_input();
+                let _ = DestroyWindow(hwnd);
+                let _ = ready_tx.send(Err(format!(
+                    "SetWindowsHookExW(WH_MOUSE_LL) failed: {}",
+                    e.message()
+                )));
+                return;
+            }
+        };
+
+        // Install the callback before announcing readiness (the hook is already
+        // live, so a callback could arrive immediately).
+        HOOK_CALLBACK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(on_event));
+        });
+
+        let thread_id = GetCurrentThreadId();
+        if ready_tx.send(Ok(thread_id)).is_err() {
+            // Parent vanished while starting up: clean up immediately.
+            let _ = UnhookWindowsHookEx(hhook);
+            let _ = crate::input::unregister_input();
+            let _ = DestroyWindow(hwnd);
+            HOOK_CALLBACK.with(|cell| {
+                cell.borrow_mut().take();
+            });
+            return;
+        }
+
+        // Message pump: required for WH_MOUSE_LL callbacks and for WM_INPUT.
+        let mut msg = MSG::default();
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0);
+            if ret.0 == 0 || ret.0 == -1 {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        // Teardown: unhook first so no further callbacks can run, then remove
+        // raw input and destroy the host window.
+        let _ = UnhookWindowsHookEx(hhook);
+        crate::input::unregister_input();
+        let _ = DestroyWindow(hwnd);
+        HOOK_CALLBACK.with(|cell| {
+            cell.borrow_mut().take();
+        });
+    }
+}
+
+/// Install a `WH_MOUSE_LL` hook on a dedicated thread with its own message loop.
+///
+/// Returns once the hook is installed (or with the Win32 error text if
+/// installation failed). The callback runs on the hook thread.
+pub fn spawn_mouse_hook<F>(on_event: F) -> Result<MouseHook, String>
+where
+    F: Fn(RawWheelEvent) -> bool + Send + 'static,
+{
+    if HOOK_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("a low-level mouse hook is already active in this process".to_owned());
+    }
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
+    let join = match thread::Builder::new()
+        .name("smoothscroll-mouse-hook".to_owned())
+        .spawn(move || {
+            let _guard = ActiveGuard;
+            run_hook_thread(on_event, ready_tx);
+        }) {
+        Ok(j) => j,
+        Err(e) => {
+            HOOK_ACTIVE.store(false, Ordering::SeqCst);
+            return Err(format!("failed to spawn mouse hook thread: {e}"));
+        }
+    };
+
+    match ready_rx.recv() {
+        Ok(Ok(thread_id)) => Ok(MouseHook {
+            thread_id,
+            join: Some(join),
+        }),
+        Ok(Err(e)) => {
+            let _ = join.join();
+            HOOK_ACTIVE.store(false, Ordering::SeqCst);
+            Err(e)
+        }
+        Err(_) => {
+            let _ = join.join();
+            HOOK_ACTIVE.store(false, Ordering::SeqCst);
+            Err("mouse hook thread exited before reporting readiness".to_owned())
+        }
+    }
+}
+
+/// Post `WM_QUIT` to the hook thread and join it. Idempotent (subsequent calls
+/// after the join handle was taken are no-ops; `Drop` calls this too).
+pub(crate) fn stop_mouse_hook(hook: &mut MouseHook) {
+    if let Some(join) = hook.join.take() {
+        if hook.thread_id != 0 {
+            // SAFETY: PostThreadMessageW to a thread's queue; failure means the
+            // thread already exited (join below then returns immediately).
+            let _ = unsafe {
+                PostThreadMessageW(hook.thread_id, WM_QUIT, WPARAM(0), LPARAM(0))
+            };
+        }
+        let _ = join.join();
+        hook.thread_id = 0;
+    }
+}
+
+impl Drop for MouseHook {
+    fn drop(&mut self) {
+        stop_mouse_hook(self);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wheel emission
+// ---------------------------------------------------------------------------
+
+/// Inject a wheel event at the current cursor position with `SendInput`.
+///
+/// `mouseData` carries the signed delta (`delta as u32` = sign-extended i32);
+/// `dwExtraInfo` is [`WHEEL_MARKER`] so the hook can recognize our own output.
+/// Returns true when `SendInput` reported exactly one inserted event.
+pub fn emit_wheel(axis: Axis, delta: i32) -> bool {
+    let flags = match axis {
+        Axis::Vertical => MOUSEEVENTF_WHEEL,
+        Axis::Horizontal => MOUSEEVENTF_HWHEEL,
+    };
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: delta as u32,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: WHEEL_MARKER,
+            },
+        },
+    };
+    // SAFETY: one fully initialised INPUT (CBUFFER size passed explicitly);
+    // SendInput only reads the slice.
+    let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+    sent == 1
+}
+
+/// Alternative delivery: post `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` directly to an
+/// HWND (best-effort fallback; bypasses the low-level hook). `wParam` high word
+/// is the signed delta, `lParam` packs the current cursor position in screen
+/// coordinates.
+pub fn emit_wheel_post(hwnd: isize, axis: Axis, delta: i32) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let (x, y) = crate::apps::cursor_position();
+    let msg = match axis {
+        Axis::Vertical => WM_MOUSEWHEEL,
+        Axis::Horizontal => WM_MOUSEHWHEEL,
+    };
+    let wparam = (((delta as i16) as u16) as usize) << 16;
+    let lparam = ((x as u16 as u32) | ((y as u16 as u32) << 16)) as isize;
+    // SAFETY: plain PostMessageW of a documented wheel message; no pointers.
+    unsafe {
+        PostMessageW(
+            Some(HWND(hwnd as *mut c_void)),
+            msg,
+            WPARAM(wparam),
+            LPARAM(lparam),
+        )
+        .is_ok()
+    }
+}

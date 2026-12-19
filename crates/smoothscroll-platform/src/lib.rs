@@ -1,0 +1,408 @@
+//! Windows platform layer for the native SmoothScroll rewrite.
+//!
+//! Everything Win32 lives here so `smoothscroll-core` stays portable and the
+//! UI/runtime in `smoothscroll-app` can be written against plain Rust types.
+//!
+//! See `docs/research/platform-api.md` for the contract. The public items below
+//! are the agreed API between the platform and app crates; the implementation
+//! lives in submodules (`hooks`, `tray`, `hotkey`, `pacer`, `apps`, `input`,
+//! `system`, `util`).
+//!
+//! Threading model:
+//! * `hooks::spawn_mouse_hook` runs a dedicated thread that installs `WH_MOUSE_LL`,
+//!   owns a hidden Raw Input sink window and pumps messages. The user callback
+//!   runs on that thread and must return quickly; returning `true` swallows the
+//!   wheel event. Keep `SendInput` (i.e. [`emit_wheel`]) out of the hook
+//!   callback: queue engine output and emit it from the pacer/app thread.
+//! * `tray::spawn_tray`, `hotkey::spawn_hotkey` and `pacer::spawn_pacer` each
+//!   run their own thread; `stop()`/drop posts `WM_QUIT` (or signals the stop
+//!   event) and joins.
+//! * `MouseHook`, `TrayIcon`, `HotkeyService`, `Pacer` and `SingleInstance` are
+//!   `Drop`-safe: forgetting to call `stop()` still unhooks/removes the tray
+//!   icon/unregisters the hotkey/joins the thread/close the mutex.
+#![cfg(windows)]
+
+mod apps;
+mod hooks;
+mod hotkey;
+mod input;
+mod pacer;
+mod system;
+mod tray;
+mod util;
+
+use smoothscroll_core::routing::{Axis, Modifiers};
+use std::path::Path;
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+/// ExtraInfo marker written into our own injected wheel events so the low-level
+/// hook can ignore them.
+pub const WHEEL_MARKER: usize = 0x534D_4F4F; // "SMOO"
+
+pub const TRAY_WINDOW_CLASS: &str = "SmoothScrollTrayHostNative";
+pub const TRAY_SHOW_SETTINGS_MESSAGE: u32 = 0x8000 + 0x51; // WM_APP + 0x51
+/// Posted to the tray host to ask the runtime to quit (used by the on-demand
+/// UI child process's "Quit SmoothScroll" action).
+pub const TRAY_QUIT_MESSAGE: u32 = 0x8000 + 0x54; // WM_APP + 0x54 (0x52 is tooltip, 0x53 tray callback)
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonitorInfo {
+    /// `\\.\DISPLAY1`
+    pub device_name: String,
+    /// Human friendly name (friendly device description or "Display N").
+    pub friendly_name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width_px: i32,
+    pub height_px: i32,
+    pub work_x: i32,
+    pub work_y: i32,
+    pub work_width_px: i32,
+    pub work_height_px: i32,
+    pub is_primary: bool,
+    pub refresh_hz: u32,
+    pub dpi: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AppTarget {
+    /// Resolved target window: root window under the cursor, except for UWP
+    /// frame hosts where this is the hosted `Windows.UI.Core.CoreWindow`.
+    pub hwnd: isize,
+    pub pid: u32,
+    /// Lowercase executable name including `.exe`, e.g. `chrome.exe`.
+    pub process_name: String,
+    pub display_name: String,
+    pub title: String,
+    pub exe_path: Option<String>,
+    pub monitor_device: String,
+    pub monitor_friendly: String,
+    pub monitor_height_px: f64,
+    pub is_elevated: bool,
+    /// Built-in Windows/UWP app that already has native smooth scrolling.
+    pub is_windows_app: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunningApp {
+    pub pid: u32,
+    /// Lowercase executable name including `.exe`.
+    pub process_name: String,
+    pub display_name: String,
+    pub exe_path: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InputDevice {
+    /// e.g. `vid_046d&pid_c52b`
+    pub id: String,
+    pub name: String,
+    pub transport: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct RawWheelEvent {
+    pub axis: Axis,
+    pub delta: i32,
+    pub x: i32,
+    pub y: i32,
+    /// Monotonic milliseconds (GetTickCount64).
+    pub time_ms: u64,
+    pub modifiers: Modifiers,
+    pub injected: bool,
+    pub extra_info: usize,
+    /// Window/app under the cursor at event time.
+    pub target: Option<AppTarget>,
+    /// Raw Input device key for the device that last generated input.
+    pub device_key: Option<String>,
+    /// True when that device is a precision touchpad / digitizer.
+    pub touchpad_device: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrayEvent {
+    LeftClick,
+    LeftDoubleClick,
+    RightClick { x: i32, y: i32 },
+    /// Another instance asked us to show the settings window.
+    OpenSettings,
+    /// The on-demand UI asked the runtime to quit (tray panel "Quit").
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacerMode {
+    /// Windows compositor/VSync pacing (`DwmFlush`), with timer
+    /// fallback when the compositor is unavailable.
+    Compositor,
+    /// High-resolution waitable timer paced at `refresh_hz`.
+    Timer,
+}
+
+/// Handle to the low-level mouse hook thread. Dropping/unhooking stops it.
+pub struct MouseHook {
+    pub(crate) thread_id: u32,
+    pub(crate) join: Option<JoinHandle<()>>,
+}
+
+pub struct TrayIcon {
+    pub(crate) hwnd: isize,
+    pub(crate) thread_id: u32,
+    /// Latest tooltip text, shared with the tray thread (for `NIM_MODIFY` and
+    /// `TaskbarCreated` re-adds).
+    pub(crate) shared: Arc<Mutex<String>>,
+    pub(crate) join: Option<JoinHandle<()>>,
+}
+
+pub struct HotkeyService {
+    pub(crate) hwnd: isize,
+    pub(crate) thread_id: u32,
+    pub(crate) join: Option<JoinHandle<()>>,
+}
+
+pub struct Pacer {
+    pub(crate) stop_event: isize,
+    pub(crate) join: Option<JoinHandle<()>>,
+}
+
+pub struct SingleInstance {
+    pub(crate) handle: isize,
+}
+
+// ---------------------------------------------------------------------------
+// System / app / monitor queries
+// ---------------------------------------------------------------------------
+
+/// Monotonic milliseconds since boot (GetTickCount64).
+pub fn monotonic_ms() -> u64 {
+    system::monotonic_ms()
+}
+
+/// Local date as `YYYY-MM-DD`.
+pub fn local_date_string() -> String {
+    system::local_date_string()
+}
+
+/// Current display refresh rate of the primary monitor (fallback 60).
+pub fn primary_refresh_hz() -> u32 {
+    apps::primary_refresh_hz()
+}
+
+/// Current display refresh rate of the monitor under the cursor (fallback primary).
+pub fn cursor_refresh_hz() -> u32 {
+    apps::cursor_refresh_hz()
+}
+
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    apps::list_monitors()
+}
+
+/// Resolve the app/window under the cursor.
+pub fn app_under_cursor() -> Option<AppTarget> {
+    apps::app_under_cursor()
+}
+
+/// Resolve the current foreground window/app.
+pub fn foreground_app() -> Option<AppTarget> {
+    apps::foreground_app()
+}
+
+/// Resolve an arbitrary HWND (root window under cursor).
+pub fn app_from_hwnd(hwnd: isize) -> Option<AppTarget> {
+    apps::app_from_hwnd(hwnd)
+}
+
+pub fn cursor_position() -> (i32, i32) {
+    apps::cursor_position()
+}
+
+/// Running user-facing apps for pickers (excludes system processes and duplicates).
+pub fn list_running_apps() -> Vec<RunningApp> {
+    apps::list_running_apps()
+}
+
+/// Scroll-capable input devices (mice/touchpads) for Device Profiles.
+pub fn list_input_devices() -> Vec<InputDevice> {
+    input::list_input_devices()
+}
+
+/// OS "reduce motion"/animation disabled preference.
+pub fn is_os_reduce_motion() -> bool {
+    system::is_os_reduce_motion()
+}
+
+// ---------------------------------------------------------------------------
+// Autostart, shell, single instance
+// ---------------------------------------------------------------------------
+
+/// True when `HKCU\...\Run\SmoothScroll` points at the current executable.
+pub fn autostart_enabled() -> bool {
+    system::autostart_enabled()
+}
+
+/// Raw `HKCU\...\Run\SmoothScroll` value, if present.
+pub fn autostart_entry() -> Option<String> {
+    system::autostart_entry()
+}
+
+/// Enable/disable launch at login for the current executable.
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    system::set_autostart(enabled)
+}
+
+/// Open a folder in Explorer (creating it when missing).
+pub fn open_folder(path: &Path) -> Result<(), String> {
+    system::open_folder(path)
+}
+
+/// Open a URL with the default browser.
+pub fn open_url(url: &str) -> Result<(), String> {
+    system::open_url(url)
+}
+
+/// Acquire a named single-instance lock. Returns `None` when another instance
+/// already owns it; in that case the caller should call
+/// [`signal_existing_instance`] and exit.
+pub fn acquire_single_instance(name: &str) -> Option<SingleInstance> {
+    system::acquire_single_instance(name)
+}
+
+/// Ask the already-running instance to show settings. Returns true if a tray
+/// host window was found and signalled.
+pub fn signal_existing_instance() -> bool {
+    system::signal_existing_instance()
+}
+
+/// Ask the running tray host to quit gracefully. Used by the on-demand UI
+/// child process when the user chooses "Quit SmoothScroll" in the tray panel.
+pub fn signal_runtime_quit() -> bool {
+    system::signal_runtime_quit()
+}
+
+impl SingleInstance {
+    /// Release the lock explicitly (equivalent to dropping the value).
+    pub fn release(self) {}
+}
+
+// ---------------------------------------------------------------------------
+// Mouse hook + wheel emission
+// ---------------------------------------------------------------------------
+
+/// Install a WH_MOUSE_LL hook on a dedicated thread with a message loop.
+///
+/// `on_event` runs on the hook thread and MUST return quickly. Return `true` to
+/// swallow the wheel event (the callback will normally emit smoothed output via
+/// [`emit_wheel`] from the pacer/app thread); return `false` to pass it through
+/// unchanged. `SendInput` should not be called from inside the callback itself.
+///
+/// Only WM_MOUSEWHEEL / WM_MOUSEHWHEEL are reported. Injected events are
+/// reported with `injected = true` so the callback can ignore our own marker
+/// (`extra_info == WHEEL_MARKER`); `target` is populated for injected events
+/// too (cached, so repeated synthetic output stays cheap).
+///
+/// The hook thread also registers a Raw Input sink, so physical events carry
+/// `device_key` and `touchpad_device` from the last device that generated input.
+pub fn spawn_mouse_hook<F>(on_event: F) -> Result<MouseHook, String>
+where
+    F: Fn(RawWheelEvent) -> bool + Send + 'static,
+{
+    hooks::spawn_mouse_hook(on_event)
+}
+
+impl MouseHook {
+    /// Unhook, stop the thread and join it. Dropping has the same effect.
+    pub fn stop(mut self) {
+        hooks::stop_mouse_hook(&mut self);
+    }
+}
+
+/// Inject a wheel event at the current cursor position with `SendInput`.
+/// Uses `WHEEL_MARKER` in `dwExtraInfo`. Returns true on success.
+pub fn emit_wheel(axis: Axis, delta: i32) -> bool {
+    hooks::emit_wheel(axis, delta)
+}
+
+/// Alternative delivery: post WM_MOUSEWHEEL / WM_MOUSEHWHEEL directly to an
+/// HWND. Used only as a fallback for targets where SendInput is ignored.
+pub fn emit_wheel_post(hwnd: isize, axis: Axis, delta: i32) -> bool {
+    hooks::emit_wheel_post(hwnd, axis, delta)
+}
+
+// ---------------------------------------------------------------------------
+// Tray icon + hotkey + pacer
+// ---------------------------------------------------------------------------
+
+/// Create the notification-area icon on a dedicated thread.
+///
+/// `icon_rgba` is straight-alpha RGBA `size`x`size` (fallback: stock
+/// application icon when the pixels are invalid or icon creation fails).
+/// Returns once the icon was added to the tray, plus the event receiver.
+pub fn spawn_tray(
+    icon_rgba: Vec<u8>,
+    size: u32,
+    tooltip: &str,
+) -> Result<(TrayIcon, Receiver<TrayEvent>), String> {
+    tray::spawn_tray(icon_rgba, size, tooltip)
+}
+
+impl TrayIcon {
+    /// Update the hover tooltip (best-effort; truncated to the 127-character
+    /// `NOTIFYICONDATAW.szTip` limit).
+    pub fn set_tooltip(&self, tooltip: &str) {
+        tray::set_tray_tooltip(self, tooltip);
+    }
+
+    /// Remove the icon, destroy the host window, stop the thread and join it.
+    /// Dropping has the same effect.
+    pub fn stop(mut self) {
+        tray::stop_tray(&mut self);
+    }
+}
+
+/// Start the global hotkey thread. The service is always returned; call
+/// [`HotkeyService::set`] to register the configured accelerator and surface
+/// registration errors (already in use, invalid, etc.).
+pub fn spawn_hotkey() -> (HotkeyService, Receiver<()>) {
+    hotkey::spawn_hotkey()
+}
+
+impl HotkeyService {
+    /// Register (or replace) the global accelerator, e.g. `Ctrl+Alt+S`.
+    ///
+    /// An empty/whitespace accelerator unregisters any active hotkey and returns
+    /// `Ok(())` (used to disable the global hotkey). Returns invalid-accelerator
+    /// and Win32 registration errors (already in use, etc.) as readable text.
+    /// The previous accelerator is unregistered first; when the new one cannot
+    /// be registered the previous working accelerator is restored (when there
+    /// was one), so a failed change never silently disables the hotkey.
+    pub fn set(&self, accelerator: &str) -> Result<(), String> {
+        hotkey::set_hotkey(self, accelerator)
+    }
+
+    /// Unregister the hotkey, stop the thread and join it. Dropping has the
+    /// same effect.
+    pub fn stop(mut self) {
+        hotkey::stop_hotkey(&mut self);
+    }
+}
+
+/// Spawn a pacing thread calling `on_tick` at the display cadence. In
+/// `Compositor` mode it waits on the DWM compositor (`DwmFlush`), falling back
+/// to a high-resolution timer automatically when unavailable.
+pub fn spawn_pacer<F>(mode: PacerMode, refresh_hz: u32, on_tick: F) -> Pacer
+where
+    F: FnMut() + Send + 'static,
+{
+    pacer::spawn_pacer(mode, refresh_hz, on_tick)
+}
+
+impl Pacer {
+    /// Signal the pacer to stop and join the thread. Dropping has the same
+    /// effect. Returns within a frame (compositor mode) or a few ms (timer).
+    pub fn stop(mut self) {
+        pacer::stop_pacer(&mut self);
+    }
+}

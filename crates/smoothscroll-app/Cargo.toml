@@ -1,0 +1,29 @@
+[package]
+name = "smoothscroll-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native Rust SmoothScroll desktop app for Windows"
+
+[[bin]]
+name = "smoothscroll-app"
+path = "src/main.rs"
+
+[dependencies]
+smoothscroll-core.workspace = true
+smoothscroll-platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+eframe = { workspace = true, features = ["glow", "default_fonts"] }
+raw-window-handle = "0.6"
+winit = "=0.30.13"
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Shell",
+  "Win32_Graphics_Gdi",
+] }

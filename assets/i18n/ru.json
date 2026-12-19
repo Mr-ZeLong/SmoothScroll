@@ -1,0 +1,801 @@
+{
+ "motion_v3": {
+  "suspend": "Safety mode · Legacy everywhere",
+  "suspend_desc": "Temporarily suspend all V3 motion, including app and monitor profiles, while retaining your choices. Compositor pacing returns to the legacy timer after restart.",
+  "suspend_active": "Safety mode is active. Engine V3 choices below are saved preferences, not active native motion. A/B remains an independent simulation. Pulse falls back to QuinticOut.",
+  "title": "Engine V3",
+  "description": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported Windows continuous wheel routes only.",
+  "incompatible": "This route uses a legacy scheduler, instant scrolling or compatibility output. V3 motion is inactive.",
+  "mode": "Motion engine",
+  "mode_desc": "Choose the base algorithm; additional options are independent.",
+  "mode_legacy": "Legacy",
+  "mode_pulse": "Pulse",
+  "mode_physics": "Physics",
+  "mode_adaptive": "Adaptive",
+  "pulse_desc": "Normalized Pulse easing shapes the beginning and end of wheel motion.",
+  "precision": "Output precision",
+  "precision_desc": "Fine output uses 1 wheel unit; some apps require larger pulses. Legacy keeps the old route; 12 units explicitly opts into V3.",
+  "precision_legacy": "Legacy (12)",
+  "precision_fine": "Fine (1)",
+  "precision_explicit": "V3 (12)",
+  "reversal": "Responsive reversal",
+  "reversal_desc": "Cancel unpaid travel in the opposite direction on the affected axis.",
+  "cadence": "Detent cadence",
+  "cadence_desc": "Use wheel report timing for acceleration. Physics and Adaptive already use cadence.",
+  "pacing": "Compositor / VSync",
+  "pacing_desc": "Use Windows compositor pacing with automatic timer fallback. Quit and reopen the app to apply.",
+  "pacing_status": "Active pacing worker",
+  "refresh": "Refresh",
+  "environment_override": "A launch environment override controls pacing; the saved choice is not active.",
+  "restart_required": "Saved choice differs from startup. Quit and reopen to apply.",
+  "worker_legacy": "Legacy timer",
+  "worker_compositor-aware": "Compositor-aware",
+  "worker_legacy-fallback": "Legacy fallback",
+  "worker_initializing": "Initializing",
+  "worker_unknown": "Unavailable",
+  "compare": "A/B motion comparison",
+  "compare_desc": "Same simulated wheel input and speed settings, at a logical 120 Hz. Visual travel uses a shared scale. A Legacy side uses the current non-Pulse curve (QuinticOut if Pulse was selected). Native hooks, app compatibility and display pacing are not measured. No settings are saved.",
+  "side_a": "A · Reference",
+  "side_b": "B · Candidate",
+  "scenario": "Input scenario",
+  "demo_single": "Single detent",
+  "demo_rolling": "Repeated scrolling",
+  "demo_reversal": "Direction reversal",
+  "demo_flick": "Accelerating flick",
+  "include_advanced": "Include current V3 precision, reversal, cadence and momentum on non-Legacy sides",
+  "first_output": "First output",
+  "settle": "Settle",
+  "net_units": "Net wheel units",
+  "compare_error": "Could not initialize the comparison. Try again.",
+  "play": "Play comparison",
+  "reset_preview": "Reset preview",
+  "description_cross_platform": "Выберите движок движения и дополнительные настройки точности. Значения по умолчанию не изменены; опции применяются к поддерживаемым маршрутам непрерывной прокрутки."
+ },
+ "app": {
+  "title": "SmoothScroll",
+  "tagline_on": "Плавная прокрутка активна",
+  "tagline_off": "Системная прокрутка активна"
+ },
+ "section": {
+  "scrolling": "Прокрутка",
+  "animation": "Анимация",
+  "direction": "Направление",
+  "behavior": "Поведение",
+  "excluded_apps": "Исключённые приложения",
+  "monitor_profiles": "Профили мониторов",
+  "profiles": "Профили прокрутки",
+  "app_profiles": "Назначения по приложениям",
+  "language": "Язык",
+  "theme": "Оформление",
+  "touchpad": "Точный тачпад",
+  "game_mode": "Игровой режим",
+  "about": "О программе",
+  "advanced_scroll": "Расширенная прокрутка",
+  "device_profiles": "Профили устройств"
+ },
+ "sidebar": {
+  "tabs_aria": "Вкладки настроек"
+ },
+ "permission": {
+  "title": "Требуется доступ к Универсальному доступу",
+  "body": "SmoothScroll нужен доступ Accessibility, чтобы перехватывать события колеса мыши и заново отправлять их с плавной анимацией. Откройте System Settings → Privacy & Security → Accessibility и включите SmoothScroll.",
+  "macos_subtitle": "SmoothScroll требуется разрешение «Универсальный доступ»",
+  "macos_body": "Откройте Системные настройки → Конфиденциальность и безопасность → Универсальный доступ и включите SmoothScroll. Это позволит SmoothScroll перехватывать и сглаживать события колеса мыши.",
+  "windows_subtitle": "SmoothScroll требуется разрешение «Универсальный доступ»",
+  "open": "Запросить разрешение",
+  "check_now": "Я только что разрешил — проверить сейчас",
+  "checking": "Проверка…",
+  "still_denied": "Пока не разрешено. Убедитесь, что SmoothScroll включен в Системных настройках.",
+  "polling": "Я обнаружу момент, когда вы предоставите доступ, и продолжу.",
+  "linux_checking": "Проверка системных требований…",
+  "linux_retry": "Проверить снова после настройки",
+  "linux_retry_hint": "После выполнения команд выше нажмите «Проверить снова»",
+  "linux_uinput_title": "Требуется разрешение на доступ",
+  "linux_uinput_body": "SmoothScroll требуется доступ к /dev/uinput для сглаживания прокрутки.\n\nВыполните следующие команды и выйдите из системы:\n\n  sudo gpasswd -a $USER input\n  sudo bash -c 'echo \"KERNEL==\\\"uinput\\\", GROUP=\\\"input\\\", MODE=\\\"0660\\\", OPTIONS+=\\\"static_node=uinput\\\"\" > /etc/udev/rules.d/99-smoothscroll.rules'\n  sudo udevadm control --reload-rules\n\nПосле повторного входа перезапустите SmoothScroll.",
+  "linux_uinput_hint": "После выполнения вышеуказанных команд выйдите из системы и войдите снова, затем перезапустите SmoothScroll.",
+  "linux_uinput_subtitle": "SmoothScroll требуется доступ к /dev/uinput",
+  "linux_wayland_subtitle": "Wayland — основная среда; требуется доступ к /dev/uinput и /dev/input/event*",
+  "linux_x11_subtitle": "Работает на X11 (режим совместимости)",
+  "linux_flatpak_title": "SmoothScroll не поддерживает Flatpak",
+  "linux_flatpak_subtitle": "SmoothScroll не может работать в песочнице Flatpak",
+  "linux_flatpak_body": "Песочница Flatpak блокирует доступ к /dev/uinput, необходимый для перехвата прокрутки. Установите SmoothScroll из .deb или .AppImage.",
+  "linux_flatpak_hint": "Установите SmoothScroll из .deb или .AppImage.",
+  "platform_error": "Не удалось проверить состояние платформы. Перезапустите SmoothScroll.",
+  "session_label": "Сеанс:",
+  "wayland_hint": "Основной дисплейный сервер — нужны /dev/uinput + /dev/input/event*",
+  "linux_uinput_ok": "/dev/uinput: Готово",
+  "linux_uinput_denied": "/dev/uinput: Нет доступа",
+  "linux_evdev_ok": "/dev/input/event*: Готово",
+  "linux_evdev_denied": "/dev/input/event*: Нет доступа",
+  "linux_grant_pkexec": "Выдать права (pkexec)",
+  "linux_relogin_hint": "Правило установлено. При необходимости перезайдите в систему и нажмите Проверить снова.",
+  "linux_pkexec_missing": "pkexec не найден. Выполните команды выше вручную в терминале.",
+  "linux_pkexec_cancelled": "Аутентификация отменена.",
+  "linux_pkexec_failed": "Ошибка автоматической настройки: {{error}}",
+  "linux_x11_hint": "Используется режим совместимости X11",
+  "linux_input_group_ok": "Группа input: Включён",
+  "linux_input_group_missing": "Группа input: Не включён",
+  "linux_udev_rule_ok": "Правило udev: Установлено",
+  "linux_udev_rule_missing": "Правило udev: Отсутствует",
+  "linux_group_relogin_hint": "Выйдите из системы и войдите снова, чтобы изменения группы вступили в силу.",
+  "linux_manual_commands_label": "Ручная настройка в терминале",
+  "linux_copy_commands": "Копировать команды",
+  "linux_copied": "Скопировано",
+  "linux_technical_details": "Технические подробности",
+  "linux_pkexec_helper": "Откроет системное окно аутентификации"
+ },
+ "feel": {
+  "anim": {
+   "snappy": "резко",
+   "balanced": "сбалансированно",
+   "glide": "скольжение",
+   "dreamy": "мечтательно"
+  },
+  "step": {
+   "fine": "тонко",
+   "standard": "стандарт",
+   "bold": "крупно",
+   "huge": "огромно"
+  },
+  "accel": {
+   "flat": "плоско",
+   "gentle": "мягко",
+   "responsive": "отзывчиво",
+   "aggressive": "агрессивно"
+  }
+ },
+ "cheatsheet": {
+  "title": "Горячие клавиши",
+  "toggle": "Показать / скрыть эту панель",
+  "toggle_alt": "То же — альтернатива",
+  "toggle_smoothing": "Включить/выключить плавную прокрутку",
+  "close": "Закрыть диалоги / эту панель",
+  "tab": "Перемещение фокуса между элементами",
+  "space_slider": "Переключить значение ползунка (при фокусе)",
+  "arrows": "Пошагово настраивать ползунок",
+  "hint": "Нажмите ? в любом месте, чтобы открыть эту панель"
+ },
+ "whatsnew": {
+  "title": "Что нового",
+  "dismiss": "Понятно",
+  "version_label": "Версия {{version}}",
+  "tagline": "Что изменилось с момента последнего открытия SmoothScroll.",
+  "view_changelog": "Посмотреть полный журнал изменений",
+  "section_added": "Добавлено",
+  "section_fixed": "Исправлено",
+  "section_performance": "Производительность",
+  "section_changed": "Изменено",
+  "minor_fixes_only": "Несколько исправлений и небольших улучшений."
+ },
+ "backup": {
+  "title": "Резервная копия и восстановление",
+  "description": "Экспортируйте настройки в JSON-файл или восстановите из резервной копии. Полезно при переходе на новую машину.",
+  "export": "Экспорт настроек",
+  "import": "Импорт настроек",
+  "exported_to": "Настройки экспортированы в {{path}}",
+  "export_error": "Не удалось экспортировать настройки.",
+  "imported": "Настройки импортированы. Перезагрузка…",
+  "import_error": "Не удалось разобрать файл резервной копии. Убедитесь, что он экспортирован из SmoothScroll.",
+  "confirm_import": "Импорт перезапишет текущие настройки. Продолжить?",
+  "write_locked_title": "Запись настроек заблокирована",
+  "write_locked_future_schema": "Файл на диске использует более новую версию схемы. Автосохранение приостановлено.",
+  "write_locked_corrupt": "Файл настроек повреждён и сохранён как резервная копия. Автосохранение приостановлено.",
+  "write_locked_backup": "Резервная копия: {{path}}",
+  "reset_and_unlock": "Сбросить и разблокировать",
+  "unlock_keep_current": "Оставить текущие и разблокировать",
+  "unlocked": "Настройки разблокированы и сохранены.",
+  "unlock_error": "Не удалось разблокировать файл настроек.",
+  "reset_confirm_prompt": "Текущие настройки будут заменены стандартными, а запись разблокирована. Продолжить?",
+  "reset_confirm_action": "Подтвердить сброс",
+  "import_disabled_write_locked": "Сначала разблокируйте или сбросьте настройки выше, прежде чем импортировать резервную копию.",
+  "import_write_locked_error": "Запись настроек заблокирована. Сначала разблокируйте или сбросьте их выше.",
+  "import_save_error": "Файл резервной копии корректен, но сохранить настройки не удалось."
+ },
+ "apppicker": {
+  "title": "Выбрать приложение",
+  "search": "Поиск запущенных приложений…",
+  "empty": "Нет совпадений. Попробуйте другое имя.",
+  "loading": "Загрузка запущенных приложений…",
+  "refresh": "Обновить"
+ },
+ "onboarding_intro": {
+  "title": "Добро пожаловать в SmoothScroll",
+  "body": "Менее чем за минуту ваше колесо станет идеально плавным. Выберите путь ниже.",
+  "just_smooth": "Просто сделать плавно (рекомендуется)",
+  "guided": "Настройте за меня (3 быстрых шага)",
+  "skip": "Пропустить — настрою позже"
+ },
+ "stats": {
+  "title": "Ваша статистика (только локально)",
+  "description": "Эти числа остаются на вашем устройстве. Ничего не загружается.",
+  "sessions": "Сессий",
+  "using_for": "Используется",
+  "reset": "Сбросить статистику",
+  "confirm_reset": "Это очистит всю локальную статистику. Продолжить?",
+  "today": "Статистика прокрутки за сегодня",
+  "distance": "Дистанция",
+  "active_time": "Активность",
+  "notches": "Щелчки",
+  "top_apps": "Популярные приложения",
+  "peak_velocity": "Пиковая скорость",
+  "profile_switches": "Переключения профиля",
+  "notches_sec": "щелчков/с"
+ },
+ "battery": {
+  "low_hint": "Батарея разряжена. Плавная прокрутка немного нагружает CPU — рассмотрите её временное отключение."
+ },
+ "tabs": {
+  "scroll": {
+   "label": "Прокрутка",
+   "title": "Прокрутка",
+   "description": "Включите плавную прокрутку и выберите ощущение."
+  },
+  "devices": {
+   "label": "Устройства",
+   "title": "Устройства ввода",
+   "description": "Сглаживание клавиатуры и тачпада."
+  },
+  "advanced": {
+   "label": "Расширенные",
+   "title": "Расширенные",
+   "description": "Точная настройка шага, скорости, кривой, направления и масштаба."
+  },
+  "apps": {
+   "label": "Приложения",
+   "title": "По приложениям",
+   "description": "Профили и исключения для конкретных приложений."
+  },
+  "behavior": {
+   "label": "Поведение",
+   "title": "Поведение",
+   "description": "Поведение приложения, горячие клавиши и уменьшение движения."
+  },
+  "about": {
+   "label": "О программе",
+   "title": "О программе",
+   "description": "Версия, обновления и журналы."
+  },
+  "gamemode": {
+   "label": "Игровой режим",
+   "title": "Игровой режим",
+   "description": "Автоматически отключать плавную прокрутку для известных игр."
+  },
+  "stats": {
+   "label": "Статистика",
+   "title": "Статистика прокрутки",
+   "description": "Ежедневная аналитика прокрутки и разбивка по приложениям."
+  }
+ },
+ "presets": {
+  "slow": "Медленно",
+  "default": "По умолчанию",
+  "fast": "Быстро",
+  "snappy": "Резко",
+  "mac_like": "Стиль Mac",
+  "linear": "Линейно",
+  "office": "Офис",
+  "design": "Дизайн",
+  "reading": "Чтение",
+  "slow_desc": "Короткий и медленный шаг, легко следить",
+  "default_desc": "Рекомендуется большинству",
+  "fast_desc": "Прокручивает дальше с плавной инерцией",
+  "snappy_desc": "Далеко и быстро, чёткая остановка — для кода",
+  "mac_like_desc": "Мягкое скольжение как в macOS, для сёрфинга",
+  "linear_desc": "Без ускорения, каждый щелчок одинаков",
+  "office_desc": "Ровный шаг для Word, Excel и PDF",
+  "design_desc": "Мелкий точный шаг для Figma и Photoshop",
+  "reading_desc": "Мелкий мягкий шаг для длинных статей и книг",
+  "custom": "Пользовательские настройки",
+  "custom_hint": "Настроить в разделе «{{tab}}»",
+  "currently": "Сейчас: {{preset}}"
+ },
+ "settings": {
+  "step_size": {
+   "title": "Размер шага",
+   "desc": "Пикселей прокрутки за один щелчок колеса"
+  },
+  "anim_time": {
+   "title": "Длительность анимации",
+   "desc": "Сколько длится каждое движение прокрутки"
+  },
+  "max_velocity": {
+   "title": "Максимальная скорость",
+   "desc": "Максимальная скорость прокрутки до пика ускорения"
+  },
+  "accel_max": {
+   "title": "Максимальное ускорение",
+   "desc": "Предел множителя ускорения"
+  },
+  "tail_ratio": {
+   "title": "Соотношение хвоста и головы",
+   "desc": "Большие значения дают более резкую кривую ease-out"
+  },
+  "easing_toggle": {
+   "title": "Сглаживание",
+   "desc": "Применять кривую easing к каждому движению прокрутки"
+  },
+  "easing_curve": {
+   "title": "Кривая easing",
+   "desc": "Форма кривой замедления",
+   "preview": "Предпросмотр",
+   "ExponentialOut": "Exponential Out (по умолчанию)",
+   "CubicOut": "Кубическое замедление",
+   "QuinticOut": "Квинтическое замедление",
+   "Linear": "Линейно",
+   "Pulse": "Pulse (Windows)",
+   "Physics": "Физика",
+   "PhysicsDescription": "Ограниченное движение в Windows; заменяет кривую анимации.",
+   "Flick": "Инерция flick",
+   "FlickDescription": "Короткий ускоренный жест может добавить ограниченное перемещение. Требуется физика или адаптивный режим.",
+   "Adaptive": "Адаптивный",
+   "AdaptiveDescription": "Использует Pulse для одиночных или медленных шагов и физику для непрерывной прокрутки или ввода высокого разрешения. Только для поддерживаемых путей Windows.",
+   "LegacyMotion": "Использовать прежнее движение",
+   "PulseCrossPlatform": "Pulse",
+   "PhysicsDescriptionCrossPlatform": "Физическая модель движения с ограниченным накатом и плавной остановкой. Заменяет кривую сглаживания, пока включена.",
+   "AdaptiveDescriptionCrossPlatform": "Использует Pulse для одиночных или медленных щелчков и Physics для быстрой прокрутки или колёс высокого разрешения."
+  },
+  "reverse_wheel": {
+   "title": "Инвертировать направление",
+   "desc": "Изменить направление прокрутки (естественный стиль)"
+  },
+  "horizontal_smoothness": {
+   "title": "Сглаживать горизонтальное колесо",
+   "desc": "Применять сглаживание к физическому горизонтальному вводу или наклонному колесу"
+  },
+  "shift_wheel_conversion": {
+   "title": "Преобразовывать Shift + колесо в горизонтальную прокрутку",
+   "desc": "Явно переназначать вертикальные Shift + колесо на горизонтальную прокрутку"
+  },
+  "wheel_output_mode": {
+   "title": "Совместимость колеса",
+   "desc": "Выберите плавные импульсы, целые шаги колеса или нативный ввод",
+   "smooth": "Плавные импульсы",
+   "notches": "Сохранять целые шаги колеса",
+   "raw": "Нативный/без обработки"
+  },
+  "preserve_wheel_shortcuts": {
+   "title": "Сохранять сочетания колеса в приложениях",
+   "desc": "Сглаживать действия колеса с Ctrl, Shift и Alt, не меняя сами сочетания"
+  },
+  "horizontal_invert": {
+   "title": "Инвертировать горизонтальное направление",
+   "desc": "Изменить направление горизонтальной прокрутки"
+  },
+  "smooth_zoom": {
+   "title": "Плавное масштабирование",
+   "desc": "Применять сглаживание к зуму Ctrl+колесо в приложениях дизайна"
+  },
+  "zoom_invert": {
+   "title": "Инвертировать направление зума",
+   "desc": "Прокрутка вверх уменьшает масштаб"
+  },
+  "global_hotkey": {
+   "title": "Глобальная горячая клавиша",
+   "desc": "Нажмите выбранную комбинацию где угодно, чтобы переключить плавную прокрутку"
+  },
+  "hotkey_accelerator": {
+   "title": "Комбинация клавиш",
+   "desc": "Нажмите и используйте нужные клавиши",
+   "press": "Нажмите комбинацию клавиш…",
+   "empty": "Нажмите для записи",
+   "aria": "Поле ввода комбинации клавиш",
+   "saved": "Горячая клавиша сохранена"
+  },
+  "start_with_os": {
+   "title": "Запускать вместе с Windows",
+   "desc": "Запускать SmoothScroll при входе в систему"
+  },
+  "start_minimized": {
+   "title": "Запускать свернутым в трей",
+   "desc": "Скрывать окно настроек при запуске"
+  },
+  "theme": {
+   "title": "Тема",
+   "desc": "Светлая, тёмная или как в системе",
+   "Light": "Светлая",
+   "Dark": "Тёмная",
+   "System": "Системная"
+  },
+  "auto_disable_windows_apps": {
+   "title": "Автоотключение в приложениях Windows",
+   "desc": "Приостанавливает плавную прокрутку во встроенных приложениях Windows, где уже есть собственная плавная прокрутка. SmoothScroll автоматически возобновит работу при переключении."
+  },
+  "force_enable_all": {
+   "title": "Принудительно включить для всех приложений",
+   "desc": "Отключить автоматическое отключение для нативных приложений Windows"
+  },
+  "reduce_motion": {
+   "title": "Учитывать «Уменьшить движение» системы",
+   "desc": "Когда система запрашивает уменьшение движения, прокрутка становится мгновенной вместо плавной",
+   "auto": "Авто (как в системе)",
+   "always": "Всегда мгновенно",
+   "never": "Всегда плавно",
+   "status_on": "Уменьшить движение системы: ВКЛ",
+   "status_off": "Уменьшить движение системы: ВЫКЛ"
+  },
+  "reset_to_default": "Сбросить по умолчанию",
+  "touchpad": {
+   "detected": "Обнаружено",
+   "source": {
+    "Wheel": "Колесо мыши",
+    "HighResWheel": "Колесо высокого разрешения",
+    "Touchpad": "Точный тачпад"
+   },
+   "enable": {
+    "title": "Плавная прокрутка тачпадом",
+    "desc": "Отключите, чтобы использовать собственное поведение тачпада приложения."
+   },
+   "pixel_multiplier": {
+    "title": "Множитель пикселей",
+    "desc": "Масштабировать сырые пиксельные дельты тачпада"
+   },
+   "acceleration": {
+    "title": "Коэффициент ускорения",
+    "desc": "Усиливать резкие движения. 0 отключает ускорение."
+   }
+  },
+  "zoom_sensitivity": {
+   "title": "Чувствительность масштаба",
+   "desc": "Настройте скорость масштаба для Ctrl+колесо"
+  },
+  "coast_brake": {
+   "title": "Торможение инерции при реверсе",
+   "desc": "Плавно гасит инерцию при смене направления после короткой паузы"
+  },
+  "max_speed_cap": {
+   "title": "Ограничение максимальной скорости",
+   "desc": "Ограничивает пиковую скорость и плавно замедляет свыше порога",
+   "unlimited": "Без ограничений"
+  },
+  "high_res_soft_knee": {
+   "title": "Мягкое ускорение Hi-Res",
+   "desc": "Сохраняет точные движения 1:1 и плавно усиливает быстрые рывки"
+  },
+  "high_res_grab_grace": {
+   "title": "Порог остановки Hi-Res",
+   "desc": "Гасит остаточную инерцию при остановке колеса высокого разрешения"
+  },
+  "screen_span_scale": {
+   "title": "Масштаб по высоте экрана",
+   "desc": "Масштабирует шаг прокрутки пропорционально высоте дисплея"
+  },
+  "precise_scroll_mult": {
+   "title": "Множитель точной прокрутки",
+   "desc": "Множитель скорости при удержании модификатора точности"
+  },
+  "quick_scroll_mult": {
+   "title": "Множитель быстрой прокрутки",
+   "desc": "Множитель скорости при удержании модификатора ускорения"
+  },
+  "quick_scroll_modifier": {
+   "title": "Модификатор быстрой прокрутки",
+   "desc": "Клавиша-модификатор для применения множителя быстрой прокрутки",
+   "none": "Нет (отключено)",
+   "ctrl": "Ctrl",
+   "alt": "Alt",
+   "shift": "Shift",
+   "ctrl_alt": "Ctrl + Alt"
+  }
+ },
+ "excluded": {
+  "empty": "Нет исключённых приложений. Плавная прокрутка активна везде.",
+  "add": "Добавить приложение",
+  "remove_aria": "Удалить {{name}}",
+  "added": "{{name}} добавлено в список исключений",
+  "removed": "{{name}} удалено из списка исключений",
+  "dialog": {
+   "title": "Исключить приложение",
+   "desc": "Выберите запущенное приложение или введите имя процесса (без .exe).",
+   "filter": "Фильтр…",
+   "manual": "Или введите имя процесса…",
+   "manual_button": "Добавить",
+   "cancel": "Отмена",
+   "scanning": "Сканирование процессов…",
+   "no_match": "Совпадающих процессов нет."
+  }
+ },
+ "profiles": {
+  "description": "Пользовательские настройки прокрутки, которые можно назначить конкретным приложениям.",
+  "empty": "Пока нет пользовательских профилей. Создайте один, чтобы настроить прокрутку для каждого приложения.",
+  "create": "Создать профиль",
+  "created": "Профиль «{{name}}» создан",
+  "deleted": "Профиль «{{name}}» удалён",
+  "saved": "Профиль «{{name}}» сохранён",
+  "delete_confirm": "Удалить профиль «{{name}}»?",
+  "delete_confirm_desc": "Этот профиль будет удалён навсегда. Сначала необходимо отвязать назначенные приложения.",
+  "delete": "Удалить",
+  "name_required": "Имя профиля обязательно",
+  "edit_aria": "Редактировать {{name}}",
+  "delete_aria": "Удалить {{name}}",
+  "edit_title": "Редактировать профиль: {{name}}",
+  "assigned_to": "Назначен {{count}} приложению",
+  "assigned_to_plural": "Назначен {{count}} приложениям",
+  "unassigned": "Не назначен ни одному приложению",
+  "create_dialog": {
+   "title": "Создать профиль",
+   "desc": "Дайте новому профилю имя. Настройки можно будет отредактировать далее.",
+   "placeholder": "напр. Быстрый, Стиль Mac, Медленное чтение"
+  },
+  "field": {
+   "name": "Имя профиля",
+   "name_desc": "Понятная метка, отображаемая в списке приложений"
+  },
+  "suggest": {
+   "title": "Предложение для {{category}}",
+   "disable": "Отключить сглаживание",
+   "custom_preset": "Пользовательский пресет ({{step}}px, {{ms}}ms)",
+   "use": "Использовать предложение",
+   "pick_manually": "Выбрать вручную"
+  },
+  "apply_preset": "Применить пресет…",
+  "apply_preset_confirm_title": "Заменить текущие настройки?",
+  "apply_preset_confirm_body": "Это перезапишет размер шага, время анимации, максимальную скорость и максимальное ускорение.",
+  "apply_preset_confirm": "Заменить",
+  "preset": "Применить пресет",
+  "preset_desc": "Замените ощущение прокрутки пресетом в один клик. Для точной настройки используйте ползунки ниже."
+ },
+ "app_profiles": {
+  "description": "Выберите поведение SmoothScroll в отдельных приложениях. Привязка на одном мониторе важнее привязки приложения; привязка приложения важнее привязки монитора; привязка монитора важнее глобальных настроек.",
+  "empty": "Нет переопределений по приложениям. Все приложения используют глобальные настройки.",
+  "assign": "Назначить приложение",
+  "assigned": "{{name}} → {{profile}}",
+  "removed": "Переопределение для {{name}} удалено",
+  "remove_aria": "Удалить переопределение для {{name}}",
+  "disabled": "Отключено (pass-through)",
+  "unknown_profile": "Неизвестный профиль",
+  "dialog": {
+   "title": "Назначить профиль приложению",
+   "desc": "Выберите профиль для использования, затем выберите приложение для назначения.",
+   "select_profile": "Профиль для назначения",
+   "select_monitor": "Монитор",
+   "all_monitors": "Все мониторы",
+   "manual_unix": "Или введите имя процесса (напр. firefox)…"
+  },
+  "vertical_to_horizontal_aria": "Преобразовать вертикальную прокрутку в горизонтальную для {{name}}",
+  "vertical_to_horizontal_title": "Вертикально → горизонтально",
+  "vertical_to_horizontal_desc": "Преобразовать вертикальное колесо в горизонтальную прокрутку в этом приложении",
+  "select_profile_aria": "Профиль прокрутки для {{name}}"
+ },
+ "monitor_profiles": {
+  "description": "Назначьте профили прокрутки для конкретных мониторов. Профили приложений всегда имеют приоритет.",
+  "global_default": "По умолчанию (глобальный)",
+  "select_profile_aria": "Профиль прокрутки для {{name}}"
+ },
+ "game_mode": {
+  "auto_disable": "Автоматически отключать в играх",
+  "status_label": "Статус",
+  "status_active": "🎮 Активно — плавная прокрутка приостановлена",
+  "status_inactive": "Неактивно",
+  "known_games": "Известные игры",
+  "search_placeholder": "Поиск игр или введите имя .exe…",
+  "loading": "Сканирование приложений…",
+  "empty_state": "Ничего не найдено? Введите имя .exe и нажмите Enter.",
+  "search_placeholder_unix": "Поиск игр или введите имя процесса…",
+  "empty_state_unix": "Нет совпадений? Введите имя процесса и нажмите Enter."
+ },
+ "errors": {
+  "autostart_failed": "Не удалось изменить настройку автозапуска",
+  "hotkey_toggle_failed": "Не удалось переключить горячую клавишу",
+  "hotkey_save_failed": "Не удалось сохранить комбинацию клавиш",
+  "excluded_add_failed": "Не удалось добавить приложение в список исключений",
+  "excluded_remove_failed": "Не удалось удалить приложение из списка исключений",
+  "profile_create_failed": "Не удалось создать профиль",
+  "profile_in_use": "Удаление невозможно: профиль назначен {{count}} приложению",
+  "profile_in_use_plural": "Удаление невозможно: профиль назначен {{count}} приложениям",
+  "app_profile_assign_failed": "Не удалось назначить профиль приложению",
+  "app_profile_remove_failed": "Не удалось удалить переопределение приложения",
+  "save_failed": "Не удалось сохранить настройки. Изменения хранятся в памяти, но не сохранятся.",
+  "save_ok_hotkey_failed": "Настройки сохранены, но глобальную горячую клавишу не удалось зарегистрировать: {{error}}",
+  "profile_update_failed": "Не удалось сохранить профиль",
+  "profile_delete_failed": "Не удалось удалить профиль",
+  "game_mode_add_failed": "Не удалось добавить игру",
+  "game_mode_remove_failed": "Не удалось удалить игру",
+  "open_logs_failed": "Не удалось открыть папку журналов"
+ },
+ "language": {
+  "select_label": "Язык интерфейса",
+  "en": "English",
+  "vi": "Tiếng Việt",
+  "zh": "中文",
+  "fr": "Français",
+  "de": "Deutsch",
+  "hi": "हिन्दी",
+  "id": "Indonesia",
+  "it": "Italiano",
+  "ja": "日本語",
+  "ko": "한국어",
+  "pt-BR": "Português (Brasil)",
+  "es": "Español",
+  "tr": "Türkçe",
+  "ru": "Русский"
+ },
+ "common": {
+  "loading_settings": "Загрузка настроек…",
+  "load_failed": "Не удалось загрузить настройки: {{error}}",
+  "cancel": "Отмена",
+  "save": "Сохранить",
+  "add": "Добавить",
+  "close": "Закрыть",
+  "load_failed_generic": "Не удалось загрузить настройки. Повторите попытку."
+ },
+ "about": {
+  "version": "Версия",
+  "author": "Автор",
+  "open_logs": "Открыть папку журналов",
+  "rerun_setup": "Снова запустить мастер настройки",
+  "homepage": "Главная страница",
+  "homepage_url": "https://github.com/quangtruong2003/SmoothScroll",
+  "updates": "Обновления",
+  "check_now": "Проверить сейчас",
+  "checking": "Проверка…",
+  "up_to_date": "У вас установлена последняя версия.",
+  "update_available": "Доступно обновление: v{{version}}",
+  "install_now": "Установить",
+  "downloading": "Загрузка… {{pct}}%",
+  "ready_to_restart": "Обновление установлено. Перезапустите для применения.",
+  "restart_now": "Перезапустить",
+  "show_release_notes": "Показать примечания к выпуску",
+  "update_check_failed": "Не удалось проверить обновления. Повторите попытку.",
+  "update_install_failed": "Не удалось установить обновление. Повторите попытку."
+ },
+ "support": {
+  "title": "Поддержать проект",
+  "description": "Спасибо, что используете SmoothScroll. Если он вам полезен, можете угостить меня кофе:",
+  "buy_me_a_coffee": "Купить кофе",
+  "or_bank_transfer": "Или прямой банковский перевод:",
+  "bank_account": "Счёт",
+  "bank_name": "Банк",
+  "copy_account": "Копировать номер счёта",
+  "copied_toast": "Номер счёта скопирован",
+  "copy_failed": "Не удалось скопировать. Вручную: {{account}}",
+  "qr_load_failed": "Не удалось загрузить QR",
+  "qr_zoom_title": "Отсканируйте для перевода",
+  "qr_alt": "VietQR для банковского перевода",
+  "donate_button": "Нажмите, чтобы поддержать",
+  "bank_vietnam": "Банк Вьетнама"
+ },
+ "forced_update": {
+  "title": "Требуется обновление",
+  "description": "Доступна новая версия. Чтобы продолжить пользоваться SmoothScroll, необходимо обновить. (Текущая: v{{current}} → Новая: v{{latest}})",
+  "unknown_version": "?",
+  "notes_heading": "Что нового",
+  "install": "Скачать и установить",
+  "downloading": "Загрузка… {{pct}}%",
+  "downloading_btn": "Загрузка…",
+  "installed_btn": "Установлено",
+  "restarting": "Обновление установлено. Перезапуск…",
+  "quit": "Выйти",
+  "skip": "Пропустить (доверенное устройство)",
+  "error": "Ошибка обновления: {{message}}",
+  "error_generic": "Не удалось обновить приложение. Повторите попытку."
+ },
+ "tray": {
+  "quick_access": "Быстрый доступ",
+  "smooth_scrolling": "Плавная прокрутка",
+  "start_with_windows": "Запускать вместе с Windows",
+  "start_with_macos": "Запускать при входе в систему",
+  "start_with_system": "Запускать с системой",
+  "start_minimized": "Запускать свёрнутым",
+  "actions": "Действия",
+  "open_settings": "Открыть настройки",
+  "excluded_apps": "Исключённые приложения",
+  "open_log": "Открыть файл журнала",
+  "quit": "Выйти из SmoothScroll",
+  "status_on": "ВКЛ",
+  "status_off": "ВЫКЛ",
+  "profile_label": "Профиль",
+  "profile_default": "По умолчанию (глобальный)",
+  "profile_disable": "Отключить для этого приложения",
+  "profile_disabled": "Отключено",
+  "profile_manage": "Управление профилями…",
+  "current_app": {
+   "heading": "Текущее приложение",
+   "category": "Категория: {{category}}",
+   "profile": "Профиль",
+   "default": "По умолчанию",
+   "disabled": "Отключено (pass-through)",
+   "disable_for_this_app": "Отключить сглаживание для этого приложения",
+   "smoothing_on": "Сглаживание включено",
+   "smoothing_off": "Сглаживание отключено",
+   "toggle_failed": "Не удалось обновить сглаживание для этого приложения."
+  }
+ },
+ "onboarding": {
+  "skip": "Пропустить",
+  "back": "Назад",
+  "next": "Далее",
+  "finish": "Хорошо — завершить",
+  "step1": {
+   "title": "Что вы делаете чаще всего?",
+   "subtitle": "Мы выберем умные настройки по умолчанию для вашей работы."
+  },
+  "step2": {
+   "title": "Какое ощущение вам ближе?",
+   "subtitle": "Выберите начальное ощущение. Позже можно подстроить."
+  },
+  "step3": {
+   "title": "Попробуйте",
+   "subtitle": "Прокрутите область ниже. Если нравится — завершите."
+  },
+  "use_case": {
+   "Reader": {
+    "label": "Чтение",
+    "help": "Статьи, PDF, длинные страницы."
+   },
+   "Coder": {
+    "label": "Код",
+    "help": "VS Code, JetBrains, терминалы."
+   },
+   "Designer": {
+    "label": "Дизайн",
+    "help": "Photoshop, Figma, видеоредакторы."
+   },
+   "General": {
+    "label": "Общее",
+    "help": "Всего понемногу."
+   }
+  },
+  "feel": {
+   "Glide": {
+    "label": "Скольжение",
+    "help": "Медленно, в стиле mac, плавно."
+   },
+   "Balanced": {
+    "label": "Сбалансированно",
+    "help": "Рекомендуется по умолчанию."
+   },
+   "Snappy": {
+    "label": "Резко",
+    "help": "Быстро, с малой инерцией."
+   }
+  }
+ },
+ "error_boundary": {
+  "title": "Что-то пошло не так",
+  "description": "Произошла непредвиденная ошибка. Приложение попытается продолжить работу.",
+  "show_details": "Показать технические подробности",
+  "reload": "Перезагрузить",
+  "report": "Сообщить",
+  "email_subject": "[SmoothScroll] UI Error Report",
+  "unknown_error": "Неизвестная ошибка",
+  "no_stack": "Трассировка стека отсутствует"
+ },
+ "layout": {
+  "nav_primary": "Настройка",
+  "nav_system": "Правила и система",
+  "more": "Ещё",
+  "more_menu_title": "Меню и параметры",
+  "retry": "Повторить",
+  "remove_game_aria": "Удалить {{name}}"
+ },
+ "device_profiles": {
+  "description": "Настройте сглаживание или обход для каждой мыши (VID:PID).",
+  "refresh": "Обновить устройства",
+  "empty": "Мыши с колесом прокрутки не обнаружены.",
+  "disconnected": "Отключено",
+  "mode_aria": "Режим для {{name}}",
+  "mode_default": "Глобальный по умолчанию",
+  "mode_enabled": "Всегда включено",
+  "mode_disabled": "Обход (без сглаживания)",
+  "remove_aria": "Удалить правило для {{name}}",
+  "speed_mult": "Множитель скорости",
+  "step_size": "Размер шага",
+  "inherit": "Как глобально",
+  "reverse_dir": "Инверсия направления",
+  "reverse_on": "Инвертировано",
+  "reverse_off": "Обычное",
+  "loading": "Поиск устройств ввода…",
+  "load_error": "Не удалось загрузить устройства ввода.",
+  "speed_mult_aria": "Множитель скорости для {{name}}",
+  "step_size_aria": "Размер шага для {{name}}",
+  "reset_field": "Сбросить к глобальному значению",
+  "reset_speed_aria": "Сбросить множитель скорости для {{name}}",
+  "reset_step_aria": "Сбросить размер шага для {{name}}",
+  "removed": "Профиль устройства удалён для {{name}}"
+ },
+ "announcement": {
+  "badge": "Объявление",
+  "open_link": "Подробнее",
+  "dismiss": "Закрыть объявление"
+ }
+}

@@ -1,0 +1,541 @@
+# SmoothScroll Native — Rust rewrite (v2.0.0)
+
+A Windows-only, WebView2-free rewrite of SmoothScroll. The Tauri/WebView2
+shell and its JS frontend are replaced by a native Rust runtime (Win32 mouse
+hook, `SendInput` wheel emission, tray icon, global hotkey, high-resolution /
+compositor pacer) and an `egui`/`eframe` desktop UI, while keeping the v1.41
+configuration format and the Engine V3 motion engine.
+
+This document covers architecture, feature coverage, motion-engine fidelity,
+configuration compatibility, measured memory, end-to-end verification and
+known limitations.
+
+---
+
+## 1. Why the architecture looks like this
+
+The stated motivation was memory: the installed v1.41 Tauri build keeps a
+WebView2 family alive permanently.
+
+| | Main process | WebView2 family | Total resident |
+|---|---:|---:|---:|
+| Installed v1.41 (Tauri + WebView2) | 38.7 MB WS | ~77 MB WS | **~116 MB WS always** |
+| Native runtime, tray-only (no window ever created) | 11.7–12.1 MB WS / 2.3 MB private | none | **~12 MB WS** |
+| Native runtime while settings window is open | 11.9 MB WS | UI child ~103 MB WS / 64 MB private | ~115 MB only while open |
+| Native runtime while tray panel is open | 11.9 MB WS | UI child ~78 MB WS | ~90 MB only while open |
+| After closing settings / tray panel | 11.9 MB WS / 2.3 MB private | child process exited | **~12 MB WS** |
+
+Measured on Windows 11, 3840×2160 @ 175 % scaling, `Get-Process`
+`WorkingSet64` / `PrivateMemorySize64` (see §8 for the exact test runs).
+
+Two facts shaped the final design:
+
+1. **The UI is a separate, on-demand child process.** `winit` 0.30 forbids
+   recreating an `EventLoop` in the same process (`EVENT_LOOP_CREATED` is
+   process-global), and even after a UI thread exits the GL driver keeps
+   ~55 MB of private pages mapped. A UI child process can be spawned for any
+   settings/tray-panel request and simply exits when its window closes, so
+   the OS reclaims all UI/GL memory and re-opening always works.
+2. **The runtime is a plain Win32 process.** Its main thread owns only the
+   tray/hotkey/hook/engine lifecycle; it never creates a window of its own
+   (not even a hidden one) unless the UI child is requested.
+
+### Process / thread map
+
+```
+smoothscroll-app.exe  (tray runtime, ~12 MB)
+├─ main thread            tray icon events, hotkey events, foreground poll,
+│                         settings-file reload, ui-runtime.json publish,
+│                         spawns / reaps the UI child, debounced saves
+├─ hook thread            WH_MOUSE_LL + Raw Input device tracking
+│                         (platform::spawn_mouse_hook) — captures physical and,
+│                         with --allow-injected, synthetic wheel events
+├─ engine worker thread   routing decisions -> ScrollEngine::step -> SendInput,
+│                         notch/distance/active-time/peak-speed stats
+├─ pacer thread           high-resolution waitable timer or DwmFlush; sends
+│                         Tick messages only while the engine is active
+├─ tray thread            hidden window + Shell_NotifyIcon, left/double/right
+│                         click, tooltip, TaskbarCreated re-add, OpenSettings /
+│                         Quit signals from other processes
+└─ hotkey thread          RegisterHotKey + WM_HOTKEY -> hotkey event
+
+smoothscroll-app.exe --ui-child …  (on-demand UI, ~78–103 MB WS, exits on close)
+└─ main thread            winit event loop + eframe/egui (glow) on the process
+                          main thread; reads/writes settings.json; polls
+                          ui-runtime.json for current app / runtime status
+```
+
+### Runtime ↔ UI sync (no sockets, no COM)
+
+* **UI → runtime:** the child writes `settings.json` atomically (debounced
+  ~150 ms; flushed on close). The runtime polls the file mtime every 150 ms and
+  reloads routing, global hotkey, tray tooltip and pacer mode. Tray-panel
+  "Open Settings" switches the child's window in place; "Quit SmoothScroll"
+  posts a new `TRAY_QUIT_MESSAGE` (`WM_APP+0x54`) to the tray host, and the
+  runtime shuts down cleanly.
+* **Runtime → UI:** the runtime publishes `ui-runtime.json` (current app
+  process/display name, hook/hotkey status, pacer mode, OS reduce-motion) at
+  most every 200 ms while a child is alive. The child polls it every 220 ms.
+  Tray left-click / global-hotkey toggles are saved to `settings.json` by the
+  runtime; the child reloads it on the next poll. Both directions are verified
+  end-to-end (§8).
+* **Single instance:** a named mutex (`SmoothScrollNative`); a second normal
+  launch posts `TRAY_SHOW_SETTINGS_MESSAGE` to the running tray host and exits.
+* **Tray panel geometry:** the runtime passes the right-click cursor position,
+  monitor work area and DPI (`--cursor/--work/--dpi`); the child computes the
+  logical position, clamps to the work area and opens a 384×492 borderless
+  always-on-top window. Closing on focus loss (`Escape` or `✕`) tears the child
+  down; `--no-auto-close` is a test-only override.
+
+Tray icon uses the app's 32×32 RGBA asset; app/UI icons use 64/128 px copies in
+`assets/icons/`. Fonts are bundled Noto Sans SC Regular + Bold subsets
+(~500 KB each, ~1,640 glyphs covering all 14 embedded locales + UI symbols),
+installed as egui's primary proportional family with the default Latin fonts
+as fallback. Font subsets are regenerated from `assets/i18n/*.json` and
+`crates/**/*.rs`; Noto CJK is SIL OFL 1.1 (see
+`assets/fonts/LICENSE-NotoSansCJK.txt`).
+
+---
+
+## 2. Repository layout
+
+```
+Cargo.toml                     workspace (3 crates), release profile opt-level=3, LTO thin, strip
+crates/smoothscroll-core/      platform-independent, heavily tested
+  src/settings.rs              full v1.41 AppSettings schema (schema v3), profiles, hotkey parser,
+                               sanitize, canonical process keys, default known games
+  src/easing.rs                exact frontend easing curves incl. Pulse a(kp)/a(k)
+  src/engine.rs                Legacy/Pulse + Engine V3 Physics/Adaptive, precision, reversal,
+                               coast brake, flick momentum, high-res shaping, speed cap, quantisation
+  src/routing.rs               input classification, per-app/monitor/profile resolution, V3 gating
+  src/presets.rs               6 presets + office/design/reading suggestions + onboarding mapping
+  src/stats.rs                 daily stats + tracker
+crates/smoothscroll-platform/  all Win32: hooks, SendInput, tray, hotkey, pacer, app/monitor/device
+                               queries, single instance, autostart, reduce-motion, open URL/folder,
+                               plus src/bin/platform_probe.rs (38-check self-test)
+crates/smoothscroll-app/       binary `smoothscroll-app` (rename/copy to smoothscroll-native.exe if desired)
+  src/main.rs                  CLI, panic logging, dispatch (runtime / ui-only / ui-child)
+  src/runtime.rs               tray runtime, hook callback, settings reload, UI child spawn, snapshots
+  src/engine_worker.rs         engine thread + stats + diagnostics log
+  src/config.rs                paths, atomic load/save, corrupt backup + write lock, backup import/export, log
+  src/shared.rs                runtime shared state + RuntimeFile snapshot
+  src/i18n.rs                  embedded 14-locale lookup + native-only complements
+  src/ui/{mod,theme,widgets,tabs,dialogs,tray}.rs  egui UI
+assets/
+  i18n/{en,zh,de,es,fr,hi,id,it,ja,ko,pt-BR,ru,tr,vi}.json   recovered v1.41 translations
+  i18n/extra-{en,zh}.json      native-only strings (V3 descriptions, backup, tray panel, onboarding, …)
+  fonts/                       Noto Sans SC Regular/Bold subsets + license
+  icons/                       app icon RGBA 32/64/128
+docs/
+  NATIVE_REWRITE.md            this document
+  screenshots/                 Chinese UI screenshots (Scroll, V3, A/B, Apps, tray panel, onboarding)
+  evidence/                    platform probe log + end-to-end run notes
+  research/                    extracted app specification, engine-v3 findings, Windows toolchain notes
+research/engine/               Oracle (Node) + 70 normal + 104 high-res golden vectors + generators
+scripts/                       windows-env.sh, build-windows.sh, run-on-windows.sh (deploy + screenshot + memory)
+```
+
+---
+
+## 3. What was preserved (feature coverage)
+
+All eight settings tabs from the v1.41 UI are implemented:
+
+* **Scroll** — master switch, current app row, 6 pre-defined presets (Slow,
+  Default, Fast, Snappy, Mac-like, Linear; Office/Design/Reading also available
+  in the profile editor), animation easing toggle + curve picker + live curve
+  preview, engine/pacing/runtime summary card.
+* **Devices** — detected input devices (platform Raw Input), touchpad
+  smoothing toggle / pixel multiplier / acceleration factor, per-device
+  profiles (default / force enabled / bypass, step size, speed multiplier,
+  reverse direction; keyed by `vid_…&pid_…`).
+* **Advanced** — step size, animation time, max velocity, acceleration max,
+  tail-to-head ratio, direction, horizontal smoothing/invert, Shift+wheel
+  conversion, smooth zoom / zoom invert / zoom sensitivity, wheel output mode
+  (smooth pulses / preserve whole notches / raw), screen-span normalization,
+  max output speed cap, high-res soft-knee & stop grace; **Engine V3 card**:
+  safety mode (`suspend_v3_motion`), motion engine selector
+  (Legacy / Pulse / Physics / Adaptive), precision (Legacy 12 / Fine 1 / V3 12),
+  responsive reversal, detent cadence, flick momentum, compositor/VSync pacing
+  with live pacer status, reset V3; **A/B motion comparison** (single detent,
+  repeated scrolling, reversal, accelerating flick; reference vs candidate,
+  `include_advanced` switch, animated bars, first output / settle / net units /
+  output rows).
+* **Apps** — custom scroll profiles (create/edit/delete, all 22 profile fields,
+  presets, V3 options, in-use delete protection), monitor profiles, per-app and
+  per-app+monitor assignments (assign dialog with running-app picker, manual
+  process name, monitor selector, Disabled option, edit/remove), legacy
+  vertical-to-horizontal app list, legacy excluded-apps list.
+* **Game mode** — auto-disable toggle, live status for the current app, known
+  games list (defaults from v1.41: League, VALORANT, CS:GO/CS2, Dota 2, Apex,
+  R6, Fortnite, PUBG, GTA V, RDR2, Elden Ring, Cyberpunk, Witcher 3, Minecraft,
+  javaw, Rocket League, Overwatch 1/2, WoW, FFXIV, Warframe, Factorio,
+  Terraria, Stardew Valley, ETS2/ATS, Dishonored 2), add via running-app search
+  or typed process name, remove.
+* **Behavior** — auto-disable in Windows apps, force-enable all apps, Reduce
+  Motion policy (Auto/Always/Never) with live OS status, global hotkey toggle
+  + recorder (click and press a combo; Esc cancels; clear) with registration
+  errors surfaced, start with Windows (real HKCU Run via platform), start
+  minimized, tray icon ON/OFF state, theme (System/Light/Dark), language
+  picker (14 locales), modifier passthrough (Ctrl/Alt/clear inertia), quick
+  scroll modifier + multiplier, precise scroll multiplier, backup/restore,
+  re-run onboarding, reset all settings.
+* **Stats** — today's distance, active time, notches, peak velocity, profile
+  switches, session/runtime note, top apps with bars, reset with confirmation.
+* **About** — app identity, native badges, version 2.0.0, description, releases
+  page, logs folder, backup/restore, "what's new", runtime status (hotkey, hook,
+  pacer, profile, OS reduce motion), credits, re-run onboarding, reset.
+* **Tray panel** — current app name + app profile selector + smoothing status,
+  master toggle, start-with-Windows toggle, open settings, quit, hook status,
+  hint. (Right-click the tray icon; closes on focus loss / Esc.)
+* **Onboarding** — "Just smooth it" quick path, guided 3-step path (use case →
+  feel → try-it card), skip; applied via the same preset/onboarding mappings as
+  the original; runs on first launch when `onboarding_completed_at` is absent;
+  can be re-run from Behavior/About.
+* **Profile editor** — name, preset, feel sliders, easing toggle/curve,
+  Physics/Adaptive flags, precision, reversal, cadence, flick, direction,
+  horizontal, vertical→horizontal, zoom options, shift/out modes, coast brake,
+  speed cap, high-res fields.
+* **Backup & restore** — export to a JSON path (default
+  `<config>/backups/smoothscroll-settings-<ts>.json`), import with path input,
+  overwrite confirmation, write-lock banner with "keep current & unlock" /
+  "reset to defaults & unlock" (also reachable from the global banner).
+* **Safety semantics** — atomic `settings.json` writes (tmp + rename), corrupt
+  file backed up as `settings.corrupt-<ts>.json` with saves locked until the
+  user unlocks/resets, newer-schema files loaded read-only with writes locked,
+  unknown fields preserved (`extra`), stats persisted to `stats.json`,
+  append-only log at `<config>/logs/smoothscroll.log`, panic log (`panic.log`),
+  `--version` marker file.
+
+### Not implemented from the old app
+
+* Network/update features: automatic updates, forced update, release
+  announcements, donation/QR/support screens, macOS permission UI, Linux
+  setup helpers. This is a personal Windows build; About links to the releases
+  page instead.
+* Tauri-specific bits with no native meaning: keyboard-shortcut cheatsheet,
+  webview zoom, tray context menu (left click toggles; double-click opens
+  settings; right click opens the tray panel, matching the old behavior).
+* Device/OS quirks that remain platform limitations: elevated windows cannot
+  be hooked without running elevated (UIPI), Raw Input touchpad detection is
+  best-effort, and `vertical_to_horizontal_apps` is a legacy list preserved for
+  compatibility.
+
+---
+
+## 4. Motion engine fidelity
+
+`crates/smoothscroll-core/src/engine.rs` is validated directly against the real
+v1.41 WASM engine: `crates/smoothscroll-core/tests/oracle_vectors.rs` replays
+the 70 normal-input scenarios in `research/engine/vectors.json`, and
+`crates/smoothscroll-core/tests/oracle_highres_vectors.rs` replays the 104
+high-resolution-input (kind=1) scenarios in
+`research/engine/highres_vectors.json`, both at the same step cadence and
+comparing every per-step output and the total.
+
+Latest results:
+
+* **Normal input (`oracle_vectors`):** totals 70/70 exact, per-step rows 70/70
+  exact.
+* **High-res input (`oracle_highres_vectors`):** totals 104/104 exact,
+  per-step rows 104/104 exact — soft-knee, stop grace, screen-span, adaptive
+  forced Physics, legacy frame-clock decay, q=12 Physics baselines, cap budget
+  tails and the overflow reset. The high-res path is reached by patching the
+  wrapper's hardcoded input-kind byte in `oracle.js` (`SMOOTHSCROLL_HIGHRES=1`).
+
+What is now reproduced from the WASM oracle (not fitted tables):
+
+* **Physics integrator (`PhysState`) — exact retarget state machine.** The
+  oracle re-initialises its profile on every same-direction event:
+  * `V = clamp(max(2R/T_eff, min(b·D_new, cap)), 0, 28800)` where `R = -pos`,
+    `b` is the f59 budget estimate, `D_new` is the current event's base target
+    and `max_speed_px_s` clamps only the measured-velocity boost term (the
+    average-speed floor `2R/T` is never clamped);
+  * `t0 = min(clamp(1.5·gap_ms, 0.04, 0.12), 0.55·R / max(v_old, V))`;
+    a cold first event (gap 0) uses the single-detent ramp
+    `min(0.04, 0.275·T_eff)` instead;
+  * `H = clamp(T_eff/10, 0.008, 0.02)`;
+  * phase A ramps `v` from `v_old` to `V` with time constant `H` (constant
+    when `v_old == 0`); after `t0`, exponential decay with
+    `λ = 0.675 · v_ramp / (R − d_ramp)`, `v* = 0.65·v_ramp`, `a = v*·λ`; the
+    final linear phase snaps `pos = 0` when zero is reached inside a step.
+  * Retarget invariant `target += D_new; pos -= D_new`; emission cumulative
+    `q·floor(1 + (D − q)·e/q)` with `e = (pos + D − 1)/(D − 1)` (or the q=12
+    chunk formula), plus exact-boundary epsilon.
+  * The f59 estimator is reset only on a **pending** reversal or gap ≥ 500 ms;
+    a reversal after the old motion settled keeps the estimator, giving the
+    measured `t0 = 0.55R/V` profile (`coast_physics_gap260_normal`).
+* **`max_speed_px_s` cap — exact rate budget and drain tail.**
+  * Rate emission uses the oracle's per-step budget accumulator (`+456`):
+    `budget = carry + cap·dt/1000`; if desired output reaches
+    `floor(budget)` it is clamped and `carry = budget − out`, otherwise
+    `carry` resets to the `1.0` sentinel. This reproduces the single-cap
+    8/8/9 pattern and the rolling 33/34 plateau without a phase offset.
+  * After the natural motion reaches `pos = 0`, the un-emitted backlog drains
+    geometrically: `out = q·max(1, floor(R·(1 − exp(−dt/45 ms))/q))` with
+    `R = final_magnitude − emitted_abs`, capped by the same rate budget. This
+    reproduces the measured ~225 ms settle tail (and the 1-per-step finish)
+    row for row (`physics_rolling_12x50_cap4000_unit`, 419 rows).
+* **Adaptive hand-off.** Pulse runs until a follow-up event arrives with
+  `gap ≤ 100 ms`; the hand-off creates a Physics state with
+  `target = ΣD_i`, `pos = −(target − pulse_raw)` (preserving the Pulse
+  residual), initial `v = V`; subsequent events retarget with the Physics
+  rules. All Adaptive vectors (`2×50`, `3×50`, `12×50`, flick) are exact.
+* **Flick momentum.** Arms on the 4th accelerating event
+  (`extra = min(0.25·D_burst, 360)`, animation-time gate, 5th-event
+  quick/slow rules) and **applies when the burst has been quiet for ≥ 100 ms**
+  — before that step's integration it adds the extra to `target`/`pos` and
+  switches to exponential decay with `λ = 0.675·v/R`. Exact for flick
+  on/off, non-flick and Adaptive+flick bursts.
+* **Legacy/Pulse ring model and quantizer.**
+  * Each segment carries its own ring entry: `rem` (`D − q` for the batch's
+    first segment, full `D` for follow-ups), accumulated `elapsed_ms`
+    (`+176`, repeated addition), previous eased progress `E_prev`; per step
+    `E_new = ease(p)`, `δ = (E_new − E_prev)·rem/(1 − E_prev)` (or `rem` when
+    the denominator vanishes), `rem ← rem − δ`.
+  * Edge emission is a signed residual quantizer: the batch starts with a
+    baseline `q` residual (one per first segment); `l = Σδ + residual`,
+    `out = q·trunc(l/q)`, `residual = l − out` (output clamped ±480). This
+    reproduces the f64 boundary behaviour at exact integer progress points
+    (Linear `T=550`, `dt=1`, q=12 chunk boundaries, 3×/4×/12× rolling).
+  * A legacy detent whose whole target fits one quantum (`D ≤ q`, e.g.
+    `delta -10` at q=12) completes on its first step.
+  * Final rounding when all segments finish uses
+    `q·ceil(ΣD/q − 0.5)`; legacy acceleration keeps the measured recurrence
+    (first two events unaccelerated, then
+    `v = min(mv, 0.3·1000/gap + 0.7·v_prev·exp(−ln2·gap/200))`).
+  * `suspend_v3_motion` (or any non-V3 route) forces the legacy engine:
+    `QuinticOut`, legacy q=12 and animation easing, even when Physics/Adaptive
+    and Fine precision were selected (`suspend_v3_forces_legacy`).
+* **Engine V3 target distance (Physics / Adaptive / detent_cadence):** exact
+  f59 budget estimator (`b_new = lerp(b_old, clamp(|notches|·1000/gap, 0, mv),
+  1 − exp(−gap/80))`, `±11520`-notch accumulator, reset on gap ≥ 500 ms,
+  mode change or timestamp regression, and on a pending reversal only); then
+  `off = min(0.2·mv, 4)`, `x = clamp((b − off)/(mv − off), 0, 1)`,
+  `D = rawD · (1 + x²·(clamp(am,1,20) − 1))` with `step ∈ [10,500]`.
+* **Legacy `detent_cadence`** uses the same V3 targets while keeping legacy
+  easing/ring emission; row-exact (`12×50` total −13069).
+* **Coast brake / reversal / cancel-pending / ±480 per-step clamp / horizontal
+  axes / reverse-wheel / ignored compat flags:** unchanged from the verified
+  routing model; row-exact in all vectors.
+
+Remaining approximations (outside the WASM oracle's observable surface):
+
+* **High-res WASM motion math is verified, not approximated.** The earlier
+  claim that high-res was unreachable was wrong: the wrapper hardcodes the
+  input-kind byte (`arg1+9`) to 0, while the WASM already contains the full
+  kind=1 path. `SMOOTHSCROLL_HIGHRES=1` in `research/engine/oracle.js` patches
+  that constant to 1 in both `wasmengine_on_wheel` and `on_hwheel`; 104
+  high-res golden vectors are now row-exact alongside the 70 normal vectors.
+  Verified: the soft-knee velocity estimator
+  (`v ← 0.3·(Δ/120·step)/elapsed + 0.7·v·e^(−0.693·elapsed_ms/200)` with
+  >499 ms / reversal / non-high-res resets, factor
+  `1 + min(boost,4)·v/(v+800)` before span), flick disabled and Adaptive
+  forced to Physics on kind=1, screen-span factor
+  `clamp(monitor_height_px/1080, 0.85, 1.35)` applied after the soft knee,
+  legacy acceleration frame-clock decay (`e^(−0.693·dt/200)` per step, target
+  recurrence using the event gap), the 300-unit stop-grace drain for
+  legacy/cadence (`ExpOut` T=100, tail=5, rem=300, carry rules) and
+  physics/adaptive (`PhysState` target=300 with v0 from the current physics
+  velocity, t0/H/V formulas), the high-res pending-distance overflow reset
+  (14400 physics/adaptive, 115200 legacy/cadence), and the `max_speed_px_s`
+  per-step rate budget + 45 ms geometric drain tail for every motion mode.
+  `high_res_threshold` is ignored entirely by the WASM (no engine field or
+  parser slot); the settings/device-profile field is retained for compatibility
+  only.
+* **Host-only data mapping:** monitor-height sampling and the host's mapping
+  to the span factor (`clamp(height/1080, 0.85, 1.35)`), input-source
+  classification (touchpad/high-res/normal), hook/timer pacing, and process/
+  monitor/profile routing are outside the WASM engine and are covered by
+  routing/unit tests and Windows smoke testing rather than the oracle.
+* **A/B comparison** in the Advanced tab runs this native engine twice on
+  simulated events; it is a visual/behavioural comparison, not an oracle diff.
+
+## 5. Routing & input behavior
+
+`resolve_route` follows the v1.41 precedence: app+monitor > app > monitor >
+global profile; Disabled (`__disabled__`) bindings pass input through; global
+master switch off passes through; raw wheel output mode passes through; legacy
+excluded apps, game mode known apps, Windows app auto-disable
+(`force_enable_all_apps` override), per-device bypass/force, Shift conversion,
+horizontal/tilt input (optional), touchpad smoothing/multiplier/acceleration,
+Ctrl zoom handling, Alt precision, quick-scroll modifier, screen-span step
+scaling, reduce-motion and V3 gating (`suspend_v3_motion`, engine timing,
+precision/explicit V3, instant mode), and high-res soft-knee tuning.
+
+Source classification: touchpad flag from the platform (Raw Input HID
+touchpad), else non-multiple-of-120 raw delta → HighResWheel, else Wheel.
+Injected events are passed through untouched unless `--allow-injected` is
+passed; our own emitted events are marked with `WHEEL_MARKER` (`0x534D4F4F`,
+`"SMOO"` in `dwExtraInfo`) and are always ignored by the hook to avoid feedback
+loops.
+
+---
+
+## 6. Configuration compatibility
+
+* Default config dir: `%APPDATA%\SmoothScroll\SmoothScroll\config` (same as the
+  Tauri build). `--config-dir <path>` overrides for tests/portable setups.
+* Schema v3 (`settings_schema_version: 3`), all v1.41 fields parsed and
+  re-emitted in the same shape; unknown fields preserved via `extra`.
+  The live v1.41 settings file was loaded successfully in UI and runtime tests
+  (step 120, time 360, Pulse/Fine, compositor pacing, 30 known games, 14
+  locales).
+* Newer schema on disk: loaded and shown, automatic saves paused, banner with
+  unlock/reset; corrupt file: backed up, defaults loaded, saves paused.
+* Backup export/import accepts either a raw settings object or `{ "settings": … }`.
+* Stats: `stats.json` in the same `DailyStats` shape; date rollover resets the
+  day's counters.
+
+---
+
+## 7. Build & run
+
+The workspace cross-builds from WSL2 (Ubuntu) to `x86_64-pc-windows-gnu`
+using the self-contained toolchain described in `docs/research/windows-env.md`
+and `scripts/windows-env.sh`.
+
+```bash
+source scripts/windows-env.sh
+cargo build --release                # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
+cargo test -p smoothscroll-core      # 46 tests, native Linux
+cargo build --release -p smoothscroll-platform --bin platform_probe
+# deploy/run helper (copies to E:\SmoothScrollTest\<name>, screenshots, memory, stops exact PID):
+scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
+```
+
+On Windows with a Rust toolchain, `cargo build --release` also works directly
+(MSVC or GNU); the release profile uses thin LTO, one codegen unit, strip, and
+`panic = "abort"`.
+
+### CLI flags
+
+| Flag | Purpose |
+|---|---|
+| `--config-dir <path>` | Override config directory |
+| `--show-settings` | Open settings on launch (normal runtime; second instance signals the running one) |
+| `--minimized` / `--tray-panel` | Start in the tray / open the tray quick panel |
+| `--no-single-instance` | Skip the single-instance mutex |
+| `--allow-injected` | Accept synthetic wheel input (test/CI; marker events still ignored) |
+| `--topmost` / `--no-auto-close` | Keep test windows visible / disable tray focus-loss close |
+| `--ui-only` | In-process UI preview: no hook, tray, hotkey, pacer or child process |
+| `--tab <scroll\|devices\|advanced\|apps\|gamemode\|behavior\|stats\|about>` | Jump to a tab (screenshots) |
+| `--scroll <px>` | Initial settings scroll offset (screenshots) |
+| `--ui-child` + `--cursor/--work/--dpi` | Internal: UI child spawned by the runtime |
+| `--version` | Print version (also writes `version.txt` next to config) |
+
+---
+
+## 8. Verification performed
+
+**Core tests — 46 unit tests + oracle vector suite pass:** settings
+defaults/sanitize/hotkeys, profile resolution & assignments, input
+classification, V3 gating, easing curves vs frontend values, presets/onboarding,
+stats, Legacy/Pulse single & multi vectors, acceleration totals, reversal,
+coast brake, precision/whole-notch, instant mode, speed cap, Physics
+single/rolling/two-detent, Adaptive, reset; plus
+`tests/oracle_vectors.rs` replaying all 70 normal-input WASM vectors
+(**70/70 totals, 70/70 traces exact**) and `tests/oracle_highres_vectors.rs`
+replaying all 104 high-resolution-input vectors (**104/104 totals, 104/104
+traces exact**; see `docs/evidence/oracle-vector-report.md`).
+
+**Platform probe — 38/38 checks pass** (release, `docs/evidence/platform-probe.log`):
+monitors/DPI/work area/refresh (160 Hz, 168 dpi), cursor/foreground/
+under-cursor/running-apps/UWP resolution, 3 input devices, tray add/click
+timing/double-click/right-click/tooltip/OpenSettings/stop, single-instance
+acquire/release/signal, hotkey register/duplicate/invalid/swap/restore/disable/
+re-enable/real injected WM_HOTKEY, pacer timer (58 Hz) and compositor
+(157.9 Hz), `emit_wheel_post`, hook capture/swallow/stop/reinstall and
+injected marker detection.
+
+**End-to-end on Windows** (real `smoothscroll-app.exe`, deployed build,
+injected wheel into a purpose-built `WM_MOUSEWHEEL` target named `cs2.exe` so
+the still-installed old SmoothScroll's game-mode bypass keeps it out of the
+way; old install was never modified):
+
+| Test | Result |
+|---|---|
+| Single notch `-120` through full pipeline (hook → routing → engine → SendInput → target), Linear, step 144, 160 Hz timer | Target received **−144** total across **35 frames** over 227 ms (first chunk −2, mid −4/−5, last −1) |
+| Same with compositor pacing (`DwmFlush`) | Target received **−144** across 16 frames over 234 ms (DWM composed at ~60 Hz in this session; total/tail preserved) |
+| Global hotkey `Ctrl+Alt+Shift+F12` toggles smoothing | App log `toggle smoothing -> false`; `settings.json` `enabled=false` saved |
+| Wheel while disabled | Hook sees event, `not captured pass=Some(Disabled)`; target receives raw `-120` single event |
+| Runtime → UI child sync | After hotkey toggle, UI child log `ui child loaded settings from runtime` |
+| UI child → runtime sync | Clicking the hero toggle in the child UI: child log `ui child saved settings enabled=true`; runtime log `settings reloaded from disk` |
+| Onboarding on fresh config | Runtime spawned settings child with onboarding; clicking "Just smooth it" → "Start using SmoothScroll" wrote `onboarding_completed_at`, step 144, time 220, vel 20, accel 10, ExponentialOut, Shift=Preserve, SmoothPulses, animation_easing=true; runtime reloaded |
+| Tray panel + Quit | Runtime 11.9 MB, tray child 78.4 MB; clicking Quit → log `tray quit requested`, clean `shutdown complete`, both processes gone |
+| Single-instance + lazy UI memory | Tray-only 11.8 MB WS / 2.3 MB private → second launch opens UI child 103.3 MB WS / 63.8 MB private (runtime stays 11.9 MB) → close child → runtime 11.9 MB, child gone → second launch opens a new child 103.4 MB → close → runtime 11.9 MB, child gone |
+| Profile editor dialog smoke | Apps → Create profile rendered the full editor (name, preset, all sliders/V3 options, scrollable) without crash; child alive at ~106 MB |
+| Autostart reconciliation | Migrated `start_with_os=true` with no `HKCU\...\Run\SmoothScroll` value (old install removed): launching the runtime wrote `"E:\SmoothScrollRust\smoothscroll-native.exe"` and logged `autostart: enabled HKCU Run -> current exe`; stale entries are removed when `start_with_os=false` |
+
+**UI screenshots** (`docs/screenshots/`, captured at 175 % scaling with the
+real migrated v1.41 config in Chinese, plus fresh-install onboarding in
+English): Scroll, Engine V3 card, A/B comparison, Apps, tray panel, onboarding.
+
+**Not exercised live (code reviewed/unit-tested only):** write-lock banner
+unlock/reset clicks, backup export/import via UI clicks, profile save/delete
+and app-assignment dialogs beyond rendering, game-mode add/remove, hotkey
+recorder key capture, elevated targets, real touchpad gestures, physical tray icon
+clicks (tray events were verified by the platform probe; runtime left-click
+toggle logic was exercised through the global hotkey and quit was exercised
+through the tray panel), and DWM-unavailable fallbacks.
+
+---
+
+## 9. Known limitations / notes
+
+* **Windows-only.** macOS/Linux support from the original project was not
+  ported (not required). The core crate and its tests remain portable.
+* **Do not run alongside the installed Tauri build.** Both install a
+  low-level wheel hook and the default hotkey (`Ctrl+Alt+S`); the native
+  runtime's default config is in the same folder, so keep the old app closed
+  when trying this build. Two hook-based smoothers would double-process input
+  (the old app's emitted events are ignored by our marker, but its hook and
+  hotkey still compete).
+* **Elevated windows** cannot be captured/injected from a non-elevated
+  process (Windows UIPI). Run elevated if needed.
+* The UI window is a child process; when settings are open, tray icon
+  double-click/single-click still toggles smoothing, but requests to re-open
+  settings while the child is alive are ignored (the existing window stays).
+  Tray right-click while a UI child is already open is ignored too.
+* Tray icon click behavior mirrors v1.41: left click = toggle, double click =
+  settings, right click = quick panel.
+* Settings writes from the UI are debounced 150 ms and flushed on close; the
+  runtime picks them up within ~150 ms. Tray-panel actions take effect on the
+  same cadence.
+* The A/B panel is a simulation in the UI process; it does not capture live
+  input or persist anything.
+* **All 174 golden vectors are now row-for-row exact** (70 normal + 104
+  high-resolution; totals 174/174, per-step traces 174/174), covering
+  Physics/Adaptive retargeting, flick, the `max_speed_px_s` rate budget and
+  45 ms drain tail, the legacy/Pulse ring quantizer, reversals, coast brake,
+  cap/q12 boundary cases, horizontal axes, `suspend_v3_motion` fallback, and
+  the high-res kind=1 paths (soft-knee, stop grace, screen span, frame-clock
+  legacy decay, adaptive/Physics drains). Remaining differences are host-only
+  data mapping/routing or A/B simulation choices, not WASM engine math; see
+  §4. The oracle, `research/engine/{vectors,highres_vectors}.json` and
+  `crates/smoothscroll-core/tests/{oracle_vectors,oracle_highres_vectors}.rs`
+  pin the result.
+* Backup/restore uses text path fields rather than native file dialogs to
+  keep the build free of extra COM dependencies; defaults point into
+  `<config>/backups/`.
+* Interface font subsets only contain glyphs needed by the embedded locales
+  and UI code; unusual third-party characters in app/window names fall back to
+  the default Latin fonts (CJK names from the 14 locales and common symbols
+  render normally).
+
+---
+
+## 10. Research artifacts
+
+* `docs/research/app-spec.md` — extracted v1.41 frontend/backend/UI
+  specification, conflicts and decisions (~233 KB).
+* `docs/research/engine-v3.md` — Engine V3 formulas, measured traces, open
+  questions and how the oracle was built.
+* `docs/research/windows-env.md` — WSL→Windows cross toolchain and deployment
+  helper notes.
+* `research/engine/oracle.js`, `research/engine/vectors.json`,
+  `research/engine/highres_vectors.json` — Node oracle wrapper (with
+  `SMOOTHSCROLL_HIGHRES=1` kind-byte patch) and 70 + 104 golden vectors;
+  `research/engine/gen_highres_vectors.mjs` regenerates the high-res set.
+* `.research/` — scratch workspace (toolchain, probes, screenshots, E2E logs);
+  git-ignored.

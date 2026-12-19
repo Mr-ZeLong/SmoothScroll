@@ -1,0 +1,801 @@
+{
+ "motion_v3": {
+  "suspend": "Safety mode · Legacy everywhere",
+  "suspend_desc": "Temporarily suspend all V3 motion, including app and monitor profiles, while retaining your choices. Compositor pacing returns to the legacy timer after restart.",
+  "suspend_active": "Safety mode is active. Engine V3 choices below are saved preferences, not active native motion. A/B remains an independent simulation. Pulse falls back to QuinticOut.",
+  "title": "Engine V3",
+  "description": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported Windows continuous wheel routes only.",
+  "incompatible": "This route uses a legacy scheduler, instant scrolling or compatibility output. V3 motion is inactive.",
+  "mode": "Motion engine",
+  "mode_desc": "Choose the base algorithm; additional options are independent.",
+  "mode_legacy": "Legacy",
+  "mode_pulse": "Pulse",
+  "mode_physics": "Physics",
+  "mode_adaptive": "Adaptive",
+  "pulse_desc": "Normalized Pulse easing shapes the beginning and end of wheel motion.",
+  "precision": "Output precision",
+  "precision_desc": "Fine output uses 1 wheel unit; some apps require larger pulses. Legacy keeps the old route; 12 units explicitly opts into V3.",
+  "precision_legacy": "Legacy (12)",
+  "precision_fine": "Fine (1)",
+  "precision_explicit": "V3 (12)",
+  "reversal": "Responsive reversal",
+  "reversal_desc": "Cancel unpaid travel in the opposite direction on the affected axis.",
+  "cadence": "Detent cadence",
+  "cadence_desc": "Use wheel report timing for acceleration. Physics and Adaptive already use cadence.",
+  "pacing": "Compositor / VSync",
+  "pacing_desc": "Use Windows compositor pacing with automatic timer fallback. Quit and reopen the app to apply.",
+  "pacing_status": "Active pacing worker",
+  "refresh": "Refresh",
+  "environment_override": "A launch environment override controls pacing; the saved choice is not active.",
+  "restart_required": "Saved choice differs from startup. Quit and reopen to apply.",
+  "worker_legacy": "Legacy timer",
+  "worker_compositor-aware": "Compositor-aware",
+  "worker_legacy-fallback": "Legacy fallback",
+  "worker_initializing": "Initializing",
+  "worker_unknown": "Unavailable",
+  "compare": "A/B motion comparison",
+  "compare_desc": "Same simulated wheel input and speed settings, at a logical 120 Hz. Visual travel uses a shared scale. A Legacy side uses the current non-Pulse curve (QuinticOut if Pulse was selected). Native hooks, app compatibility and display pacing are not measured. No settings are saved.",
+  "side_a": "A · Reference",
+  "side_b": "B · Candidate",
+  "scenario": "Input scenario",
+  "demo_single": "Single detent",
+  "demo_rolling": "Repeated scrolling",
+  "demo_reversal": "Direction reversal",
+  "demo_flick": "Accelerating flick",
+  "include_advanced": "Include current V3 precision, reversal, cadence and momentum on non-Legacy sides",
+  "first_output": "First output",
+  "settle": "Settle",
+  "net_units": "Net wheel units",
+  "compare_error": "Could not initialize the comparison. Try again.",
+  "play": "Play comparison",
+  "reset_preview": "Reset preview",
+  "description_cross_platform": "Choisissez un moteur de mouvement et des options de précision. Les valeurs par défaut restent inchangées ; ces options s’appliquent aux flux de molette continue pris en charge."
+ },
+ "app": {
+  "title": "SmoothScroll",
+  "tagline_on": "Le défilement fluide est actif",
+  "tagline_off": "Le défilement natif est actif"
+ },
+ "section": {
+  "scrolling": "Défilement",
+  "animation": "Animation",
+  "direction": "Direction",
+  "behavior": "Comportement",
+  "excluded_apps": "Applications exclues",
+  "monitor_profiles": "Profils d'écran",
+  "profiles": "Profils de défilement",
+  "app_profiles": "Affectations par application",
+  "language": "Langue",
+  "theme": "Apparence",
+  "touchpad": "Pavé tactile de précision",
+  "game_mode": "Mode jeu",
+  "about": "À propos",
+  "advanced_scroll": "Défilement avancé",
+  "device_profiles": "Profils par périphérique"
+ },
+ "sidebar": {
+  "tabs_aria": "Onglets de paramètres"
+ },
+ "permission": {
+  "title": "Autorisation d'accessibilité requise",
+  "body": "SmoothScroll a besoin de l'autorisation Accessibility pour capturer les événements de la molette et les rejouer avec une animation fluide. Ouvrez System Settings → Privacy & Security → Accessibility et activez SmoothScroll.",
+  "macos_subtitle": "SmoothScroll a besoin de l'autorisation d'Accessibilité",
+  "macos_body": "Ouvrez Réglages Système → Confidentialité et sécurité → Accessibilité et activez SmoothScroll. Cela permet à SmoothScroll de capturer et de lisser les événements de votre molette.",
+  "windows_subtitle": "SmoothScroll a besoin de l'autorisation d'Accessibilité",
+  "open": "Demander l'autorisation",
+  "check_now": "Je viens de l'accorder — vérifier maintenant",
+  "checking": "Vérification…",
+  "still_denied": "Toujours pas accordée. Assurez-vous que SmoothScroll est activé dans Réglages Système.",
+  "polling": "Je détecterai l'octroi de l'autorisation et continuerai.",
+  "linux_checking": "Vérification de la configuration requise…",
+  "linux_retry": "Revérifier après la configuration",
+  "linux_retry_hint": "Après avoir exécuté les commandes ci-dessus, cliquez sur « Revérifier »",
+  "linux_uinput_title": "Autorisation d'accès requise",
+  "linux_uinput_body": "SmoothScroll a besoin d'un accès à /dev/uinput pour lisser le défilement.\n\nExécutez les commandes suivantes et déconnectez-vous:\n\n  sudo gpasswd -a $USER input\n  sudo bash -c 'echo \"KERNEL==\\\"uinput\\\", GROUP=\\\"input\\\", MODE=\\\"0660\\\", OPTIONS+=\\\"static_node=uinput\\\"\" > /etc/udev/rules.d/99-smoothscroll.rules'\n  sudo udevadm control --reload-rules\n\nAprès vous être reconnecté, redémarrez SmoothScroll.",
+  "linux_uinput_hint": "Après avoir exécuté les commandes ci-dessus, déconnectez-vous et reconnectez-vous, puis redémarrez SmoothScroll.",
+  "linux_uinput_subtitle": "SmoothScroll a besoin d'accéder à /dev/uinput",
+  "linux_wayland_subtitle": "Wayland est principal et requiert l’accès à /dev/uinput et /dev/input/event*",
+  "linux_x11_subtitle": "Exécution sous X11 (mode de compatibilité)",
+  "linux_flatpak_title": "SmoothScroll ne prend pas en charge Flatpak",
+  "linux_flatpak_subtitle": "SmoothScroll ne peut pas s'exécuter dans un bac à sable Flatpak",
+  "linux_flatpak_body": "Le sandbox Flatpak bloque l'accès à /dev/uinput nécessaire à l'interception du défilement. Installez SmoothScroll depuis .deb ou .AppImage.",
+  "linux_flatpak_hint": "Installez SmoothScroll depuis .deb ou .AppImage.",
+  "platform_error": "Impossible de vérifier l'état de la plateforme. Veuillez redémarrer SmoothScroll.",
+  "session_label": "Session :",
+  "wayland_hint": "Serveur d’affichage principal — nécessite /dev/uinput + /dev/input/event*",
+  "linux_uinput_ok": "/dev/uinput : Prêt",
+  "linux_uinput_denied": "/dev/uinput : Permission refusée",
+  "linux_evdev_ok": "/dev/input/event* : Prêt",
+  "linux_evdev_denied": "/dev/input/event* : Permission refusée",
+  "linux_grant_pkexec": "Accorder les permissions (pkexec)",
+  "linux_relogin_hint": "Règle installée. Reconnectez votre session si nécessaire puis cliquez sur Réessayer.",
+  "linux_pkexec_missing": "pkexec est absent. Exécutez les commandes manuelles ci-dessus dans un terminal.",
+  "linux_pkexec_cancelled": "Authentification annulée. Réessayez ou utilisez les commandes manuelles.",
+  "linux_pkexec_failed": "Échec de la configuration : {{error}}",
+  "linux_x11_hint": "Utilise le mode de compatibilité X11",
+  "linux_input_group_ok": "Groupe input : Membre",
+  "linux_input_group_missing": "Groupe input : Non membre",
+  "linux_udev_rule_ok": "Règle udev : Installée",
+  "linux_udev_rule_missing": "Règle udev : Absente",
+  "linux_group_relogin_hint": "Déconnectez-vous puis reconnectez-vous pour appliquer les changements de groupe.",
+  "linux_manual_commands_label": "Configuration manuelle via terminal",
+  "linux_copy_commands": "Copier les commandes",
+  "linux_copied": "Copié",
+  "linux_technical_details": "Détails techniques",
+  "linux_pkexec_helper": "Ouvre la boîte d’authentification système"
+ },
+ "feel": {
+  "anim": {
+   "snappy": "vif",
+   "balanced": "équilibré",
+   "glide": "glissant",
+   "dreamy": "rêveur"
+  },
+  "step": {
+   "fine": "fin",
+   "standard": "standard",
+   "bold": "marqué",
+   "huge": "énorme"
+  },
+  "accel": {
+   "flat": "plat",
+   "gentle": "doux",
+   "responsive": "réactif",
+   "aggressive": "agressif"
+  }
+ },
+ "cheatsheet": {
+  "title": "Raccourcis clavier",
+  "toggle": "Afficher / masquer ce panneau",
+  "toggle_alt": "Idem — alternative",
+  "toggle_smoothing": "Activer/désactiver le défilement fluide",
+  "close": "Fermer les boîtes de dialogue / ce panneau",
+  "tab": "Déplacer le focus entre les contrôles",
+  "space_slider": "Basculer la valeur du curseur (au focus)",
+  "arrows": "Ajuster le curseur pas à pas",
+  "hint": "Appuyez sur ? n'importe où pour ouvrir ce panneau"
+ },
+ "whatsnew": {
+  "title": "Nouveautés",
+  "dismiss": "Compris",
+  "version_label": "Version {{version}}",
+  "tagline": "Voici ce qui a changé depuis votre dernière ouverture de SmoothScroll.",
+  "view_changelog": "Voir le journal complet",
+  "section_added": "Ajouté",
+  "section_fixed": "Corrigé",
+  "section_performance": "Performance",
+  "section_changed": "Modifié",
+  "minor_fixes_only": "Quelques corrections de bugs et petites améliorations."
+ },
+ "backup": {
+  "title": "Sauvegarde et restauration",
+  "description": "Exportez vos paramètres dans un fichier JSON ou restaurez depuis une sauvegarde. Utile lors d'un changement de machine.",
+  "export": "Exporter les paramètres",
+  "import": "Importer les paramètres",
+  "exported_to": "Paramètres exportés vers {{path}}",
+  "export_error": "Impossible d'exporter les paramètres.",
+  "imported": "Paramètres importés. Rechargement…",
+  "import_error": "Impossible de lire le fichier de sauvegarde. Assurez-vous qu'il a été exporté depuis SmoothScroll.",
+  "confirm_import": "L'import écrasera vos paramètres actuels. Continuer ?",
+  "write_locked_title": "Écriture des paramètres verrouillée",
+  "write_locked_future_schema": "Le fichier sur disque utilise un schéma plus récent. La sauvegarde automatique est en pause.",
+  "write_locked_corrupt": "Le fichier de paramètres n'a pas pu être lu et a été sauvegardé. L'écriture automatique est en pause.",
+  "write_locked_backup": "Sauvegarde : {{path}}",
+  "reset_and_unlock": "Réinitialiser et déverrouiller",
+  "unlock_keep_current": "Conserver et déverrouiller",
+  "unlocked": "Paramètres déverrouillés et enregistrés.",
+  "unlock_error": "Impossible de déverrouiller le fichier.",
+  "reset_confirm_prompt": "Cela remplacera vos paramètres par les valeurs par défaut et déverrouillera l’enregistrement. Continuer ?",
+  "reset_confirm_action": "Confirmer la réinitialisation",
+  "import_disabled_write_locked": "Déverrouillez ou réinitialisez les paramètres ci-dessus avant d’importer une sauvegarde.",
+  "import_write_locked_error": "L’écriture des paramètres est verrouillée. Déverrouillez ou réinitialisez ci-dessus avant d’importer.",
+  "import_save_error": "Le fichier de sauvegarde est valide, mais l’enregistrement a échoué."
+ },
+ "apppicker": {
+  "title": "Choisir une application",
+  "search": "Rechercher des applications en cours…",
+  "empty": "Aucun résultat. Essayez un autre nom.",
+  "loading": "Chargement des applications en cours…",
+  "refresh": "Actualiser"
+ },
+ "onboarding_intro": {
+  "title": "Bienvenue dans SmoothScroll",
+  "body": "Votre molette sera fluide comme du beurre en moins d'une minute. Choisissez une option ci-dessous.",
+  "just_smooth": "Juste fluidifier (recommandé)",
+  "guided": "Ajuster pour moi (3 étapes rapides)",
+  "skip": "Ignorer — je configurerai plus tard"
+ },
+ "stats": {
+  "title": "Vos statistiques (locales uniquement)",
+  "description": "Ces chiffres restent sur votre appareil. Rien n'est téléversé.",
+  "sessions": "Sessions",
+  "using_for": "Utilisé depuis",
+  "reset": "Réinitialiser les statistiques",
+  "confirm_reset": "Cela effacera toutes les statistiques stockées localement. Continuer ?",
+  "today": "Statistiques de défilement du jour",
+  "distance": "Distance",
+  "active_time": "Actif",
+  "notches": "Crans",
+  "top_apps": "Applications principales",
+  "peak_velocity": "Vitesse maximale",
+  "profile_switches": "Changements de profil",
+  "notches_sec": "crans/s"
+ },
+ "battery": {
+  "low_hint": "La batterie est faible. Le défilement fluide ajoute un léger coût CPU — vous pouvez le désactiver temporairement."
+ },
+ "tabs": {
+  "scroll": {
+   "label": "Défilement",
+   "title": "Défilement",
+   "description": "Activez le défilement fluide et choisissez la sensation."
+  },
+  "devices": {
+   "label": "Périphériques",
+   "title": "Périphériques d'entrée",
+   "description": "Lissage clavier et pavé tactile."
+  },
+  "advanced": {
+   "label": "Avancé",
+   "title": "Avancé",
+   "description": "Ajustez la distance, la vitesse, la courbe, la direction et le zoom."
+  },
+  "apps": {
+   "label": "Applis",
+   "title": "Par application",
+   "description": "Profils et exclusions adaptés à chaque application."
+  },
+  "behavior": {
+   "label": "Comportement",
+   "title": "Comportement",
+   "description": "Comportement de l'appli, raccourcis et réduire les animations."
+  },
+  "about": {
+   "label": "À propos",
+   "title": "À propos",
+   "description": "Version, mises à jour et journaux."
+  },
+  "gamemode": {
+   "label": "Mode jeu",
+   "title": "Mode jeu",
+   "description": "Désactiver automatiquement le défilement fluide pour les jeux connus."
+  },
+  "stats": {
+   "label": "Statistiques",
+   "title": "Statistiques de défilement",
+   "description": "Analyses quotidiennes de défilement et répartition par application."
+  }
+ },
+ "presets": {
+  "slow": "Lent",
+  "default": "Par défaut",
+  "fast": "Rapide",
+  "snappy": "Vif",
+  "mac_like": "Style Mac",
+  "linear": "Linéaire",
+  "office": "Bureautique",
+  "design": "Design",
+  "reading": "Lecture",
+  "slow_desc": "Pas courts et lents, faciles à suivre",
+  "default_desc": "Recommandé pour la plupart",
+  "fast_desc": "Va plus loin avec une inertie douce",
+  "snappy_desc": "Loin et vite, s'arrête net ; idéal pour coder",
+  "mac_like_desc": "Glisse douce façon macOS pour naviguer",
+  "linear_desc": "Sans accélération, chaque cran avance pareil",
+  "office_desc": "Pas réguliers pour Word, Excel et PDF",
+  "design_desc": "Petits pas précis pour Figma et Photoshop",
+  "reading_desc": "Petits pas doux pour longs articles et e-books",
+  "custom": "Réglages personnalisés",
+  "custom_hint": "Ajuster dans {{tab}}",
+  "currently": "Actuellement : {{preset}}"
+ },
+ "settings": {
+  "step_size": {
+   "title": "Taille du pas",
+   "desc": "Pixels parcourus par cran de molette"
+  },
+  "anim_time": {
+   "title": "Durée de l'animation",
+   "desc": "Durée de chaque mouvement de défilement"
+  },
+  "max_velocity": {
+   "title": "Vitesse maximale",
+   "desc": "Vitesse de défilement maximale avant que l'accélération n'atteigne son pic"
+  },
+  "accel_max": {
+   "title": "Accélération maximale",
+   "desc": "Limite du multiplicateur d'accélération"
+  },
+  "tail_ratio": {
+   "title": "Ratio queue / tête",
+   "desc": "Des valeurs élevées donnent une courbe de sortie plus marquée"
+  },
+  "easing_toggle": {
+   "title": "Lissage",
+   "desc": "Appliquer une courbe d'easing à chaque mouvement de défilement"
+  },
+  "easing_curve": {
+   "title": "Courbe d'easing",
+   "desc": "Forme de la courbe de décélération",
+   "preview": "Aperçu",
+   "ExponentialOut": "Exponential Out (par défaut)",
+   "CubicOut": "Sortie cubique",
+   "QuinticOut": "Sortie quintique",
+   "Linear": "Linéaire",
+   "Pulse": "Pulse (Windows)",
+   "Physics": "Physique",
+   "PhysicsDescription": "Mouvement borné sous Windows ; remplace la courbe d’animation.",
+   "Flick": "Inertie de flick",
+   "FlickDescription": "Un geste bref et accéléré peut ajouter un déplacement limité. Nécessite Physique ou Adaptatif.",
+   "Adaptive": "Adaptatif",
+   "AdaptiveDescription": "Utilise Pulse pour les crans isolés ou lents et Physique pour le défilement continu ou haute résolution. Uniquement sur les chemins Windows compatibles.",
+   "LegacyMotion": "Utiliser le mouvement classique",
+   "PulseCrossPlatform": "Pulse",
+   "PhysicsDescriptionCrossPlatform": "Mouvement physique avec défilement et arrêt bornés. Remplace la courbe d’accélération lorsqu’activé.",
+   "AdaptiveDescriptionCrossPlatform": "Utilise Pulse pour les crans isolés ou lents et Physics pour le défilement continu ou haute résolution."
+  },
+  "reverse_wheel": {
+   "title": "Inverser la direction",
+   "desc": "Inverser le sens du défilement (style naturel)"
+  },
+  "horizontal_smoothness": {
+   "title": "Lisser la molette horizontale",
+   "desc": "Appliquer le lissage aux entrées horizontales physiques ou à la molette d'inclinaison"
+  },
+  "shift_wheel_conversion": {
+   "title": "Convertir Maj + molette en horizontal",
+   "desc": "Remappe explicitement Maj + molette verticale en défilement horizontal"
+  },
+  "wheel_output_mode": {
+   "title": "Compatibilité de la molette",
+   "desc": "Choisissez des impulsions fluides, des pas complets de molette ou l'entrée native",
+   "smooth": "Impulsions fluides",
+   "notches": "Conserver les pas complets de la molette",
+   "raw": "Natif/brut"
+  },
+  "preserve_wheel_shortcuts": {
+   "title": "Conserver les raccourcis molette des applications",
+   "desc": "Lisse les actions molette avec Ctrl, Maj et Alt sans modifier leurs raccourcis"
+  },
+  "horizontal_invert": {
+   "title": "Inverser la direction horizontale",
+   "desc": "Inverser la direction du défilement horizontal"
+  },
+  "smooth_zoom": {
+   "title": "Zoom fluide",
+   "desc": "Appliquer le lissage au zoom Ctrl+molette dans les apps de design"
+  },
+  "zoom_invert": {
+   "title": "Inverser le sens du zoom",
+   "desc": "Défiler vers le haut pour dézoomer"
+  },
+  "global_hotkey": {
+   "title": "Raccourci global",
+   "desc": "Appuyez sur la combinaison choisie depuis n'importe où pour activer/désactiver le défilement fluide"
+  },
+  "hotkey_accelerator": {
+   "title": "Combinaison de touches",
+   "desc": "Cliquez puis appuyez sur les touches souhaitées",
+   "press": "Appuyez sur une combinaison de touches…",
+   "empty": "Cliquez pour enregistrer",
+   "aria": "Saisie de combinaison de touches",
+   "saved": "Raccourci enregistré"
+  },
+  "start_with_os": {
+   "title": "Démarrer avec Windows",
+   "desc": "Lancer SmoothScroll à la connexion"
+  },
+  "start_minimized": {
+   "title": "Démarrer réduit dans la zone de notification",
+   "desc": "Masquer la fenêtre des paramètres au lancement"
+  },
+  "theme": {
+   "title": "Thème",
+   "desc": "Clair, sombre ou suivre le système",
+   "Light": "Clair",
+   "Dark": "Sombre",
+   "System": "Système"
+  },
+  "auto_disable_windows_apps": {
+   "title": "Désactivation automatique dans les apps Windows",
+   "desc": "Suspend le défilement fluide dans les applications Windows intégrées qui disposent déjà d'un défilement fluide natif. SmoothScroll reprendra automatiquement lorsque vous changerez d'application."
+  },
+  "force_enable_all": {
+   "title": "Forcer le lissage sur toutes les apps",
+   "desc": "Remplacer la désactivation auto pour les apps natives Windows"
+  },
+  "reduce_motion": {
+   "title": "Respecter « Réduire les animations » du système",
+   "desc": "Quand le système demande de réduire les animations, le défilement devient instantané au lieu de fluide",
+   "auto": "Auto (suivre le système)",
+   "always": "Toujours instantané",
+   "never": "Toujours fluide",
+   "status_on": "Réduire animations système : ACTIVÉ",
+   "status_off": "Réduire animations système : DÉSACTIVÉ"
+  },
+  "reset_to_default": "Réinitialiser",
+  "touchpad": {
+   "detected": "Détecté",
+   "source": {
+    "Wheel": "Molette de souris",
+    "HighResWheel": "Molette haute résolution",
+    "Touchpad": "Pavé tactile de précision"
+   },
+   "enable": {
+    "title": "Défilement lissé du pavé tactile",
+    "desc": "Désactivez pour utiliser le comportement natif du trackpad de l'application."
+   },
+   "pixel_multiplier": {
+    "title": "Multiplicateur de pixels",
+    "desc": "Mettre à l'échelle les deltas bruts du pavé tactile"
+   },
+   "acceleration": {
+    "title": "Facteur d'accélération",
+    "desc": "Amplifier les gestes rapides. 0 désactive l'accélération."
+   }
+  },
+  "zoom_sensitivity": {
+   "title": "Sensibilité du zoom",
+   "desc": "Ajuster la vitesse du zoom avec Ctrl+molette"
+  },
+  "coast_brake": {
+   "title": "Frein d'inertie à l'inversion",
+   "desc": "Arrête proprement l'inertie lors d'un changement de sens après une pause"
+  },
+  "max_speed_cap": {
+   "title": "Plafond de vitesse maximale",
+   "desc": "Limite la vitesse de pointe et décélère doucement au-dessus",
+   "unlimited": "Illimitée"
+  },
+  "high_res_soft_knee": {
+   "title": "Boost progressif haute résolution",
+   "desc": "Garde les micro-mouvements en 1:1 tout en amplifiant les gestes rapides"
+  },
+  "high_res_grab_grace": {
+   "title": "Délai d'arrêt haute résolution",
+   "desc": "Évacue l'inertie résiduelle à l'arrêt sur molette haute résolution"
+  },
+  "screen_span_scale": {
+   "title": "Normalisation par hauteur d'écran",
+   "desc": "Adapte le pas de défilement proportionnellement à la hauteur de l'écran"
+  },
+  "precise_scroll_mult": {
+   "title": "Multiplicateur de précision",
+   "desc": "Facteur de vitesse avec le modificateur de précision"
+  },
+  "quick_scroll_mult": {
+   "title": "Multiplicateur rapide",
+   "desc": "Facteur de vitesse avec le modificateur de défilement rapide"
+  },
+  "quick_scroll_modifier": {
+   "title": "Modificateur de défilement rapide",
+   "desc": "Touche de modification pour appliquer le multiplicateur rapide",
+   "none": "Aucun (désactivé)",
+   "ctrl": "Ctrl",
+   "alt": "Alt",
+   "shift": "Maj",
+   "ctrl_alt": "Ctrl + Alt"
+  }
+ },
+ "excluded": {
+  "empty": "Aucune application exclue. Le défilement fluide est actif partout.",
+  "add": "Ajouter une application",
+  "remove_aria": "Supprimer {{name}}",
+  "added": "{{name}} ajouté à la liste d'exclusion",
+  "removed": "{{name}} retiré de la liste d'exclusion",
+  "dialog": {
+   "title": "Exclure une application",
+   "desc": "Choisissez une application en cours ou tapez son nom de processus (sans .exe).",
+   "filter": "Filtrer…",
+   "manual": "Ou saisissez un nom de processus…",
+   "manual_button": "Ajouter",
+   "cancel": "Annuler",
+   "scanning": "Analyse des processus…",
+   "no_match": "Aucun processus correspondant."
+  }
+ },
+ "profiles": {
+  "description": "Réglages de défilement personnalisés que vous pouvez affecter à des applications spécifiques.",
+  "empty": "Aucun profil personnalisé. Créez-en un pour ajuster le défilement par application.",
+  "create": "Créer un profil",
+  "created": "Profil « {{name}} » créé",
+  "deleted": "Profil « {{name}} » supprimé",
+  "saved": "Profil « {{name}} » enregistré",
+  "delete_confirm": "Supprimer le profil « {{name}} » ?",
+  "delete_confirm_desc": "Ce profil sera supprimé définitivement. Les applications qui l'utilisent doivent d'abord être désaffectées.",
+  "delete": "Supprimer",
+  "name_required": "Le nom du profil est requis",
+  "edit_aria": "Modifier {{name}}",
+  "delete_aria": "Supprimer {{name}}",
+  "edit_title": "Modifier le profil : {{name}}",
+  "assigned_to": "Affecté à {{count}} application",
+  "assigned_to_plural": "Affecté à {{count}} applications",
+  "unassigned": "Non affecté à une application",
+  "create_dialog": {
+   "title": "Créer un profil",
+   "desc": "Donnez un nom à votre nouveau profil. Vous pourrez modifier ses réglages ensuite.",
+   "placeholder": "ex. Rapide, Style Mac, Lecture lente"
+  },
+  "field": {
+   "name": "Nom du profil",
+   "name_desc": "Étiquette affichée dans la liste des applications"
+  },
+  "suggest": {
+   "title": "Suggéré pour {{category}}",
+   "disable": "Désactiver le lissage",
+   "custom_preset": "Préréglage personnalisé ({{step}}px, {{ms}}ms)",
+   "use": "Utiliser la suggestion",
+   "pick_manually": "Choisir manuellement"
+  },
+  "apply_preset": "Appliquer le préréglage…",
+  "apply_preset_confirm_title": "Remplacer les réglages actuels ?",
+  "apply_preset_confirm_body": "Ceci remplacera la taille de pas, la durée d'animation, la vitesse maximale et l'accélération maximale.",
+  "apply_preset_confirm": "Remplacer",
+  "preset": "Appliquer un préréglage",
+  "preset_desc": "Remplacez le comportement avec un préréglage en un clic. Ajustez les curseurs ci-dessous pour affiner."
+ },
+ "app_profiles": {
+  "description": "Choisissez le comportement de SmoothScroll pour chaque application. Une liaison sur un écran remplace celle de l'application ; celle de l'application remplace celle de l'écran ; celle de l'écran remplace les réglages généraux.",
+  "empty": "Aucun remplacement par application. Toutes les applications utilisent vos réglages globaux.",
+  "assign": "Affecter une application",
+  "assigned": "{{name}} → {{profile}}",
+  "removed": "Remplacement supprimé pour {{name}}",
+  "remove_aria": "Supprimer le remplacement pour {{name}}",
+  "disabled": "Désactivé (sans effet)",
+  "unknown_profile": "Profil inconnu",
+  "dialog": {
+   "title": "Affecter un profil à une application",
+   "desc": "Choisissez le profil à utiliser, puis l'application à affecter.",
+   "select_profile": "Profil à affecter",
+   "select_monitor": "Écran",
+   "all_monitors": "Tous les écrans",
+   "manual_unix": "Ou saisir le nom du processus (ex. firefox)…"
+  },
+  "vertical_to_horizontal_aria": "Convertir vertical en horizontal pour {{name}}",
+  "vertical_to_horizontal_title": "Vertical vers horizontal",
+  "vertical_to_horizontal_desc": "Convertir la molette verticale en défilement horizontal dans cette application",
+  "select_profile_aria": "Profil de défilement pour {{name}}"
+ },
+ "monitor_profiles": {
+  "description": "Attribuez des profils de défilement à des écrans spécifiques. Les profils d'application ont toujours la priorité.",
+  "global_default": "Par défaut (global)",
+  "select_profile_aria": "Profil de défilement pour {{name}}"
+ },
+ "game_mode": {
+  "auto_disable": "Désactiver automatiquement dans les jeux",
+  "status_label": "Statut",
+  "status_active": "🎮 Actif — défilement fluide en pause",
+  "status_inactive": "Inactif",
+  "known_games": "Jeux connus",
+  "search_placeholder": "Rechercher des jeux ou saisir un nom .exe…",
+  "loading": "Analyse des applications…",
+  "empty_state": "Aucun résultat ? Saisissez le nom .exe et appuyez sur Entrée.",
+  "search_placeholder_unix": "Rechercher un jeu ou saisir un nom de processus…",
+  "empty_state_unix": "Aucun résultat ? Saisissez le nom du processus puis appuyez sur Entrée."
+ },
+ "errors": {
+  "autostart_failed": "Échec de la modification du démarrage automatique",
+  "hotkey_toggle_failed": "Échec de l'activation du raccourci",
+  "hotkey_save_failed": "Échec de l'enregistrement de la combinaison",
+  "excluded_add_failed": "Échec de l'ajout à la liste d'exclusion",
+  "excluded_remove_failed": "Échec du retrait de la liste d'exclusion",
+  "profile_create_failed": "Échec de la création du profil",
+  "profile_in_use": "Suppression impossible : le profil est affecté à {{count}} application",
+  "profile_in_use_plural": "Suppression impossible : le profil est affecté à {{count}} applications",
+  "app_profile_assign_failed": "Échec de l'affectation du profil",
+  "app_profile_remove_failed": "Échec de la suppression du remplacement",
+  "save_failed": "Échec de l'enregistrement. Les changements sont conservés en mémoire mais ne seront pas persistés.",
+  "save_ok_hotkey_failed": "Les paramètres ont été enregistrés, mais le raccourci global n'a pas pu être enregistré : {{error}}",
+  "profile_update_failed": "Impossible d’enregistrer le profil",
+  "profile_delete_failed": "Impossible de supprimer le profil",
+  "game_mode_add_failed": "Échec de l’ajout du jeu",
+  "game_mode_remove_failed": "Échec de la suppression du jeu",
+  "open_logs_failed": "Impossible d’ouvrir le dossier des journaux"
+ },
+ "language": {
+  "select_label": "Langue d'affichage",
+  "en": "English",
+  "vi": "Tiếng Việt",
+  "zh": "中文",
+  "fr": "Français",
+  "de": "Deutsch",
+  "hi": "हिन्दी",
+  "id": "Indonesia",
+  "it": "Italiano",
+  "ja": "日本語",
+  "ko": "한국어",
+  "pt-BR": "Português (Brasil)",
+  "es": "Español",
+  "tr": "Türkçe",
+  "ru": "Русский"
+ },
+ "common": {
+  "loading_settings": "Chargement des paramètres…",
+  "load_failed": "Échec du chargement des paramètres : {{error}}",
+  "cancel": "Annuler",
+  "save": "Enregistrer",
+  "add": "Ajouter",
+  "close": "Fermer",
+  "load_failed_generic": "Impossible de charger les paramètres. Réessayez."
+ },
+ "about": {
+  "version": "Version",
+  "author": "Auteur",
+  "open_logs": "Ouvrir le dossier des journaux",
+  "rerun_setup": "Relancer l'assistant de configuration",
+  "homepage": "Site web",
+  "homepage_url": "https://github.com/quangtruong2003/SmoothScroll",
+  "updates": "Mises à jour",
+  "check_now": "Vérifier maintenant",
+  "checking": "Vérification…",
+  "up_to_date": "Vous utilisez la dernière version.",
+  "update_available": "Mise à jour disponible : v{{version}}",
+  "install_now": "Installer maintenant",
+  "downloading": "Téléchargement… {{pct}}%",
+  "ready_to_restart": "Mise à jour installée. Redémarrez pour appliquer.",
+  "restart_now": "Redémarrer",
+  "show_release_notes": "Afficher les notes de version",
+  "update_check_failed": "Impossible de rechercher les mises à jour. Réessayez.",
+  "update_install_failed": "Impossible d’installer la mise à jour. Réessayez."
+ },
+ "support": {
+  "title": "Soutenir ce projet",
+  "description": "Merci d'utiliser SmoothScroll. Si l'app vous est utile, vous pouvez m'offrir un café :",
+  "buy_me_a_coffee": "Offrir un café",
+  "or_bank_transfer": "Ou virement bancaire direct :",
+  "bank_account": "Compte",
+  "bank_name": "Banque",
+  "copy_account": "Copier le numéro de compte",
+  "copied_toast": "Numéro de compte copié",
+  "copy_failed": "Copie impossible. Manuel : {{account}}",
+  "qr_load_failed": "Impossible de charger le QR",
+  "qr_zoom_title": "Scanner pour transférer",
+  "qr_alt": "VietQR pour virement bancaire",
+  "donate_button": "Appuyer ici pour faire un don",
+  "bank_vietnam": "Banque vietnamienne"
+ },
+ "forced_update": {
+  "title": "Mise à jour requise",
+  "description": "Une nouvelle version est disponible. Vous devez mettre à jour SmoothScroll pour continuer. (Actuelle : v{{current}} → Nouvelle : v{{latest}})",
+  "unknown_version": "?",
+  "notes_heading": "Nouveautés",
+  "install": "Télécharger et installer",
+  "downloading": "Téléchargement… {{pct}}%",
+  "downloading_btn": "Téléchargement…",
+  "installed_btn": "Installé",
+  "restarting": "Mise à jour installée. Redémarrage…",
+  "quit": "Quitter",
+  "skip": "Ignorer (appareil de confiance)",
+  "error": "Échec de la mise à jour : {{message}}",
+  "error_generic": "Échec de la mise à jour. Réessayez."
+ },
+ "tray": {
+  "quick_access": "Accès rapide",
+  "smooth_scrolling": "Défilement fluide",
+  "start_with_windows": "Démarrer avec Windows",
+  "start_with_macos": "Lancer à l'ouverture de session",
+  "start_with_system": "Démarrer avec le système",
+  "start_minimized": "Démarrer réduit",
+  "actions": "Actions",
+  "open_settings": "Ouvrir les paramètres",
+  "excluded_apps": "Applications exclues",
+  "open_log": "Ouvrir le fichier journal",
+  "quit": "Quitter SmoothScroll",
+  "status_on": "ACTIVÉ",
+  "status_off": "DÉSACTIVÉ",
+  "profile_label": "Profil",
+  "profile_default": "Par défaut (global)",
+  "profile_disable": "Désactiver pour cette application",
+  "profile_disabled": "Désactivé",
+  "profile_manage": "Gérer les profils…",
+  "current_app": {
+   "heading": "Application actuelle",
+   "category": "Catégorie : {{category}}",
+   "profile": "Profil",
+   "default": "Par défaut",
+   "disabled": "Désactivé (sans effet)",
+   "disable_for_this_app": "Désactiver le lissage pour cette application",
+   "smoothing_on": "Lissage actif",
+   "smoothing_off": "Lissage désactivé",
+   "toggle_failed": "Impossible de mettre à jour le lissage pour cette application."
+  }
+ },
+ "onboarding": {
+  "skip": "Ignorer",
+  "back": "Retour",
+  "next": "Suivant",
+  "finish": "Ça me va — terminer",
+  "step1": {
+   "title": "Que faites-vous principalement ?",
+   "subtitle": "Nous choisirons des valeurs par défaut adaptées à votre travail."
+  },
+  "step2": {
+   "title": "Quel ressenti souhaitez-vous ?",
+   "subtitle": "Choisissez un ressenti de départ. Vous pourrez ajuster ensuite."
+  },
+  "step3": {
+   "title": "Essayez",
+   "subtitle": "Faites défiler la zone ci-dessous. Si ça vous plaît, terminez."
+  },
+  "use_case": {
+   "Reader": {
+    "label": "Lecture",
+    "help": "Articles, PDF, longues pages."
+   },
+   "Coder": {
+    "label": "Développement",
+    "help": "VS Code, JetBrains, terminaux."
+   },
+   "Designer": {
+    "label": "Design",
+    "help": "Photoshop, Figma, éditeurs vidéo."
+   },
+   "General": {
+    "label": "Général",
+    "help": "Un peu de tout."
+   }
+  },
+  "feel": {
+   "Glide": {
+    "label": "Glissant",
+    "help": "Lent, style mac, fluide."
+   },
+   "Balanced": {
+    "label": "Équilibré",
+    "help": "Recommandé par défaut."
+   },
+   "Snappy": {
+    "label": "Vif",
+    "help": "Rapide, peu d'inertie."
+   }
+  }
+ },
+ "error_boundary": {
+  "title": "Une erreur est survenue",
+  "description": "Une erreur inattendue s'est produite. L'application tentera de continuer.",
+  "show_details": "Afficher les détails techniques",
+  "reload": "Recharger",
+  "report": "Signaler",
+  "email_subject": "[SmoothScroll] UI Error Report",
+  "unknown_error": "Erreur inconnue",
+  "no_stack": "Aucune trace de pile"
+ },
+ "layout": {
+  "nav_primary": "Réglages",
+  "nav_system": "Règles et système",
+  "more": "Plus",
+  "more_menu_title": "Menu et préférences",
+  "retry": "Réessayer",
+  "remove_game_aria": "Supprimer {{name}}"
+ },
+ "device_profiles": {
+  "description": "Personnaliser le lissage ou le contournement par souris (VID:PID).",
+  "refresh": "Actualiser",
+  "empty": "Aucune souris à molette détectée.",
+  "disconnected": "Déconnecté",
+  "mode_aria": "Mode de lissage pour {{name}}",
+  "mode_default": "Défaut global",
+  "mode_enabled": "Forcer activé",
+  "mode_disabled": "Ignorer (natif)",
+  "remove_aria": "Supprimer la règle pour {{name}}",
+  "speed_mult": "Multiplicateur de vitesse",
+  "step_size": "Taille du pas",
+  "inherit": "Hériter du global",
+  "reverse_dir": "Inverser la direction",
+  "reverse_on": "Inversée",
+  "reverse_off": "Normale",
+  "loading": "Recherche des périphériques d’entrée…",
+  "load_error": "Impossible de charger les périphériques d’entrée.",
+  "speed_mult_aria": "Multiplicateur de vitesse pour {{name}}",
+  "step_size_aria": "Taille de pas pour {{name}}",
+  "reset_field": "Réinitialiser à la valeur globale",
+  "reset_speed_aria": "Réinitialiser la vitesse pour {{name}}",
+  "reset_step_aria": "Réinitialiser la taille de pas pour {{name}}",
+  "removed": "Profil de périphérique supprimé pour {{name}}"
+ },
+ "announcement": {
+  "badge": "Annonce",
+  "open_link": "Voir les détails",
+  "dismiss": "Fermer l'annonce"
+ }
+}

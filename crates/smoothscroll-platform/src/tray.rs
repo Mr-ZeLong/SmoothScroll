@@ -1,0 +1,591 @@
+//! Notification-area icon on a dedicated thread.
+//!
+//! The tray host is a hidden top-level window whose class is
+//! [`crate::TRAY_WINDOW_CLASS`]; that class is how a second instance finds the
+//! running app (`FindWindowW` + `TRAY_SHOW_SETTINGS_MESSAGE`).
+//!
+//! Classic (non-`NOTIFYICON_VERSION_4`) callback messages are handled:
+//! * `WM_LBUTTONUP` arms a 250 ms timer; `WM_TIMER` emits `LeftClick`.
+//! * `WM_LBUTTONDBLCLK` cancels the timer, emits `LeftDoubleClick` and ignores
+//!   the trailing `WM_LBUTTONUP` that Windows sends after a double click.
+//! * `WM_RBUTTONUP` emits `RightClick { x, y }` from `GetCursorPos`.
+//! * `TaskbarCreated` (Explorer restart) re-adds the icon.
+//! * `TRAY_SHOW_SETTINGS_MESSAGE` emits `OpenSettings`.
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::ptr;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use windows::core::{BOOL, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadIconW, PostMessageW,
+    PostQuitMessage, PostThreadMessageW, RegisterWindowMessageW, SetTimer, TranslateMessage, HICON,
+    ICONINFO, IDI_APPLICATION, MSG, WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+};
+
+use crate::util::{init_dpi_awareness, lock, register_window_class, wide, win32_error_text};
+use crate::{TrayEvent, TrayIcon};
+
+const TRAY_ICON_ID: u32 = 0x5343;
+/// Callback message for the classic tray notifications (WM_APP + 0x53).
+const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 0x53;
+/// Internal: `set_tooltip` posts this to the tray thread.
+const TRAY_TOOLTIP_MESSAGE: u32 = WM_APP + 0x52;
+const TIMER_LEFT_CLICK: usize = 1;
+const LEFT_CLICK_DELAY_MS: u32 = 250;
+
+// ---------------------------------------------------------------------------
+// Thread-local state for the tray window proc (runs on the tray thread)
+// ---------------------------------------------------------------------------
+
+struct TrayState {
+    hwnd: HWND,
+    icon: HICON,
+    icon_owned: bool,
+    events: Sender<TrayEvent>,
+    /// Shared latest tooltip text (updated by `TrayIcon::set_tooltip`).
+    tooltips: Arc<Mutex<String>>,
+    taskbar_created_msg: u32,
+    /// True after `WM_LBUTTONDBLCLK` so the trailing `WM_LBUTTONUP` is ignored.
+    ignore_next_lbuttonup: bool,
+}
+
+thread_local! {
+    static TRAY_STATE: RefCell<Option<TrayState>> = const { RefCell::new(None) };
+}
+
+// ---------------------------------------------------------------------------
+// NOTIFYICONDATAW helpers
+// ---------------------------------------------------------------------------
+
+fn set_tip_field(nid: &mut NOTIFYICONDATAW, tip: &str) {
+    nid.szTip = [0u16; 128];
+    let mut chars: Vec<u16> = tip.encode_utf16().take(127).collect();
+    chars.push(0);
+    let n = chars.len().min(nid.szTip.len());
+    nid.szTip[..n].copy_from_slice(&chars[..n]);
+    // Guarantee NUL termination even if the caller passed a 128-char string.
+    nid.szTip[nid.szTip.len() - 1] = 0;
+}
+
+fn make_nid(hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW::default();
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ICON_ID;
+    let mut flags = NIF_MESSAGE | NIF_TIP;
+    if !icon.0.is_null() {
+        flags |= NIF_ICON;
+    }
+    nid.uFlags = flags;
+    nid.uCallbackMessage = TRAY_CALLBACK_MESSAGE;
+    nid.hIcon = icon;
+    set_tip_field(&mut nid, tip);
+    nid
+}
+
+fn notify_icon_add(hwnd: HWND, icon: HICON, tip: &str) -> Result<(), String> {
+    let nid = make_nid(hwnd, icon, tip);
+    // SAFETY: `nid` is a fully initialised NOTIFYICONDATAW (cbSize set).
+    let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
+    if ok {
+        return Ok(());
+    }
+    // SAFETY: GetLastError has no preconditions; value is only formatted.
+    let code = unsafe { windows::Win32::Foundation::GetLastError() };
+    if code.0 == 0 {
+        Err("Shell_NotifyIconW(NIM_ADD) returned FALSE".to_owned())
+    } else {
+        Err(format!(
+            "Shell_NotifyIconW(NIM_ADD) failed: {}",
+            win32_error_text(code.0)
+        ))
+    }
+}
+
+fn notify_icon_modify_tip(hwnd: HWND, icon: HICON, tip: &str) {
+    let mut nid = make_nid(hwnd, icon, tip);
+    nid.uFlags = NIF_TIP;
+    nid.hIcon = HICON(ptr::null_mut());
+    nid.uCallbackMessage = 0;
+    // SAFETY: valid NOTIFYICONDATAW for an existing hwnd/uID.
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn destroy_tray_state(state: TrayState) {
+    // SAFETY: state is owned by the tray thread; handles are valid until closed.
+    unsafe {
+        let _ = KillTimer(Some(state.hwnd), TIMER_LEFT_CLICK);
+        let tip = lock(&state.tooltips).clone();
+        let nid = make_nid(state.hwnd, state.icon, &tip);
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        let _ = DestroyWindow(state.hwnd);
+        if state.icon_owned {
+            let _ = DestroyIcon(state.icon);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Icon creation
+// ---------------------------------------------------------------------------
+
+/// Build an HICON from straight-alpha RGBA pixels via a 32-bpp top-down DIB
+/// (premultiplied BGRA) + 1-bpp mask, using `CreateIconIndirect`.
+fn icon_from_rgba(rgba: &[u8], size: u32) -> Option<HICON> {
+    let s = size as usize;
+    if s == 0 || s > 256 || rgba.len() < s * s * 4 {
+        return None;
+    }
+    // SAFETY: GDI objects created here are deleted on every path; `bits` points
+    // to the DIB section's pixels for s*s*4 bytes while `color` is alive.
+    unsafe {
+        let hdc = GetDC(None);
+        let hdc_opt = if hdc.0.is_null() { None } else { Some(hdc) };
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = s as i32;
+        bmi.bmiHeader.biHeight = -(s as i32); // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB.0;
+
+        let mut bits: *mut c_void = ptr::null_mut();
+        let color: HBITMAP = match CreateDIBSection(hdc_opt, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(b) if !b.0.is_null() && !bits.is_null() => b,
+            _ => {
+                if let Some(hdc) = hdc_opt {
+                    let _ = ReleaseDC(None, hdc);
+                }
+                return None;
+            }
+        };
+
+        // 32-bpp icons use premultiplied alpha; the mask is all-zero (opaque)
+        // because the alpha channel carries transparency.
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, s * s * 4);
+        for i in 0..s * s {
+            let r = rgba[i * 4] as u32;
+            let g = rgba[i * 4 + 1] as u32;
+            let b = rgba[i * 4 + 2] as u32;
+            let a = rgba[i * 4 + 3] as u32;
+            let pr = (r * a + 127) / 255;
+            let pg = (g * a + 127) / 255;
+            let pb = (b * a + 127) / 255;
+            dst[i * 4] = pb as u8;
+            dst[i * 4 + 1] = pg as u8;
+            dst[i * 4 + 2] = pr as u8;
+            dst[i * 4 + 3] = a as u8;
+        }
+
+        // 1-bpp mask with all bits zero: opaque (the alpha channel in the color
+        // bitmap carries transparency). Initialise the bits explicitly so the
+        // mask never depends on uninitialised GDI memory.
+        let mask_stride = ((s + 31) / 32) * 4;
+        let mask_bits = vec![0u8; mask_stride * s];
+        let mask = CreateBitmap(
+            s as i32,
+            s as i32,
+            1,
+            1,
+            Some(mask_bits.as_ptr() as *const c_void),
+        );
+        if mask.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(color.0));
+            if let Some(hdc) = hdc_opt {
+                let _ = ReleaseDC(None, hdc);
+            }
+            return None;
+        }
+
+        let info = ICONINFO {
+            fIcon: BOOL(1),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask,
+            hbmColor: color,
+        };
+        let icon = CreateIconIndirect(&info);
+
+        // CreateIconIndirect copies the bitmaps; the source bitmaps can go.
+        let _ = DeleteObject(HGDIOBJ(color.0));
+        let _ = DeleteObject(HGDIOBJ(mask.0));
+        if let Some(hdc) = hdc_opt {
+            let _ = ReleaseDC(None, hdc);
+        }
+        match icon {
+            Ok(h) if !h.0.is_null() => Some(h),
+            _ => None,
+        }
+    }
+}
+
+/// RGBA icon, or the stock application icon as a fallback. Returns
+/// `(icon, owned)` where `owned` means we must `DestroyIcon` it.
+fn create_tray_icon(rgba: &[u8], size: u32) -> (HICON, bool) {
+    if let Some(icon) = icon_from_rgba(rgba, size) {
+        return (icon, true);
+    }
+    // SAFETY: stock icon lookup; a shared icon must not be destroyed.
+    match unsafe { LoadIconW(None, IDI_APPLICATION) } {
+        Ok(icon) if !icon.0.is_null() => (icon, false),
+        _ => (HICON(ptr::null_mut()), false),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tray window proc
+// ---------------------------------------------------------------------------
+
+unsafe extern "system" fn tray_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        crate::TRAY_SHOW_SETTINGS_MESSAGE => {
+            TRAY_STATE.with(|cell| {
+                if let Some(state) = cell.borrow().as_ref() {
+                    let _ = state.events.send(TrayEvent::OpenSettings);
+                }
+            });
+            return LRESULT(0);
+        }
+        crate::TRAY_QUIT_MESSAGE => {
+            TRAY_STATE.with(|cell| {
+                if let Some(state) = cell.borrow().as_ref() {
+                    let _ = state.events.send(TrayEvent::Quit);
+                }
+            });
+            return LRESULT(0);
+        }
+        TRAY_TOOLTIP_MESSAGE => {
+            TRAY_STATE.with(|cell| {
+                if let Some(state) = cell.borrow().as_ref() {
+                    let tip = lock(&state.tooltips).clone();
+                    notify_icon_modify_tip(state.hwnd, state.icon, &tip);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_LEFT_CLICK {
+                TRAY_STATE.with(|cell| {
+                    if let Some(state) = cell.borrow().as_ref() {
+                        // SAFETY: best-effort timer cleanup; no pointers.
+                        unsafe {
+                            let _ = KillTimer(Some(state.hwnd), TIMER_LEFT_CLICK);
+                        }
+                        let _ = state.events.send(TrayEvent::LeftClick);
+                    }
+                });
+                return LRESULT(0);
+            }
+        }
+        WM_DESTROY => {
+            // SAFETY: standard WM_DESTROY handling; the message loop then exits.
+            unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+
+    // Messages that need dynamic ids / mutable TLS state. No Win32 call inside
+    // this closure can synchronously re-enter this window proc, so holding the
+    // RefCell borrow is safe.
+    let handled = TRAY_STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let state = guard.as_mut()?;
+
+        if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+            // Explorer restarted: re-add the icon (NIM_ADD, or NIM_MODIFY when
+            // the shell still has an entry).
+            let tip = lock(&state.tooltips).clone();
+            let nid = make_nid(state.hwnd, state.icon, &tip);
+            // SAFETY: valid NOTIFYICONDATAW tied to this thread's window.
+            unsafe {
+                if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+            }
+            return Some(LRESULT(0));
+        }
+
+        if msg == TRAY_CALLBACK_MESSAGE {
+            let mouse_msg = (lparam.0 as u32) & 0xFFFF;
+            match mouse_msg {
+                WM_LBUTTONDOWN => {
+                    // A fresh click resets any pending double-click suppression.
+                    state.ignore_next_lbuttonup = false;
+                }
+                WM_LBUTTONUP => {
+                    if state.ignore_next_lbuttonup {
+                        state.ignore_next_lbuttonup = false;
+                    } else {
+                        // SAFETY: best-effort timer on our own window; the
+                        // WM_TIMER handler emits LeftClick after 250 ms.
+                        unsafe {
+                            let _ = KillTimer(Some(state.hwnd), TIMER_LEFT_CLICK);
+                            let _ = SetTimer(
+                                Some(state.hwnd),
+                                TIMER_LEFT_CLICK,
+                                LEFT_CLICK_DELAY_MS,
+                                None,
+                            );
+                        }
+                    }
+                }
+                WM_LBUTTONDBLCLK => {
+                    state.ignore_next_lbuttonup = true;
+                    // SAFETY: cancel the pending single-click timer.
+                    unsafe {
+                        let _ = KillTimer(Some(state.hwnd), TIMER_LEFT_CLICK);
+                    }
+                    let _ = state.events.send(TrayEvent::LeftDoubleClick);
+                }
+                WM_RBUTTONUP => {
+                    let mut pt = POINT::default();
+                    // SAFETY: valid POINT out-parameter.
+                    unsafe {
+                        let _ = GetCursorPos(&mut pt);
+                    }
+                    let _ = state.events.send(TrayEvent::RightClick { x: pt.x, y: pt.y });
+                }
+                _ => {}
+            }
+            return Some(LRESULT(0));
+        }
+        None
+    });
+    match handled {
+        Some(result) => result,
+        // SAFETY: default window proc handles everything else (WM_CLOSE etc.).
+        None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tray thread
+// ---------------------------------------------------------------------------
+
+fn run_tray_thread(
+    icon_rgba: Vec<u8>,
+    size: u32,
+    tooltips: Arc<Mutex<String>>,
+    events: Sender<TrayEvent>,
+    ready_tx: mpsc::Sender<Result<(u32, isize), String>>,
+) {
+    init_dpi_awareness();
+    // SAFETY: all Win32 resources created here are released on every exit path
+    // (NIM_ADD failure, parent-gone, or normal thread shutdown).
+    unsafe {
+        let hmod = match GetModuleHandleW(None) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("GetModuleHandleW failed: {}", e.message())));
+                return;
+            }
+        };
+        let hinst = HINSTANCE::from(hmod);
+
+        let class_w = wide(crate::TRAY_WINDOW_CLASS);
+        let title_w = wide("SmoothScroll");
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(tray_wndproc),
+            hInstance: hinst,
+            lpszClassName: PCWSTR(class_w.as_ptr()),
+            ..Default::default()
+        };
+        if let Err(e) = register_window_class(&wc) {
+            let _ = ready_tx.send(Err(e));
+            return;
+        }
+        let hwnd = match CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst),
+            None,
+        ) {
+            Ok(h) if !h.0.is_null() => h,
+            Ok(_) => {
+                let _ = ready_tx.send(Err("CreateWindowExW returned NULL for tray host".to_owned()));
+                return;
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!(
+                    "CreateWindowExW(tray host) failed: {}",
+                    e.message()
+                )));
+                return;
+            }
+        };
+
+        let (icon, icon_owned) = create_tray_icon(&icon_rgba, size);
+        let initial_tip = lock(&tooltips).clone();
+        if let Err(e) = notify_icon_add(hwnd, icon, &initial_tip) {
+            if icon_owned {
+                let _ = DestroyIcon(icon);
+            }
+            let _ = DestroyWindow(hwnd);
+            let _ = ready_tx.send(Err(e));
+            return;
+        }
+
+        let tb_w = wide("TaskbarCreated");
+        let taskbar_created_msg = RegisterWindowMessageW(PCWSTR(tb_w.as_ptr()));
+
+        let thread_id = GetCurrentThreadId();
+        TRAY_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(TrayState {
+                hwnd,
+                icon,
+                icon_owned,
+                events,
+                tooltips,
+                taskbar_created_msg,
+                ignore_next_lbuttonup: false,
+            });
+        });
+
+        if ready_tx.send(Ok((thread_id, hwnd.0 as isize))).is_err() {
+            // Parent disappeared during startup: clean up immediately.
+            let state = TRAY_STATE.with(|cell| cell.borrow_mut().take());
+            if let Some(state) = state {
+                destroy_tray_state(state);
+            }
+            return;
+        }
+
+        let mut msg = MSG::default();
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0);
+            if ret.0 == 0 || ret.0 == -1 {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let state = TRAY_STATE.with(|cell| cell.borrow_mut().take());
+        if let Some(state) = state {
+            destroy_tray_state(state);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points (delegated from lib.rs)
+// ---------------------------------------------------------------------------
+
+/// Create the notification-area icon on a dedicated thread. Returns once the
+/// icon exists in the tray (or with the Win32 error text).
+pub fn spawn_tray(
+    icon_rgba: Vec<u8>,
+    size: u32,
+    tooltip: &str,
+) -> Result<(TrayIcon, Receiver<TrayEvent>), String> {
+    let shared_tooltip = Arc::new(Mutex::new(tooltip.to_owned()));
+    let shared_thread = shared_tooltip.clone();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, isize), String>>();
+    let (event_tx, event_rx) = mpsc::channel::<TrayEvent>();
+
+    let join = thread::Builder::new()
+        .name("smoothscroll-tray".to_owned())
+        .spawn(move || {
+            run_tray_thread(icon_rgba, size, shared_thread, event_tx, ready_tx);
+        })
+        .map_err(|e| format!("failed to spawn tray thread: {e}"))?;
+
+    match ready_rx.recv() {
+        Ok(Ok((thread_id, hwnd))) => Ok((
+            TrayIcon {
+                hwnd,
+                thread_id,
+                shared: shared_tooltip,
+                join: Some(join),
+            },
+            event_rx,
+        )),
+        Ok(Err(e)) => {
+            let _ = join.join();
+            Err(e)
+        }
+        Err(_) => {
+            let _ = join.join();
+            Err("tray thread exited before reporting readiness".to_owned())
+        }
+    }
+}
+
+/// Update the tooltip: store it in the shared slot, then ask the tray thread to
+/// call `Shell_NotifyIconW(NIM_MODIFY)`. Best-effort (no error channel by API).
+pub(crate) fn set_tray_tooltip(icon: &TrayIcon, tooltip: &str) {
+    {
+        let mut guard = lock(&icon.shared);
+        *guard = tooltip.to_owned();
+    }
+    if icon.hwnd != 0 {
+        // SAFETY: posting an internal WM_APP message; no pointers cross threads
+        // (the text travels through `icon.shared`).
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(icon.hwnd as *mut c_void)),
+                TRAY_TOOLTIP_MESSAGE,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+    }
+}
+
+/// Post `WM_QUIT` to the tray thread and join it; the thread deletes the icon,
+/// destroys its window and frees the icon. Idempotent.
+pub(crate) fn stop_tray(icon: &mut TrayIcon) {
+    if let Some(join) = icon.join.take() {
+        if icon.thread_id != 0 {
+            // SAFETY: PostThreadMessageW to the tray thread; failure means it
+            // already exited and join returns immediately.
+            let _ = unsafe {
+                PostThreadMessageW(icon.thread_id, WM_QUIT, WPARAM(0), LPARAM(0))
+            };
+        }
+        let _ = join.join();
+        icon.thread_id = 0;
+        icon.hwnd = 0;
+    }
+}
+
+impl Drop for TrayIcon {
+    fn drop(&mut self) {
+        stop_tray(self);
+    }
+}

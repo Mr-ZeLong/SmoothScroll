@@ -1,79 +1,123 @@
-# SmoothScroll
+# SmoothScroll — Native Rust rewrite (v2.0.0)
 
-[![License: FSL-1.1-Apache-2.0](https://img.shields.io/badge/license-FSL--1.1--Apache--2.0-blue.svg)](#license)
-[![Release](https://img.shields.io/github/v/release/quangtruong2003/SmoothScroll?label=release)](https://github.com/quangtruong2003/SmoothScroll/releases)
-[![Downloads](https://img.shields.io/github/downloads/quangtruong2003/SmoothScroll/total?label=downloads)](https://github.com/quangtruong2003/SmoothScroll/releases)
-[![Stars](https://img.shields.io/github/stars/quangtruong2003/SmoothScroll?style=social&logo=github)](https://github.com/quangtruong2003/SmoothScroll/stargazers)
-[![TiniX Trending](.github/assets/tinix-trending-badge.svg)](https://repo.tinix.ai/project/7781700e-49ab-41a7-b1ba-9372cc455b46)
-[![TiniX Trending — #1 weekly · mouse-wheel · 19/09/2026](https://img.shields.io/badge/%F0%9F%8F%86%20%231-mouse--wheel%20%C2%B7%2019%2F09-d4af37)](https://repo.tinix.ai/project/7781700e-49ab-41a7-b1ba-9372cc455b46)
-[![TiniX Trending — #1 weekly · inertia-scroll · 19/09/2026](https://img.shields.io/badge/%F0%9F%8F%86%20%231-inertia--scroll%20%C2%B7%2019%2F09-d4af37)](https://repo.tinix.ai/project/7781700e-49ab-41a7-b1ba-9372cc455b46)
+A Windows-only, WebView2-free rewrite of [SmoothScroll](https://github.com/quangtruong2003/SmoothScroll)
+for personal use. The Tauri/WebView2 shell and its JS frontend are replaced by
+a native Rust tray runtime (Win32 low-level mouse hook, `SendInput` wheel
+emission, tray icon, global hotkey, high-resolution/compositor pacing) and an
+on-demand `egui`/`eframe` settings UI. The v1.41 on-disk settings format and
+the Engine V3 motion engine is preserved.
 
-**Smooth mouse-wheel scrolling for the desktop.**
+> 中文简介：这是把原 Tauri + WebView2 版本用纯 Rust 重写的 Windows 版本。
+> 后台只保留一个约 12 MB 的托盘运行时（不再常驻 WebView2），设置窗口和托盘面板
+> 在需要时才启动独立子进程，关闭即退出并释放内存。原有设置（`%APPDATA%` 下的
+> 配置文件）直接兼容；Engine V3 的 Pulse / Physics / Adaptive、精度、反向取消、
+> 档位节奏、甩动惯性、合成器节拍、安全模式以及 A/B 对比都保留在「高级」页。
+> 详见 [docs/NATIVE_REWRITE.md](docs/NATIVE_REWRITE.md)。
 
-[Website & download → smoothscroll.top](https://smoothscroll.top/)
-
-SmoothScroll turns discrete mouse-wheel input into configurable, eased motion. It works at the platform input layer, so the same scrolling feel can follow you across browsers, editors, file managers, and other wheel-driven applications.
-
-<p align="center">
-  <video src="landing/public/assets/before.webm" width="420" autoplay loop muted playsinline></video>
-  <video src="landing/public/assets/after.webm" width="420" autoplay loop muted playsinline></video>
-</p>
-
-## Why SmoothScroll
-
-Mouse wheels naturally arrive as separate notches, while applications do not all animate those notches in the same way. SmoothScroll adds one consistent smoothing layer without replacing your mouse, changing application code, or requiring a vendor-specific utility.
+| | Resident memory |
+|---|---|
+| Old v1.41 Tauri + WebView2 (measured) | **~116 MB WS always** (38.7 MB main + ~77 MB WebView2 family) |
+| New native runtime, tray-only | **~12 MB WS / 2.3 MB private**, no WebView2, no window created |
+| New native runtime + settings open | runtime stays 11.9 MB + UI child ~103 MB WS (only while open) |
+| After closing settings | back to **~12 MB WS**; the UI child process exits and all UI/GL memory is reclaimed |
 
 ## Highlights
 
-- **System-wide smoothing** — give ordinary wheel scrolling a more continuous, responsive feel across desktop applications.
-- **A feel you can tune** — adjust step size, animation time, easing, acceleration, and scroll direction instead of settling for one preset.
-- **Per-app control** — assign different profiles to different applications or exclude an application when raw input is the better choice.
-- **Input that stays useful** — modifier-wheel pass-through, horizontal scrolling, and game-mode bypass help preserve zoom, command, and raw-input workflows.
-- **Instant control** — use the system tray and global hotkey to toggle smoothing without interrupting your work.
-- **Native and lightweight** — built with Rust and Tauri for a small desktop utility with platform-specific input handling.
+- **Native Windows runtime** — Win32 `WH_MOUSE_LL` hook + Raw Input device
+  tracking, atomic `SendInput` wheel injection with a self-event marker,
+  `Shell_NotifyIcon` tray icon, `RegisterHotKey` global hotkey, timer /
+  `DwmFlush` pacer, per-process `WM_MOUSEWHEEL` target resolution.
+- **Lazy UI child process** — settings and the tray quick panel are rendered by
+  an `egui`/`eframe` (glow) child process spawned on demand and reaped when
+  closed. The runtime and UI exchange settings and status through atomic JSON
+  files, so there is no IPC server and no window in the background process.
+- **All eight settings tabs** — Scroll, Devices, Advanced (incl. Engine V3 and
+  A/B comparison), Apps (profiles, monitor profiles, per-app / per-app+monitor
+  assignments, legacy exclusion lists), Game mode, Behavior (hotkey recorder,
+  modifier passthrough, quick/precise scroll, reduce motion, theme, 14
+  languages, autostart, backup/restore), Stats, About; plus onboarding wizard
+  and the tray panel.
+- **v1.41 config compatibility** — same `%APPDATA%\SmoothScroll\SmoothScroll\config`
+  layout, schema v3, unknown fields preserved, corrupt-file backup + write
+  lock, newer-schema read-only lock, atomic saves, daily stats, logs.
+- **Engine V3** — Legacy/Pulse/Physics/Adaptive motion modes, Fine/Legacy/V3
+  precision, responsive reversal, coast brake, detent cadence, flick momentum,
+  compositor/VSync pacing, safety mode (`suspend_v3_motion`), high-res
+  soft-knee/stop grace, max output speed cap, whole-notch output, instant
+  (reduce-motion / animation-time-disabled) mode, horizontal axis, non-linear
+  acceleration; A/B simulation panel compares reference vs candidate on
+  single/rolling/reversal/flick scenarios. Targets/totals match the real
+  Engine V3 WASM on **all 174 golden vectors**: 70 normal-input vectors and
+  104 high-resolution-input (kind=1) vectors. The high-res WASM path is real;
+  the shipped wrapper only hardcodes the input-kind byte to 0, and
+  `SMOOTHSCROLL_HIGHRES=1` in `research/engine/oracle.js` patches that byte to
+  1 so the same oracle measures soft-knee, stop-grace, screen-span, high-res
+  legacy decay and adaptive/physics drains. Single-detent and multi-event
+  Physics/Adaptive/flick traces, q=12 chunk timing, reversals, the flick
+  trigger, `max_speed_px_s` rate budgets + 45 ms drain tails, the legacy/Pulse
+  ring quantizer, and the high-res paths are **row-for-row exact on all 174
+  vectors** (totals 174/174, traces 174/174 — see
+  [docs/evidence/oracle-vector-report.md](docs/evidence/oracle-vector-report.md)).
+- **14 locales** — English, 简体中文, Tiếng Việt, Français, Deutsch, हिन्दी,
+  Bahasa Indonesia, Italiano, 日本語, 한국어, Português (Brasil), Español,
+  Türkçe, Русский — with bundled Noto Sans SC subsets for CJK and native-only
+  translations for the new V3/tray/onboarding/backup strings (Chinese included).
 
-## Availability
+## Screenshots (Windows, 175 % scaling, migrated v1.41 settings)
 
-Windows 10 and Windows 11 are the primary supported desktop platforms. Linux builds and macOS platform work are maintained in the project; published packages are listed on the [Releases page](https://github.com/quangtruong2003/SmoothScroll/releases).
+| Scroll | Engine V3 | A/B comparison |
+|---|---|---|
+| ![Scroll](docs/screenshots/settings-scroll-zh.png) | ![Engine V3](docs/screenshots/engine-v3-zh.png) | ![A/B](docs/screenshots/ab-compare-zh.png) |
 
-## Downloads
+| Tray quick panel | Apps | Onboarding (fresh install) |
+|---|---|---|
+| ![Tray](docs/screenshots/tray-panel-zh.png) | ![Apps](docs/screenshots/apps-zh.png) | ![Onboarding](docs/screenshots/onboarding-en.png) |
 
-Download the latest published package from [smoothscroll.top](https://smoothscroll.top/) or the [GitHub Releases page](https://github.com/quangtruong2003/SmoothScroll/releases).
+## Build & run
 
-The downloads badge counts GitHub release-asset downloads across releases that remain published. It is a download count, not a count of unique users or installations.
+Cross-build from WSL2 (Ubuntu) with the bundled toolchain (see
+[docs/research/windows-env.md](docs/research/windows-env.md)):
 
-## Help and feedback
+```bash
+source scripts/windows-env.sh
+cargo build --release
+# -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
+cargo test -p smoothscroll-core          # 46 unit tests + 70-scenario oracle vector suite (native Linux)
+scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
+```
 
-- **Need help using SmoothScroll?** Start with the [how-it-works guide](https://smoothscroll.top/how-it-works/) or the [FAQ](https://smoothscroll.top/faq/).
-- **Found a bug?** [Report a bug](https://github.com/quangtruong2003/SmoothScroll/issues/new?template=bug_report.yml). Include your app version, Windows version, and steps to reproduce it.
-- **Have a feature idea?** [Suggest a feature](https://github.com/quangtruong2003/SmoothScroll/issues/new?template=feature_request.yml).
+Or on Windows with any Rust toolchain: `cargo build --release`.
+The binary is `smoothscroll-app.exe`; copy/rename it to
+`smoothscroll-native.exe` if you want to keep it next to the installed old app
+without name confusion. Exit the old SmoothScroll from its tray before running
+this build — both install wheel hooks and register the same default hotkey.
 
-GitHub will ask you to sign in and submit the completed form. Issues are public; remove passwords, tokens, personal information, and unredacted logs before submitting.
+The config directory defaults to `%APPDATA%\SmoothScroll\SmoothScroll\config`
+and can be overridden with `--config-dir <path>`. Useful flags: `--minimized`,
+`--show-settings`, `--tray-panel`, `--ui-only` (UI preview without runtime),
+`--tab <id>`, `--scroll <px>`, `--allow-injected`, `--topmost`,
+`--no-auto-close`, `--no-single-instance`, `--version`.
 
-## ❤️ Support SmoothScroll
+## Documentation
 
-SmoothScroll is free and actively maintained.
+- **[docs/NATIVE_REWRITE.md](docs/NATIVE_REWRITE.md)** — architecture, memory
+  measurements, feature coverage, motion-engine fidelity vs the WASM oracle,
+  routing, config compatibility, verification results, limitations.
+- [docs/research/app-spec.md](docs/research/app-spec.md) — extracted v1.41
+  frontend/backend/UI specification.
+- [docs/research/engine-v3.md](docs/research/engine-v3.md) — measured Engine V3
+  formulas, traces and open questions; oracle + 70 normal and 104 high-res
+  golden vectors in [research/engine/](research/engine/).
+- [docs/evidence/platform-probe.log](docs/evidence/platform-probe.log) — 38/38
+  platform self-test checks (release build on Windows 11).
 
-If it makes your browsing experience a little better, you can support its development by [buying me a coffee](https://buymeacoffee.com/smoothscroll). ❤️
+## Upstream project
 
-### ☕ Supporters
-
-A special thank you to everyone supporting SmoothScroll.
-
-<!-- SMOOTHSCROLL_SUPPORTERS:START -->
-- 🥇 **Anonymous** — First supporter · ☕
-- **Anonymous** · ☕☕☕
-- **Emin** · ☕☕☕☕☕
-- **WaDaNaBe** · ☕☕☕
-- **Designer Friend** · ☕
-- **Jorn Bue** · ☕
-- **Someone** · ☕
-<!-- SMOOTHSCROLL_SUPPORTERS:END -->
-
-## Source and license
-
-This public repository contains the landing page and project information. The desktop application source is maintained privately and is not included here.
-
-Download installers from the [GitHub Releases page](https://github.com/quangtruong2003/SmoothScroll/releases). The [LICENSE](LICENSE) applies to source files published in this repository.
-
-Copyright © 2026 Quang Truong ([@quangtruong2003](https://github.com/quangtruong2003))
+SmoothScroll was originally created by Nguyễn Quang Trường as a Tauri desktop
+app: [quangtruong2003/SmoothScroll](https://github.com/quangtruong2003/SmoothScroll)
+· [smoothscroll.top](https://smoothscroll.top/) · [releases](https://github.com/quangtruong2003/SmoothScroll/releases).
+This repository is a personal native Rust rewrite; it is not affiliated with
+the upstream releases. The original web landing page (`landing/`), changelog
+(`CHANGELOG.md`) and research notes are kept for reference. License:
+FSL-1.1-Apache-2.0 (see [LICENSE](LICENSE)); bundled Noto Sans SC subsets are
+SIL OFL 1.1 (`assets/fonts/LICENSE-NotoSansCJK.txt`).

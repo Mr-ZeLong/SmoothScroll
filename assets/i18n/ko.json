@@ -1,0 +1,801 @@
+{
+ "motion_v3": {
+  "suspend": "Safety mode · Legacy everywhere",
+  "suspend_desc": "Temporarily suspend all V3 motion, including app and monitor profiles, while retaining your choices. Compositor pacing returns to the legacy timer after restart.",
+  "suspend_active": "Safety mode is active. Engine V3 choices below are saved preferences, not active native motion. A/B remains an independent simulation. Pulse falls back to QuinticOut.",
+  "title": "Engine V3",
+  "description": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported Windows continuous wheel routes only.",
+  "incompatible": "This route uses a legacy scheduler, instant scrolling or compatibility output. V3 motion is inactive.",
+  "mode": "Motion engine",
+  "mode_desc": "Choose the base algorithm; additional options are independent.",
+  "mode_legacy": "Legacy",
+  "mode_pulse": "Pulse",
+  "mode_physics": "Physics",
+  "mode_adaptive": "Adaptive",
+  "pulse_desc": "Normalized Pulse easing shapes the beginning and end of wheel motion.",
+  "precision": "Output precision",
+  "precision_desc": "Fine output uses 1 wheel unit; some apps require larger pulses. Legacy keeps the old route; 12 units explicitly opts into V3.",
+  "precision_legacy": "Legacy (12)",
+  "precision_fine": "Fine (1)",
+  "precision_explicit": "V3 (12)",
+  "reversal": "Responsive reversal",
+  "reversal_desc": "Cancel unpaid travel in the opposite direction on the affected axis.",
+  "cadence": "Detent cadence",
+  "cadence_desc": "Use wheel report timing for acceleration. Physics and Adaptive already use cadence.",
+  "pacing": "Compositor / VSync",
+  "pacing_desc": "Use Windows compositor pacing with automatic timer fallback. Quit and reopen the app to apply.",
+  "pacing_status": "Active pacing worker",
+  "refresh": "Refresh",
+  "environment_override": "A launch environment override controls pacing; the saved choice is not active.",
+  "restart_required": "Saved choice differs from startup. Quit and reopen to apply.",
+  "worker_legacy": "Legacy timer",
+  "worker_compositor-aware": "Compositor-aware",
+  "worker_legacy-fallback": "Legacy fallback",
+  "worker_initializing": "Initializing",
+  "worker_unknown": "Unavailable",
+  "compare": "A/B motion comparison",
+  "compare_desc": "Same simulated wheel input and speed settings, at a logical 120 Hz. Visual travel uses a shared scale. A Legacy side uses the current non-Pulse curve (QuinticOut if Pulse was selected). Native hooks, app compatibility and display pacing are not measured. No settings are saved.",
+  "side_a": "A · Reference",
+  "side_b": "B · Candidate",
+  "scenario": "Input scenario",
+  "demo_single": "Single detent",
+  "demo_rolling": "Repeated scrolling",
+  "demo_reversal": "Direction reversal",
+  "demo_flick": "Accelerating flick",
+  "include_advanced": "Include current V3 precision, reversal, cadence and momentum on non-Legacy sides",
+  "first_output": "First output",
+  "settle": "Settle",
+  "net_units": "Net wheel units",
+  "compare_error": "Could not initialize the comparison. Try again.",
+  "play": "Play comparison",
+  "reset_preview": "Reset preview",
+  "description_cross_platform": "모션 엔진과 선택적 정밀도 제어를 선택합니다. 기존 기본값은 유지되며 지원되는 연속 휠 경로에 적용됩니다."
+ },
+ "app": {
+  "title": "SmoothScroll",
+  "tagline_on": "부드러운 스크롤이 활성화되어 있습니다",
+  "tagline_off": "기본 스크롤이 활성화되어 있습니다"
+ },
+ "section": {
+  "scrolling": "스크롤",
+  "animation": "애니메이션",
+  "direction": "방향",
+  "behavior": "동작",
+  "excluded_apps": "제외된 앱",
+  "monitor_profiles": "모니터 프로필",
+  "profiles": "스크롤 프로필",
+  "app_profiles": "앱별 할당",
+  "language": "언어",
+  "theme": "외관",
+  "touchpad": "정밀 터치패드",
+  "game_mode": "게임 모드",
+  "about": "정보",
+  "advanced_scroll": "고급 스크롤",
+  "device_profiles": "장치별 프로필"
+ },
+ "sidebar": {
+  "tabs_aria": "설정 탭"
+ },
+ "permission": {
+  "title": "접근성 권한 필요",
+  "body": "SmoothScroll이 마우스 휠 이벤트를 캡처하고 부드러운 애니메이션으로 다시 보내려면 Accessibility 권한이 필요합니다. System Settings → Privacy & Security → Accessibility 를 열고 SmoothScroll을 활성화하세요.",
+  "macos_subtitle": "SmoothScroll에는 손쉬운 사용 권한이 필요합니다",
+  "macos_body": "시스템 설정 → 개인정보 보호 및 보안 → 손쉬운 사용을 열고 SmoothScroll을 켜세요. 이렇게 하면 SmoothScroll이 마우스 휠 이벤트를 캡처하고 부드럽게 만들 수 있습니다.",
+  "windows_subtitle": "SmoothScroll에는 손쉬운 사용 권한이 필요합니다",
+  "open": "권한 요청",
+  "check_now": "방금 허용했습니다 — 지금 확인",
+  "checking": "확인 중…",
+  "still_denied": "아직 허용되지 않았습니다. 시스템 설정에서 SmoothScroll이 켜져 있는지 확인하세요.",
+  "polling": "권한이 부여되면 자동으로 감지하고 계속 진행합니다.",
+  "linux_checking": "시스템 요구 사항 확인 중…",
+  "linux_retry": "설정 후 다시 확인",
+  "linux_retry_hint": "위 명령을 실행한 후 '다시 확인'을 클릭하세요",
+  "linux_uinput_title": "접근 권한 필요",
+  "linux_uinput_body": "SmoothScroll은 스크롤 부드럽게 하기 위해 /dev/uinput 접근이 필요합니다.\n\n다음 명령을 실행하고 로그아웃하세요:\n\n  sudo gpasswd -a $USER input\n  sudo bash -c 'echo \"KERNEL==\\\"uinput\\\", GROUP=\\\"input\\\", MODE=\\\"0660\\\", OPTIONS+=\\\"static_node=uinput\\\"\" > /etc/udev/rules.d/99-smoothscroll.rules'\n  sudo udevadm control --reload-rules\n\n다시 로그인한 후 SmoothScroll을 다시 시작하세요.",
+  "linux_uinput_hint": "위의 명령을 실행한 후 로그아웃했다가 다시 로그인한 다음 SmoothScroll을 다시 시작하세요.",
+  "linux_uinput_subtitle": "SmoothScroll은 /dev/uinput에 대한 접근이 필요합니다",
+  "linux_wayland_subtitle": "Wayland가 기본이며 /dev/uinput 및 /dev/input/event* 접근 권한이 필요합니다",
+  "linux_x11_subtitle": "X11에서 실행 중 (호환성 폴백)",
+  "linux_flatpak_title": "SmoothScroll은 Flatpak을 지원하지 않습니다",
+  "linux_flatpak_subtitle": "SmoothScroll은 Flatpak 샌드박스에서 실행할 수 없습니다",
+  "linux_flatpak_body": "Flatpak 샌드박스가 스크롤 가로채기에 필요한 /dev/uinput 접근을 차단합니다. .deb 또는 .AppImage에서 SmoothScroll을 설치하세요.",
+  "linux_flatpak_hint": ".deb 또는 .AppImage에서 SmoothScroll을 설치하세요.",
+  "platform_error": "플랫폼 상태를 확인할 수 없습니다. SmoothScroll을 다시 시작해 주세요.",
+  "session_label": "세션:",
+  "wayland_hint": "기본 디스플레이 서버 — /dev/uinput + /dev/input/event* 필요",
+  "linux_uinput_ok": "/dev/uinput: 준비됨",
+  "linux_uinput_denied": "/dev/uinput: 권한 거부됨",
+  "linux_evdev_ok": "/dev/input/event*: 준비됨",
+  "linux_evdev_denied": "/dev/input/event*: 권한 거부됨",
+  "linux_grant_pkexec": "권한 부여 (pkexec)",
+  "linux_relogin_hint": "규칙이 설치되었습니다. 필요시 다시 로그인한 뒤 다시 확인을 누르세요.",
+  "linux_pkexec_missing": "pkexec가 없습니다. 터미널에서 위 명령을 직접 실행하세요.",
+  "linux_pkexec_cancelled": "인증이 취소되었습니다.",
+  "linux_pkexec_failed": "자동 설정 실패: {{error}}",
+  "linux_x11_hint": "X11 호환성 폴백 사용 중",
+  "linux_input_group_ok": "input 그룹: 포함됨",
+  "linux_input_group_missing": "input 그룹: 미포함",
+  "linux_udev_rule_ok": "udev 규칙: 설치됨",
+  "linux_udev_rule_missing": "udev 규칙: 없음",
+  "linux_group_relogin_hint": "그룹 변경 사항을 적용하려면 로그아웃 후 다시 로그인하세요.",
+  "linux_manual_commands_label": "수동 터미널 설정",
+  "linux_copy_commands": "명령 복사",
+  "linux_copied": "복사됨",
+  "linux_technical_details": "기술 세부 정보",
+  "linux_pkexec_helper": "시스템 인증 대화상자가 열립니다"
+ },
+ "feel": {
+  "anim": {
+   "snappy": "민첩",
+   "balanced": "균형",
+   "glide": "활공",
+   "dreamy": "몽환적"
+  },
+  "step": {
+   "fine": "섬세",
+   "standard": "표준",
+   "bold": "굵음",
+   "huge": "거대"
+  },
+  "accel": {
+   "flat": "평평",
+   "gentle": "부드러움",
+   "responsive": "반응형",
+   "aggressive": "공격적"
+  }
+ },
+ "cheatsheet": {
+  "title": "키보드 단축키",
+  "toggle": "이 패널 표시/숨김",
+  "toggle_alt": "동일 — 대체",
+  "toggle_smoothing": "부드러운 스크롤 켜기/끄기",
+  "close": "대화상자 / 이 패널 닫기",
+  "tab": "컨트롤 사이로 포커스 이동",
+  "space_slider": "슬라이더 값 토글 (포커스됐을 때)",
+  "arrows": "슬라이더 단계별 조정",
+  "hint": "어디서나 ?를 눌러 이 패널 열기"
+ },
+ "whatsnew": {
+  "title": "새로운 기능",
+  "dismiss": "확인",
+  "version_label": "버전 {{version}}",
+  "tagline": "마지막으로 SmoothScroll을 연 후 변경된 사항입니다.",
+  "view_changelog": "전체 변경 로그 보기",
+  "section_added": "추가",
+  "section_fixed": "수정",
+  "section_performance": "성능",
+  "section_changed": "변경",
+  "minor_fixes_only": "일부 버그 수정 및 소소한 개선."
+ },
+ "backup": {
+  "title": "백업 및 복원",
+  "description": "설정을 JSON 파일로 내보내거나 백업에서 복원합니다. 새 컴퓨터로 옮길 때 유용합니다.",
+  "export": "설정 내보내기",
+  "import": "설정 불러오기",
+  "exported_to": "설정을 {{path}}에 내보냈습니다",
+  "export_error": "설정을 내보낼 수 없습니다",
+  "imported": "설정을 불러왔습니다. 다시 로드 중…",
+  "import_error": "백업 파일을 분석할 수 없습니다. SmoothScroll에서 내보낸 파일인지 확인하세요.",
+  "confirm_import": "가져오면 현재 설정이 덮어씌워집니다. 계속하시겠습니까?",
+  "write_locked_title": "설정 쓰기가 잠겨 있습니다",
+  "write_locked_future_schema": "디스크의 설정 파일이 더 최신 스키마를 사용합니다. 덮어쓰기를 막기 위해 자동 저장이 일시 중지되었습니다.",
+  "write_locked_corrupt": "설정 파일을 읽을 수 없어 백업했습니다. 초기화 또는 잠금 해제 전까지 자동 저장이 중지됩니다.",
+  "write_locked_backup": "백업 경로: {{path}}",
+  "reset_and_unlock": "기본값으로 재설정 및 잠금 해제",
+  "unlock_keep_current": "현재 설정 유지 및 잠금 해제",
+  "unlocked": "설정이 잠금 해제되고 저장되었습니다.",
+  "unlock_error": "설정 파일 잠금을 해제하지 못했습니다.",
+  "reset_confirm_prompt": "설정을 기본값으로 교체하고 저장 잠금을 해제합니다. 계속할까요?",
+  "reset_confirm_action": "재설정 확인",
+  "import_disabled_write_locked": "백업을 가져오기 전에 위에서 설정 잠금을 해제하거나 재설정하세요.",
+  "import_write_locked_error": "설정이 쓰기 잠금 상태입니다. 가져오기 전에 위에서 잠금을 해제하거나 재설정하세요.",
+  "import_save_error": "백업 파일은 올바르지만 설정 저장에 실패했습니다."
+ },
+ "apppicker": {
+  "title": "앱 선택",
+  "search": "실행 중인 앱 검색…",
+  "empty": "일치하는 항목이 없습니다. 다른 이름을 시도하세요.",
+  "loading": "실행 중인 앱 불러오는 중…",
+  "refresh": "새로 고침"
+ },
+ "onboarding_intro": {
+  "title": "SmoothScroll에 오신 것을 환영합니다",
+  "body": "1분 안에 휠이 버터처럼 부드럽게 느껴지도록 만들어드립니다. 아래에서 경로를 선택하세요.",
+  "just_smooth": "그냥 부드럽게 (권장)",
+  "guided": "맞춤 설정 (간단한 3단계)",
+  "skip": "건너뛰기 — 나중에 설정"
+ },
+ "stats": {
+  "title": "내 통계 (로컬 전용)",
+  "description": "이 숫자들은 기기에만 남아 있습니다. 아무것도 업로드되지 않습니다.",
+  "sessions": "세션",
+  "using_for": "사용 기간",
+  "reset": "통계 재설정",
+  "confirm_reset": "로컬에 저장된 모든 통계가 삭제됩니다. 계속하시겠습니까?",
+  "today": "오늘의 스크롤 통계",
+  "distance": "거리",
+  "active_time": "활성",
+  "notches": "노치",
+  "top_apps": "상위 앱",
+  "peak_velocity": "최고 속도",
+  "profile_switches": "프로필 전환",
+  "notches_sec": "노치/초"
+ },
+ "battery": {
+  "low_hint": "배터리가 부족합니다. 부드러운 스크롤은 약간의 CPU를 사용하므로 일시적으로 끄는 것을 고려하세요."
+ },
+ "tabs": {
+  "scroll": {
+   "label": "스크롤",
+   "title": "스크롤",
+   "description": "부드러운 스크롤을 켜고 원하는 느낌을 고르세요."
+  },
+  "devices": {
+   "label": "장치",
+   "title": "입력 장치",
+   "description": "키보드와 터치패드 스무딩."
+  },
+  "advanced": {
+   "label": "고급",
+   "title": "고급",
+   "description": "스크롤 거리, 속도, 곡선, 방향, 확대/축소를 세밀하게 조정합니다."
+  },
+  "apps": {
+   "label": "앱",
+   "title": "앱별",
+   "description": "특정 앱에 맞춘 프로필과 제외 설정."
+  },
+  "behavior": {
+   "label": "동작",
+   "title": "동작",
+   "description": "앱 동작, 단축키, 모션 줄이기."
+  },
+  "about": {
+   "label": "정보",
+   "title": "정보",
+   "description": "버전, 업데이트, 로그."
+  },
+  "gamemode": {
+   "label": "게임 모드",
+   "title": "게임 모드",
+   "description": "알려진 게임에서 부드러운 스크롤을 자동으로 비활성화합니다."
+  },
+  "stats": {
+   "label": "통계",
+   "title": "스크롤 통계",
+   "description": "일일 스크롤 분석 및 앱별 세부 내역입니다."
+  }
+ },
+ "presets": {
+  "slow": "느림",
+  "default": "기본",
+  "fast": "빠름",
+  "snappy": "민첩",
+  "mac_like": "맥 스타일",
+  "linear": "선형",
+  "office": "사무",
+  "design": "디자인",
+  "reading": "읽기",
+  "slow_desc": "짧고 느리게, 눈으로 따라가기 쉬움",
+  "default_desc": "대부분에게 권장",
+  "fast_desc": "부드러운 관성으로 더 멀리 이동",
+  "snappy_desc": "멀리 빠르게, 딱 멈춤 — 코딩에 적합",
+  "mac_like_desc": "macOS 같은 부드러운 흐름, 웹 서핑용",
+  "linear_desc": "가속 없음, 한 칸마다 같은 거리",
+  "office_desc": "Word, Excel, PDF용 일정한 이동",
+  "design_desc": "Figma, Photoshop용 작고 정밀한 이동",
+  "reading_desc": "긴 글과 전자책용 작고 부드러운 이동",
+  "custom": "사용자 지정 설정",
+  "custom_hint": "{{tab}}에서 조정",
+  "currently": "현재: {{preset}}"
+ },
+ "settings": {
+  "step_size": {
+   "title": "스텝 크기",
+   "desc": "휠 한 칸당 스크롤 픽셀 수"
+  },
+  "anim_time": {
+   "title": "애니메이션 시간",
+   "desc": "각 스크롤 동작이 지속되는 시간"
+  },
+  "max_velocity": {
+   "title": "최대 속도",
+   "desc": "가속도가 최대에 도달하기 전의 최대 스크롤 속도"
+  },
+  "accel_max": {
+   "title": "최대 가속",
+   "desc": "가속 배수의 상한"
+  },
+  "tail_ratio": {
+   "title": "꼬리/머리 비율",
+   "desc": "값이 클수록 이즈아웃 곡선이 더 날카로워집니다"
+  },
+  "easing_toggle": {
+   "title": "부드러운 이징",
+   "desc": "각 스크롤 동작에 이징 곡선 적용"
+  },
+  "easing_curve": {
+   "title": "이징 곡선",
+   "desc": "감속 곡선 모양",
+   "preview": "미리보기",
+   "ExponentialOut": "Exponential Out (기본)",
+   "CubicOut": "큐빅 아웃",
+   "QuinticOut": "퀸틱 아웃",
+   "Linear": "리니어",
+   "Pulse": "Pulse (Windows)",
+   "Physics": "물리 모션",
+   "PhysicsDescription": "Windows에서 제한된 속도와 감속을 사용하며 이징 곡선을 대체합니다.",
+   "Flick": "플릭 관성",
+   "FlickDescription": "짧게 가속하는 휠 동작에 제한된 이동 거리를 추가합니다. 물리 모션 또는 적응형이 필요합니다.",
+   "Adaptive": "적응형",
+   "AdaptiveDescription": "단발성 또는 느린 휠 입력은 Pulse, 연속 또는 고해상도 입력은 물리 모션을 사용합니다. 지원되는 Windows 경로에만 적용됩니다.",
+   "LegacyMotion": "기존 모션 사용",
+   "PulseCrossPlatform": "Pulse",
+   "PhysicsDescriptionCrossPlatform": "제한된 롤링과 안착을 제공하는 물리 기반 모션입니다. 활성화하면 이징 곡선을 대체합니다.",
+   "AdaptiveDescriptionCrossPlatform": "단일/느린 노치에는 Pulse를, 연속 또는 고해상도 입력에는 Physics를 사용합니다."
+  },
+  "reverse_wheel": {
+   "title": "방향 반전",
+   "desc": "스크롤 방향 반전 (자연스러운 스타일)"
+  },
+  "horizontal_smoothness": {
+   "title": "가로 휠 부드럽게",
+   "desc": "물리적 가로 입력이나 틸트 휠 입력에 스무딩 적용"
+  },
+  "shift_wheel_conversion": {
+   "title": "Shift + 휠을 가로 스크롤로 변환",
+   "desc": "세로 Shift + 휠을 가로 스크롤로 명시적으로 다시 매핑"
+  },
+  "wheel_output_mode": {
+   "title": "휠 호환성",
+   "desc": "부드러운 펄스, 휠 전체 단계 또는 네이티브 입력 선택",
+   "smooth": "부드러운 펄스",
+   "notches": "휠 전체 단계 유지",
+   "raw": "네이티브/원본"
+  },
+  "preserve_wheel_shortcuts": {
+   "title": "앱 휠 단축키 유지",
+   "desc": "Ctrl, Shift, Alt 휠 동작을 단축키를 변경하지 않고 부드럽게 처리"
+  },
+  "horizontal_invert": {
+   "title": "수평 방향 반전",
+   "desc": "수평 스크롤 방향 반전"
+  },
+  "smooth_zoom": {
+   "title": "부드러운 줌",
+   "desc": "디자인 앱에서 Ctrl+휠 줌에 부드러움 적용"
+  },
+  "zoom_invert": {
+   "title": "줌 방향 반전",
+   "desc": "위로 스크롤하여 축소"
+  },
+  "global_hotkey": {
+   "title": "전역 단축키",
+   "desc": "어디서나 지정한 조합으로 부드러운 스크롤 토글"
+  },
+  "hotkey_accelerator": {
+   "title": "단축키 조합",
+   "desc": "클릭 후 사용할 키를 누르세요",
+   "press": "키 조합을 누르세요…",
+   "empty": "클릭하여 기록",
+   "aria": "단축키 조합 입력",
+   "saved": "단축키가 저장되었습니다"
+  },
+  "start_with_os": {
+   "title": "Windows와 함께 시작",
+   "desc": "로그인 시 SmoothScroll 실행"
+  },
+  "start_minimized": {
+   "title": "트레이에 최소화 상태로 시작",
+   "desc": "실행 시 설정 창 숨김"
+  },
+  "theme": {
+   "title": "테마",
+   "desc": "라이트, 다크 또는 시스템 따름",
+   "Light": "라이트",
+   "Dark": "다크",
+   "System": "시스템"
+  },
+  "auto_disable_windows_apps": {
+   "title": "Windows 앱에서 자동 비활성화",
+   "desc": "이미 네이티브 부드러운 스크롤을 제공하는 Windows 기본 앱에서 부드러운 스크롤을 일시 중지합니다. 다른 앱으로 전환하면 SmoothScroll이 자동으로 다시 시작됩니다."
+  },
+  "force_enable_all": {
+   "title": "모든 앱에 스무딩 강제 적용",
+   "desc": "Windows 네이티브 앱의 자동 비활성화를 재정의"
+  },
+  "reduce_motion": {
+   "title": "시스템 '동작 줄이기' 존중",
+   "desc": "시스템이 동작 줄이기를 요청하면 스크롤이 부드럽지 않고 즉시 이동합니다",
+   "auto": "자동 (시스템 따름)",
+   "always": "항상 즉시",
+   "never": "항상 부드럽게",
+   "status_on": "시스템 동작 줄이기: 켜짐",
+   "status_off": "시스템 동작 줄이기: 꺼짐"
+  },
+  "reset_to_default": "기본값으로 재설정",
+  "touchpad": {
+   "detected": "감지됨",
+   "source": {
+    "Wheel": "마우스 휠",
+    "HighResWheel": "고해상도 휠",
+    "Touchpad": "정밀 터치패드"
+   },
+   "enable": {
+    "title": "부드러운 터치패드 스크롤",
+    "desc": "끄면 앱의 기본 터치패드 동작이 사용됩니다."
+   },
+   "pixel_multiplier": {
+    "title": "픽셀 배수",
+    "desc": "터치패드의 원시 픽셀 델타 스케일"
+   },
+   "acceleration": {
+    "title": "가속 계수",
+    "desc": "큰 플릭을 강조합니다. 0이면 가속 비활성화."
+   }
+  },
+  "zoom_sensitivity": {
+   "title": "확대/축소 감도",
+   "desc": "Ctrl+휠 확대/축소 속도 조절"
+  },
+  "coast_brake": {
+   "title": "반전 시 관성 브레이크",
+   "desc": "잠깐 멈춘 뒤 반대 방향으로 스크롤할 때 남은 관성을 깔끔하게 정지합니다"
+  },
+  "max_speed_cap": {
+   "title": "최대 속도 제한",
+   "desc": "최고 스크롤 속도를 제한하고 상한 이상에서 부드럽게 감속합니다",
+   "unlimited": "무제한"
+  },
+  "high_res_soft_knee": {
+   "title": "고해상도 소프트 니 부스트",
+   "desc": "미세 이동은 1:1로 유지하고 빠른 플릭을 부드럽게 가속합니다"
+  },
+  "high_res_grab_grace": {
+   "title": "고해상도 정지 유예",
+   "desc": "고해상도 휠 정지 시 잔여 관성을 깔끔하게 정리합니다"
+  },
+  "screen_span_scale": {
+   "title": "화면 높이 정규화",
+   "desc": "디스플레이 높이에 비례하여 스크롤 보폭을 조정합니다"
+  },
+  "precise_scroll_mult": {
+   "title": "정밀 스크롤 배율",
+   "desc": "정밀 보조 키를 누른 동안의 속도 배율"
+  },
+  "quick_scroll_mult": {
+   "title": "빠른 스크롤 배율",
+   "desc": "빠른 스크롤 보조 키를 누른 동안의 속도 배율"
+  },
+  "quick_scroll_modifier": {
+   "title": "빠른 스크롤 보조 키",
+   "desc": "빠른 스크롤 배율을 적용할 때 누르는 보조 키",
+   "none": "없음 (비활성화)",
+   "ctrl": "Ctrl",
+   "alt": "Alt",
+   "shift": "Shift",
+   "ctrl_alt": "Ctrl + Alt"
+  }
+ },
+ "excluded": {
+  "empty": "제외된 앱이 없습니다. 부드러운 스크롤이 어디서나 활성화됩니다.",
+  "add": "앱 추가",
+  "remove_aria": "{{name}} 제거",
+  "added": "{{name}}을(를) 제외 목록에 추가했습니다",
+  "removed": "{{name}}을(를) 제외 목록에서 제거했습니다",
+  "dialog": {
+   "title": "앱 제외",
+   "desc": "실행 중인 앱을 선택하거나 프로세스 이름을 입력하세요 (.exe 제외).",
+   "filter": "필터…",
+   "manual": "또는 프로세스 이름 입력…",
+   "manual_button": "추가",
+   "cancel": "취소",
+   "scanning": "프로세스 스캔 중…",
+   "no_match": "일치하는 프로세스가 없습니다."
+  }
+ },
+ "profiles": {
+  "description": "특정 앱에 할당할 수 있는 사용자 정의 스크롤 설정입니다.",
+  "empty": "사용자 정의 프로필이 아직 없습니다. 앱별 스크롤 동작을 조정하려면 만들어 주세요.",
+  "create": "프로필 만들기",
+  "created": "프로필 \"{{name}}\" 생성됨",
+  "deleted": "프로필 \"{{name}}\" 삭제됨",
+  "saved": "프로필 \"{{name}}\" 저장됨",
+  "delete_confirm": "프로필 \"{{name}}\"을(를) 삭제하시겠습니까?",
+  "delete_confirm_desc": "이 프로필은 영구적으로 삭제됩니다. 할당된 앱은 먼저 해제해야 합니다.",
+  "delete": "삭제",
+  "name_required": "프로필 이름이 필요합니다",
+  "edit_aria": "{{name}} 편집",
+  "delete_aria": "{{name}} 삭제",
+  "edit_title": "프로필 편집: {{name}}",
+  "assigned_to": "{{count}}개 앱에 할당됨",
+  "assigned_to_plural": "{{count}}개 앱에 할당됨",
+  "unassigned": "어떤 앱에도 할당되지 않음",
+  "create_dialog": {
+   "title": "프로필 만들기",
+   "desc": "새 프로필에 이름을 지정하세요. 다음 단계에서 설정을 편집할 수 있습니다.",
+   "placeholder": "예: 빠름, 맥 스타일, 느린 읽기"
+  },
+  "field": {
+   "name": "프로필 이름",
+   "name_desc": "앱 목록에 표시되는 친근한 라벨"
+  },
+  "suggest": {
+   "title": "{{category}}에 추천",
+   "disable": "부드러움 비활성화",
+   "custom_preset": "사용자 정의 프리셋 ({{step}}px, {{ms}}ms)",
+   "use": "추천 사용",
+   "pick_manually": "수동으로 선택"
+  },
+  "apply_preset": "프리셋 적용…",
+  "apply_preset_confirm_title": "현재 설정을 바꾸시겠습니까?",
+  "apply_preset_confirm_body": "단계 크기, 애니메이션 시간, 최대 속도, 최대 가속도를 덮어씁니다.",
+  "apply_preset_confirm": "바꾸기",
+  "preset": "프리셋 적용",
+  "preset_desc": "한 번의 클릭으로 프리셋을 적용합니다. 아래 슬라이더에서 세밀하게 조정하세요."
+ },
+ "app_profiles": {
+  "description": "특정 앱에서 SmoothScroll의 동작을 선택하세요. 한 모니터의 바인딩이 앱 바인딩보다 우선하고, 앱 바인딩이 모니터 바인딩보다 우선하며, 모니터 바인딩이 전역 기본값보다 우선합니다.",
+  "empty": "앱별 재정의가 없습니다. 모든 앱이 전역 설정을 사용합니다.",
+  "assign": "앱 할당",
+  "assigned": "{{name}} → {{profile}}",
+  "removed": "{{name}}의 재정의 제거됨",
+  "remove_aria": "{{name}}의 재정의 제거",
+  "disabled": "비활성화 (패스스루)",
+  "unknown_profile": "알 수 없는 프로필",
+  "dialog": {
+   "title": "앱에 프로필 할당",
+   "desc": "사용할 프로필을 선택한 다음 할당할 앱을 선택하세요.",
+   "select_profile": "할당할 프로필",
+   "select_monitor": "모니터",
+   "all_monitors": "모든 모니터",
+   "manual_unix": "또는 프로세스 이름 입력 (예: firefox)…"
+  },
+  "vertical_to_horizontal_aria": "{{name}}에서 세로 스크롤을 가로로 전환",
+  "vertical_to_horizontal_title": "세로 → 가로 스크롤",
+  "vertical_to_horizontal_desc": "이 앱에서 세로 휠 입력을 가로 스크롤로 매핑합니다",
+  "select_profile_aria": "{{name}} 스크롤 프로필"
+ },
+ "monitor_profiles": {
+  "description": "특정 모니터에 스크롤 프로필을 할당합니다. 앱 프로필이 항상 우선합니다.",
+  "global_default": "기본 (전역)",
+  "select_profile_aria": "{{name}} 스크롤 프로필"
+ },
+ "game_mode": {
+  "auto_disable": "게임에서 자동 비활성화",
+  "status_label": "상태",
+  "status_active": "🎮 활성 — 부드러운 스크롤 일시중지됨",
+  "status_inactive": "비활성",
+  "known_games": "알려진 게임",
+  "search_placeholder": "게임 검색 또는 .exe 이름 입력…",
+  "loading": "앱 검색 중…",
+  "empty_state": "결과가 없나요? .exe 이름을 입력하고 Enter를 누르세요.",
+  "search_placeholder_unix": "게임 검색 또는 프로세스 이름 입력…",
+  "empty_state_unix": "일치하는 항목이 없나요? 프로세스 이름을 입력하고 Enter를 누르세요."
+ },
+ "errors": {
+  "autostart_failed": "자동 시작 설정 변경 실패",
+  "hotkey_toggle_failed": "단축키 전환 실패",
+  "hotkey_save_failed": "단축키 조합 저장 실패",
+  "excluded_add_failed": "앱을 제외 목록에 추가하지 못했습니다",
+  "excluded_remove_failed": "앱을 제외 목록에서 제거하지 못했습니다",
+  "profile_create_failed": "프로필을 만들지 못했습니다",
+  "profile_in_use": "삭제할 수 없음: 프로필이 {{count}}개 앱에 할당되어 있습니다",
+  "profile_in_use_plural": "삭제할 수 없음: 프로필이 {{count}}개 앱에 할당되어 있습니다",
+  "app_profile_assign_failed": "앱에 프로필을 할당하지 못했습니다",
+  "app_profile_remove_failed": "앱 재정의를 제거하지 못했습니다",
+  "save_failed": "설정 저장에 실패했습니다. 변경 사항은 메모리에 유지되지만 영구 저장되지 않습니다.",
+  "save_ok_hotkey_failed": "설정은 저장되었지만 전역 단축키를 등록하지 못했습니다: {{error}}",
+  "profile_update_failed": "프로필을 저장하지 못했습니다",
+  "profile_delete_failed": "프로필을 삭제하지 못했습니다",
+  "game_mode_add_failed": "게임을 추가하지 못했습니다",
+  "game_mode_remove_failed": "게임을 제거하지 못했습니다",
+  "open_logs_failed": "로그 폴더를 열 수 없습니다"
+ },
+ "language": {
+  "select_label": "표시 언어",
+  "en": "English",
+  "vi": "Tiếng Việt",
+  "zh": "中文",
+  "fr": "Français",
+  "de": "Deutsch",
+  "hi": "हिन्दी",
+  "id": "Indonesia",
+  "it": "Italiano",
+  "ja": "日本語",
+  "ko": "한국어",
+  "pt-BR": "Português (Brasil)",
+  "es": "Español",
+  "tr": "Türkçe",
+  "ru": "Русский"
+ },
+ "common": {
+  "loading_settings": "설정 불러오는 중…",
+  "load_failed": "설정 불러오기 실패: {{error}}",
+  "cancel": "취소",
+  "save": "저장",
+  "add": "추가",
+  "close": "닫기",
+  "load_failed_generic": "설정을 불러오지 못했습니다. 다시 시도하세요."
+ },
+ "about": {
+  "version": "버전",
+  "author": "작성자",
+  "open_logs": "로그 폴더 열기",
+  "rerun_setup": "설정 마법사 다시 실행",
+  "homepage": "홈페이지",
+  "homepage_url": "https://github.com/quangtruong2003/SmoothScroll",
+  "updates": "업데이트",
+  "check_now": "지금 확인",
+  "checking": "확인 중…",
+  "up_to_date": "최신 버전을 사용 중입니다.",
+  "update_available": "업데이트 사용 가능: v{{version}}",
+  "install_now": "지금 설치",
+  "downloading": "다운로드 중… {{pct}}%",
+  "ready_to_restart": "업데이트가 설치되었습니다. 적용하려면 다시 시작하세요.",
+  "restart_now": "지금 다시 시작",
+  "show_release_notes": "릴리스 노트 표시",
+  "update_check_failed": "업데이트를 확인하지 못했습니다. 다시 시도하세요.",
+  "update_install_failed": "업데이트를 설치하지 못했습니다. 다시 시도하세요."
+ },
+ "support": {
+  "title": "이 프로젝트 후원하기",
+  "description": "SmoothScroll을 사용해 주셔서 감사합니다. 도움이 되셨다면 커피 한 잔 사주세요:",
+  "buy_me_a_coffee": "커피 한 잔 사주기",
+  "or_bank_transfer": "또는 직접 송금:",
+  "bank_account": "계좌",
+  "bank_name": "은행",
+  "copy_account": "계좌번호 복사",
+  "copied_toast": "계좌번호가 복사되었습니다",
+  "copy_failed": "복사하지 못했습니다. 수동: {{account}}",
+  "qr_load_failed": "QR을 불러오지 못했습니다",
+  "qr_zoom_title": "스캔하여 송금",
+  "qr_alt": "은행 송금용 VietQR",
+  "donate_button": "여기를 눌러 후원하기",
+  "bank_vietnam": "베트남 은행"
+ },
+ "forced_update": {
+  "title": "업데이트 필요",
+  "description": "새 버전을 사용할 수 있습니다. 계속 사용하려면 SmoothScroll을 업데이트해야 합니다. (현재: v{{current}} → 새 버전: v{{latest}})",
+  "unknown_version": "?",
+  "notes_heading": "새로운 기능",
+  "install": "다운로드 및 설치",
+  "downloading": "다운로드 중… {{pct}}%",
+  "downloading_btn": "다운로드 중…",
+  "installed_btn": "설치됨",
+  "restarting": "업데이트가 설치되었습니다. 다시 시작 중…",
+  "quit": "앱 종료",
+  "skip": "건너뛰기 (신뢰할 수 있는 기기)",
+  "error": "업데이트 실패: {{message}}",
+  "error_generic": "업데이트에 실패했습니다. 다시 시도하세요."
+ },
+ "tray": {
+  "quick_access": "빠른 접근",
+  "smooth_scrolling": "부드러운 스크롤",
+  "start_with_windows": "Windows와 함께 시작",
+  "start_with_macos": "로그인 시 시작",
+  "start_with_system": "시스템 시작 시 실행",
+  "start_minimized": "최소화하여 시작",
+  "actions": "작업",
+  "open_settings": "설정 열기",
+  "excluded_apps": "제외된 앱",
+  "open_log": "로그 파일 열기",
+  "quit": "SmoothScroll 종료",
+  "status_on": "켜짐",
+  "status_off": "꺼짐",
+  "profile_label": "프로필",
+  "profile_default": "기본값(전역)",
+  "profile_disable": "이 앱에서 비활성화",
+  "profile_disabled": "비활성화됨",
+  "profile_manage": "프로필 관리…",
+  "current_app": {
+   "heading": "현재 앱",
+   "category": "카테고리: {{category}}",
+   "profile": "프로필",
+   "default": "기본",
+   "disabled": "비활성화 (패스스루)",
+   "disable_for_this_app": "이 앱에서 부드러움 비활성화",
+   "smoothing_on": "부드러움 활성",
+   "smoothing_off": "부드러움 비활성",
+   "toggle_failed": "이 앱의 부드러운 스크롤을 업데이트하지 못했습니다."
+  }
+ },
+ "onboarding": {
+  "skip": "건너뛰기",
+  "back": "뒤로",
+  "next": "다음",
+  "finish": "좋아요 — 완료",
+  "step1": {
+   "title": "주로 무엇을 하시나요?",
+   "subtitle": "작업에 맞는 똑똑한 기본값을 선택해 드립니다."
+  },
+  "step2": {
+   "title": "어떤 느낌이 좋으세요?",
+   "subtitle": "시작 느낌을 선택하세요. 나중에 미세 조정할 수 있습니다."
+  },
+  "step3": {
+   "title": "사용해 보기",
+   "subtitle": "아래 영역을 스크롤해 보세요. 느낌이 좋으면 완료하세요."
+  },
+  "use_case": {
+   "Reader": {
+    "label": "독자",
+    "help": "글, PDF, 긴 페이지."
+   },
+   "Coder": {
+    "label": "코더",
+    "help": "VS Code, JetBrains, 터미널."
+   },
+   "Designer": {
+    "label": "디자이너",
+    "help": "Photoshop, Figma, 비디오 에디터."
+   },
+   "General": {
+    "label": "일반",
+    "help": "이것저것 골고루."
+   }
+  },
+  "feel": {
+   "Glide": {
+    "label": "활공",
+    "help": "느림, 맥 스타일, 부드러움."
+   },
+   "Balanced": {
+    "label": "균형",
+    "help": "권장 기본값."
+   },
+   "Snappy": {
+    "label": "민첩",
+    "help": "빠르고 관성이 적음."
+   }
+  }
+ },
+ "error_boundary": {
+  "title": "문제가 발생했습니다",
+  "description": "예기치 않은 오류가 발생했습니다. 앱은 계속 진행을 시도합니다.",
+  "show_details": "기술 세부 정보 표시",
+  "reload": "다시 로드",
+  "report": "보고",
+  "email_subject": "[SmoothScroll] UI Error Report",
+  "unknown_error": "알 수 없는 오류",
+  "no_stack": "스택 추적 없음"
+ },
+ "layout": {
+  "nav_primary": "조정",
+  "nav_system": "규칙 및 시스템",
+  "more": "더보기",
+  "more_menu_title": "메뉴 및 환경설정",
+  "retry": "다시 시도",
+  "remove_game_aria": "{{name}} 제거"
+ },
+ "device_profiles": {
+  "description": "물리 마우스별(VID:PID)로 부드러운 스크롤 또는 우회를 설정합니다.",
+  "refresh": "장치 새로고침",
+  "empty": "스크롤 가능한 마우스가 감지되지 않았습니다.",
+  "disconnected": "연결 끊김",
+  "mode_aria": "{{name}} 모드",
+  "mode_default": "전역 기본값",
+  "mode_enabled": "강제 사용",
+  "mode_disabled": "우회 (원본)",
+  "remove_aria": "{{name}} 장치 설정 제거",
+  "speed_mult": "속도 배율",
+  "step_size": "보폭 크기",
+  "inherit": "전역 따름",
+  "reverse_dir": "방향 반전",
+  "reverse_on": "반전",
+  "reverse_off": "일반",
+  "loading": "입력 장치를 검색하는 중…",
+  "load_error": "입력 장치를 불러오지 못했습니다.",
+  "speed_mult_aria": "{{name}} 속도 배율",
+  "step_size_aria": "{{name}} 스텝 크기",
+  "reset_field": "전역 기본값으로 재설정",
+  "reset_speed_aria": "{{name}} 속도 배율 재설정",
+  "reset_step_aria": "{{name}} 스텝 크기 재설정",
+  "removed": "{{name}} 장치 재정의를 제거했습니다"
+ },
+ "announcement": {
+  "badge": "공지",
+  "open_link": "자세히 보기",
+  "dismiss": "공지 닫기"
+ }
+}

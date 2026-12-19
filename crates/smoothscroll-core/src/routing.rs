@@ -1,0 +1,1170 @@
+//! Pure routing: decide whether a wheel event is smoothed or passed through
+//! untouched, and resolve the effective profile/settings for it.
+//!
+//! The Windows layer gathers a small `RouteInput` (process name, monitor,
+//! modifiers, elevated/UWP flags, device key) and calls [`resolve_route`].
+//! Everything here is deterministic and unit-testable off-Windows.
+
+use crate::settings::{
+    canonical_process_key, AppSettings, EasingMode, EngineTiming, MotionMode, MotionOptions,
+    Precision, QuickScrollModifier, RespectReduceMotion, ScrollProfile, ShiftWheelBehavior,
+    WheelOutputMode, ALL_MONITORS, DEFAULT_PROFILE_ID, PROFILE_DISABLED,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+}
+
+impl Modifiers {
+    pub fn matches_quick(self, modifier: QuickScrollModifier) -> bool {
+        match modifier {
+            QuickScrollModifier::None => false,
+            QuickScrollModifier::Ctrl => self.ctrl && !self.alt && !self.shift,
+            QuickScrollModifier::Alt => self.alt && !self.ctrl && !self.shift,
+            QuickScrollModifier::Shift => self.shift && !self.ctrl && !self.alt,
+            QuickScrollModifier::CtrlAlt => self.ctrl && self.alt && !self.shift,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Axis {
+    Vertical,
+    Horizontal,
+}
+
+impl Axis {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Axis::Vertical => "vertical",
+            Axis::Horizontal => "horizontal",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputSource {
+    Wheel,
+    HighResWheel,
+    Touchpad,
+}
+
+impl InputSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InputSource::Wheel => "Wheel",
+            InputSource::HighResWheel => "HighResWheel",
+            InputSource::Touchpad => "Touchpad",
+        }
+    }
+}
+
+/// Classify raw wheel hardware from the delta pattern. Standard notched wheels
+/// report multiples of 120; high-resolution wheels and precision touchpads
+/// report finer increments. `is_touchpad_device` comes from Raw Input/HID
+/// detection when available.
+pub fn classify_input_source(delta: i32, is_touchpad_device: bool) -> InputSource {
+    if is_touchpad_device {
+        return InputSource::Touchpad;
+    }
+    let abs = delta.unsigned_abs();
+    if abs == 0 || abs % 120 == 0 {
+        InputSource::Wheel
+    } else {
+        InputSource::HighResWheel
+    }
+}
+
+/// Why an event was passed through without smoothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassReason {
+    OwnWindow,
+    Disabled,
+    AppExcluded,
+    AppProfileDisabled,
+    ProfileDisabled,
+    DeviceBypass,
+    GameMode,
+    WindowsNativeApp,
+    TargetElevated,
+    RawOutputMode,
+    HorizontalSmoothingOff,
+    TouchpadSmoothingOff,
+    CtrlPassthrough,
+    ZoomDisabled,
+    AltPassthrough,
+    NoProfile,
+}
+
+impl PassReason {
+    pub fn code(self) -> &'static str {
+        match self {
+            PassReason::OwnWindow => "own-window",
+            PassReason::Disabled => "disabled",
+            PassReason::AppExcluded => "app-excluded",
+            PassReason::AppProfileDisabled => "app-profile-disabled",
+            PassReason::ProfileDisabled => "profile-disabled",
+            PassReason::DeviceBypass => "device-bypass",
+            PassReason::GameMode => "game-mode",
+            PassReason::WindowsNativeApp => "windows-native-app",
+            PassReason::TargetElevated => "target-elevated",
+            PassReason::RawOutputMode => "raw-output",
+            PassReason::HorizontalSmoothingOff => "horizontal-smoothing-off",
+            PassReason::TouchpadSmoothingOff => "touchpad-smoothing-off",
+            PassReason::CtrlPassthrough => "ctrl-passthrough",
+            PassReason::ZoomDisabled => "zoom-disabled",
+            PassReason::AltPassthrough => "alt-passthrough",
+            PassReason::NoProfile => "no-profile",
+        }
+    }
+}
+
+/// Fully resolved configuration for one captured wheel event. Mirrors the
+/// fields the engine and platform need; profile/device overlays are already
+/// applied.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectiveConfig {
+    pub profile_id: Option<String>,
+    pub profile_name: Option<String>,
+    pub step_size_px: f64,
+    pub animation_time_ms: f64,
+    pub max_velocity: f64,
+    pub acceleration_max: f64,
+    pub tail_to_head_ratio: f64,
+    pub animation_easing: bool,
+    pub easing_mode: EasingMode,
+    pub motion_options: MotionOptions,
+    pub motion_mode: MotionMode,
+    /// True only when the event should run through the V3 native motion path.
+    pub v3_active: bool,
+    pub shift_wheel_behavior: ShiftWheelBehavior,
+    pub wheel_output_mode: WheelOutputMode,
+    pub coast_brake_on_reversal: bool,
+    pub max_speed_px_s: Option<f64>,
+    pub high_res_soft_knee_boost: f64,
+    pub high_res_grab_grace_ms: f64,
+    pub screen_span_scale: bool,
+    pub engine_timing: EngineTiming,
+    pub compositor_pacing: bool,
+    /// Multiplies target travel: quick/precise scroll, zoom sensitivity and
+    /// device speed multiplier are folded in here.
+    pub speed_scale: f64,
+    /// Screen-span normalization factor: `clamp(monitor_height_px / 1080,
+    /// 0.85, 1.35)` when enabled, otherwise 1.0. Kept separate from
+    /// `speed_scale` because the WASM applies it after the high-res soft-knee
+    /// factor (target = base * accel * soft_knee * screen_span * speed).
+    pub screen_span_factor: f64,
+    pub touchpad_acceleration_factor: f64,
+    /// Output quantization quantum: 1 (Fine), 12 (Legacy/V3), 120 (whole notches).
+    pub quantum: u32,
+    /// Emit the total travel immediately (reduce motion / animation disabled).
+    pub instant: bool,
+}
+
+impl EffectiveConfig {
+    pub fn default_from(settings: &AppSettings) -> Self {
+        Self {
+            profile_id: None,
+            profile_name: None,
+            step_size_px: settings.step_size_px,
+            animation_time_ms: settings.animation_time_ms,
+            max_velocity: settings.max_velocity,
+            acceleration_max: settings.acceleration_max,
+            tail_to_head_ratio: settings.tail_to_head_ratio,
+            animation_easing: settings.animation_easing,
+            easing_mode: settings.easing_mode,
+            motion_options: settings.motion_options.clone(),
+            motion_mode: settings.motion_mode(),
+            v3_active: false,
+            shift_wheel_behavior: settings.shift_wheel_behavior,
+            wheel_output_mode: settings.wheel_output_mode,
+            coast_brake_on_reversal: settings.coast_brake_on_reversal,
+            max_speed_px_s: settings.max_speed_px_s,
+            high_res_soft_knee_boost: settings.high_res_soft_knee_boost,
+            high_res_grab_grace_ms: settings.high_res_grab_grace_ms,
+            screen_span_scale: settings.screen_span_scale,
+            engine_timing: settings.engine_timing,
+            compositor_pacing: settings.compositor_pacing,
+            speed_scale: 1.0,
+            screen_span_factor: 1.0,
+            touchpad_acceleration_factor: settings.touchpad_acceleration_factor,
+            quantum: 12,
+            instant: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RouteFlags {
+    pub zoom: bool,
+    pub shift_converted: bool,
+    pub vertical_to_horizontal: bool,
+    pub quick_scroll: bool,
+    pub precise_scroll: bool,
+    pub discrete_wheel: bool,
+    pub high_res: bool,
+    pub touchpad: bool,
+    pub reduced_motion: bool,
+}
+
+/// Everything the router needs to know about one physical wheel event.
+#[derive(Clone, Debug)]
+pub struct RouteInput<'a> {
+    /// Process executable name, e.g. `chrome.exe` or `msedge`.
+    pub process_name: &'a str,
+    /// Monitor device name from `MONITORINFOEXW.szDevice`, e.g. `\\.\DISPLAY1`.
+    pub monitor_device_name: &'a str,
+    /// Monitor height in physical pixels (for screen-span normalization).
+    pub monitor_height_px: f64,
+    /// Raw Input device key (`vid_xxxx&pid_yyyy`) when available.
+    pub device_key: Option<&'a str>,
+    pub modifiers: Modifiers,
+    pub axis: Axis,
+    pub source: InputSource,
+    pub delta: i32,
+    /// Target window belongs to an elevated process.
+    pub target_elevated: bool,
+    /// Target is one of the built-in Windows/UWP apps with native smooth
+    /// scrolling (or `ApplicationFrameHost`).
+    pub target_windows_app: bool,
+    /// OS "reduce motion"/"show animations" preference.
+    pub os_reduce_motion: bool,
+    /// Event targets SmoothScroll's own UI (never intercept).
+    pub own_window: bool,
+}
+
+/// Result of routing one event. When `capture` is false the platform must call
+/// the next hook / let the raw event through; `pass` explains why.
+#[derive(Clone, Debug)]
+pub struct RouteDecision {
+    pub capture: bool,
+    pub pass: Option<PassReason>,
+    pub axis: Axis,
+    /// Signed input delta handed to the engine (direction already resolved and
+    /// touchpad pixel multiplier applied). Magnitude remains in wheel units.
+    pub delta: f64,
+    pub process_name: String,
+    pub source: InputSource,
+    pub effective: EffectiveConfig,
+    pub flags: RouteFlags,
+}
+
+impl RouteDecision {
+    fn pass(mut effective: EffectiveConfig, reason: PassReason, input: &RouteInput<'_>) -> Self {
+        // Populate basic fields so diagnostics can show what would have applied.
+        effective.v3_active = false;
+        effective.motion_mode = MotionMode::Legacy;
+        Self {
+            capture: false,
+            pass: Some(reason),
+            axis: input.axis,
+            delta: input.delta as f64,
+            process_name: input.process_name.to_owned(),
+            source: input.source,
+            effective,
+            flags: RouteFlags::default(),
+        }
+    }
+}
+
+/// Resolve the profile selected for `(process, monitor)`, including disabled
+/// bindings. Precedence: app+monitor > app > monitor > global.
+pub fn resolve_profile_choice<'a>(
+    settings: &'a AppSettings,
+    process_name: &str,
+    monitor_device_name: &str,
+) -> ProfileChoice<'a> {
+    let wanted = canonical_process_key(process_name);
+    let wanted_display = if wanted.is_empty() {
+        String::new()
+    } else {
+        format!("{wanted}.exe")
+    };
+
+    // 1. App + monitor binding.
+    if !wanted.is_empty() && !monitor_device_name.is_empty() {
+        if let Some(binding) = settings.app_monitor_profiles.iter().find(|p| {
+            canonical_process_key(&p.process_name) == wanted
+                && p.device_name.eq_ignore_ascii_case(monitor_device_name)
+        }) {
+            return choice_from_id(settings, &binding.profile_id);
+        }
+    }
+
+    // 2. App binding (all monitors).
+    if !wanted.is_empty() {
+        if let Some(value) = settings.app_profile_entry(&wanted_display).or_else(|| {
+            settings
+                .app_profiles
+                .iter()
+                .find(|(k, _)| canonical_process_key(k) == wanted)
+                .map(|(_, v)| v.as_str())
+        }) {
+            if value == PROFILE_DISABLED {
+                return ProfileChoice::Disabled;
+            }
+            if let Some(profile) = settings.profile_by_id(value) {
+                return ProfileChoice::Profile(profile);
+            }
+            // Unknown profile id: fall through to monitor/global like the old
+            // backend's tolerant lookup.
+        }
+    }
+
+    // 3. Monitor binding.
+    if !monitor_device_name.is_empty() {
+        if let Some(binding) = settings
+            .monitor_profiles
+            .iter()
+            .find(|m| m.device_name.eq_ignore_ascii_case(monitor_device_name))
+        {
+            if let Some(profile) = settings.profile_by_id(&binding.profile_id) {
+                return ProfileChoice::Profile(profile);
+            }
+        }
+    }
+
+    ProfileChoice::Global
+}
+
+#[derive(Clone, Debug)]
+pub enum ProfileChoice<'a> {
+    Global,
+    Profile(&'a ScrollProfile),
+    Disabled,
+}
+
+fn choice_from_id<'a>(settings: &'a AppSettings, profile_id: &str) -> ProfileChoice<'a> {
+    if profile_id == PROFILE_DISABLED {
+        ProfileChoice::Disabled
+    } else if let Some(profile) = settings.profile_by_id(profile_id) {
+        ProfileChoice::Profile(profile)
+    } else {
+        ProfileChoice::Global
+    }
+}
+
+/// Name shown in the tray panel for the selected profile.
+pub fn profile_label(settings: &AppSettings, process_name: &str, monitor_device_name: &str) -> String {
+    match resolve_profile_choice(settings, process_name, monitor_device_name) {
+        ProfileChoice::Global => "Default (global)".to_owned(),
+        ProfileChoice::Profile(p) => p.name.clone(),
+        ProfileChoice::Disabled => "Disabled (pass-through)".to_owned(),
+    }
+}
+
+/// Resolve routing for one wheel event.
+pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDecision {
+    let mut effective = EffectiveConfig::default_from(settings);
+    let mut flags = RouteFlags::default();
+
+    let device = input
+        .device_key
+        .map(|key| key.trim().to_ascii_lowercase())
+        .and_then(|key| {
+            settings
+                .device_profiles
+                .iter()
+                .find(|d| d.device_key.trim().to_ascii_lowercase() == key)
+        });
+
+    // Own UI windows are never smoothed, even when a game/app profile would
+    // otherwise capture.
+    if input.own_window {
+        return RouteDecision::pass(effective, PassReason::OwnWindow, input);
+    }
+    // Elevated targets cannot be safely injected without elevation; always
+    // pass the physical event through (the old app did the same to stay
+    // anti-cheat friendly).
+    if input.target_elevated {
+        return RouteDecision::pass(effective, PassReason::TargetElevated, input);
+    }
+
+    let device_mode = device.and_then(|d| d.enabled);
+    if device_mode == Some(false) {
+        return RouteDecision::pass(effective, PassReason::DeviceBypass, input);
+    }
+    let device_forced = device_mode == Some(true);
+
+    // Global kill switch.
+    if !settings.enabled && !device_forced {
+        return RouteDecision::pass(effective, PassReason::Disabled, input);
+    }
+
+    // Game mode: keep raw input in known games.
+    if settings.is_game(input.process_name) {
+        return RouteDecision::pass(effective, PassReason::GameMode, input);
+    }
+
+    // Built-in Windows apps with native smooth scrolling.
+    if settings.auto_disable_windows_apps
+        && input.target_windows_app
+        && !settings.force_enable_all_apps
+        && !device_forced
+    {
+        return RouteDecision::pass(effective, PassReason::WindowsNativeApp, input);
+    }
+
+    // Legacy exclusions list.
+    if !device_forced && settings.is_excluded(input.process_name) {
+        return RouteDecision::pass(effective, PassReason::AppExcluded, input);
+    }
+
+    // Resolve profile (app+monitor > app > monitor > global).
+    let profile_choice = resolve_profile_choice(settings, input.process_name, input.monitor_device_name);
+    match profile_choice {
+        ProfileChoice::Disabled if !device_forced => {
+            return RouteDecision::pass(effective, PassReason::AppProfileDisabled, input);
+        }
+        ProfileChoice::Disabled => {}
+        ProfileChoice::Profile(profile) => {
+            effective.profile_id = Some(profile.id.clone());
+            effective.profile_name = Some(profile.name.clone());
+            overlay_profile(&mut effective, profile);
+        }
+        ProfileChoice::Global => {}
+    }
+
+    // Per-device overrides (except mode, handled above).
+    if let Some(device) = device {
+        if let Some(v) = device.step_size_px {
+            effective.step_size_px = v;
+        }
+        if let Some(v) = device.animation_time_ms {
+            effective.animation_time_ms = v;
+        }
+        if let Some(v) = device.speed_multiplier {
+            effective.speed_scale *= v;
+        }
+        if let Some(v) = device.high_res_soft_knee_boost {
+            effective.high_res_soft_knee_boost = v;
+        }
+        if let Some(v) = device.high_res_grab_grace_ms {
+            effective.high_res_grab_grace_ms = v;
+        }
+        // `device.high_res_threshold` is intentionally ignored: the real WASM
+        // has no threshold field and never reads it.
+    }
+
+    // Effective direction decisions. `sign` multiplies the raw delta.
+    let device_reverse = device.and_then(|d| d.reverse_wheel_direction);
+    let device_horizontal = device.and_then(|d| d.horizontal_smoothness);
+
+    let reverse_wheel = device_reverse.unwrap_or(settings.reverse_wheel_direction);
+    let horizontal_smoothness = device_horizontal.unwrap_or(settings.horizontal_smoothness);
+    let vertical_to_horizontal = settings.converts_vertical_to_horizontal(input.process_name)
+        || effective_profile_vertical_to_horizontal(settings, &effective, input);
+    flags.vertical_to_horizontal = vertical_to_horizontal;
+
+    // Modifier handling and axis/direction resolution.
+    let mods = input.modifiers;
+    let mut axis = input.axis;
+    let mut sign: f64;
+    let mut move_axis_to_horizontal = false;
+
+    if input.axis == Axis::Vertical {
+        // Ctrl+wheel: zoom (only when Ctrl is the isolated modifier).
+        if mods.ctrl {
+            if mods.alt || mods.shift {
+                return RouteDecision::pass(effective, PassReason::CtrlPassthrough, input);
+            }
+            if settings.modifier_passthrough.ctrl {
+                return RouteDecision::pass(effective, PassReason::CtrlPassthrough, input);
+            }
+            let smooth_zoom = effective_profile_smooth_zoom(settings, &effective, input);
+            if !smooth_zoom || settings.wheel_output_mode == WheelOutputMode::Raw {
+                return RouteDecision::pass(effective, PassReason::ZoomDisabled, input);
+            }
+            let (zoom_invert, zoom_sensitivity) =
+                effective_profile_zoom(settings, &effective, input);
+            flags.zoom = true;
+            effective.speed_scale *= zoom_sensitivity.max(0.01);
+            sign = if zoom_invert { -1.0 } else { 1.0 };
+        } else if mods.alt && settings.modifier_passthrough.alt {
+            return RouteDecision::pass(effective, PassReason::AltPassthrough, input);
+        } else {
+            // Plain vertical wheel (possibly Shift / Alt / quick modifier).
+            if mods.shift && effective.shift_wheel_behavior == ShiftWheelBehavior::ConvertToHorizontal {
+                flags.shift_converted = true;
+                move_axis_to_horizontal = true;
+            } else if vertical_to_horizontal {
+                move_axis_to_horizontal = true;
+            }
+            if move_axis_to_horizontal {
+                axis = Axis::Horizontal;
+                // Wheel up (positive) maps to scrolling left, like Shift+Wheel.
+                let base = if reverse_wheel { 1.0 } else { -1.0 };
+                sign = base;
+            } else {
+                sign = if reverse_wheel { -1.0 } else { 1.0 };
+            }
+            if settings.horizontal_invert && move_axis_to_horizontal {
+                sign = -sign;
+            }
+        }
+    } else {
+        // Physical horizontal wheel / tilt wheel / touchpad horizontal.
+        if !horizontal_smoothness {
+            return RouteDecision::pass(effective, PassReason::HorizontalSmoothingOff, input);
+        }
+        sign = if settings.horizontal_invert { -1.0 } else { 1.0 };
+    }
+
+    // Touchpad requires the dedicated smoothing toggle.
+    if input.source == InputSource::Touchpad {
+        flags.touchpad = true;
+        if !settings.touchpad_smoothing_enabled {
+            return RouteDecision::pass(effective, PassReason::TouchpadSmoothingOff, input);
+        }
+        effective.speed_scale *= settings.touchpad_pixel_multiplier.max(0.01);
+    }
+    if input.source == InputSource::HighResWheel {
+        flags.high_res = true;
+    }
+
+    // Quick scroll modifier and the fixed precision modifier (Alt).
+    if input.axis == Axis::Vertical && !flags.zoom {
+        let quick = settings.quick_scroll_modifier;
+        if quick != QuickScrollModifier::None && mods.matches_quick(quick) {
+            flags.quick_scroll = true;
+            effective.speed_scale *= settings.quick_scroll_multiplier.max(0.05);
+        } else if mods.alt && !mods.ctrl && !mods.shift {
+            // Alt is the precision modifier; Alt passthrough was handled above.
+            flags.precise_scroll = true;
+            effective.speed_scale *= settings.precise_scroll_multiplier.max(0.01);
+        } else if mods.shift
+            && quick == QuickScrollModifier::Shift
+            && !mods.ctrl
+            && !mods.alt
+        {
+            flags.quick_scroll = true;
+            effective.speed_scale *= settings.quick_scroll_multiplier.max(0.05);
+        }
+    }
+
+    // Screen-span normalization: scale travel with the target monitor height.
+    // The WASM applies clamp(ctx+56, 0.85, 1.35) after the high-res soft-knee
+    // and peels other speed factors separately; keep it as its own factor.
+    if effective.screen_span_scale && input.monitor_height_px > 0.0 {
+        let ref_height = 1080.0;
+        effective.screen_span_factor =
+            (input.monitor_height_px / ref_height).clamp(0.85, 1.35);
+    }
+
+    // Output mode / compatibility switches.
+    if effective.wheel_output_mode == WheelOutputMode::Raw
+        && !flags.zoom
+        && !flags.shift_converted
+        && !vertical_to_horizontal
+    {
+        return RouteDecision::pass(effective, PassReason::RawOutputMode, input);
+    }
+    if settings.is_discrete_wheel_app(input.process_name) {
+        flags.discrete_wheel = true;
+        effective.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+    }
+
+    // Reduce motion / animation disabled → instant full travel.
+    let reduce_motion = match settings.respect_reduce_motion {
+        RespectReduceMotion::Always => true,
+        RespectReduceMotion::Never => false,
+        RespectReduceMotion::Auto => input.os_reduce_motion,
+    };
+    flags.reduced_motion = reduce_motion;
+    effective.instant = !settings.animation_time_enabled || reduce_motion;
+
+    // V3 native motion activation. Safety mode and legacy timing fall back to
+    // the legacy engine everywhere, including profiles; Pulse falls back to
+    // QuinticOut in legacy mode.
+    let mode = effective.motion_mode;
+    let v3_conditions = settings.engine_timing == EngineTiming::Windows
+        && !settings.suspend_v3_motion
+        && settings.animation_time_enabled
+        && effective.wheel_output_mode == WheelOutputMode::SmoothPulses;
+    effective.v3_active = v3_conditions && mode != MotionMode::Legacy && !effective.instant;
+    // Output quantum. `suspend_v3_motion` / legacy timing force the old 12-unit
+    // route even when Fine precision was selected (same as the real engine).
+    effective.quantum = if settings.suspend_v3_motion
+        || settings.engine_timing == EngineTiming::Legacy
+        || effective.motion_options.precision != Precision::Unit
+    {
+        12
+    } else {
+        1
+    };
+    if effective.wheel_output_mode == WheelOutputMode::PreserveWholeNotches {
+        effective.quantum = 120;
+    }
+    if !effective.v3_active {
+        effective.motion_mode = MotionMode::Legacy;
+        if effective.easing_mode == EasingMode::Pulse {
+            effective.easing_mode = EasingMode::QuinticOut;
+        }
+    }
+
+    // Effective delta handed to the engine: sign and touchpad pixel scaling.
+    let mut delta = input.delta as f64 * sign;
+    if input.source == InputSource::Touchpad {
+        delta *= settings.touchpad_pixel_multiplier.max(0.01);
+    }
+
+    RouteDecision {
+        capture: true,
+        pass: None,
+        axis,
+        delta,
+        process_name: input.process_name.to_owned(),
+        source: input.source,
+        effective,
+        flags,
+    }
+}
+
+fn overlay_profile(effective: &mut EffectiveConfig, profile: &ScrollProfile) {
+    effective.step_size_px = profile.step_size_px;
+    effective.animation_time_ms = profile.animation_time_ms;
+    effective.max_velocity = profile.max_velocity;
+    effective.acceleration_max = profile.acceleration_max;
+    effective.tail_to_head_ratio = profile.tail_to_head_ratio;
+    effective.animation_easing = profile.animation_easing;
+    effective.easing_mode = profile.easing_mode;
+    effective.motion_options = profile.motion_options.clone();
+    effective.motion_mode = motion_mode_for(&profile.motion_options, profile.easing_mode, profile.animation_easing);
+    effective.shift_wheel_behavior = profile.shift_wheel_behavior;
+    effective.wheel_output_mode = profile.wheel_output_mode;
+    effective.coast_brake_on_reversal = profile.coast_brake_on_reversal;
+    effective.max_speed_px_s = profile.max_speed_px_s;
+    effective.high_res_soft_knee_boost = profile.high_res_soft_knee_boost;
+    effective.high_res_grab_grace_ms = profile.high_res_grab_grace_ms;
+}
+
+fn motion_mode_for(
+    motion: &MotionOptions,
+    easing_mode: EasingMode,
+    animation_easing: bool,
+) -> MotionMode {
+    if motion.adaptive {
+        MotionMode::Adaptive
+    } else if motion.physics {
+        MotionMode::Physics
+    } else if animation_easing && easing_mode == EasingMode::Pulse {
+        MotionMode::Pulse
+    } else {
+        MotionMode::Legacy
+    }
+}
+
+fn selected_profile<'a>(settings: &'a AppSettings, input: &RouteInput<'_>) -> Option<&'a ScrollProfile> {
+    match resolve_profile_choice(settings, input.process_name, input.monitor_device_name) {
+        ProfileChoice::Profile(p) => Some(p),
+        _ => None,
+    }
+}
+
+fn effective_profile_vertical_to_horizontal(
+    settings: &AppSettings,
+    _effective: &EffectiveConfig,
+    input: &RouteInput<'_>,
+) -> bool {
+    selected_profile(settings, input)
+        .map(|p| p.vertical_to_horizontal)
+        .unwrap_or(false)
+}
+
+fn effective_profile_smooth_zoom(
+    settings: &AppSettings,
+    _effective: &EffectiveConfig,
+    input: &RouteInput<'_>,
+) -> bool {
+    selected_profile(settings, input)
+        .map(|p| p.smooth_zoom)
+        .unwrap_or(settings.smooth_zoom)
+}
+
+fn effective_profile_zoom(settings: &AppSettings, _effective: &EffectiveConfig, input: &RouteInput<'_>) -> (bool, f64) {
+    match selected_profile(settings, input) {
+        Some(p) => (p.zoom_invert, p.zoom_sensitivity),
+        None => (settings.zoom_invert, settings.zoom_sensitivity),
+    }
+}
+
+/// Find the binding for a process/monitor as a display string, used by the
+/// tray panel and app list.
+pub fn app_assignment_label(settings: &AppSettings, process_name: &str, monitor: Option<&str>) -> String {
+    let wanted = canonical_process_key(process_name);
+    if let Some(monitor) = monitor {
+        if let Some(binding) = settings.app_monitor_profiles.iter().find(|p| {
+            canonical_process_key(&p.process_name) == wanted
+                && p.device_name.eq_ignore_ascii_case(monitor)
+        }) {
+            return match binding.profile_id.as_str() {
+                PROFILE_DISABLED => "Disabled (pass-through)".to_owned(),
+                id => settings
+                    .profile_by_id(id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "Unknown profile".to_owned()),
+            };
+        }
+    }
+    match settings.app_profile_entry(process_name) {
+        Some(PROFILE_DISABLED) => "Disabled (pass-through)".to_owned(),
+        Some(id) => settings
+            .profile_by_id(id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Unknown profile".to_owned()),
+        None => "Default".to_owned(),
+    }
+}
+
+/// Normalize canonical app monitor binding keys for UI lists.
+pub fn app_monitor_key(process_name: &str, device_name: &str) -> String {
+    format!("{}|{}", canonical_process_key(process_name), device_name)
+}
+
+/// Set (or clear) an app+monitor binding.
+pub fn set_app_monitor_profile(
+    settings: &mut AppSettings,
+    process_name: &str,
+    device_name: &str,
+    friendly_name: &str,
+    profile_id: &str,
+) {
+    let process = canonical_process_key(process_name);
+    if process.is_empty() || device_name.trim().is_empty() {
+        return;
+    }
+    let existing = settings.app_monitor_profiles.iter_mut().find(|p| {
+        canonical_process_key(&p.process_name) == process
+            && p.device_name.eq_ignore_ascii_case(device_name)
+    });
+    if let Some(binding) = existing {
+        binding.profile_id = profile_id.to_owned();
+        binding.friendly_name = friendly_name.to_owned();
+    } else {
+        settings
+            .app_monitor_profiles
+            .push(crate::settings::AppMonitorProfile {
+                process_name: process,
+                device_name: device_name.to_owned(),
+                friendly_name: friendly_name.to_owned(),
+                profile_id: profile_id.to_owned(),
+            });
+    }
+    if !device_name.eq_ignore_ascii_case(ALL_MONITORS) && device_name != DEFAULT_PROFILE_ID {
+        // Keep the friendly name fresh if the monitor is already known.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{DeviceProfile, ScrollProfile};
+
+    fn base_input<'a>() -> RouteInput<'a> {
+        RouteInput {
+            process_name: "chrome.exe",
+            monitor_device_name: r"\\.\DISPLAY1",
+            monitor_height_px: 1080.0,
+            device_key: Some("vid_046d&pid_c52b"),
+            modifiers: Modifiers::default(),
+            axis: Axis::Vertical,
+            source: InputSource::Wheel,
+            delta: 120,
+            target_elevated: false,
+            target_windows_app: false,
+            os_reduce_motion: false,
+            own_window: false,
+        }
+    }
+
+    fn settings_with_v3() -> AppSettings {
+        let mut s = AppSettings::default();
+        s.motion_options.precision = Precision::Unit;
+        s.easing_mode = EasingMode::Pulse;
+        s
+    }
+
+    #[test]
+    fn plain_wheel_captures_and_v3_activates_for_pulse() {
+        let s = settings_with_v3();
+        let d = resolve_route(&s, &base_input());
+        assert!(d.capture);
+        assert_eq!(d.axis, Axis::Vertical);
+        assert_eq!(d.delta, 120.0);
+        assert!(d.effective.v3_active);
+        assert_eq!(d.effective.motion_mode, MotionMode::Pulse);
+    }
+
+    #[test]
+    fn kill_switch_and_game_mode_pass_through() {
+        let mut s = settings_with_v3();
+        s.enabled = false;
+        let d = resolve_route(&s, &base_input());
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::Disabled));
+
+        let mut s = settings_with_v3();
+        s.game_mode_known_apps = vec!["CHROME.EXE".into()];
+        let d = resolve_route(&s, &base_input());
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::GameMode));
+
+        s.game_mode_enabled = false;
+        assert!(resolve_route(&s, &base_input()).capture);
+    }
+
+    #[test]
+    fn windows_native_apps_auto_disable_unless_forced() {
+        let s = settings_with_v3();
+        let mut input = base_input();
+        input.target_windows_app = true;
+        let d = resolve_route(&s, &input);
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::WindowsNativeApp));
+
+        let mut forced = s.clone();
+        forced.force_enable_all_apps = true;
+        assert!(resolve_route(&forced, &input).capture);
+    }
+
+    #[test]
+    fn reverse_and_horizontal_invert_math() {
+        let mut s = settings_with_v3();
+        s.reverse_wheel_direction = true;
+        let d = resolve_route(&s, &base_input());
+        assert_eq!(d.delta, -120.0);
+
+        let mut s = settings_with_v3();
+        s.horizontal_invert = true;
+        s.horizontal_smoothness = true;
+        let mut input = base_input();
+        input.axis = Axis::Horizontal;
+        let d = resolve_route(&s, &input);
+        assert!(d.capture);
+        assert_eq!(d.delta, -120.0);
+    }
+
+    #[test]
+    fn shift_conversion_flips_vertical_to_horizontal() {
+        let mut s = settings_with_v3();
+        s.shift_wheel_behavior = ShiftWheelBehavior::ConvertToHorizontal;
+        let mut input = base_input();
+        input.modifiers.shift = true;
+        let d = resolve_route(&s, &input);
+        assert!(d.capture);
+        assert_eq!(d.axis, Axis::Horizontal);
+        assert_eq!(d.delta, -120.0);
+        assert!(d.flags.shift_converted);
+
+        s.reverse_wheel_direction = true;
+        let d = resolve_route(&s, &input);
+        assert_eq!(d.delta, 120.0);
+
+        s.horizontal_invert = true;
+        let d = resolve_route(&s, &input);
+        assert_eq!(d.delta, -120.0);
+    }
+
+    #[test]
+    fn shift_preserve_keeps_vertical_smooth() {
+        let s = settings_with_v3();
+        let mut input = base_input();
+        input.modifiers.shift = true;
+        let d = resolve_route(&s, &input);
+        assert!(d.capture);
+        assert_eq!(d.axis, Axis::Vertical);
+        assert_eq!(d.delta, 120.0);
+    }
+
+    #[test]
+    fn ctrl_zoom_requires_smooth_zoom_and_no_passthrough() {
+        let mut s = settings_with_v3();
+        let mut input = base_input();
+        input.modifiers.ctrl = true;
+        let d = resolve_route(&s, &input);
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::ZoomDisabled));
+
+        s.smooth_zoom = true;
+        let d = resolve_route(&s, &input);
+        assert!(d.capture);
+        assert!(d.flags.zoom);
+        assert_eq!(d.delta, 120.0);
+
+        s.zoom_invert = true;
+        s.zoom_sensitivity = 2.0;
+        let d = resolve_route(&s, &input);
+        assert_eq!(d.delta, -120.0);
+        assert_eq!(d.effective.speed_scale, 2.0);
+
+        s.modifier_passthrough.ctrl = true;
+        let d = resolve_route(&s, &input);
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::CtrlPassthrough));
+
+        // Ctrl+Shift is never treated as isolated zoom.
+        s.modifier_passthrough.ctrl = false;
+        input.modifiers.shift = true;
+        let d = resolve_route(&s, &input);
+        assert!(!d.capture);
+    }
+
+    #[test]
+    fn alt_is_precision_unless_passthrough_or_quick_modifier() {
+        let mut s = settings_with_v3();
+        let mut input = base_input();
+        input.modifiers.alt = true;
+        let d = resolve_route(&s, &input);
+        assert!(d.capture);
+        assert!(d.flags.precise_scroll);
+        assert!((d.effective.speed_scale - 0.35).abs() < 1e-9);
+
+        s.modifier_passthrough.alt = true;
+        let d = resolve_route(&s, &input);
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::AltPassthrough));
+
+        s.modifier_passthrough.alt = false;
+        s.quick_scroll_modifier = QuickScrollModifier::Alt;
+        s.quick_scroll_multiplier = 2.5;
+        let d = resolve_route(&s, &input);
+        assert!(d.capture);
+        assert!(d.flags.quick_scroll);
+        assert!(!d.flags.precise_scroll);
+        assert!((d.effective.speed_scale - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn horizontal_wheel_requires_horizontal_smoothness() {
+        let s = settings_with_v3();
+        let mut input = base_input();
+        input.axis = Axis::Horizontal;
+        let d = resolve_route(&s, &input);
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::HorizontalSmoothingOff));
+
+        let mut s = s;
+        s.horizontal_smoothness = true;
+        let d = resolve_route(&s, &input);
+        assert!(d.capture);
+    }
+
+    #[test]
+    fn touchpad_requires_toggle_and_applies_pixel_multiplier() {
+        let mut s = settings_with_v3();
+        let mut input = base_input();
+        input.source = InputSource::Touchpad;
+        input.delta = 24;
+        let d = resolve_route(&s, &input);
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::TouchpadSmoothingOff));
+
+        s.touchpad_smoothing_enabled = true;
+        s.touchpad_pixel_multiplier = 1.5;
+        let d = resolve_route(&s, &input);
+        assert!(d.capture);
+        assert_eq!(d.delta, 36.0);
+        assert!(d.flags.touchpad);
+    }
+
+    #[test]
+    fn profile_precedence_and_disabled() {
+        let mut s = settings_with_v3();
+        let mut p_app = ScrollProfile::default();
+        p_app.id = "p_app".into();
+        p_app.name = "App".into();
+        p_app.step_size_px = 200.0;
+        let mut p_mon = ScrollProfile::default();
+        p_mon.id = "p_mon".into();
+        p_mon.name = "Mon".into();
+        p_mon.step_size_px = 300.0;
+        let mut p_appmon = ScrollProfile::default();
+        p_appmon.id = "p_appmon".into();
+        p_appmon.name = "AppMon".into();
+        p_appmon.step_size_px = 400.0;
+        s.profiles = vec![p_app, p_mon, p_appmon];
+        s.monitor_profiles.push(crate::settings::MonitorProfile {
+            device_name: r"\\.\DISPLAY1".into(),
+            friendly_name: "Primary".into(),
+            profile_id: "p_mon".into(),
+        });
+        s.set_app_profile("chrome.exe", "p_app");
+
+        let d = resolve_route(&s, &base_input());
+        assert_eq!(d.effective.step_size_px, 200.0);
+
+        set_app_monitor_profile(
+            &mut s,
+            "chrome.exe",
+            r"\\.\DISPLAY1",
+            "Primary",
+            "p_appmon",
+        );
+        let d = resolve_route(&s, &base_input());
+        assert_eq!(d.effective.step_size_px, 400.0);
+
+        // App disabled wins over monitor profile.
+        s.set_app_profile("chrome.exe", PROFILE_DISABLED);
+        s.app_monitor_profiles.clear();
+        let d = resolve_route(&s, &base_input());
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::AppProfileDisabled));
+
+        // A monitor profile still applies to a different process.
+        let mut input = base_input();
+        input.process_name = "notepad.exe";
+        input.target_windows_app = false;
+        let d = resolve_route(&s, &input);
+        assert_eq!(d.effective.step_size_px, 300.0);
+    }
+
+    #[test]
+    fn device_profile_overlays_and_bypass() {
+        let mut s = settings_with_v3();
+        s.device_profiles.push(DeviceProfile {
+            device_key: "vid_046d&pid_c52b".into(),
+            name: "MX Master".into(),
+            enabled: None,
+            step_size_px: Some(250.0),
+            speed_multiplier: Some(1.5),
+            reverse_wheel_direction: Some(true),
+            ..DeviceProfile::default()
+        });
+        let d = resolve_route(&s, &base_input());
+        assert!(d.capture);
+        assert_eq!(d.effective.step_size_px, 250.0);
+        assert_eq!(d.effective.speed_scale, 1.5);
+        assert_eq!(d.delta, -120.0);
+
+        s.device_profiles[0].enabled = Some(false);
+        let d = resolve_route(&s, &base_input());
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::DeviceBypass));
+
+        s.device_profiles[0].enabled = Some(true);
+        s.enabled = false;
+        let d = resolve_route(&s, &base_input());
+        assert!(d.capture, "force-enabled device overrides global switch");
+    }
+
+    #[test]
+    fn safety_mode_and_legacy_timing_fall_back_to_legacy_quintic() {
+        let mut s = settings_with_v3();
+        s.suspend_v3_motion = true;
+        let d = resolve_route(&s, &base_input());
+        assert!(d.capture);
+        assert!(!d.effective.v3_active);
+        assert_eq!(d.effective.motion_mode, MotionMode::Legacy);
+        assert_eq!(d.effective.easing_mode, EasingMode::QuinticOut);
+
+        let mut s = settings_with_v3();
+        s.engine_timing = EngineTiming::Legacy;
+        s.motion_options.physics = true;
+        let d = resolve_route(&s, &base_input());
+        assert!(!d.effective.v3_active);
+        assert_eq!(d.effective.motion_mode, MotionMode::Legacy);
+
+        // Physics profile stays V3 when timing is Windows and safety off.
+        let mut s = settings_with_v3();
+        let mut p = ScrollProfile::default();
+        p.id = "p".into();
+        p.name = "Physics".into();
+        p.motion_options.physics = true;
+        p.easing_mode = EasingMode::Pulse;
+        s.profiles.push(p);
+        s.set_app_profile("chrome.exe", "p");
+        let d = resolve_route(&s, &base_input());
+        assert!(d.effective.v3_active);
+        assert_eq!(d.effective.motion_mode, MotionMode::Physics);
+    }
+
+    #[test]
+    fn reduce_motion_and_animation_toggle_make_instant() {
+        let mut s = settings_with_v3();
+        let mut input = base_input();
+        input.os_reduce_motion = true;
+        let d = resolve_route(&s, &input);
+        assert!(d.capture);
+        assert!(d.effective.instant);
+        assert!(!d.effective.v3_active);
+        assert!(!d.flags.reduced_motion || d.effective.instant);
+
+        s.respect_reduce_motion = RespectReduceMotion::Never;
+        let d = resolve_route(&s, &input);
+        assert!(!d.effective.instant);
+        assert!(d.effective.v3_active);
+
+        s.animation_time_enabled = false;
+        let d = resolve_route(&s, &input);
+        assert!(d.effective.instant);
+        assert!(!d.effective.v3_active);
+    }
+
+    #[test]
+    fn raw_output_mode_passes_unless_conversion_active() {
+        let mut s = settings_with_v3();
+        s.wheel_output_mode = WheelOutputMode::Raw;
+        let d = resolve_route(&s, &base_input());
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::RawOutputMode));
+
+        s.vertical_to_horizontal_apps = vec!["chrome.exe".into()];
+        let d = resolve_route(&s, &base_input());
+        assert!(d.capture);
+        assert_eq!(d.axis, Axis::Horizontal);
+        assert_eq!(d.delta, -120.0);
+    }
+
+    #[test]
+    fn discrete_wheel_app_gets_whole_notch_output() {
+        let mut s = settings_with_v3();
+        s.discrete_wheel_apps = vec!["reaper.exe".into()];
+        let mut input = base_input();
+        input.process_name = "reaper.exe";
+        let d = resolve_route(&s, &input);
+        assert!(d.capture);
+        assert!(d.flags.discrete_wheel);
+        assert_eq!(d.effective.wheel_output_mode, WheelOutputMode::PreserveWholeNotches);
+    }
+
+    #[test]
+    fn elevated_and_own_window_always_pass() {
+        let s = settings_with_v3();
+        let mut input = base_input();
+        input.target_elevated = true;
+        let d = resolve_route(&s, &input);
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::TargetElevated));
+
+        let mut input = base_input();
+        input.own_window = true;
+        let d = resolve_route(&s, &input);
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::OwnWindow));
+    }
+
+    #[test]
+    fn screen_span_scale_and_span_bounds() {
+        let mut s = settings_with_v3();
+        s.screen_span_scale = true;
+        let mut input = base_input();
+        input.monitor_height_px = 2160.0;
+        let d = resolve_route(&s, &input);
+        assert!((d.effective.screen_span_factor - 1.35).abs() < 1e-9);
+        assert_eq!(d.effective.speed_scale, 1.0);
+        input.monitor_height_px = 4000.0;
+        let d = resolve_route(&s, &input);
+        assert!((d.effective.screen_span_factor - 1.35).abs() < 1e-9);
+        input.monitor_height_px = 500.0;
+        let d = resolve_route(&s, &input);
+        assert!((d.effective.screen_span_factor - 0.85).abs() < 1e-9);
+        // 1200/1080 = 1.111... stays inside the clamp and is applied linearly.
+        input.monitor_height_px = 1200.0;
+        let d = resolve_route(&s, &input);
+        assert!((d.effective.screen_span_factor - (1200.0 / 1080.0)).abs() < 1e-9);
+    }
+}

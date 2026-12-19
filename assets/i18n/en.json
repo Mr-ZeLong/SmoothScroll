@@ -1,0 +1,804 @@
+{
+  "motion_v3": {
+    "suspend": "Safety mode · Legacy everywhere",
+    "suspend_desc": "Temporarily suspend all V3 motion, including app and monitor profiles, while retaining your choices. Compositor pacing returns to the legacy timer after restart.",
+    "suspend_active": "Safety mode is active. Engine V3 choices below are saved preferences, not active native motion. A/B remains an independent simulation. Pulse falls back to QuinticOut.",
+    "title": "Engine V3",
+    "description": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported Windows continuous wheel routes only.",
+    "incompatible": "This route uses a legacy scheduler, instant scrolling or compatibility output. V3 motion is inactive.",
+    "mode": "Motion engine",
+    "mode_desc": "Choose the base algorithm; additional options are independent.",
+    "mode_legacy": "Legacy",
+    "mode_pulse": "Pulse",
+    "mode_physics": "Physics",
+    "mode_adaptive": "Adaptive",
+    "pulse_desc": "Normalized Pulse easing shapes the beginning and end of wheel motion.",
+    "precision": "Output precision",
+    "precision_desc": "Fine output uses 1 wheel unit; some apps require larger pulses. Legacy keeps the old route; 12 units explicitly opts into V3.",
+    "precision_legacy": "Legacy (12)",
+    "precision_fine": "Fine (1)",
+    "precision_explicit": "V3 (12)",
+    "reversal": "Responsive reversal",
+    "reversal_desc": "Cancel remaining travel in the opposite direction on the affected axis. Always on in Physics and Adaptive.",
+    "cadence": "Detent cadence",
+    "cadence_desc": "Use wheel report timing for acceleration. Physics and Adaptive already use cadence.",
+    "pacing": "Compositor / VSync",
+    "pacing_desc": "Use Windows compositor pacing with automatic timer fallback. Quit and reopen the app to apply.",
+    "pacing_status": "Active pacing worker",
+    "refresh": "Refresh",
+    "environment_override": "A launch environment override controls pacing; the saved choice is not active.",
+    "restart_required": "Saved choice differs from startup. Quit and reopen to apply.",
+    "worker_legacy": "Legacy timer",
+    "worker_compositor-aware": "Compositor-aware",
+    "worker_legacy-fallback": "Legacy fallback",
+    "worker_initializing": "Initializing",
+    "worker_unknown": "Unavailable",
+    "compare": "A/B motion comparison",
+    "compare_desc": "Same simulated wheel input and speed settings, at a logical 120 Hz. Visual travel uses a shared scale. A Legacy side uses the current non-Pulse curve (QuinticOut if Pulse was selected). Native hooks, app compatibility and display pacing are not measured. No settings are saved.",
+    "side_a": "A · Reference",
+    "side_b": "B · Candidate",
+    "scenario": "Input scenario",
+    "demo_single": "Single detent",
+    "demo_rolling": "Repeated scrolling",
+    "demo_reversal": "Direction reversal",
+    "demo_flick": "Accelerating flick",
+    "include_advanced": "Include current V3 precision, reversal, cadence and momentum on non-Legacy sides",
+    "first_output": "First output",
+    "settle": "Settle",
+    "net_units": "Net wheel units",
+    "compare_error": "Could not initialize the comparison. Try again.",
+    "play": "Play comparison",
+    "reset_preview": "Reset preview",
+    "description_cross_platform": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported continuous wheel routes.",
+    "output_rows": "Output rows",
+    "pacing_worker": "Active pacing worker",
+    "legacy_desc": "Classic easing curves (Cubic/Quintic/Exponential) with 12-unit output — the original behaviour."
+  },
+  "app": {
+    "title": "SmoothScroll",
+    "tagline_on": "Smooth scrolling is active",
+    "tagline_off": "Native scrolling is active"
+  },
+  "section": {
+    "scrolling": "Scrolling",
+    "animation": "Animation",
+    "direction": "Direction",
+    "behavior": "Behavior",
+    "excluded_apps": "Excluded apps",
+    "monitor_profiles": "Monitor profiles",
+    "profiles": "Scroll profiles",
+    "app_profiles": "Per-app assignments",
+    "language": "Language",
+    "theme": "Appearance",
+    "touchpad": "Precision touchpad",
+    "game_mode": "Game mode",
+    "about": "About",
+    "advanced_scroll": "Advanced scroll",
+    "device_profiles": "Per-device profiles"
+  },
+  "sidebar": {
+    "tabs_aria": "Settings tabs"
+  },
+  "permission": {
+    "title": "Accessibility access required",
+    "body": "SmoothScroll needs Accessibility permission to capture mouse-wheel events and re-emit them with smooth animation. Open System Settings → Privacy & Security → Accessibility and toggle SmoothScroll on.",
+    "macos_subtitle": "SmoothScroll needs Accessibility permission",
+    "macos_body": "Open System Settings → Privacy & Security → Accessibility and toggle SmoothScroll on. This allows SmoothScroll to capture and smooth your mouse wheel events.",
+    "windows_subtitle": "SmoothScroll needs Accessibility permission",
+    "open": "Open System Settings",
+    "check_now": "I just granted it — check now",
+    "checking": "Checking...",
+    "still_denied": "Still not granted. Make sure SmoothScroll is toggled ON in System Settings.",
+    "polling": "Watching for permission. I'll continue automatically once granted.",
+    "linux_checking": "Checking system requirements...",
+    "linux_retry": "Check Again After Setup",
+    "linux_retry_hint": "After running the commands above, click 'Check Again'",
+    "linux_uinput_title": "Permission Access Required",
+    "linux_uinput_body": "SmoothScroll needs access to /dev/uinput for scroll smoothing.\n\nRun the following commands and log out:\n\n  sudo gpasswd -a $USER input\n  sudo bash -c 'echo \"KERNEL==\\\"uinput\\\", GROUP=\\\"input\\\", MODE=\\\"0660\\\", OPTIONS+=\\\"static_node=uinput\\\"\" > /etc/udev/rules.d/99-smoothscroll.rules'\n  sudo udevadm control --reload-rules\n\nAfter logging back in, restart SmoothScroll.",
+    "linux_uinput_hint": "After running the commands above, log out and back in, then restart SmoothScroll.",
+    "linux_uinput_subtitle": "SmoothScroll needs access to /dev/uinput",
+    "linux_wayland_subtitle": "Wayland is primary and requires /dev/uinput and /dev/input/event* access",
+    "linux_x11_subtitle": "Running on X11 (compatibility fallback)",
+    "linux_flatpak_title": "Flatpak Not Supported",
+    "linux_flatpak_subtitle": "SmoothScroll cannot run in a Flatpak sandbox",
+    "linux_flatpak_body": "Flatpak sandbox blocks access to /dev/uinput which is required for scroll interception. Please install SmoothScroll from .deb or .AppImage instead.",
+    "linux_flatpak_hint": "Please install SmoothScroll from .deb or .AppImage instead.",
+    "platform_error": "Unable to check platform status. Please restart SmoothScroll.",
+    "session_label": "Session:",
+    "wayland_hint": "Primary display server — needs /dev/uinput + /dev/input/event*",
+    "linux_uinput_ok": "/dev/uinput: Ready",
+    "linux_uinput_denied": "/dev/uinput: Permission denied",
+    "linux_evdev_ok": "/dev/input/event*: Ready",
+    "linux_evdev_denied": "/dev/input/event*: Permission denied",
+    "linux_grant_pkexec": "Grant Permissions (pkexec)",
+    "linux_relogin_hint": "Rule installed. Log out and back in if group membership has not refreshed yet, then click Check Again.",
+    "linux_pkexec_missing": "pkexec is not installed on this system. Run the manual commands above in a terminal.",
+    "linux_pkexec_cancelled": "Authentication was cancelled. You can retry or run the manual commands above.",
+    "linux_pkexec_failed": "Automatic setup failed: {{error}}",
+    "linux_x11_hint": "Uses X11 compatibility fallback",
+    "linux_input_group_ok": "input group: Member",
+    "linux_input_group_missing": "input group: Not a member",
+    "linux_udev_rule_ok": "udev rule: Installed",
+    "linux_udev_rule_missing": "udev rule: Missing",
+    "linux_group_relogin_hint": "Log out and back in for group changes to apply.",
+    "linux_manual_commands_label": "Manual terminal setup",
+    "linux_copy_commands": "Copy commands",
+    "linux_copied": "Copied",
+    "linux_technical_details": "Technical details",
+    "linux_pkexec_helper": "Opens system authentication dialog"
+  },
+  "feel": {
+    "anim": {
+      "snappy": "snappy",
+      "balanced": "balanced",
+      "glide": "glide",
+      "dreamy": "dreamy"
+    },
+    "step": {
+      "fine": "fine",
+      "standard": "standard",
+      "bold": "bold",
+      "huge": "huge"
+    },
+    "accel": {
+      "flat": "flat",
+      "gentle": "gentle",
+      "responsive": "responsive",
+      "aggressive": "aggressive"
+    }
+  },
+  "cheatsheet": {
+    "title": "Keyboard shortcuts",
+    "toggle": "Show / hide this sheet",
+    "toggle_alt": "Same — alternative",
+    "toggle_smoothing": "Toggle smooth scrolling on/off",
+    "close": "Close dialogs / this sheet",
+    "tab": "Move focus between controls",
+    "space_slider": "Toggle slider value (when focused)",
+    "arrows": "Adjust slider step-by-step",
+    "hint": "Press ? anywhere to open this sheet"
+  },
+  "whatsnew": {
+    "title": "What's new",
+    "dismiss": "Got it",
+    "version_label": "Version {{version}}",
+    "tagline": "Here's what changed since you last opened SmoothScroll.",
+    "view_changelog": "View full changelog",
+    "section_added": "Added",
+    "section_fixed": "Fixed",
+    "section_performance": "Performance",
+    "section_changed": "Changed",
+    "minor_fixes_only": "Some bug fixes and small improvements."
+  },
+  "backup": {
+    "title": "Backup & restore",
+    "description": "Export your settings to a JSON file or restore from a backup. Useful when moving to a new machine.",
+    "export": "Export settings",
+    "import": "Import settings",
+    "exported_to": "Settings exported to {{path}}",
+    "export_error": "Could not export settings.",
+    "imported": "Settings imported. Reloading…",
+    "import_error": "Could not parse backup file. Make sure it was exported from SmoothScroll.",
+    "confirm_import": "Import will overwrite your current settings. Continue?",
+    "write_locked_title": "Settings writes are locked",
+    "write_locked_future_schema": "Your settings file on disk uses a newer schema version. Automatic saves are paused to avoid overwriting it.",
+    "write_locked_corrupt": "Your settings file on disk could not be parsed and was backed up. Automatic saves are paused until you reset or unlock.",
+    "write_locked_backup": "Backup saved to: {{path}}",
+    "reset_and_unlock": "Reset to defaults & unlock",
+    "unlock_keep_current": "Keep current & unlock",
+    "unlocked": "Settings unlocked and saved.",
+    "unlock_error": "Could not unlock settings file.",
+    "reset_confirm_prompt": "This will replace your settings with defaults and unlock saving. Continue?",
+    "reset_confirm_action": "Confirm reset",
+    "import_disabled_write_locked": "Unlock or reset settings above before importing a backup.",
+    "import_write_locked_error": "Settings are write-locked. Unlock or reset them above before importing.",
+    "import_save_error": "Backup file is valid, but saving settings failed."
+  },
+  "apppicker": {
+    "title": "Pick an app",
+    "search": "Search running apps…",
+    "empty": "No matches. Try a different name.",
+    "loading": "Loading running apps…",
+    "refresh": "Refresh"
+  },
+  "onboarding_intro": {
+    "title": "Welcome to SmoothScroll",
+    "body": "We'll get your wheel feeling buttery smooth in under a minute. Pick a path below.",
+    "just_smooth": "Just smooth it (recommended)",
+    "guided": "Tune it for me (3 quick steps)",
+    "skip": "Skip — I'll configure later"
+  },
+  "stats": {
+    "title": "Your stats (local only)",
+    "description": "These numbers stay on your device. Nothing is uploaded.",
+    "sessions": "Sessions",
+    "using_for": "Using for",
+    "reset": "Reset stats",
+    "confirm_reset": "This will clear all locally-stored statistics. Continue?",
+    "today": "Today's Scroll Stats",
+    "distance": "Distance",
+    "active_time": "Active",
+    "notches": "Notches",
+    "top_apps": "Top Apps",
+    "peak_velocity": "Peak velocity",
+    "profile_switches": "Profile switches",
+    "notches_sec": "notches/sec"
+  },
+  "battery": {
+    "low_hint": "Battery is low. Smooth scrolling adds a small CPU cost — consider turning it off temporarily."
+  },
+  "tabs": {
+    "scroll": {
+      "label": "Scroll",
+      "title": "Scroll",
+      "description": "Turn smooth scrolling on and pick how it feels."
+    },
+    "devices": {
+      "label": "Devices",
+      "title": "Input devices",
+      "description": "Keyboard and touchpad smoothing."
+    },
+    "advanced": {
+      "label": "Advanced",
+      "title": "Advanced",
+      "description": "Fine-tune scroll distance, speed, easing, direction, and zoom."
+    },
+    "apps": {
+      "label": "Apps",
+      "title": "Per-app",
+      "description": "Profiles and exclusions tailored to specific applications."
+    },
+    "behavior": {
+      "label": "Behavior",
+      "title": "Behavior",
+      "description": "App behavior, hotkeys, and reduce-motion."
+    },
+    "about": {
+      "label": "About",
+      "title": "About",
+      "description": "Version, updates, and logs."
+    },
+    "gamemode": {
+      "label": "Game mode",
+      "title": "Game mode",
+      "description": "Auto-disable smooth scrolling for known games."
+    },
+    "stats": {
+      "label": "Stats",
+      "title": "Scroll Statistics",
+      "description": "Daily scroll analytics and per-app breakdown."
+    }
+  },
+  "presets": {
+    "slow": "Slow",
+    "default": "Default",
+    "fast": "Fast",
+    "snappy": "Snappy",
+    "mac_like": "Mac-like",
+    "linear": "Linear",
+    "office": "Office",
+    "design": "Design",
+    "reading": "Reading",
+    "slow_desc": "Short, slow glide that is easy to follow",
+    "default_desc": "Recommended for most people",
+    "fast_desc": "Moves further with smooth momentum",
+    "snappy_desc": "Far and quick, stops crisply — great for code",
+    "mac_like_desc": "Gentle macOS-style glide for browsing",
+    "linear_desc": "No acceleration, every notch moves the same",
+    "office_desc": "Steady steps for Word, Excel, and PDFs",
+    "design_desc": "Small, precise steps for Figma and Photoshop",
+    "reading_desc": "Soft, small steps for long articles and e-books",
+    "custom": "Custom settings",
+    "custom_hint": "Adjust in {{tab}}",
+    "currently": "Currently: {{preset}}"
+  },
+  "settings": {
+    "step_size": {
+      "title": "Step size",
+      "desc": "Pixels scrolled per wheel notch"
+    },
+    "anim_time": {
+      "title": "Animation time",
+      "desc": "How long each scroll movement lasts"
+    },
+    "max_velocity": {
+      "title": "Max velocity",
+      "desc": "Maximum scroll speed before acceleration reaches its peak"
+    },
+    "accel_max": {
+      "title": "Max acceleration",
+      "desc": "Cap on the acceleration multiplier"
+    },
+    "tail_ratio": {
+      "title": "Tail to head ratio",
+      "desc": "Higher values give a sharper ease-out curve"
+    },
+    "easing_toggle": {
+      "title": "Smooth easing",
+      "desc": "Apply easing curve to each scroll movement"
+    },
+    "easing_curve": {
+      "title": "Easing curve",
+      "desc": "Shape of the deceleration curve",
+      "preview": "Preview",
+      "ExponentialOut": "Exponential Out",
+      "CubicOut": "Cubic Out",
+      "QuinticOut": "Quintic Out (default)",
+      "Linear": "Linear",
+      "Pulse": "Pulse (Windows)",
+      "Physics": "Physics",
+      "PhysicsDescription": "Native Windows motion with bounded rolling and settling. Overrides the easing curve while enabled.",
+      "Flick": "Flick momentum",
+      "FlickDescription": "A short accelerating detent gesture may add limited travel. Requires Physics or Adaptive.",
+      "Adaptive": "Adaptive",
+      "AdaptiveDescription": "Uses Pulse for isolated or slow detents and Physics for rolling or high-resolution input. Applies to supported Windows routes only.",
+      "LegacyMotion": "Use legacy motion",
+      "PulseCrossPlatform": "Pulse",
+      "PhysicsDescriptionCrossPlatform": "Physics-based motion with bounded rolling and settling. Overrides the easing curve while enabled.",
+      "AdaptiveDescriptionCrossPlatform": "Uses Pulse for isolated or slow detents and Physics for rolling or high-resolution input."
+    },
+    "reverse_wheel": {
+      "title": "Reverse direction",
+      "desc": "Invert the scroll direction (natural-style)"
+    },
+    "horizontal_smoothness": {
+      "title": "Smooth horizontal wheel",
+      "desc": "Apply smoothing to physical horizontal or tilt-wheel input"
+    },
+    "shift_wheel_conversion": {
+      "title": "Convert Shift + Wheel to horizontal",
+      "desc": "Explicitly remap vertical Shift + Wheel to horizontal scrolling"
+    },
+    "wheel_output_mode": {
+      "title": "Wheel compatibility",
+      "desc": "Choose smooth pulses, whole wheel steps, or native input",
+      "smooth": "Smooth pulses",
+      "notches": "Preserve whole wheel steps",
+      "raw": "Native/raw"
+    },
+    "preserve_wheel_shortcuts": {
+      "title": "Preserve app wheel shortcuts",
+      "desc": "Smooth Ctrl, Shift, and Alt wheel actions without changing their shortcuts"
+    },
+    "horizontal_invert": {
+      "title": "Invert horizontal direction",
+      "desc": "Flip the direction of horizontal scrolling"
+    },
+    "smooth_zoom": {
+      "title": "Smooth zoom",
+      "desc": "Apply smoothing to Ctrl+Wheel zoom in design apps"
+    },
+    "zoom_invert": {
+      "title": "Invert zoom direction",
+      "desc": "Scroll up to zoom out"
+    },
+    "global_hotkey": {
+      "title": "Global hotkey",
+      "desc": "Press the chosen combination anywhere to toggle smooth scrolling"
+    },
+    "hotkey_accelerator": {
+      "title": "Hotkey combination",
+      "desc": "Click and press the keys you want to use",
+      "press": "Press a key combination…",
+      "empty": "Click to record",
+      "aria": "Hotkey combination input",
+      "saved": "Hotkey saved"
+    },
+    "start_with_os": {
+      "title": "Start with Windows",
+      "desc": "Launch SmoothScroll on login"
+    },
+    "start_minimized": {
+      "title": "Start minimized to tray",
+      "desc": "Hide the settings window on launch"
+    },
+    "theme": {
+      "title": "Theme",
+      "desc": "Light, dark, or follow the system",
+      "Light": "Light",
+      "Dark": "Dark",
+      "System": "System"
+    },
+    "auto_disable_windows_apps": {
+      "title": "Auto-disable in Windows apps",
+      "desc": "Pause smooth scrolling in built-in Windows apps that already have native smooth scrolling. SmoothScroll will resume automatically when you switch away."
+    },
+    "force_enable_all": {
+      "title": "Force Smooth on All Apps",
+      "desc": "Override auto-disable for Windows native apps"
+    },
+    "reduce_motion": {
+      "title": "Respect system Reduce Motion",
+      "desc": "When the system requests reduced motion, scroll becomes instant instead of smooth",
+      "auto": "Auto (follow system)",
+      "always": "Always instant",
+      "never": "Always smooth",
+      "status_on": "OS Reduce Motion: ON",
+      "status_off": "OS Reduce Motion: OFF"
+    },
+    "reset_to_default": "Reset to default",
+    "touchpad": {
+      "detected": "Detected",
+      "source": {
+        "Wheel": "Mouse wheel",
+        "HighResWheel": "High-resolution wheel",
+        "Touchpad": "Precision touchpad"
+      },
+      "enable": {
+        "title": "Smooth touchpad scrolling",
+        "desc": "Turn off to use the application's native touchpad behavior."
+      },
+      "pixel_multiplier": {
+        "title": "Pixel multiplier",
+        "desc": "Scale raw pixel deltas from the touchpad"
+      },
+      "acceleration": {
+        "title": "Acceleration factor",
+        "desc": "Boost large flicks. 0 disables acceleration."
+      }
+    },
+    "zoom_sensitivity": {
+      "title": "Zoom sensitivity",
+      "desc": "Scale Ctrl+Wheel zoom speed"
+    },
+    "coast_brake": {
+      "title": "Coast brake on reversal",
+      "desc": "Stop active coasting momentum cleanly when reversing wheel direction after a brief pause"
+    },
+    "max_speed_cap": {
+      "title": "Max output speed cap",
+      "desc": "Cap peak smoothed scroll speed and decelerate smoothly above the ceiling",
+      "unlimited": "Unlimited"
+    },
+    "high_res_soft_knee": {
+      "title": "High-res soft-knee boost",
+      "desc": "Keep micro-movements 1:1 while smoothly boosting fast flicks on high-resolution mice"
+    },
+    "high_res_grab_grace": {
+      "title": "High-res stop grace",
+      "desc": "Drain residual coast tail cleanly when lifting off a high-resolution wheel"
+    },
+    "screen_span_scale": {
+      "title": "Screen-span normalization",
+      "desc": "Scale scroll step distance proportionally to display height"
+    },
+    "precise_scroll_mult": {
+      "title": "Precise scroll multiplier",
+      "desc": "Speed factor when holding the precision modifier"
+    },
+    "quick_scroll_mult": {
+      "title": "Quick scroll multiplier",
+      "desc": "Speed factor when holding the quick-scroll modifier"
+    },
+    "quick_scroll_modifier": {
+      "title": "Quick scroll modifier",
+      "desc": "Modifier key held to apply the quick-scroll multiplier",
+      "none": "None (disabled)",
+      "ctrl": "Ctrl",
+      "alt": "Alt",
+      "shift": "Shift",
+      "ctrl_alt": "Ctrl + Alt"
+    }
+  },
+  "excluded": {
+    "empty": "No apps excluded. Smooth scrolling is active everywhere.",
+    "add": "Add app",
+    "remove_aria": "Remove {{name}}",
+    "added": "{{name}} added to excluded apps",
+    "removed": "{{name}} removed from excluded apps",
+    "dialog": {
+      "title": "Exclude an app",
+      "desc": "Pick a running app or type its process name (without .exe).",
+      "filter": "Filter…",
+      "manual": "Or type process name…",
+      "manual_button": "Add",
+      "cancel": "Cancel",
+      "scanning": "Scanning processes…",
+      "no_match": "No matching processes."
+    }
+  },
+  "profiles": {
+    "description": "Custom scroll settings you can assign to specific apps.",
+    "empty": "No custom profiles yet. Create one to fine-tune scroll behavior per app.",
+    "create": "Create profile",
+    "created": "Profile \"{{name}}\" created",
+    "deleted": "Profile \"{{name}}\" deleted",
+    "saved": "Profile \"{{name}}\" saved",
+    "delete_confirm": "Delete profile \"{{name}}\"?",
+    "delete_confirm_desc": "This profile will be removed permanently. Apps assigned to it must be unassigned first.",
+    "delete": "Delete",
+    "name_required": "Profile name is required",
+    "edit_aria": "Edit {{name}}",
+    "delete_aria": "Delete {{name}}",
+    "edit_title": "Edit profile: {{name}}",
+    "assigned_to": "Assigned to {{count}} app",
+    "assigned_to_plural": "Assigned to {{count}} apps",
+    "unassigned": "Not assigned to any app",
+    "create_dialog": {
+      "title": "Create profile",
+      "desc": "Give your new profile a name. You can edit its settings next.",
+      "placeholder": "e.g. Fast, Mac-like, Slow Reading"
+    },
+    "field": {
+      "name": "Profile name",
+      "name_desc": "A friendly label shown in the app list"
+    },
+    "suggest": {
+      "title": "Suggested for {{category}}",
+      "disable": "Disable smoothing",
+      "custom_preset": "Custom preset ({{step}}px, {{ms}}ms)",
+      "use": "Use suggestion",
+      "pick_manually": "Pick manually"
+    },
+    "preset": "Apply preset",
+    "preset_desc": "Override feel with a one-click preset. Adjust sliders below for fine control.",
+    "apply_preset": "Apply preset…",
+    "apply_preset_confirm_title": "Replace current settings?",
+    "apply_preset_confirm_body": "This will overwrite step size, animation time, max velocity, and acceleration max.",
+    "apply_preset_confirm": "Replace"
+  },
+  "app_profiles": {
+    "description": "Choose how SmoothScroll behaves in specific apps. A binding on one monitor overrides the app's binding; the app's binding overrides the monitor's; the monitor's overrides the global default.",
+    "empty": "No per-app overrides. All apps use your global settings.",
+    "assign": "Assign app",
+    "assigned": "{{name}} → {{profile}}",
+    "removed": "Removed override for {{name}}",
+    "remove_aria": "Remove override for {{name}}",
+    "disabled": "Disabled (pass-through)",
+    "unknown_profile": "Unknown profile",
+    "dialog": {
+      "title": "Assign profile to app",
+      "desc": "Pick the profile to use, then choose which app to assign it to.",
+      "select_profile": "Profile to assign",
+      "select_monitor": "Monitor",
+      "all_monitors": "All monitors",
+      "manual_unix": "Or type process name (e.g. firefox)…"
+    },
+    "vertical_to_horizontal_aria": "Convert vertical scroll to horizontal for {{name}}",
+    "vertical_to_horizontal_title": "Vertical to horizontal",
+    "vertical_to_horizontal_desc": "Map vertical wheel input to horizontal scrolling in this app",
+    "select_profile_aria": "Scroll profile for {{name}}"
+  },
+  "monitor_profiles": {
+    "description": "Assign a scroll profile to each monitor. When you move to a different monitor, SmoothScroll switches automatically.",
+    "global_default": "Global default",
+    "select_profile_aria": "Scroll profile for {{name}}"
+  },
+  "game_mode": {
+    "auto_disable": "Auto-disable in games",
+    "status_label": "Status",
+    "status_active": "🎮 Active — smooth scrolling paused",
+    "status_inactive": "Inactive",
+    "known_games": "Known games",
+    "search_placeholder": "Search games or type a .exe name…",
+    "loading": "Scanning apps…",
+    "empty_state": "No match? Type the .exe name and press Enter.",
+    "search_placeholder_unix": "Search games or type a process name…",
+    "empty_state_unix": "No match? Type the process name and press Enter."
+  },
+  "errors": {
+    "autostart_failed": "Failed to change autostart setting",
+    "hotkey_toggle_failed": "Failed to toggle hotkey",
+    "hotkey_save_failed": "Failed to save hotkey combination",
+    "excluded_add_failed": "Failed to add app to excluded list",
+    "excluded_remove_failed": "Failed to remove app from excluded list",
+    "profile_create_failed": "Failed to create profile",
+    "profile_in_use": "Cannot delete: profile is assigned to {{count}} app",
+    "profile_in_use_plural": "Cannot delete: profile is assigned to {{count}} apps",
+    "app_profile_assign_failed": "Failed to assign profile to app",
+    "app_profile_remove_failed": "Failed to remove app override",
+    "save_failed": "Failed to save settings. Changes are kept in memory but won't persist.",
+    "save_ok_hotkey_failed": "Settings were saved, but the global hotkey could not be registered: {{error}}",
+    "profile_update_failed": "Failed to save profile",
+    "profile_delete_failed": "Failed to delete profile",
+    "game_mode_add_failed": "Failed to add game",
+    "game_mode_remove_failed": "Failed to remove game",
+    "open_logs_failed": "Could not open log folder"
+  },
+  "language": {
+    "select_label": "Display language",
+    "en": "English",
+    "vi": "Tiếng Việt",
+    "zh": "中文",
+    "fr": "Français",
+    "de": "Deutsch",
+    "hi": "हिन्दी",
+    "id": "Indonesia",
+    "it": "Italiano",
+    "ja": "日本語",
+    "ko": "한국어",
+    "pt-BR": "Português (Brasil)",
+    "es": "Español",
+    "tr": "Türkçe",
+    "ru": "Русский"
+  },
+  "common": {
+    "loading_settings": "Loading settings…",
+    "load_failed": "Failed to load settings: {{error}}",
+    "cancel": "Cancel",
+    "save": "Save",
+    "add": "Add",
+    "close": "Close",
+    "load_failed_generic": "Failed to load settings. Please try again."
+  },
+  "about": {
+    "version": "Version",
+    "author": "Author",
+    "open_logs": "Open log folder",
+    "rerun_setup": "Re-run setup wizard",
+    "homepage": "Homepage",
+    "homepage_url": "https://github.com/quangtruong2003/SmoothScroll",
+    "updates": "Updates",
+    "check_now": "Check now",
+    "checking": "Checking…",
+    "up_to_date": "You are running the latest version.",
+    "update_available": "Update available: v{{version}}",
+    "install_now": "Install now",
+    "downloading": "Downloading… {{pct}}%",
+    "ready_to_restart": "Update installed. Restart to apply.",
+    "restart_now": "Restart now",
+    "show_release_notes": "Show release notes",
+    "update_check_failed": "Could not check for updates. Please try again.",
+    "update_install_failed": "Could not install the update. Please try again."
+  },
+  "support": {
+    "title": "Support this project",
+    "description": "Thanks for using SmoothScroll. If you find it useful, you can buy me a coffee:",
+    "buy_me_a_coffee": "Buy me a coffee",
+    "or_bank_transfer": "Or transfer directly:",
+    "bank_account": "Account",
+    "bank_name": "Bank",
+    "copy_account": "Copy account number",
+    "copied_toast": "Account number copied",
+    "copy_failed": "Could not copy. Manual: {{account}}",
+    "qr_load_failed": "Could not load QR",
+    "qr_zoom_title": "Scan to transfer",
+    "qr_alt": "VietQR for bank transfer",
+    "donate_button": "Tap here to donate",
+    "bank_vietnam": "Vietnam bank"
+  },
+  "forced_update": {
+    "title": "Update required",
+    "description": "A new version is available. You must update SmoothScroll to continue using it. (Current: v{{current}} → New: v{{latest}})",
+    "unknown_version": "?",
+    "notes_heading": "What's new",
+    "install": "Download & install",
+    "downloading": "Downloading… {{pct}}%",
+    "downloading_btn": "Downloading…",
+    "installed_btn": "Installed",
+    "restarting": "Update installed. Restarting…",
+    "quit": "Quit app",
+    "skip": "Skip (trusted device)",
+    "error": "Update failed: {{message}}",
+    "error_generic": "Update failed. Please try again."
+  },
+  "tray": {
+    "quick_access": "Quick Access",
+    "smooth_scrolling": "Smooth Scrolling",
+    "start_with_windows": "Start with Windows",
+    "start_with_macos": "Start at Login",
+    "start_with_system": "Start with system",
+    "start_minimized": "Start minimized",
+    "actions": "Actions",
+    "open_settings": "Open Settings",
+    "excluded_apps": "Excluded Apps",
+    "open_log": "Open Log File",
+    "quit": "Quit SmoothScroll",
+    "status_on": "ON",
+    "status_off": "OFF",
+    "profile_label": "Profile",
+    "profile_default": "Default (global)",
+    "profile_disable": "Disable for this app",
+    "profile_disabled": "Disabled",
+    "profile_manage": "Manage profiles…",
+    "current_app": {
+      "heading": "Current app",
+      "category": "Category: {{category}}",
+      "profile": "Profile",
+      "default": "Default",
+      "disabled": "Disabled (pass-through)",
+      "disable_for_this_app": "Disable smoothing for this app",
+      "smoothing_on": "Smoothing active",
+      "smoothing_off": "Smoothing disabled",
+      "toggle_failed": "Could not update smoothing for this app."
+    }
+  },
+  "onboarding": {
+    "skip": "Skip",
+    "back": "Back",
+    "next": "Next",
+    "finish": "Looks good — finish",
+    "step1": {
+      "title": "What do you mostly do?",
+      "subtitle": "We'll pick smart defaults for your work."
+    },
+    "step2": {
+      "title": "How should it feel?",
+      "subtitle": "Pick a starting feel. You can fine-tune later."
+    },
+    "step3": {
+      "title": "Try it out",
+      "subtitle": "Scroll the area below. If it feels right, finish."
+    },
+    "use_case": {
+      "Reader": {
+        "label": "Reader",
+        "help": "Articles, PDFs, long pages."
+      },
+      "Coder": {
+        "label": "Coder",
+        "help": "VS Code, JetBrains, terminals."
+      },
+      "Designer": {
+        "label": "Designer",
+        "help": "Photoshop, Figma, video editors."
+      },
+      "General": {
+        "label": "General",
+        "help": "A mix of everything."
+      }
+    },
+    "feel": {
+      "Glide": {
+        "label": "Glide",
+        "help": "Slow, mac-like, smooth."
+      },
+      "Balanced": {
+        "label": "Balanced",
+        "help": "Recommended default."
+      },
+      "Snappy": {
+        "label": "Snappy",
+        "help": "Fast with little inertia."
+      }
+    }
+  },
+  "error_boundary": {
+    "title": "Something went wrong",
+    "description": "An unexpected error occurred. The app will attempt to continue.",
+    "show_details": "Show technical details",
+    "reload": "Reload",
+    "report": "Report",
+    "email_subject": "[SmoothScroll] UI Error Report",
+    "unknown_error": "Unknown error",
+    "no_stack": "No stack trace"
+  },
+  "layout": {
+    "nav_primary": "Tuning",
+    "nav_system": "Rules & System",
+    "more": "More",
+    "more_menu_title": "Menu & preferences",
+    "retry": "Try again",
+    "remove_game_aria": "Remove {{name}}"
+  },
+  "device_profiles": {
+    "description": "Customize smoothing or bypass per physical mouse (matched by VID:PID).",
+    "refresh": "Refresh devices",
+    "empty": "No scroll-capable mice detected yet. Plug in a mouse and refresh.",
+    "disconnected": "Disconnected",
+    "mode_aria": "Smoothing mode for {{name}}",
+    "mode_default": "Global default",
+    "mode_enabled": "Force enabled",
+    "mode_disabled": "Bypass (raw)",
+    "remove_aria": "Remove device override for {{name}}",
+    "speed_mult": "Speed multiplier",
+    "step_size": "Step size",
+    "inherit": "Inherit global",
+    "reverse_dir": "Reverse direction",
+    "reverse_on": "Inverted",
+    "reverse_off": "Normal",
+    "loading": "Scanning input devices…",
+    "load_error": "Could not load input devices.",
+    "speed_mult_aria": "Speed multiplier for {{name}}",
+    "step_size_aria": "Step size for {{name}}",
+    "reset_field": "Reset to global default",
+    "reset_speed_aria": "Reset speed multiplier for {{name}}",
+    "reset_step_aria": "Reset step size for {{name}}",
+    "removed": "Removed device override for {{name}}"
+  },
+  "announcement": {
+    "badge": "Announcement",
+    "open_link": "View details",
+    "dismiss": "Dismiss announcement"
+  }
+}

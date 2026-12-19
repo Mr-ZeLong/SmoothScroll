@@ -1,0 +1,1223 @@
+//! `platform_probe` — on-Windows smoke test for `smoothscroll-platform`.
+//!
+//! Exercises the real Win32 paths without touching the installed SmoothScroll
+//! app, its settings, or the autostart registry:
+//!   * environment/date/monotonic/reduce-motion/refresh-rate queries
+//!   * monitors, foreground app, app under cursor, running apps, input devices
+//!   * single-instance mutex + `signal_existing_instance` (OpenSettings event)
+//!   * tray icon: RGBA HICON add/modify/tooltip, shell rect, click/double-click/
+//!     right-click events, TaskbarCreated class lookup, clean removal
+//!   * hotkey: register, in-use error, invalid error, swap, real key injection
+//!   * `emit_wheel_post` delivered to a probe-owned window (wparam/lparam)
+//!   * low-level hook: install, `emit_wheel` vertical (+120/-120) and horizontal
+//!     (-120), verify injected/extra_info/delta/axis, swallow return path,
+//!     stop latency and re-install
+//!
+//! Output goes to stdout and, with `--log <path>`, to a UTF-8 file (avoids
+//! console-codepage issues when launched from WSL). Exit code 0 = all checks
+//! passed, 1 = at least one failed.
+#![cfg(windows)]
+
+use std::fs::File;
+use std::io::Write;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use smoothscroll_core::routing::Axis;
+use smoothscroll_core::settings::parse_hotkey;
+use smoothscroll_platform as platform;
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT,
+};
+use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, PeekMessageW,
+    PM_REMOVE, PostMessageW, RegisterClassExW, RegisterWindowMessageW, TranslateMessage,
+    WINDOW_EX_STYLE, WM_APP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    WNDCLASSEXW, WNDPROC, WS_OVERLAPPED,
+};
+
+// Keep in sync with `tray.rs` (private internals the probe simulates).
+const TRAY_CALLBACK_MSG: u32 = WM_APP + 0x53;
+const TRAY_ICON_ID: u32 = 0x5343;
+
+// ---------------------------------------------------------------------------
+// Logging / checks
+// ---------------------------------------------------------------------------
+
+struct Logger {
+    file: Option<File>,
+}
+
+impl Logger {
+    fn line(&mut self, text: impl AsRef<str>) {
+        let text = text.as_ref();
+        println!("{text}");
+        if let Some(file) = self.file.as_mut() {
+            let _ = writeln!(file, "{text}");
+            let _ = file.flush();
+        }
+    }
+    fn section(&mut self, title: &str) {
+        self.line("");
+        self.line(format!("== {title} =="));
+    }
+}
+
+struct Checks {
+    passed: usize,
+    failed: usize,
+}
+
+impl Checks {
+    fn new() -> Self {
+        Self { passed: 0, failed: 0 }
+    }
+    fn check(&mut self, log: &mut Logger, name: &str, ok: bool, detail: impl AsRef<str>) -> bool {
+        if ok {
+            self.passed += 1;
+            log.line(format!("[PASS] {name} — {}", detail.as_ref()));
+        } else {
+            self.failed += 1;
+            log.line(format!("[FAIL] {name} — {}", detail.as_ref()));
+        }
+        ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small Win32 helpers
+// ---------------------------------------------------------------------------
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn find_window(class: &str) -> Option<HWND> {
+    let cls = wide(class);
+    match unsafe { FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) } {
+        Ok(h) if !h.0.is_null() => Some(h),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Environment
+// ---------------------------------------------------------------------------
+
+fn probe_env(log: &mut Logger, checks: &mut Checks) {
+    log.section("environment");
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|e| format!("<err: {e}>"));
+    let pid = std::process::id();
+    let mono_a = platform::monotonic_ms();
+    thread::sleep(Duration::from_millis(20));
+    let mono_b = platform::monotonic_ms();
+    let date = platform::local_date_string();
+    let cursor = platform::cursor_position();
+    let primary_hz = platform::primary_refresh_hz();
+    let cursor_hz = platform::cursor_refresh_hz();
+    let reduce_motion = platform::is_os_reduce_motion();
+    let autostart = platform::autostart_enabled();
+
+    log.line(format!("exe={exe}"));
+    log.line(format!("pid={pid}"));
+    log.line(format!("monotonic_ms={mono_a}..{mono_b} (delta={})", mono_b.saturating_sub(mono_a)));
+    log.line(format!("local_date={date}"));
+    log.line(format!("cursor_position=({},{})", cursor.0, cursor.1));
+    log.line(format!("primary_refresh_hz={primary_hz} cursor_refresh_hz={cursor_hz}"));
+    log.line(format!("os_reduce_motion={reduce_motion}"));
+    log.line(format!("autostart_enabled={autostart} (read-only; not modified by probe)"));
+
+    checks.check(log, "monotonic_ms advances", mono_b >= mono_a && mono_b > 0, format!("{mono_a} -> {mono_b}"));
+    let date_ok = date.len() == 10
+        && date.as_bytes()[4] == b'-'
+        && date.as_bytes()[7] == b'-'
+        && date.chars().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit());
+    checks.check(log, "local_date_string format", date_ok, format!("{date}"));
+    checks.check(
+        log,
+        "refresh rates",
+        primary_hz > 1 && cursor_hz > 1,
+        format!("primary={primary_hz}Hz cursor={cursor_hz}Hz"),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Monitors
+// ---------------------------------------------------------------------------
+
+fn probe_monitors(log: &mut Logger, checks: &mut Checks) {
+    log.section("monitors");
+    let monitors = platform::list_monitors();
+    let mut all_ok = !monitors.is_empty();
+    let mut primaries = 0usize;
+    for (i, m) in monitors.iter().enumerate() {
+        log.line(format!(
+            "[{i}] device={} friendly={:?} pos=({},{}) size={}x{} work=({},{}) {}x{} primary={} refresh={}Hz dpi={}",
+            m.device_name,
+            m.friendly_name,
+            m.x,
+            m.y,
+            m.width_px,
+            m.height_px,
+            m.work_x,
+            m.work_y,
+            m.work_width_px,
+            m.work_height_px,
+            m.is_primary,
+            m.refresh_hz,
+            m.dpi
+        ));
+        if m.is_primary {
+            primaries += 1;
+        }
+        if m.width_px <= 0
+            || m.height_px <= 0
+            || m.work_width_px <= 0
+            || m.work_height_px <= 0
+            || m.refresh_hz <= 1
+            || m.dpi < 48
+            || m.device_name.is_empty()
+            || m.friendly_name.is_empty()
+        {
+            all_ok = false;
+        }
+    }
+    checks.check(
+        log,
+        "monitors enumerated",
+        all_ok && primaries == 1,
+        format!("{} monitor(s), {} primary, all fields sane", monitors.len(), primaries),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Apps: foreground / under cursor / running apps
+// ---------------------------------------------------------------------------
+
+fn describe_target(t: &platform::AppTarget) -> String {
+    format!(
+        "hwnd=0x{:X} pid={} process={:?} display={:?} title={:?} monitor={:?}/{:?} height={} elevated={} windows_app={} exe={:?}",
+        t.hwnd as usize,
+        t.pid,
+        t.process_name,
+        t.display_name,
+        t.title,
+        t.monitor_device,
+        t.monitor_friendly,
+        t.monitor_height_px,
+        t.is_elevated,
+        t.is_windows_app,
+        t.exe_path
+    )
+}
+
+fn probe_apps(log: &mut Logger, checks: &mut Checks) {
+    log.section("apps");
+
+    let fg = platform::foreground_app();
+    match &fg {
+        Some(t) => log.line(format!("foreground: {}", describe_target(t))),
+        None => log.line("foreground: <none>"),
+    }
+    checks.check(
+        log,
+        "foreground_app resolves",
+        fg.as_ref().map(|t| t.pid != 0 && !t.process_name.is_empty()).unwrap_or(false),
+        fg.as_ref()
+            .map(|t| format!("pid={} process={} title={:?}", t.pid, t.process_name, t.title))
+            .unwrap_or_else(|| "None".to_owned()),
+    );
+
+    let under = platform::app_under_cursor();
+    match &under {
+        Some(t) => log.line(format!("under_cursor: {}", describe_target(t))),
+        None => log.line("under_cursor: <none>"),
+    }
+    checks.check(
+        log,
+        "app_under_cursor resolves",
+        under.as_ref().map(|t| t.pid != 0 && !t.process_name.is_empty()).unwrap_or(false),
+        under
+            .as_ref()
+            .map(|t| {
+                format!(
+                    "pid={} process={} monitor={} elevated={} windows_app={}",
+                    t.pid, t.process_name, t.monitor_device, t.is_elevated, t.is_windows_app
+                )
+            })
+            .unwrap_or_else(|| "None".to_owned()),
+    );
+
+    if let Some(fg) = &fg {
+        let again = platform::app_from_hwnd(fg.hwnd);
+        let consistent = again
+            .as_ref()
+            .map(|t| t.pid == fg.pid && t.process_name == fg.process_name && t.hwnd == fg.hwnd)
+            .unwrap_or(false);
+        checks.check(
+            log,
+            "app_from_hwnd(foreground.hwnd) consistent",
+            consistent,
+            match &again {
+                Some(t) => format!("pid={} process={} hwnd=0x{:X}", t.pid, t.process_name, t.hwnd as usize),
+                None => "None".to_owned(),
+            },
+        );
+    }
+
+    let apps = platform::list_running_apps();
+    log.line(format!("running_apps: count={}", apps.len()));
+    for (i, app) in apps.iter().take(10).enumerate() {
+        log.line(format!(
+            "[{i}] display={:?} process={} pid={} title={:?} exe={:?}",
+            app.display_name, app.process_name, app.pid, app.title, app.exe_path
+        ));
+    }
+    if apps.len() > 10 {
+        log.line(format!("... +{} more", apps.len() - 10));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let deduped = apps.iter().all(|a| seen.insert(a.process_name.as_str()));
+    let sorted = apps.windows(2).all(|w| {
+        let a = w[0].display_name.to_lowercase();
+        let b = w[1].display_name.to_lowercase();
+        a < b || (a == b && w[0].process_name <= w[1].process_name)
+    });
+    let me = std::process::id();
+    let excludes_self = apps.iter().all(|a| a.pid != me);
+    checks.check(
+        log,
+        "list_running_apps sane",
+        !apps.is_empty() && deduped && sorted && excludes_self && apps.iter().all(|a| !a.process_name.is_empty()),
+        format!(
+            "count={} deduped={deduped} sorted={sorted} excludes_self={excludes_self}",
+            apps.len()
+        ),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Input devices
+// ---------------------------------------------------------------------------
+
+fn probe_input(log: &mut Logger, checks: &mut Checks) {
+    log.section("input devices");
+    let devices = platform::list_input_devices();
+    for (i, d) in devices.iter().enumerate() {
+        log.line(format!("[{i}] id={} name={:?} transport={}", d.id, d.name, d.transport));
+    }
+    let touchpads = devices.iter().filter(|d| d.name.starts_with("Touchpad")).count();
+    let mice = devices.iter().filter(|d| d.name.starts_with("Mouse")).count();
+    let mut ids = std::collections::HashSet::new();
+    let unique = devices.iter().all(|d| ids.insert(d.id.clone()));
+    checks.check(
+        log,
+        "list_input_devices",
+        !devices.is_empty() && unique && devices.iter().all(|d| !d.id.is_empty() && !d.name.is_empty()),
+        format!("{} device(s): {} mouse, {} touchpad, unique={unique}", devices.len(), mice, touchpads),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Single instance + tray
+// ---------------------------------------------------------------------------
+
+fn make_probe_icon(size: u32) -> Vec<u8> {
+    let s = size as i32;
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let radius = s as f32 / 2.0 - 1.0;
+    let c = (s as f32 - 1.0) / 2.0;
+    for y in 0..s {
+        for x in 0..s {
+            let dx = x as f32 - c;
+            let dy = y as f32 - c;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= radius {
+                let i = ((y * s + x) * 4) as usize;
+                // Blue->teal gradient with a lighter center ring.
+                rgba[i] = (40 + (y * 120 / s) as u8) as u8;
+                rgba[i + 1] = (120 + (x * 80 / s) as u8) as u8;
+                rgba[i + 2] = 230;
+                rgba[i + 3] = 255;
+            }
+        }
+    }
+    rgba
+}
+
+fn tray_icon_rect(hwnd: HWND) -> String {
+    let ident = NOTIFYICONIDENTIFIER {
+        cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    };
+    match unsafe { Shell_NotifyIconGetRect(&ident) } {
+        Ok(r) => format!("rect=({},{},{},{})", r.left, r.top, r.right, r.bottom),
+        Err(e) => format!("unavailable ({})", e.message()),
+    }
+}
+
+fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
+    log.section("single instance + tray");
+
+    // --- single instance mutex -------------------------------------------------
+    let name = format!("platform-probe-{}", std::process::id());
+    let first = platform::acquire_single_instance(&name);
+    let second = platform::acquire_single_instance(&name);
+    checks.check(
+        log,
+        "acquire_single_instance",
+        first.is_some() && second.is_none(),
+        format!("first={} second={}", first.is_some(), second.is_some()),
+    );
+    let before_signal = platform::signal_existing_instance();
+    checks.check(
+        log,
+        "signal_existing_instance without tray",
+        !before_signal,
+        format!("returned={before_signal} (no tray host window yet)"),
+    );
+
+    // --- tray spawn ------------------------------------------------------------
+    let icon = make_probe_icon(32);
+    let (tray, rx) = match platform::spawn_tray(icon, 32, "SmoothScroll platform_probe") {
+        Ok(v) => v,
+        Err(e) => {
+            checks.check(log, "spawn_tray", false, format!("error: {e}"));
+            let _ = first.map(|i| i.release());
+            return;
+        }
+    };
+    log.line("tray: spawn_tray ok (RGBA 32x32 icon; stock fallback if CreateIconIndirect failed)");
+
+    let hwnd = find_window(platform::TRAY_WINDOW_CLASS);
+    checks.check(
+        log,
+        "tray host window class",
+        hwnd.is_some(),
+        format!("class={} hwnd={:?}", platform::TRAY_WINDOW_CLASS, hwnd.map(|h| format!("0x{:X}", h.0 as usize))),
+    );
+    let Some(hwnd) = hwnd else {
+        tray.stop();
+        let _ = first.map(|i| i.release());
+        return;
+    };
+
+    thread::sleep(Duration::from_millis(250));
+    let rect = tray_icon_rect(hwnd);
+    log.line(format!("tray: Shell_NotifyIconGetRect {rect} (informational; overflow may hide it)"));
+    checks.check(log, "tray icon added", rect.starts_with("rect="), format!("{rect}"));
+
+    // --- signal_existing_instance -> OpenSettings -------------------------------
+    while rx.try_recv().is_ok() {}
+    let signalled = platform::signal_existing_instance();
+    let ev = rx.recv_timeout(Duration::from_millis(800)).ok();
+    checks.check(
+        log,
+        "signal_existing_instance -> OpenSettings",
+        signalled && ev == Some(platform::TrayEvent::OpenSettings),
+        format!("signalled={signalled} event={ev:?}"),
+    );
+
+    // --- simulated classic tray callbacks ---------------------------------------
+    let post_cb = |msg: u32| {
+        // Simulate the shell's classic callback message: lParam = mouse message.
+        let _ = unsafe {
+            PostMessageW(Some(hwnd), TRAY_CALLBACK_MSG, WPARAM(0), LPARAM(msg as isize))
+        };
+    };
+
+    // Single click: expected only after the 250 ms timer (not before).
+    post_cb(WM_LBUTTONDOWN);
+    post_cb(WM_LBUTTONUP);
+    let single_start = Instant::now();
+    let early = rx.recv_timeout(Duration::from_millis(120)).ok();
+    let click = rx.recv_timeout(Duration::from_millis(600)).ok();
+    let single_ms = single_start.elapsed().as_millis();
+    checks.check(
+        log,
+        "tray left click delayed ~250ms",
+        early.is_none() && click == Some(platform::TrayEvent::LeftClick) && (220..=900).contains(&single_ms),
+        format!("early={early:?} event={click:?} elapsed={single_ms}ms"),
+    );
+
+    // Double click: WM_LBUTTONDBLCLK cancels the pending single click, trailing
+    // WM_LBUTTONUP must be ignored (no stray LeftClick afterwards).
+    post_cb(WM_LBUTTONDOWN);
+    post_cb(WM_LBUTTONUP);
+    post_cb(WM_LBUTTONDBLCLK);
+    post_cb(WM_LBUTTONUP);
+    let dbl = rx.recv_timeout(Duration::from_millis(500)).ok();
+    let stray = rx.recv_timeout(Duration::from_millis(450)).ok();
+    checks.check(
+        log,
+        "tray double click (no stray single click)",
+        dbl == Some(platform::TrayEvent::LeftDoubleClick) && stray.is_none(),
+        format!("event={dbl:?} stray_after_450ms={stray:?}"),
+    );
+
+    // Right click: cursor position captured at event time.
+    let before_rc = platform::cursor_position();
+    post_cb(WM_RBUTTONUP);
+    let rc = rx.recv_timeout(Duration::from_millis(500)).ok();
+    let rc_ok = match &rc {
+        Some(platform::TrayEvent::RightClick { x, y }) => {
+            (x - before_rc.0).abs() <= 3 && (y - before_rc.1).abs() <= 3
+        }
+        _ => false,
+    };
+    checks.check(
+        log,
+        "tray right click with cursor position",
+        rc_ok,
+        format!("event={rc:?} cursor={before_rc:?}"),
+    );
+
+    // --- tooltip update ----------------------------------------------------------
+    tray.set_tooltip("SmoothScroll platform_probe (tooltip updated)");
+    thread::sleep(Duration::from_millis(150));
+    let rect_after = tray_icon_rect(hwnd);
+    checks.check(
+        log,
+        "set_tooltip (NIM_MODIFY) keeps icon alive",
+        rect_after.starts_with("rect="),
+        format!("{rect_after}"),
+    );
+
+    // --- TaskbarCreated: simulate an Explorer restart notification ---------------
+    let tb_name = wide("TaskbarCreated");
+    let tb_msg = unsafe { RegisterWindowMessageW(PCWSTR(tb_name.as_ptr())) };
+    let rect_tb = if tb_msg != 0 {
+        let _ = unsafe { PostMessageW(Some(hwnd), tb_msg, WPARAM(0), LPARAM(0)) };
+        thread::sleep(Duration::from_millis(220));
+        tray_icon_rect(hwnd)
+    } else {
+        "RegisterWindowMessageW(TaskbarCreated) returned 0".to_owned()
+    };
+    checks.check(
+        log,
+        "tray TaskbarCreated re-add",
+        tb_msg != 0 && rect_tb.starts_with("rect="),
+        format!("msg=0x{tb_msg:X} {rect_tb}"),
+    );
+
+    // --- stop / cleanup -----------------------------------------------------------
+    let t0 = Instant::now();
+    tray.stop();
+    let stop_ms = t0.elapsed().as_millis();
+    thread::sleep(Duration::from_millis(120));
+    let gone = find_window(platform::TRAY_WINDOW_CLASS).is_none();
+    let signal_after = platform::signal_existing_instance();
+    let rect_stopped = tray_icon_rect(hwnd);
+    let icon_removed = !rect_stopped.starts_with("rect=");
+    checks.check(
+        log,
+        "tray stop removes icon+window",
+        gone && !signal_after && icon_removed,
+        format!(
+            "window_gone={gone} signal_after={signal_after} icon_get_rect_after_stop={rect_stopped} stop={stop_ms}ms"
+        ),
+    );
+
+    let _ = first.map(|i| i.release());
+    let third = platform::acquire_single_instance(&name);
+    checks.check(
+        log,
+        "SingleInstance release",
+        third.is_some(),
+        format!("re-acquired after release={}", third.is_some()),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Hotkey
+// ---------------------------------------------------------------------------
+
+fn send_key(vk: VIRTUAL_KEY, up: bool) {
+    let flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    // SAFETY: one fully initialised keyboard INPUT; SendInput only reads it.
+    unsafe {
+        SendInput(&[input], size_of::<INPUT>() as i32);
+    }
+}
+
+/// Synthesize the accelerator through `SendInput` so the registered hotkey's
+/// `WM_HOTKEY` path is exercised end-to-end.
+fn trigger_accelerator(accel: &str) -> bool {
+    let Some(parsed) = parse_hotkey(accel) else {
+        return false;
+    };
+    let mut mods: Vec<VIRTUAL_KEY> = Vec::new();
+    if parsed.ctrl {
+        mods.push(VK_CONTROL);
+    }
+    if parsed.alt {
+        mods.push(VK_MENU);
+    }
+    if parsed.shift {
+        mods.push(VK_SHIFT);
+    }
+    if parsed.win {
+        mods.push(VK_LWIN);
+    }
+    for m in &mods {
+        send_key(*m, false);
+        thread::sleep(Duration::from_millis(15));
+    }
+    let key = VIRTUAL_KEY(parsed.vk as u16);
+    send_key(key, false);
+    thread::sleep(Duration::from_millis(35));
+    send_key(key, true);
+    for m in mods.iter().rev() {
+        thread::sleep(Duration::from_millis(15));
+        send_key(*m, true);
+    }
+    true
+}
+
+fn probe_hotkey(log: &mut Logger, checks: &mut Checks) {
+    log.section("hotkey");
+    let (hk1, rx1) = platform::spawn_hotkey();
+    let (hk2, _rx2) = platform::spawn_hotkey();
+
+    let pairs = [
+        ("Ctrl+Alt+Shift+F12", "Ctrl+Alt+Shift+F11"),
+        ("Ctrl+Alt+Shift+F10", "Ctrl+Alt+Shift+F9"),
+        ("Ctrl+Alt+Shift+F8", "Ctrl+Alt+Shift+F7"),
+    ];
+    let mut chosen: Option<(&str, &str)> = None;
+    let mut register_errors: Vec<String> = Vec::new();
+    for (a, b) in pairs {
+        match hk1.set(a) {
+            Ok(()) => {
+                chosen = Some((a, b));
+                break;
+            }
+            Err(e) => register_errors.push(format!("{a}: {e}")),
+        }
+    }
+    let Some((accel_a, accel_b)) = chosen else {
+        checks.check(
+            log,
+            "hotkey registration",
+            false,
+            format!("no candidate accelerator could be registered: {}", register_errors.join("; ")),
+        );
+        hk2.stop();
+        hk1.stop();
+        return;
+    };
+    checks.check(
+        log,
+        "hotkey register",
+        true,
+        format!(
+            "registered {accel_a} (window-scoped id; previous participant errors: {})",
+            register_errors.len()
+        ),
+    );
+
+    // Second service tries to take the same accelerator -> "already in use".
+    let dup = hk2.set(accel_a);
+    checks.check(
+        log,
+        "hotkey in-use error surfaced",
+        dup.is_err(),
+        match &dup {
+            Err(e) => format!("{e}"),
+            Ok(()) => "unexpectedly succeeded".to_owned(),
+        },
+    );
+    hk2.stop();
+
+    // Invalid accelerator -> error; existing registration is left intact.
+    let invalid = hk1.set("NotAKey");
+    checks.check(
+        log,
+        "hotkey invalid accelerator error",
+        invalid.is_err(),
+        match &invalid {
+            Err(e) => format!("{e}"),
+            Ok(()) => "unexpectedly succeeded".to_owned(),
+        },
+    );
+
+    // Trigger the original accelerator: it must still be registered after the
+    // failed invalid-set and the failed duplicate attempt by hk2.
+    while rx1.try_recv().is_ok() {}
+    let injected = trigger_accelerator(accel_a);
+    let fired = rx1.recv_timeout(Duration::from_millis(1500)).is_ok();
+    checks.check(
+        log,
+        "hotkey kept after invalid accelerator + WM_HOTKEY fires",
+        injected && fired,
+        format!("accelerator={accel_a} injected={injected} event_received={fired}"),
+    );
+
+    // Swap registration to the second accelerator and trigger it.
+    let swapped = hk1.set(accel_b);
+    while rx1.try_recv().is_ok() {}
+    let injected_b = trigger_accelerator(accel_b);
+    let fired_b = rx1.recv_timeout(Duration::from_millis(1500)).is_ok();
+    checks.check(
+        log,
+        "hotkey swap + WM_HOTKEY fires",
+        swapped.is_ok() && injected_b && fired_b,
+        format!(
+            "sel={accel_b} set_ok={} injected={injected_b} event_received={fired_b}",
+            swapped.is_ok()
+        ),
+    );
+
+    // Failed swap (target accelerator held by another service) must restore the
+    // previous working accelerator.
+    let (hk2b, _rx2b) = platform::spawn_hotkey();
+    let hold_a = hk2b.set(accel_a);
+    let failed_swap = hk1.set(accel_a);
+    let kept_prev = matches!(&failed_swap, Err(e) if e.contains("kept previous"));
+    while rx1.try_recv().is_ok() {}
+    let injected_restore = trigger_accelerator(accel_b);
+    let fired_restore = rx1.recv_timeout(Duration::from_millis(1500)).is_ok();
+    hk2b.stop();
+    checks.check(
+        log,
+        "failed hotkey swap restores previous accelerator",
+        hold_a.is_ok() && failed_swap.is_err() && kept_prev && injected_restore && fired_restore,
+        format!(
+            "hold_other={} set_result={:?} kept_previous={kept_prev} previous_still_fires={fired_restore}",
+            hold_a.is_ok(),
+            failed_swap
+        ),
+    );
+
+    // Empty/whitespace accelerator: disable, Ok(()), no WM_HOTKEY afterwards.
+    let cleared = hk1.set("   ");
+    while rx1.try_recv().is_ok() {}
+    let injected_clear = trigger_accelerator(accel_b);
+    let no_event = matches!(
+        rx1.recv_timeout(Duration::from_millis(600)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    );
+    checks.check(
+        log,
+        "empty accelerator disables hotkey (Ok(()))",
+        cleared.is_ok() && injected_clear && no_event,
+        format!(
+            "set_result={:?} injected={injected_clear} no_event_after_600ms={no_event}",
+            cleared
+        ),
+    );
+
+    // Re-enable after disabling.
+    let reenabled = hk1.set(accel_a);
+    while rx1.try_recv().is_ok() {}
+    let injected_re = trigger_accelerator(accel_a);
+    let fired_re = rx1.recv_timeout(Duration::from_millis(1500)).is_ok();
+    checks.check(
+        log,
+        "hotkey re-enable after disable + WM_HOTKEY fires",
+        reenabled.is_ok() && injected_re && fired_re,
+        format!(
+            "sel={accel_a} set_ok={} injected={injected_re} event_received={fired_re}",
+            reenabled.is_ok()
+        ),
+    );
+
+    let t0 = Instant::now();
+    hk1.stop();
+    let stop_ms = t0.elapsed().as_millis();
+    log.line(format!("hotkey: stopped (join {stop_ms}ms)"));
+}
+
+// ---------------------------------------------------------------------------
+// Pacer
+// ---------------------------------------------------------------------------
+
+fn probe_pacer(log: &mut Logger, checks: &mut Checks) {
+    log.section("pacer");
+    let primary_hz = platform::primary_refresh_hz();
+    let cases: [(&str, platform::PacerMode, u32); 2] = [
+        ("timer", platform::PacerMode::Timer, 60),
+        ("compositor", platform::PacerMode::Compositor, primary_hz),
+    ];
+    for (label, mode, hz) in cases {
+        let ticks = Arc::new(AtomicU32::new(0));
+        let ticks_cb = Arc::clone(&ticks);
+        let pacer = platform::spawn_pacer(mode, hz, move || {
+            ticks_cb.fetch_add(1, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+        thread::sleep(Duration::from_millis(500));
+        let count = ticks.load(Ordering::Relaxed);
+        let elapsed = start.elapsed().as_secs_f64();
+        let stop_start = Instant::now();
+        pacer.stop();
+        let stop_ms = stop_start.elapsed().as_millis();
+        let rate = if elapsed > 0.0 { count as f64 / elapsed } else { 0.0 };
+        let ratio = if hz > 0 { rate / hz as f64 } else { 0.0 };
+        let expected = (hz as f64 * elapsed).round() as u32;
+        checks.check(
+            log,
+            &format!("pacer {label} mode"),
+            count >= 5 && (0.4..=1.6).contains(&ratio) && stop_ms < 100,
+            format!(
+                "hz={hz} ticks={count} expected≈{expected} elapsed={:.0}ms rate={rate:.1}Hz ratio={ratio:.2} stop={stop_ms}ms",
+                elapsed * 1000.0
+            ),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// emit_wheel_post to a probe-owned window
+// ---------------------------------------------------------------------------
+
+static POST_COUNT: AtomicU32 = AtomicU32::new(0);
+static POST_MSG: AtomicU32 = AtomicU32::new(0);
+static POST_WPARAM: AtomicIsize = AtomicIsize::new(0);
+static POST_LPARAM: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn post_target_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL {
+        POST_COUNT.fetch_add(1, Ordering::SeqCst);
+        POST_MSG.store(msg, Ordering::SeqCst);
+        POST_WPARAM.store(wparam.0 as isize, Ordering::SeqCst);
+        POST_LPARAM.store(lparam.0, Ordering::SeqCst);
+        return LRESULT(0);
+    }
+    // SAFETY: default handling for all other messages.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+struct ProbeWindow {
+    hwnd: HWND,
+}
+
+impl ProbeWindow {
+    fn create(class: &str, wndproc: WNDPROC) -> Result<Self, String> {
+        // SAFETY: class/window creation with valid static pointers; window is
+        // destroyed in Drop.
+        unsafe {
+            let hmod = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {}", e.message()))?;
+            let hinst = windows::Win32::Foundation::HINSTANCE::from(hmod);
+            let class_w = wide(class);
+            let title_w = wide("SmoothScroll probe window");
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: wndproc,
+                hInstance: hinst,
+                lpszClassName: PCWSTR(class_w.as_ptr()),
+                ..Default::default()
+            };
+            if RegisterClassExW(&wc) == 0 {
+                return Err(format!(
+                    "RegisterClassExW failed: {}",
+                    windows::Win32::Foundation::GetLastError().0
+                ));
+            }
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_w.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .map_err(|e| format!("CreateWindowExW: {}", e.message()))?;
+            Ok(Self { hwnd })
+        }
+    }
+}
+
+impl Drop for ProbeWindow {
+    fn drop(&mut self) {
+        // SAFETY: window created in ProbeWindow::create; destroyed once.
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+fn pump_messages_for(dur: Duration) {
+    let start = Instant::now();
+    let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+    // SAFETY: standard PeekMessage pump on the calling thread's queue.
+    unsafe {
+        while start.elapsed() < dur {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            thread::sleep(Duration::from_millis(3));
+        }
+    }
+}
+
+fn probe_emit_wheel_post(log: &mut Logger, checks: &mut Checks) {
+    log.section("emit_wheel_post");
+    let window = match ProbeWindow::create("SmoothScrollProbePostTarget", Some(post_target_wndproc)) {
+        Ok(w) => w,
+        Err(e) => {
+            checks.check(log, "emit_wheel_post target window", false, e);
+            return;
+        }
+    };
+    let hwnd_isize = window.hwnd.0 as isize;
+
+    // Vertical, negative delta.
+    POST_COUNT.store(0, Ordering::SeqCst);
+    let (cx, cy) = platform::cursor_position();
+    let sent = platform::emit_wheel_post(hwnd_isize, Axis::Vertical, -120);
+    pump_messages_for(Duration::from_millis(250));
+    let count = POST_COUNT.load(Ordering::SeqCst);
+    let msg = POST_MSG.load(Ordering::SeqCst);
+    let wparam = POST_WPARAM.load(Ordering::SeqCst);
+    let lparam = POST_LPARAM.load(Ordering::SeqCst) as u32;
+    let delta = ((wparam >> 16) as i16) as i32;
+    let px = (lparam & 0xFFFF) as u16 as i16 as i32;
+    let py = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+    checks.check(
+        log,
+        "emit_wheel_post vertical",
+        sent && count == 1 && msg == WM_MOUSEWHEEL && delta == -120 && px == cx && py == cy,
+        format!("sent={sent} count={count} msg=0x{msg:X} delta={delta} pos=({px},{py}) cursor=({cx},{cy})"),
+    );
+
+    // Horizontal, positive delta.
+    POST_COUNT.store(0, Ordering::SeqCst);
+    let (cx2, cy2) = platform::cursor_position();
+    let sent_h = platform::emit_wheel_post(hwnd_isize, Axis::Horizontal, 120);
+    pump_messages_for(Duration::from_millis(250));
+    let count_h = POST_COUNT.load(Ordering::SeqCst);
+    let msg_h = POST_MSG.load(Ordering::SeqCst);
+    let wparam_h = POST_WPARAM.load(Ordering::SeqCst);
+    let lparam_h = POST_LPARAM.load(Ordering::SeqCst) as u32;
+    let delta_h = ((wparam_h >> 16) as i16) as i32;
+    let px2 = (lparam_h & 0xFFFF) as u16 as i16 as i32;
+    let py2 = ((lparam_h >> 16) & 0xFFFF) as u16 as i16 as i32;
+    checks.check(
+        log,
+        "emit_wheel_post horizontal",
+        sent_h && count_h == 1 && msg_h == WM_MOUSEHWHEEL && delta_h == 120 && px2 == cx2 && py2 == cy2,
+        format!("sent={sent_h} count={count_h} msg=0x{msg_h:X} delta={delta_h} pos=({px2},{py2}) cursor=({cx2},{cy2})"),
+    );
+    drop(window);
+}
+
+// ---------------------------------------------------------------------------
+// Low-level hook + SendInput wheel emission
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct HookRecord {
+    axis: Axis,
+    delta: i32,
+    x: i32,
+    y: i32,
+    injected: bool,
+    extra_info: usize,
+    target_pid: Option<u32>,
+    target_process: Option<String>,
+    device_key: Option<String>,
+    touchpad: bool,
+    time_ms: u64,
+}
+
+/// Wait for the next event carrying our `WHEEL_MARKER`; physical or foreign
+/// injected events (e.g. another tool or the machine's real mouse/touchpad
+/// being used concurrently) are moved to `foreign` and reported separately.
+fn poll_hook_marker(
+    seen: &Mutex<Vec<HookRecord>>,
+    timeout: Duration,
+    foreign: &mut Vec<HookRecord>,
+) -> Option<HookRecord> {
+    let start = Instant::now();
+    loop {
+        {
+            let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < guard.len() {
+                if guard[i].injected && guard[i].extra_info == platform::WHEEL_MARKER {
+                    return Some(guard.remove(i));
+                }
+                i += 1;
+            }
+            // No marker event yet: keep non-marker events aside for reporting.
+            foreign.extend(guard.drain(..));
+        }
+        if start.elapsed() >= timeout {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn describe_hook_event(rec: &HookRecord) -> String {
+    format!(
+        "axis={:?} delta={} injected={} extra_info=0x{:X} marker={} target={:?} pos=({},{}) device_key={:?} touchpad={} time_ms={}",
+        rec.axis,
+        rec.delta,
+        rec.injected,
+        rec.extra_info,
+        rec.extra_info == platform::WHEEL_MARKER,
+        rec.target_pid.as_ref().map(|pid| format!("pid={pid} proc={:?}", rec.target_process)),
+        rec.x,
+        rec.y,
+        rec.device_key,
+        rec.touchpad,
+        rec.time_ms
+    )
+}
+
+fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
+    log.section("mouse hook + emit_wheel");
+    let seen: Arc<Mutex<Vec<HookRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let swallow = Arc::new(AtomicBool::new(false));
+    let seen_cb = Arc::clone(&seen);
+    let swallow_cb = Arc::clone(&swallow);
+
+    let hook = match platform::spawn_mouse_hook(move |ev| {
+        let rec = HookRecord {
+            axis: ev.axis,
+            delta: ev.delta,
+            x: ev.x,
+            y: ev.y,
+            injected: ev.injected,
+            extra_info: ev.extra_info,
+            target_pid: ev.target.as_ref().map(|t| t.pid),
+            target_process: ev.target.as_ref().map(|t| t.process_name.clone()),
+            device_key: ev.device_key.clone(),
+            touchpad: ev.touchpad_device,
+            time_ms: ev.time_ms,
+        };
+        if let Ok(mut guard) = seen_cb.lock() {
+            guard.push(rec);
+        }
+        // Swallow our own marker output only while `swallow` is armed; ordinary
+        // physical events always pass through in the probe.
+        swallow_cb.load(Ordering::SeqCst) && ev.injected && ev.extra_info == platform::WHEEL_MARKER
+    }) {
+        Ok(h) => h,
+        Err(e) => {
+            checks.check(log, "spawn_mouse_hook", false, format!("error: {e}"));
+            return;
+        }
+    };
+    log.line("hook: installed on dedicated thread (WH_MOUSE_LL + Raw Input sink)");
+    thread::sleep(Duration::from_millis(300));
+    let mut foreign: Vec<HookRecord> = Vec::new();
+
+    // --- pass-through phase: callback returns false ----------------------------
+    swallow.store(false, Ordering::SeqCst);
+    let t0 = Instant::now();
+    let sent_v_up = platform::emit_wheel(Axis::Vertical, 120);
+    let ev_v_up = poll_hook_marker(&seen, Duration::from_millis(2000), &mut foreign);
+    let latency_ms = t0.elapsed().as_millis();
+    match &ev_v_up {
+        Some(rec) => log.line(format!("hook event: {}", describe_hook_event(rec))),
+        None => log.line("hook event: <none observed>"),
+    }
+    let ok_v_up = match &ev_v_up {
+        Some(rec) => {
+            rec.injected
+                && rec.extra_info == platform::WHEEL_MARKER
+                && rec.axis == Axis::Vertical
+                && rec.delta == 120
+                && rec.target_pid.is_some()
+                && rec.target_process.is_some()
+                && rec.time_ms > 0
+        }
+        None => false,
+    };
+    checks.check(
+        log,
+        "emit_wheel(Vertical,+120) -> hook sees injected marker + target",
+        sent_v_up && ok_v_up,
+        format!(
+            "sendinput={sent_v_up} observed={} latency={latency_ms}ms detail={}",
+            ev_v_up.is_some(),
+            ev_v_up.as_ref().map(describe_hook_event).unwrap_or_else(|| "<none>".to_owned())
+        ),
+    );
+
+    // --- negative vertical delta -------------------------------------------------
+    let sent_v_down = platform::emit_wheel(Axis::Vertical, -120);
+    let ev_v_down = poll_hook_marker(&seen, Duration::from_millis(2000), &mut foreign);
+    let ok_v_down = matches!(
+        &ev_v_down,
+        Some(rec) if rec.injected
+            && rec.extra_info == platform::WHEEL_MARKER
+            && rec.axis == Axis::Vertical
+            && rec.delta == -120
+            && rec.target_pid.is_some()
+    );
+    checks.check(
+        log,
+        "emit_wheel(Vertical,-120) sign preserved",
+        sent_v_down && ok_v_down,
+        format!(
+            "sendinput={sent_v_down} detail={}",
+            ev_v_down.as_ref().map(describe_hook_event).unwrap_or_else(|| "<none>".to_owned())
+        ),
+    );
+
+    // --- swallow phase: callback returns true for our marker --------------------
+    swallow.store(true, Ordering::SeqCst);
+    let sent_h = platform::emit_wheel(Axis::Horizontal, -120);
+    let ev_h = poll_hook_marker(&seen, Duration::from_millis(2000), &mut foreign);
+    let ok_h = matches!(
+        &ev_h,
+        Some(rec) if rec.injected
+            && rec.extra_info == platform::WHEEL_MARKER
+            && rec.axis == Axis::Horizontal
+            && rec.delta == -120
+            && rec.target_pid.is_some()
+    );
+    checks.check(
+        log,
+        "emit_wheel(Horizontal,-120) + swallow return path",
+        ok_h,
+        format!(
+            "sendinput={sent_h} event_seen={} detail={}",
+            ev_h.is_some(),
+            ev_h.as_ref().map(describe_hook_event).unwrap_or_else(|| "<none>".to_owned())
+        ),
+    );
+    swallow.store(false, Ordering::SeqCst);
+    if !foreign.is_empty() {
+        log.line(format!(
+            "hook: ignored {} non-marker (physical/foreign) event(s) during the test, e.g. {}",
+            foreign.len(),
+            describe_hook_event(&foreign[0])
+        ));
+    }
+
+    // --- stop latency / cleanup ---------------------------------------------------
+    let t_stop = Instant::now();
+    hook.stop();
+    let stop_ms = t_stop.elapsed().as_millis();
+    checks.check(
+        log,
+        "MouseHook::stop joins promptly and unhooks",
+        stop_ms < 500,
+        format!("stop={stop_ms}ms"),
+    );
+
+    // Re-install should work (single-active guard released after the join).
+    let t_re = Instant::now();
+    match platform::spawn_mouse_hook(|_| false) {
+        Ok(h2) => {
+            h2.stop();
+            checks.check(
+                log,
+                "MouseHook re-install after stop",
+                true,
+                format!("second install+stop ok in {}ms", t_re.elapsed().as_millis()),
+            );
+        }
+        Err(e) => {
+            checks.check(log, "MouseHook re-install after stop", false, format!("error: {e}"));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+fn run(log: &mut Logger) -> i32 {
+    let mut checks = Checks::new();
+    log.line(format!("platform_probe start: {} (pid {})", platform::local_date_string(), std::process::id()));
+
+    probe_env(log, &mut checks);
+    probe_monitors(log, &mut checks);
+    probe_apps(log, &mut checks);
+    probe_input(log, &mut checks);
+    probe_tray_and_single_instance(log, &mut checks);
+    probe_hotkey(log, &mut checks);
+    probe_pacer(log, &mut checks);
+    probe_emit_wheel_post(log, &mut checks);
+    probe_hook_and_emit(log, &mut checks);
+
+    log.section("summary");
+    log.line(format!("checks: {} passed, {} failed", checks.passed, checks.failed));
+    if checks.failed == 0 {
+        0
+    } else {
+        1
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut log_path: Option<std::path::PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--log" => {
+                if i + 1 < args.len() {
+                    log_path = Some(std::path::PathBuf::from(&args[i + 1]));
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            other => {
+                eprintln!("platform_probe: ignoring unknown argument {other:?} (usage: platform_probe [--log <path>])");
+                i += 1;
+            }
+        }
+    }
+    let file = match &log_path {
+        Some(path) => match File::create(path) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                eprintln!("platform_probe: cannot create log file {}: {e}", path.display());
+                None
+            }
+        },
+        None => None,
+    };
+    let mut log = Logger { file };
+    let code = run(&mut log);
+    log.line(format!("RESULT: {}", if code == 0 { "PASS" } else { "FAIL" }));
+
+    // Give the OS a beat to release any just-posted messages/handles before exit.
+    thread::sleep(Duration::from_millis(80));
+    std::process::exit(code);
+}

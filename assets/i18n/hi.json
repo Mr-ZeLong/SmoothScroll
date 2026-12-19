@@ -1,0 +1,801 @@
+{
+ "motion_v3": {
+  "suspend": "Safety mode · Legacy everywhere",
+  "suspend_desc": "Temporarily suspend all V3 motion, including app and monitor profiles, while retaining your choices. Compositor pacing returns to the legacy timer after restart.",
+  "suspend_active": "Safety mode is active. Engine V3 choices below are saved preferences, not active native motion. A/B remains an independent simulation. Pulse falls back to QuinticOut.",
+  "title": "Engine V3",
+  "description": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported Windows continuous wheel routes only.",
+  "incompatible": "This route uses a legacy scheduler, instant scrolling or compatibility output. V3 motion is inactive.",
+  "mode": "Motion engine",
+  "mode_desc": "Choose the base algorithm; additional options are independent.",
+  "mode_legacy": "Legacy",
+  "mode_pulse": "Pulse",
+  "mode_physics": "Physics",
+  "mode_adaptive": "Adaptive",
+  "pulse_desc": "Normalized Pulse easing shapes the beginning and end of wheel motion.",
+  "precision": "Output precision",
+  "precision_desc": "Fine output uses 1 wheel unit; some apps require larger pulses. Legacy keeps the old route; 12 units explicitly opts into V3.",
+  "precision_legacy": "Legacy (12)",
+  "precision_fine": "Fine (1)",
+  "precision_explicit": "V3 (12)",
+  "reversal": "Responsive reversal",
+  "reversal_desc": "Cancel unpaid travel in the opposite direction on the affected axis.",
+  "cadence": "Detent cadence",
+  "cadence_desc": "Use wheel report timing for acceleration. Physics and Adaptive already use cadence.",
+  "pacing": "Compositor / VSync",
+  "pacing_desc": "Use Windows compositor pacing with automatic timer fallback. Quit and reopen the app to apply.",
+  "pacing_status": "Active pacing worker",
+  "refresh": "Refresh",
+  "environment_override": "A launch environment override controls pacing; the saved choice is not active.",
+  "restart_required": "Saved choice differs from startup. Quit and reopen to apply.",
+  "worker_legacy": "Legacy timer",
+  "worker_compositor-aware": "Compositor-aware",
+  "worker_legacy-fallback": "Legacy fallback",
+  "worker_initializing": "Initializing",
+  "worker_unknown": "Unavailable",
+  "compare": "A/B motion comparison",
+  "compare_desc": "Same simulated wheel input and speed settings, at a logical 120 Hz. Visual travel uses a shared scale. A Legacy side uses the current non-Pulse curve (QuinticOut if Pulse was selected). Native hooks, app compatibility and display pacing are not measured. No settings are saved.",
+  "side_a": "A · Reference",
+  "side_b": "B · Candidate",
+  "scenario": "Input scenario",
+  "demo_single": "Single detent",
+  "demo_rolling": "Repeated scrolling",
+  "demo_reversal": "Direction reversal",
+  "demo_flick": "Accelerating flick",
+  "include_advanced": "Include current V3 precision, reversal, cadence and momentum on non-Legacy sides",
+  "first_output": "First output",
+  "settle": "Settle",
+  "net_units": "Net wheel units",
+  "compare_error": "Could not initialize the comparison. Try again.",
+  "play": "Play comparison",
+  "reset_preview": "Reset preview",
+  "description_cross_platform": "मोशन इंजन और वैकल्पिक सटीकता नियंत्रण चुनें। मौजूदा डिफ़ॉल्ट अपरिवर्तित हैं; ये विकल्प समर्थित निरंतर व्हील रूट पर लागू होते हैं।"
+ },
+ "app": {
+  "title": "SmoothScroll",
+  "tagline_on": "स्मूथ स्क्रॉलिंग सक्रिय है",
+  "tagline_off": "नेटिव स्क्रॉलिंग सक्रिय है"
+ },
+ "section": {
+  "scrolling": "स्क्रॉलिंग",
+  "animation": "एनिमेशन",
+  "direction": "दिशा",
+  "behavior": "व्यवहार",
+  "excluded_apps": "अपवर्जित ऐप्स",
+  "monitor_profiles": "मॉनिटर प्रोफ़ाइल",
+  "profiles": "स्क्रॉल प्रोफ़ाइल",
+  "app_profiles": "प्रति-ऐप असाइनमेंट",
+  "language": "भाषा",
+  "theme": "रूप",
+  "touchpad": "प्रिसिजन टचपैड",
+  "game_mode": "गेम मोड",
+  "about": "जानकारी",
+  "advanced_scroll": "उन्नत स्क्रॉल",
+  "device_profiles": "डिवाइस प्रोफ़ाइल"
+ },
+ "sidebar": {
+  "tabs_aria": "सेटिंग्स टैब्स"
+ },
+ "permission": {
+  "title": "एक्सेसिबिलिटी एक्सेस आवश्यक",
+  "body": "SmoothScroll को माउस-व्हील ईवेंट कैप्चर करने और स्मूथ एनिमेशन के साथ पुनः उत्सर्जित करने के लिए Accessibility अनुमति चाहिए। System Settings → Privacy & Security → Accessibility खोलें और SmoothScroll को सक्षम करें।",
+  "macos_subtitle": "SmoothScroll को सर्वसुलभता अनुमति की आवश्यकता है",
+  "macos_body": "सिस्टम सेटिंग्स → गोपनीयता और सुरक्षा → सर्वसुलभता खोलें और SmoothScroll चालू करें। इससे SmoothScroll आपके माउस व्हील इवेंट को कैप्चर और स्मूद कर सकता है।",
+  "windows_subtitle": "SmoothScroll को सर्वसुलभता अनुमति की आवश्यकता है",
+  "open": "अनुमति का अनुरोध करें",
+  "check_now": "मैंने अभी अनुमति दी है — अब जाँचें",
+  "checking": "जाँच हो रही है…",
+  "still_denied": "अभी भी अनुमति नहीं मिली। सुनिश्चित करें कि सिस्टम सेटिंग्स में SmoothScroll चालू है।",
+  "polling": "जब आप अनुमति देंगे, मैं स्वयं पहचान कर आगे बढ़ूँगा।",
+  "linux_checking": "सिस्टम आवश्यकताओं की जाँच हो रही है…",
+  "linux_retry": "सेटअप के बाद फिर से जाँचें",
+  "linux_retry_hint": "ऊपर दिए गए कमांड चलाने के बाद, 'फिर से जाँचें' पर क्लिक करें",
+  "linux_uinput_title": "एक्सेस अनुमति आवश्यक",
+  "linux_uinput_body": "SmoothScroll को स्क्रॉल स्मूथिंग के लिए /dev/uinput तक एक्सेस चाहिए।\n\nनिम्न कमांड चलाएं और लॉग आउट करें:\n\n  sudo gpasswd -a $USER input\n  sudo bash -c 'echo \"KERNEL==\\\"uinput\\\", GROUP=\\\"input\\\", MODE=\\\"0660\\\", OPTIONS+=\\\"static_node=uinput\\\"\" > /etc/udev/rules.d/99-smoothscroll.rules'\n  sudo udevadm control --reload-rules\n\nलॉग इन करने के बाद, SmoothScroll को रीस्टार्ट करें।",
+  "linux_uinput_hint": "उपरोक्त कमांड चलाने के बाद, लॉग आउट करें और वापस लॉग इन करें, फिर SmoothScroll को रीस्टार्ट करें।",
+  "linux_uinput_subtitle": "SmoothScroll को /dev/uinput तक पहुंच की आवश्यकता है",
+  "linux_wayland_subtitle": "Wayland प्राथमिक है और इसके लिए /dev/uinput व /dev/input/event* अनुमति चाहिए",
+  "linux_x11_subtitle": "X11 पर चल रहा है (कम्पैटिबिलिटी फ़ॉलबैक)",
+  "linux_flatpak_title": "SmoothScroll Flatpak का समर्थन नहीं करता",
+  "linux_flatpak_subtitle": "SmoothScroll Flatpak सैंडबॉक्स में नहीं चल सकता",
+  "linux_flatpak_body": "Flatpak सैंडबॉक्स /dev/uinput एक्सेस को ब्लॉक करता है जो स्क्रॉल इंटरसेप्शन के लिए आवश्यक है। कृपया .deb या .AppImage से SmoothScroll इंस्टॉल करें।",
+  "linux_flatpak_hint": "कृपया .deb या .AppImage से SmoothScroll इंस्टॉल करें।",
+  "platform_error": "प्लेटफ़ॉर्म स्थिति की जाँच नहीं हो सकी। कृपया SmoothScroll पुनरारंभ करें।",
+  "session_label": "सत्र:",
+  "wayland_hint": "प्राथमिक डिस्प्ले सर्वर — /dev/uinput + /dev/input/event* आवश्यक",
+  "linux_uinput_ok": "/dev/uinput: तैयार",
+  "linux_uinput_denied": "/dev/uinput: अनुमति अस्वीकृत",
+  "linux_evdev_ok": "/dev/input/event*: तैयार",
+  "linux_evdev_denied": "/dev/input/event*: अनुमति अस्वीकृत",
+  "linux_grant_pkexec": "अनुमति दें (pkexec)",
+  "linux_relogin_hint": "नियम स्थापित। आवश्यकता होने पर लॉग आउट कर पुनः लॉग इन करें और फिर जांचें।",
+  "linux_pkexec_missing": "pkexec उपलब्ध नहीं है। टर्मिनल में ऊपर दिए कमांड चलाएँ।",
+  "linux_pkexec_cancelled": "प्रमाणीकरण रद्द किया गया।",
+  "linux_pkexec_failed": "स्वचालित सेटअप विफल: {{error}}",
+  "linux_x11_hint": "X11 कम्पैटिबिलिटी फ़ॉलबैक का उपयोग कर रहा है",
+  "linux_input_group_ok": "input समूह: सदस्य",
+  "linux_input_group_missing": "input समूह: सदस्य नहीं",
+  "linux_udev_rule_ok": "udev नियम: स्थापित",
+  "linux_udev_rule_missing": "udev नियम: अनुपस्थित",
+  "linux_group_relogin_hint": "समूह परिवर्तन लागू करने के लिए लॉग आउट करके फिर से लॉग इन करें।",
+  "linux_manual_commands_label": "मैनुअल टर्मिनल सेटअप",
+  "linux_copy_commands": "कमांड कॉपी करें",
+  "linux_copied": "कॉपी हो गया",
+  "linux_technical_details": "तकनीकी विवरण",
+  "linux_pkexec_helper": "सिस्टम प्रमाणीकरण संवाद खोलता है"
+ },
+ "feel": {
+  "anim": {
+   "snappy": "तीव्र",
+   "balanced": "संतुलित",
+   "glide": "सरकाव",
+   "dreamy": "स्वप्निल"
+  },
+  "step": {
+   "fine": "बारीक",
+   "standard": "मानक",
+   "bold": "गहरा",
+   "huge": "विशाल"
+  },
+  "accel": {
+   "flat": "समतल",
+   "gentle": "नरम",
+   "responsive": "उत्तरदायी",
+   "aggressive": "आक्रामक"
+  }
+ },
+ "cheatsheet": {
+  "title": "कीबोर्ड शॉर्टकट",
+  "toggle": "इस पैनल को दिखाएँ / छिपाएँ",
+  "toggle_alt": "वही — विकल्प",
+  "toggle_smoothing": "स्मूथ स्क्रॉलिंग चालू/बंद करें",
+  "close": "डायलॉग / यह पैनल बंद करें",
+  "tab": "नियंत्रणों के बीच फ़ोकस ले जाएँ",
+  "space_slider": "स्लाइडर मान टॉगल करें (फ़ोकस होने पर)",
+  "arrows": "स्लाइडर को चरण-दर-चरण समायोजित करें",
+  "hint": "इस पैनल को खोलने के लिए कहीं भी ? दबाएँ"
+ },
+ "whatsnew": {
+  "title": "नया क्या है",
+  "dismiss": "समझ गया",
+  "version_label": "संस्करण {{version}}",
+  "tagline": "पिछली बार SmoothScroll खोलने के बाद से ये परिवर्तन हुए हैं।",
+  "view_changelog": "पूरा चेंजलॉग देखें",
+  "section_added": "जोड़ा गया",
+  "section_fixed": "ठीक किया गया",
+  "section_performance": "प्रदर्शन",
+  "section_changed": "बदला गया",
+  "minor_fixes_only": "कुछ बग फिक्स और छोटे सुधार।"
+ },
+ "backup": {
+  "title": "बैकअप और पुनर्स्थापना",
+  "description": "सेटिंग्स को JSON फ़ाइल में निर्यात करें या बैकअप से पुनर्स्थापित करें। नई मशीन पर जाते समय उपयोगी।",
+  "export": "सेटिंग्स निर्यात करें",
+  "import": "सेटिंग्स आयात करें",
+  "exported_to": "सेटिंग्स {{path}} में निर्यात हुईं",
+  "export_error": "सेटिंग्स निर्यात नहीं की जा सकीं।",
+  "imported": "सेटिंग्स आयात हुईं। पुनः लोड हो रहा है…",
+  "import_error": "बैकअप फ़ाइल पार्स नहीं की जा सकी। सुनिश्चित करें कि यह SmoothScroll से निर्यात की गई थी।",
+  "confirm_import": "आयात आपकी वर्तमान सेटिंग्स को अधिलिखित करेगा। जारी रखें?",
+  "write_locked_title": "सेटिंग्स लेखन लॉक है",
+  "write_locked_future_schema": "डिस्क पर मौजूद फ़ाइल नए स्कीमा की है। ओवरराइट से बचने के लिए स्वतः सहेजना रुका है।",
+  "write_locked_corrupt": "सेटिंग्स फ़ाइल पढ़ी नहीं जा सकी और उसका बैकअप लिया गया है।",
+  "write_locked_backup": "बैकअप पथ: {{path}}",
+  "reset_and_unlock": "डिफ़ॉल्ट पर रीसेट करें और अनलॉक करें",
+  "unlock_keep_current": "वर्तमान रखें और अनलॉक करें",
+  "unlocked": "सेटिंग्स अनलॉक और सहेजी गईं।",
+  "unlock_error": "सेटिंग्स अनलॉक नहीं हो सकीं।",
+  "reset_confirm_prompt": "यह आपकी सेटिंग्स को डिफ़ॉल्ट से बदल देगा और सेविंग अनलॉक करेगा। जारी रखें?",
+  "reset_confirm_action": "रीसेट की पुष्टि करें",
+  "import_disabled_write_locked": "बैकअप आयात करने से पहले ऊपर सेटिंग्स अनलॉक या रीसेट करें।",
+  "import_write_locked_error": "सेटिंग्स राइट-लॉक हैं। आयात करने से पहले उन्हें ऊपर अनलॉक या रीसेट करें।",
+  "import_save_error": "बैकअप फ़ाइल मान्य है, लेकिन सेटिंग्स सहेजना विफल रहा।"
+ },
+ "apppicker": {
+  "title": "एक ऐप चुनें",
+  "search": "चालू ऐप्स खोजें…",
+  "empty": "कोई मेल नहीं। अलग नाम आज़माएँ।",
+  "loading": "चालू ऐप्स लोड हो रहे हैं…",
+  "refresh": "रिफ़्रेश"
+ },
+ "onboarding_intro": {
+  "title": "SmoothScroll में आपका स्वागत है",
+  "body": "एक मिनट से कम में आपका व्हील मक्खन-जैसा चिकना हो जाएगा। नीचे एक पथ चुनें।",
+  "just_smooth": "बस इसे स्मूथ करें (अनुशंसित)",
+  "guided": "मेरे लिए ट्यून करें (3 त्वरित चरण)",
+  "skip": "छोड़ें — बाद में सेट करूँगा"
+ },
+ "stats": {
+  "title": "आपके आँकड़े (केवल स्थानीय)",
+  "description": "ये आँकड़े आपके डिवाइस पर ही रहते हैं। कुछ भी अपलोड नहीं होता।",
+  "sessions": "सत्र",
+  "using_for": "उपयोग में",
+  "reset": "आँकड़े रीसेट करें",
+  "confirm_reset": "यह सभी स्थानीय आँकड़े मिटा देगा। जारी रखें?",
+  "today": "आज की स्क्रॉल सांख्यिकी",
+  "distance": "दूरी",
+  "active_time": "सक्रिय",
+  "notches": "नॉच",
+  "top_apps": "टॉप ऐप्स",
+  "peak_velocity": "अधिकतम गति",
+  "profile_switches": "प्रोफ़ाइल स्विच",
+  "notches_sec": "नॉच/सेकंड"
+ },
+ "battery": {
+  "low_hint": "बैटरी कम है। स्मूथ स्क्रॉलिंग थोड़ा CPU उपयोग करती है — इसे अस्थायी रूप से बंद करने पर विचार करें।"
+ },
+ "tabs": {
+  "scroll": {
+   "label": "स्क्रॉल",
+   "title": "स्क्रॉल",
+   "description": "स्मूद स्क्रॉलिंग चालू करें और अपना अनुभव चुनें।"
+  },
+  "devices": {
+   "label": "डिवाइस",
+   "title": "इनपुट डिवाइस",
+   "description": "कीबोर्ड और टचपैड स्मूथिंग।"
+  },
+  "advanced": {
+   "label": "उन्नत",
+   "title": "उन्नत",
+   "description": "स्क्रॉल दूरी, गति, ईज़िंग, दिशा और ज़ूम को बारीकी से सेट करें।"
+  },
+  "apps": {
+   "label": "ऐप्स",
+   "title": "प्रति-ऐप",
+   "description": "विशिष्ट ऐप्लिकेशन के लिए प्रोफ़ाइल और अपवर्जन।"
+  },
+  "behavior": {
+   "label": "व्यवहार",
+   "title": "व्यवहार",
+   "description": "ऐप व्यवहार, हॉटकी और कम गति।"
+  },
+  "about": {
+   "label": "जानकारी",
+   "title": "जानकारी",
+   "description": "संस्करण, अपडेट और लॉग।"
+  },
+  "gamemode": {
+   "label": "गेम मोड",
+   "title": "गेम मोड",
+   "description": "ज्ञात गेम्स के लिए स्मूथ स्क्रॉलिंग स्वतः अक्षम करें।"
+  },
+  "stats": {
+   "label": "आंकड़े",
+   "title": "स्क्रॉल सांख्यिकी",
+   "description": "दैनिक स्क्रॉल विश्लेषण और प्रति-ऐप विवरण।"
+  }
+ },
+ "presets": {
+  "slow": "धीमा",
+  "default": "डिफ़ॉल्ट",
+  "fast": "तेज़",
+  "snappy": "तीव्र",
+  "mac_like": "Mac-शैली",
+  "linear": "रेखीय",
+  "office": "ऑफ़िस",
+  "design": "डिज़ाइन",
+  "reading": "पढ़ना",
+  "slow_desc": "छोटे, धीमे कदम, आसानी से नज़र रखें",
+  "default_desc": "ज़्यादातर लोगों के लिए अनुशंसित",
+  "fast_desc": "हल्के मोमेंटम के साथ ज़्यादा दूर तक",
+  "snappy_desc": "दूर और तेज़, तुरंत रुकता है — कोड के लिए बढ़िया",
+  "mac_like_desc": "macOS जैसा हल्का ग्लाइड, ब्राउज़िंग के लिए",
+  "linear_desc": "बिना एक्सेलेरेशन, हर नॉच बराबर",
+  "office_desc": "Word, Excel और PDF के लिए एकसमान कदम",
+  "design_desc": "Figma और Photoshop के लिए छोटे, सटीक कदम",
+  "reading_desc": "लंबे लेख और ई-बुक के लिए नरम, छोटे कदम",
+  "custom": "कस्टम सेटिंग्स",
+  "custom_hint": "{{tab}} में बदलें",
+  "currently": "वर्तमान: {{preset}}"
+ },
+ "settings": {
+  "step_size": {
+   "title": "स्टेप साइज़",
+   "desc": "प्रति व्हील नॉच स्क्रॉल किए गए पिक्सेल"
+  },
+  "anim_time": {
+   "title": "एनिमेशन समय",
+   "desc": "प्रत्येक स्क्रॉल मूवमेंट कितनी देर चलता है"
+  },
+  "max_velocity": {
+   "title": "अधिकतम वेग",
+   "desc": "त्वरण अपने चरम पर पहुँचने से पहले अधिकतम स्क्रॉल गति"
+  },
+  "accel_max": {
+   "title": "अधिकतम त्वरण",
+   "desc": "त्वरण गुणक की सीमा"
+  },
+  "tail_ratio": {
+   "title": "टेल/हेड अनुपात",
+   "desc": "उच्च मान तीखी ईज़-आउट कर्व देते हैं"
+  },
+  "easing_toggle": {
+   "title": "स्मूथ ईज़िंग",
+   "desc": "प्रत्येक स्क्रॉल मूवमेंट पर ईज़िंग कर्व लागू करें"
+  },
+  "easing_curve": {
+   "title": "ईज़िंग कर्व",
+   "desc": "मंदन कर्व का आकार",
+   "preview": "पूर्वावलोकन",
+   "ExponentialOut": "Exponential Out (डिफ़ॉल्ट)",
+   "CubicOut": "क्यूबिक आउट",
+   "QuinticOut": "क्विंटिक आउट",
+   "Linear": "रैखिक",
+   "Pulse": "Pulse (Windows)",
+   "Physics": "फिजिक्स",
+   "PhysicsDescription": "Windows में सीमित गति और मंदन। सक्रिय होने पर easing कर्व की जगह लेता है।",
+   "Flick": "फ्लिक मोमेंटम",
+   "FlickDescription": "छोटा तेज़ होता व्हील इशारा सीमित अतिरिक्त दूरी जोड़ सकता है। Physics या अनुकूली मोड आवश्यक है।",
+   "Adaptive": "अनुकूली",
+   "AdaptiveDescription": "अलग या धीमे व्हील चरणों के लिए Pulse और लगातार या उच्च-रिज़ॉल्यूशन स्क्रॉल के लिए Physics चुनता है। केवल समर्थित Windows मार्गों पर।",
+   "LegacyMotion": "पुरानी स्क्रॉल गति का उपयोग करें",
+   "PulseCrossPlatform": "Pulse",
+   "PhysicsDescriptionCrossPlatform": "सीमित रोलिंग और सेटलिंग के साथ भौतिकी-आधारित गति। सक्षम होने पर ईज़िंग कर्व को ओवरराइड करता है।",
+   "AdaptiveDescriptionCrossPlatform": "एकल या धीमे नॉच के लिए Pulse और लगातार या हाई-रेज़ोल्यूशन इनपुट के लिए Physics का उपयोग करता है।"
+  },
+  "reverse_wheel": {
+   "title": "दिशा उलटें",
+   "desc": "स्क्रॉल दिशा उलटें (नेचुरल-स्टाइल)"
+  },
+  "horizontal_smoothness": {
+   "title": "क्षैतिज व्हील स्मूद करें",
+   "desc": "भौतिक क्षैतिज या टिल्ट-व्हील इनपुट पर स्मूदिंग लागू करें"
+  },
+  "shift_wheel_conversion": {
+   "title": "Shift + व्हील को क्षैतिज में बदलें",
+   "desc": "लंबवत Shift + व्हील को स्पष्ट रूप से क्षैतिज स्क्रॉलिंग में रीमैप करें"
+  },
+  "wheel_output_mode": {
+   "title": "व्हील संगतता",
+   "desc": "स्मूद पल्स, पूरे व्हील चरण या नेटिव इनपुट चुनें",
+   "smooth": "स्मूद पल्स",
+   "notches": "पूरे व्हील चरण सुरक्षित रखें",
+   "raw": "नेटिव/रॉ"
+  },
+  "preserve_wheel_shortcuts": {
+   "title": "ऐप के व्हील शॉर्टकट सुरक्षित रखें",
+   "desc": "Ctrl, Shift और Alt व्हील क्रियाओं को उनके शॉर्टकट बदले बिना स्मूद करें"
+  },
+  "horizontal_invert": {
+   "title": "क्षैतिज दिशा उलटें",
+   "desc": "क्षैतिज स्क्रॉलिंग की दिशा उलटें"
+  },
+  "smooth_zoom": {
+   "title": "स्मूथ ज़ूम",
+   "desc": "डिज़ाइन ऐप्स में Ctrl+व्हील ज़ूम पर स्मूथिंग लागू करें"
+  },
+  "zoom_invert": {
+   "title": "ज़ूम दिशा उलटें",
+   "desc": "छोटा करने के लिए ऊपर स्क्रॉल करें"
+  },
+  "global_hotkey": {
+   "title": "ग्लोबल हॉटकी",
+   "desc": "स्मूथ स्क्रॉलिंग टॉगल करने के लिए कहीं भी चयनित संयोजन दबाएँ"
+  },
+  "hotkey_accelerator": {
+   "title": "हॉटकी संयोजन",
+   "desc": "क्लिक करें और इच्छित कुंजियाँ दबाएँ",
+   "press": "कुंजी संयोजन दबाएँ…",
+   "empty": "रिकॉर्ड करने हेतु क्लिक करें",
+   "aria": "हॉटकी संयोजन इनपुट",
+   "saved": "हॉटकी सहेजी गई"
+  },
+  "start_with_os": {
+   "title": "Windows के साथ शुरू करें",
+   "desc": "लॉगिन पर SmoothScroll लॉन्च करें"
+  },
+  "start_minimized": {
+   "title": "ट्रे में मिनिमाइज़ शुरू करें",
+   "desc": "लॉन्च पर सेटिंग विंडो छिपाएँ"
+  },
+  "theme": {
+   "title": "थीम",
+   "desc": "लाइट, डार्क, या सिस्टम का अनुसरण करें",
+   "Light": "लाइट",
+   "Dark": "डार्क",
+   "System": "सिस्टम"
+  },
+  "auto_disable_windows_apps": {
+   "title": "Windows ऐप्स में स्वतः अक्षम करें",
+   "desc": "उन इन-बिल्ट Windows ऐप्स में स्मूद स्क्रॉलिंग को रोकता है जिनमें पहले से नेटिव स्मूद स्क्रॉलिंग है। दूसरे ऐप पर जाने पर SmoothScroll स्वतः फिर से शुरू हो जाएगा।"
+  },
+  "force_enable_all": {
+   "title": "सभी ऐप्स पर स्मूदिंग फ़ोर्स करें",
+   "desc": "Windows मूल ऐप्स के लिए ऑटो-डिसेबल ओवरराइड करें"
+  },
+  "reduce_motion": {
+   "title": "सिस्टम के 'मोशन कम करें' का पालन करें",
+   "desc": "जब सिस्टम मोशन कम करने का अनुरोध करे, तो स्क्रॉल स्मूथ के बजाय तत्काल हो जाएगा",
+   "auto": "स्वतः (सिस्टम का पालन करें)",
+   "always": "हमेशा तत्काल",
+   "never": "हमेशा स्मूथ",
+   "status_on": "सिस्टम मोशन कम करें: चालू",
+   "status_off": "सिस्टम मोशन कम करें: बंद"
+  },
+  "reset_to_default": "डिफ़ॉल्ट पर रीसेट करें",
+  "touchpad": {
+   "detected": "पहचाना गया",
+   "source": {
+    "Wheel": "माउस व्हील",
+    "HighResWheel": "हाई-रिज़ॉल्यूशन व्हील",
+    "Touchpad": "प्रिसिजन टचपैड"
+   },
+   "enable": {
+    "title": "स्मूथ टचपैड स्क्रॉलिंग",
+    "desc": "ऐप के मूल टचपैड व्यवहार का उपयोग करने के लिए इसे बंद करें।"
+   },
+   "pixel_multiplier": {
+    "title": "पिक्सेल गुणक",
+    "desc": "टचपैड से कच्चे पिक्सेल डेल्टा को स्केल करें"
+   },
+   "acceleration": {
+    "title": "त्वरण कारक",
+    "desc": "बड़े फ्लिक्स बढ़ाएँ। 0 त्वरण को निष्क्रिय करता है।"
+   }
+  },
+  "zoom_sensitivity": {
+   "title": "ज़ूम संवेदनशीलता",
+   "desc": "Ctrl+Wheel ज़ूम की गति समायोजित करें"
+  },
+  "coast_brake": {
+   "title": "दिशा बदलने पर कोस्ट ब्रेक",
+   "desc": "छोटे विराम के बाद दिशा पलटने पर गति साफ़ रूप से रोकता है"
+  },
+  "max_speed_cap": {
+   "title": "अधिकतम गति सीमा",
+   "desc": "शीर्ष गति को सीमित करता है और सीमा के ऊपर सुचारू रूप से धीमा करता है",
+   "unlimited": "असीमित"
+  },
+  "high_res_soft_knee": {
+   "title": "हाई-रेज़ सॉफ्ट-नी बूस्ट",
+   "desc": "सूक्ष्म गति 1:1 रखते हुए तेज़ स्क्रॉल को बढ़ाता है"
+  },
+  "high_res_grab_grace": {
+   "title": "हाई-रेज़ स्टॉप ग्रेस",
+   "desc": "पहिया रोकने पर बची हुई गति को साफ़ करता है"
+  },
+  "screen_span_scale": {
+   "title": "स्क्रीन ऊँचाई स्केलिंग",
+   "desc": "डिस्प्ले ऊँचाई के अनुसार स्क्रॉल चरण को स्केल करें"
+  },
+  "precise_scroll_mult": {
+   "title": "सटीक स्क्रॉल गुणक",
+   "desc": "प्रिसिज़न मॉडिफ़ायर दबाने पर गति कारक"
+  },
+  "quick_scroll_mult": {
+   "title": "त्वरित स्क्रॉल गुणक",
+   "desc": "क्विक-स्क्रॉल मॉडिफ़ायर दबाने पर गति कारक"
+  },
+  "quick_scroll_modifier": {
+   "title": "त्वरित स्क्रॉल मॉडिफ़ायर",
+   "desc": "क्विक-स्क्रॉल गुणक लागू करने के लिए दबाई जाने वाली मॉडिफ़ायर कुंजी",
+   "none": "कोई नहीं (अक्षम)",
+   "ctrl": "Ctrl",
+   "alt": "Alt",
+   "shift": "Shift",
+   "ctrl_alt": "Ctrl + Alt"
+  }
+ },
+ "excluded": {
+  "empty": "कोई ऐप अपवर्जित नहीं। स्मूथ स्क्रॉलिंग सर्वत्र सक्रिय है।",
+  "add": "ऐप जोड़ें",
+  "remove_aria": "{{name}} हटाएँ",
+  "added": "{{name}} अपवर्जित ऐप्स में जोड़ा गया",
+  "removed": "{{name}} अपवर्जित ऐप्स से हटाया गया",
+  "dialog": {
+   "title": "एक ऐप अपवर्जित करें",
+   "desc": "एक चालू ऐप चुनें या उसका प्रोसेस नाम लिखें (.exe के बिना)।",
+   "filter": "फ़िल्टर…",
+   "manual": "या प्रोसेस नाम लिखें…",
+   "manual_button": "जोड़ें",
+   "cancel": "रद्द करें",
+   "scanning": "प्रक्रियाओं की स्कैनिंग…",
+   "no_match": "कोई मेल खाने वाली प्रक्रिया नहीं।"
+  }
+ },
+ "profiles": {
+  "description": "विशिष्ट ऐप्स को असाइन करने योग्य कस्टम स्क्रॉल सेटिंग्स।",
+  "empty": "अभी तक कोई कस्टम प्रोफ़ाइल नहीं। प्रति-ऐप स्क्रॉल व्यवहार ट्यून करने के लिए एक बनाएँ।",
+  "create": "प्रोफ़ाइल बनाएँ",
+  "created": "प्रोफ़ाइल \"{{name}}\" बनाई गई",
+  "deleted": "प्रोफ़ाइल \"{{name}}\" हटाई गई",
+  "saved": "प्रोफ़ाइल \"{{name}}\" सहेजी गई",
+  "delete_confirm": "प्रोफ़ाइल \"{{name}}\" हटाएँ?",
+  "delete_confirm_desc": "यह प्रोफ़ाइल स्थायी रूप से हट जाएगी। इसे असाइन की गई ऐप्स को पहले अनसाइन करना होगा।",
+  "delete": "हटाएँ",
+  "name_required": "प्रोफ़ाइल नाम आवश्यक है",
+  "edit_aria": "{{name}} संपादित करें",
+  "delete_aria": "{{name}} हटाएँ",
+  "edit_title": "प्रोफ़ाइल संपादन: {{name}}",
+  "assigned_to": "{{count}} ऐप को असाइन",
+  "assigned_to_plural": "{{count}} ऐप्स को असाइन",
+  "unassigned": "किसी ऐप को असाइन नहीं",
+  "create_dialog": {
+   "title": "प्रोफ़ाइल बनाएँ",
+   "desc": "अपनी नई प्रोफ़ाइल को नाम दें। अगले चरण में सेटिंग्स संपादित करें।",
+   "placeholder": "उदा. तेज़, Mac-शैली, धीमा पठन"
+  },
+  "field": {
+   "name": "प्रोफ़ाइल नाम",
+   "name_desc": "ऐप सूची में दिखने वाला लेबल"
+  },
+  "suggest": {
+   "title": "{{category}} के लिए सुझाया गया",
+   "disable": "स्मूथिंग निष्क्रिय करें",
+   "custom_preset": "कस्टम प्रीसेट ({{step}}px, {{ms}}ms)",
+   "use": "सुझाव का उपयोग करें",
+   "pick_manually": "मैन्युअल रूप से चुनें"
+  },
+  "apply_preset": "प्रीसेट लागू करें…",
+  "apply_preset_confirm_title": "वर्तमान सेटिंग्स बदलें?",
+  "apply_preset_confirm_body": "यह स्टेप साइज़, एनिमेशन समय, अधिकतम वेग और अधिकतम त्वरण को अधिलेखित कर देगा।",
+  "apply_preset_confirm": "बदलें",
+  "preset": "प्रीसेट लागू करें",
+  "preset_desc": "एक क्लिक में प्रीसेट से स्क्रॉल फ़ील बदलें। बारीक समायोजन के लिए नीचे के स्लाइडर बदलें।"
+ },
+ "app_profiles": {
+  "description": "चुनें कि SmoothScroll विशिष्ट ऐप्स में कैसा व्यवहार करे। एक मॉनिटर पर बाइंडिंग ऐप बाइंडिंग पर भारी पड़ती है; ऐप बाइंडिंग मॉनिटर बाइंडिंग पर; मॉनिटर बाइंडिंग वैश्विक डिफ़ॉल्ट पर।",
+  "empty": "कोई प्रति-ऐप ओवरराइड नहीं। सभी ऐप्स वैश्विक सेटिंग्स का उपयोग करते हैं।",
+  "assign": "ऐप असाइन करें",
+  "assigned": "{{name}} → {{profile}}",
+  "removed": "{{name}} के लिए ओवरराइड हटाया गया",
+  "remove_aria": "{{name}} के लिए ओवरराइड हटाएँ",
+  "disabled": "निष्क्रिय (पास-थ्रू)",
+  "unknown_profile": "अज्ञात प्रोफ़ाइल",
+  "dialog": {
+   "title": "ऐप को प्रोफ़ाइल असाइन करें",
+   "desc": "उपयोग करने वाली प्रोफ़ाइल चुनें, फिर असाइन करने के लिए ऐप चुनें।",
+   "select_profile": "असाइन करने हेतु प्रोफ़ाइल",
+   "select_monitor": "मॉनिटर",
+   "all_monitors": "सभी मॉनिटर",
+   "manual_unix": "या प्रोसेस नाम लिखें (जैसे firefox)…"
+  },
+  "vertical_to_horizontal_aria": "{{name}} के लिए लंबवत से क्षैतिज स्क्रॉल",
+  "vertical_to_horizontal_title": "लंबवत से क्षैतिज",
+  "vertical_to_horizontal_desc": "इस ऐप में लंबवत व्हील को क्षैतिज स्क्रॉल में बदलें",
+  "select_profile_aria": "{{name}} के लिए स्क्रॉल प्रोफ़ाइल"
+ },
+ "monitor_profiles": {
+  "description": "विशिष्ट मॉनिटर के लिए स्क्रॉल प्रोफ़ाइल असाइन करें। ऐप प्रोफ़ाइल हमेशा प्राथमिकता रखती हैं।",
+  "global_default": "डिफ़ॉल्ट (ग्लोबल)",
+  "select_profile_aria": "{{name}} के लिए स्क्रॉल प्रोफ़ाइल"
+ },
+ "game_mode": {
+  "auto_disable": "गेम्स में स्वतः निष्क्रिय करें",
+  "status_label": "स्थिति",
+  "status_active": "🎮 सक्रिय — स्मूथ स्क्रॉलिंग रुकी हुई",
+  "status_inactive": "निष्क्रिय",
+  "known_games": "ज्ञात गेम्स",
+  "search_placeholder": "गेम खोजें या .exe नाम टाइप करें…",
+  "loading": "ऐप्स स्कैन हो रहे हैं…",
+  "empty_state": "कोई मैच नहीं? .exe नाम टाइप करें और Enter दबाएँ।",
+  "search_placeholder_unix": "गेम खोजें या प्रोसेस नाम लिखें…",
+  "empty_state_unix": "कोई मिलान नहीं? प्रोसेस नाम लिखकर Enter दबाएँ।"
+ },
+ "errors": {
+  "autostart_failed": "ऑटोस्टार्ट सेटिंग बदलने में विफल",
+  "hotkey_toggle_failed": "हॉटकी टॉगल करने में विफल",
+  "hotkey_save_failed": "हॉटकी संयोजन सहेजने में विफल",
+  "excluded_add_failed": "अपवर्जन सूची में ऐप जोड़ने में विफल",
+  "excluded_remove_failed": "अपवर्जन सूची से ऐप हटाने में विफल",
+  "profile_create_failed": "प्रोफ़ाइल बनाने में विफल",
+  "profile_in_use": "हटाया नहीं जा सकता: प्रोफ़ाइल {{count}} ऐप को असाइन है",
+  "profile_in_use_plural": "हटाया नहीं जा सकता: प्रोफ़ाइल {{count}} ऐप्स को असाइन है",
+  "app_profile_assign_failed": "ऐप को प्रोफ़ाइल असाइन करने में विफल",
+  "app_profile_remove_failed": "ऐप ओवरराइड हटाने में विफल",
+  "save_failed": "सेटिंग्स सहेजने में विफल। परिवर्तन मेमोरी में रखे जाएँगे लेकिन स्थायी नहीं होंगे।",
+  "save_ok_hotkey_failed": "सेटिंग्स सहेज दी गईं, लेकिन ग्लोबल हॉटकी रजिस्टर नहीं हो सकी: {{error}}",
+  "profile_update_failed": "प्रोफ़ाइल सहेजी नहीं जा सकी",
+  "profile_delete_failed": "प्रोफ़ाइल हटाई नहीं जा सकी",
+  "game_mode_add_failed": "गेम जोड़ने में विफल",
+  "game_mode_remove_failed": "गेम हटाने में विफल",
+  "open_logs_failed": "लॉग फ़ोल्डर नहीं खुल सका"
+ },
+ "language": {
+  "select_label": "प्रदर्शन भाषा",
+  "en": "English",
+  "vi": "Tiếng Việt",
+  "zh": "中文",
+  "fr": "Français",
+  "de": "Deutsch",
+  "hi": "हिन्दी",
+  "id": "Indonesia",
+  "it": "Italiano",
+  "ja": "日本語",
+  "ko": "한국어",
+  "pt-BR": "Português (Brasil)",
+  "es": "Español",
+  "tr": "Türkçe",
+  "ru": "Русский"
+ },
+ "common": {
+  "loading_settings": "सेटिंग्स लोड हो रही हैं…",
+  "load_failed": "सेटिंग्स लोड करने में विफल: {{error}}",
+  "cancel": "रद्द करें",
+  "save": "सहेजें",
+  "add": "जोड़ें",
+  "close": "बंद करें",
+  "load_failed_generic": "सेटिंग लोड नहीं हो सकीं। कृपया फिर कोशिश करें।"
+ },
+ "about": {
+  "version": "संस्करण",
+  "author": "लेखक",
+  "open_logs": "लॉग फ़ोल्डर खोलें",
+  "rerun_setup": "सेटअप विज़ार्ड फिर से चलाएँ",
+  "homepage": "होमपेज",
+  "homepage_url": "https://github.com/quangtruong2003/SmoothScroll",
+  "updates": "अपडेट",
+  "check_now": "अभी जाँचें",
+  "checking": "जाँच हो रही है…",
+  "up_to_date": "आप नवीनतम संस्करण चला रहे हैं।",
+  "update_available": "अपडेट उपलब्ध: v{{version}}",
+  "install_now": "अभी इंस्टॉल करें",
+  "downloading": "डाउनलोड हो रहा है… {{pct}}%",
+  "ready_to_restart": "अपडेट इंस्टॉल हो गया। लागू करने के लिए पुनरारंभ करें।",
+  "restart_now": "अभी पुनरारंभ करें",
+  "show_release_notes": "रिलीज़ नोट्स दिखाएँ",
+  "update_check_failed": "अपडेट जाँचा नहीं जा सका। कृपया फिर कोशिश करें।",
+  "update_install_failed": "अपडेट इंस्टॉल नहीं हो सका। कृपया फिर कोशिश करें।"
+ },
+ "support": {
+  "title": "इस प्रोजेक्ट का समर्थन करें",
+  "description": "SmoothScroll उपयोग करने के लिए धन्यवाद। यदि यह उपयोगी लगे तो आप मुझे एक कॉफ़ी ऑफ़र कर सकते हैं:",
+  "buy_me_a_coffee": "एक कॉफ़ी ऑफ़र करें",
+  "or_bank_transfer": "या सीधे बैंक ट्रांसफर:",
+  "bank_account": "खाता",
+  "bank_name": "बैंक",
+  "copy_account": "खाता संख्या कॉपी करें",
+  "copied_toast": "खाता संख्या कॉपी हो गई",
+  "copy_failed": "कॉपी नहीं हो सकी। मैन्युअल: {{account}}",
+  "qr_load_failed": "QR लोड नहीं हो सका",
+  "qr_zoom_title": "ट्रांसफर के लिए स्कैन करें",
+  "qr_alt": "बैंक ट्रांसफर के लिए VietQR",
+  "donate_button": "दान के लिए यहाँ टैप करें",
+  "bank_vietnam": "वियतनाम बैंक"
+ },
+ "forced_update": {
+  "title": "अपडेट आवश्यक",
+  "description": "नया संस्करण उपलब्ध है। SmoothScroll का उपयोग जारी रखने के लिए आपको अपडेट करना होगा। (वर्तमान: v{{current}} → नया: v{{latest}})",
+  "unknown_version": "?",
+  "notes_heading": "नया क्या है",
+  "install": "डाउनलोड और इंस्टॉल",
+  "downloading": "डाउनलोड हो रहा है… {{pct}}%",
+  "downloading_btn": "डाउनलोड हो रहा है…",
+  "installed_btn": "इंस्टॉल हो गया",
+  "restarting": "अपडेट इंस्टॉल हुआ। पुनरारंभ हो रहा है…",
+  "quit": "ऐप छोड़ें",
+  "skip": "छोड़ें (विश्वसनीय डिवाइस)",
+  "error": "अपडेट विफल: {{message}}",
+  "error_generic": "अपडेट विफल रहा। कृपया फिर कोशिश करें।"
+ },
+ "tray": {
+  "quick_access": "त्वरित पहुँच",
+  "smooth_scrolling": "स्मूथ स्क्रॉलिंग",
+  "start_with_windows": "Windows के साथ शुरू करें",
+  "start_with_macos": "लॉगिन पर शुरू करें",
+  "start_with_system": "सिस्टम के साथ शुरू करें",
+  "start_minimized": "मिनिमाइज़ शुरू करें",
+  "actions": "क्रियाएँ",
+  "open_settings": "सेटिंग्स खोलें",
+  "excluded_apps": "अपवर्जित ऐप्स",
+  "open_log": "लॉग फ़ाइल खोलें",
+  "quit": "SmoothScroll छोड़ें",
+  "status_on": "चालू",
+  "status_off": "बंद",
+  "profile_label": "प्रोफ़ाइल",
+  "profile_default": "डिफ़ॉल्ट (ग्लोबल)",
+  "profile_disable": "इस ऐप के लिए अक्षम करें",
+  "profile_disabled": "अक्षम",
+  "profile_manage": "प्रोफ़ाइल प्रबंधित करें…",
+  "current_app": {
+   "heading": "वर्तमान ऐप",
+   "category": "श्रेणी: {{category}}",
+   "profile": "प्रोफ़ाइल",
+   "default": "डिफ़ॉल्ट",
+   "disabled": "निष्क्रिय (पास-थ्रू)",
+   "disable_for_this_app": "इस ऐप के लिए स्मूथिंग निष्क्रिय करें",
+   "smoothing_on": "स्मूथिंग सक्रिय",
+   "smoothing_off": "स्मूथिंग निष्क्रिय",
+   "toggle_failed": "इस ऐप के लिए स्मूथिंग अपडेट नहीं हो सकी।"
+  }
+ },
+ "onboarding": {
+  "skip": "छोड़ें",
+  "back": "वापस",
+  "next": "अगला",
+  "finish": "अच्छा लग रहा है — समाप्त",
+  "step1": {
+   "title": "आप मुख्य रूप से क्या करते हैं?",
+   "subtitle": "हम आपके काम के लिए स्मार्ट डिफ़ॉल्ट चुनेंगे।"
+  },
+  "step2": {
+   "title": "आपको कैसा अनुभव चाहिए?",
+   "subtitle": "एक प्रारंभिक अनुभव चुनें। बाद में ट्यून कर सकते हैं।"
+  },
+  "step3": {
+   "title": "आज़माएँ",
+   "subtitle": "नीचे दिए क्षेत्र को स्क्रॉल करें। अच्छा लगे तो समाप्त करें।"
+  },
+  "use_case": {
+   "Reader": {
+    "label": "पाठक",
+    "help": "लेख, PDF, लंबे पेज।"
+   },
+   "Coder": {
+    "label": "कोडर",
+    "help": "VS Code, JetBrains, टर्मिनल।"
+   },
+   "Designer": {
+    "label": "डिज़ाइनर",
+    "help": "Photoshop, Figma, वीडियो एडिटर।"
+   },
+   "General": {
+    "label": "सामान्य",
+    "help": "सभी का मिश्रण।"
+   }
+  },
+  "feel": {
+   "Glide": {
+    "label": "सरकाव",
+    "help": "धीमा, mac-जैसा, स्मूथ।"
+   },
+   "Balanced": {
+    "label": "संतुलित",
+    "help": "अनुशंसित डिफ़ॉल्ट।"
+   },
+   "Snappy": {
+    "label": "तीव्र",
+    "help": "तेज़, कम जड़त्व के साथ।"
+   }
+  }
+ },
+ "error_boundary": {
+  "title": "कुछ गड़बड़ हो गई",
+  "description": "एक अप्रत्याशित त्रुटि हुई। ऐप जारी रखने का प्रयास करेगा।",
+  "show_details": "तकनीकी विवरण दिखाएं",
+  "reload": "पुनः लोड करें",
+  "report": "रिपोर्ट करें",
+  "email_subject": "[SmoothScroll] UI Error Report",
+  "unknown_error": "अज्ञात त्रुटि",
+  "no_stack": "कोई स्टैक ट्रेस नहीं"
+ },
+ "layout": {
+  "nav_primary": "ट्यूनिंग",
+  "nav_system": "नियम और सिस्टम",
+  "more": "अधिक",
+  "more_menu_title": "मेनू और प्राथमिकताएं",
+  "retry": "पुनः प्रयास करें",
+  "remove_game_aria": "{{name}} हटाएं"
+ },
+ "device_profiles": {
+  "description": "प्रत्येक माउस (VID:PID) के लिए स्मूथिंग या बायपास सेट करें।",
+  "refresh": "डिवाइस रीफ़्रेश करें",
+  "empty": "कोई स्क्रॉल माउस नहीं मिला।",
+  "disconnected": "डिस्कनेक्टेड",
+  "mode_aria": "{{name}} के लिए मोड",
+  "mode_default": "ग्लोबल डिफ़ॉल्ट",
+  "mode_enabled": "हमेशा सक्षम",
+  "mode_disabled": "बायपास (रॉ)",
+  "remove_aria": "{{name}} का ओवरराइड हटाएँ",
+  "speed_mult": "गति गुणक",
+  "step_size": "स्टेप आकार",
+  "inherit": "ग्लोबल से लें",
+  "reverse_dir": "दिशा उलटें",
+  "reverse_on": "उलटा",
+  "reverse_off": "सामान्य",
+  "loading": "इनपुट डिवाइस स्कैन किए जा रहे हैं…",
+  "load_error": "इनपुट डिवाइस लोड नहीं किए जा सके।",
+  "speed_mult_aria": "{{name}} के लिए गति गुणक",
+  "step_size_aria": "{{name}} के लिए स्टेप आकार",
+  "reset_field": "ग्लोबल डिफ़ॉल्ट पर रीसेट करें",
+  "reset_speed_aria": "{{name}} का गति गुणक रीसेट करें",
+  "reset_step_aria": "{{name}} का स्टेप आकार रीसेट करें",
+  "removed": "{{name}} के लिए डिवाइस ओवरराइड हटाया गया"
+ },
+ "announcement": {
+  "badge": "सूचना",
+  "open_link": "विवरण देखें",
+  "dismiss": "सूचना बंद करें"
+ }
+}

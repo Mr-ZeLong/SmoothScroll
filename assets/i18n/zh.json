@@ -1,0 +1,806 @@
+{
+  "motion_v3": {
+    "suspend": "安全模式 · 全局回退 Legacy",
+    "suspend_desc": "暂时停用所有 V3 运动（包括应用与显示器配置），但保留你的偏好设置。合成器节拍会回退到传统计时器。",
+    "suspend_active": "安全模式已启用。下方的 V3 选项仅作为保存的偏好，当前不会生效。",
+    "title": "引擎 V3",
+    "description": "选择运动引擎与可选的精度控制。现有默认值保持不变；以下选项只影响支持 V3 的路线。",
+    "incompatible": "此路径使用旧版调度器、即时滚动或兼容输出，V3 运动未启用。",
+    "mode": "运动引擎",
+    "mode_desc": "选择基础算法；附加选项相互独立。",
+    "mode_legacy": "Legacy",
+    "mode_pulse": "Pulse",
+    "mode_physics": "Physics",
+    "mode_adaptive": "Adaptive",
+    "pulse_desc": "归一化 Pulse 缓动，塑造滚轮运动的起止节奏。",
+    "precision": "输出精度",
+    "precision_desc": "Fine 使用 1 个滚轮单位输出；部分应用需要更大的脉冲。Legacy 保留旧的 12 单位路线。",
+    "precision_legacy": "Legacy (12)",
+    "precision_fine": "Fine (1)",
+    "precision_explicit": "V3 (12)",
+    "reversal": "响应式反向",
+    "reversal_desc": "在受影响轴上反向时取消剩余行程。Physics 始终开启此行为。",
+    "cadence": "档位节奏",
+    "cadence_desc": "使用滚轮报告时序来计算加速。Physics 和 Adaptive 已使用节奏。",
+    "pacing": "合成器 / VSync",
+    "pacing_desc": "使用 Windows 合成器节拍，不可用时自动回退到计时器。切换后立即生效。",
+    "pacing_status": "当前节拍",
+    "refresh": "Refresh",
+    "environment_override": "A launch environment override controls pacing; the saved choice is not active.",
+    "restart_required": "Saved choice differs from startup. Quit and reopen to apply.",
+    "worker_legacy": "Legacy timer",
+    "worker_compositor-aware": "Compositor-aware",
+    "worker_legacy-fallback": "Legacy fallback",
+    "worker_initializing": "Initializing",
+    "worker_unknown": "Unavailable",
+    "compare": "A/B 运动对比",
+    "compare_desc": "相同的模拟滚轮输入与速度设置，逻辑 120 Hz。柱状图展示行程随时间的变化。",
+    "side_a": "A · 参考",
+    "side_b": "B · 候选",
+    "scenario": "输入场景",
+    "demo_single": "单次滚动",
+    "demo_rolling": "连续滚动",
+    "demo_reversal": "反向滚动",
+    "demo_flick": "加速甩动",
+    "include_advanced": "在非 Legacy 一侧启用当前 V3 精度、反向、节奏与惯性选项",
+    "first_output": "首个输出",
+    "settle": "稳定时间",
+    "net_units": "净单位数",
+    "compare_error": "无法初始化对比，请重试。",
+    "play": "播放对比",
+    "reset_preview": "重置预览",
+    "description_cross_platform": "选择运动引擎与可选的精度控制。现有默认值保持不变；以下选项只影响支持 V3 的路线。",
+    "output_rows": "输出帧",
+    "pacing_worker": "当前节拍",
+    "remember": "提示：切换引擎或精度后，A/B 对比会立即重新计算。",
+    "legacy_desc": "经典缓动曲线（Cubic/Quintic/Exponential）配合 12 单位输出，完全沿用旧版行为。"
+  },
+  "app": {
+    "title": "SmoothScroll",
+    "tagline_on": "平滑滚动已启用",
+    "tagline_off": "正在使用系统原生滚动"
+  },
+  "section": {
+    "scrolling": "滚动",
+    "animation": "动画",
+    "direction": "方向",
+    "behavior": "行为",
+    "excluded_apps": "排除的应用",
+    "monitor_profiles": "监视器配置",
+    "profiles": "滚动配置",
+    "app_profiles": "应用对应配置",
+    "language": "语言",
+    "theme": "外观",
+    "touchpad": "精密触控板",
+    "game_mode": "游戏模式",
+    "about": "关于",
+    "advanced_scroll": "高级滚动",
+    "device_profiles": "设备配置文件"
+  },
+  "sidebar": {
+    "tabs_aria": "设置标签页"
+  },
+  "permission": {
+    "title": "需要辅助功能权限",
+    "body": "SmoothScroll 需要 Accessibility 权限来捕获鼠标滚轮事件并以平滑动画重新发送。打开 System Settings → Privacy & Security → Accessibility 并启用 SmoothScroll。",
+    "macos_subtitle": "SmoothScroll 需要辅助功能权限",
+    "macos_body": "打开系统设置 → 隐私与安全性 → 辅助功能，并开启 SmoothScroll。这样 SmoothScroll 才能捕获并平滑您的鼠标滚轮事件。",
+    "windows_subtitle": "SmoothScroll 需要辅助功能权限",
+    "open": "请求权限",
+    "check_now": "我刚刚已授权 — 立即检查",
+    "checking": "检查中…",
+    "still_denied": "尚未授权。请确保在系统设置中已开启 SmoothScroll。",
+    "polling": "授予权限后，我会自动检测并继续。",
+    "linux_checking": "正在检查系统要求…",
+    "linux_retry": "设置完成后重新检查",
+    "linux_retry_hint": "运行上面的命令后，点击“重新检查”",
+    "linux_uinput_title": "需要访问权限",
+    "linux_uinput_body": "SmoothScroll 需要访问 /dev/uinput 以实现滚动平滑化。\n\n运行以下命令并注销：\n\n  sudo gpasswd -a $USER input\n  sudo bash -c 'echo \"KERNEL==\\\"uinput\\\", GROUP=\\\"input\\\", MODE=\\\"0660\\\", OPTIONS+=\\\"static_node=uinput\\\"\" > /etc/udev/rules.d/99-smoothscroll.rules'\n  sudo udevadm control --reload-rules\n\n重新登录后，重启 SmoothScroll。",
+    "linux_uinput_hint": "运行上述命令后，注销并重新登录，然后重启 SmoothScroll。",
+    "linux_uinput_subtitle": "SmoothScroll 需要访问 /dev/uinput",
+    "linux_wayland_subtitle": "Wayland 为主要环境，需要访问 /dev/uinput 和 /dev/input/event*",
+    "linux_x11_subtitle": "正在 X11 上运行（兼容回退模式）",
+    "linux_flatpak_title": "SmoothScroll 不支持 Flatpak",
+    "linux_flatpak_subtitle": "SmoothScroll 无法在 Flatpak 沙盒中运行",
+    "linux_flatpak_body": "Flatpak 沙盒阻止访问 /dev/uinput，这是滚动拦截所必需的。请从 .deb 或 .AppImage 安装 SmoothScroll。",
+    "linux_flatpak_hint": "请从 .deb 或 .AppImage 安装 SmoothScroll。",
+    "platform_error": "无法检查平台状态。请重启 SmoothScroll。",
+    "session_label": "会话：",
+    "wayland_hint": "主显示服务器 — 需要 /dev/uinput + /dev/input/event*",
+    "linux_uinput_ok": "/dev/uinput: 就绪",
+    "linux_uinput_denied": "/dev/uinput: 权限被拒绝",
+    "linux_evdev_ok": "/dev/input/event*: 就绪",
+    "linux_evdev_denied": "/dev/input/event*: 权限被拒绝",
+    "linux_grant_pkexec": "授予权限 (pkexec)",
+    "linux_relogin_hint": "规则已安装。如用户组尚未生效请注销后重新登录，然后点击重试。",
+    "linux_pkexec_missing": "未找到 pkexec。请在终端中手动运行上方命令。",
+    "linux_pkexec_cancelled": "已取消身份验证。",
+    "linux_pkexec_failed": "自动配置失败: {{error}}",
+    "linux_x11_hint": "正在使用 X11 兼容回退模式",
+    "linux_input_group_ok": "input 组：已加入",
+    "linux_input_group_missing": "input 组：未加入",
+    "linux_udev_rule_ok": "udev 规则：已安装",
+    "linux_udev_rule_missing": "udev 规则：缺失",
+    "linux_group_relogin_hint": "请注销并重新登录以使组更改生效。",
+    "linux_manual_commands_label": "手动终端配置",
+    "linux_copy_commands": "复制命令",
+    "linux_copied": "已复制",
+    "linux_technical_details": "技术详情",
+    "linux_pkexec_helper": "将打开系统身份验证对话框"
+  },
+  "feel": {
+    "anim": {
+      "snappy": "迅捷",
+      "balanced": "平衡",
+      "glide": "滑行",
+      "dreamy": "梦幻"
+    },
+    "step": {
+      "fine": "细腻",
+      "standard": "标准",
+      "bold": "强劲",
+      "huge": "巨幅"
+    },
+    "accel": {
+      "flat": "平直",
+      "gentle": "柔和",
+      "responsive": "灵敏",
+      "aggressive": "激进"
+    }
+  },
+  "cheatsheet": {
+    "title": "键盘快捷键",
+    "toggle": "显示 / 隐藏此面板",
+    "toggle_alt": "同上 — 替代键",
+    "toggle_smoothing": "切换平滑滚动开关",
+    "close": "关闭对话框 / 此面板",
+    "tab": "在控件之间切换焦点",
+    "space_slider": "切换滑杆值（聚焦时）",
+    "arrows": "逐步调整滑杆",
+    "hint": "在任意位置按 ? 打开此面板"
+  },
+  "whatsnew": {
+    "title": "新功能",
+    "dismiss": "知道了",
+    "version_label": "版本 {{version}}",
+    "tagline": "这是您上次打开 SmoothScroll 后的更新内容。",
+    "view_changelog": "查看完整更新日志",
+    "section_added": "新增",
+    "section_fixed": "修复",
+    "section_performance": "性能",
+    "section_changed": "变更",
+    "minor_fixes_only": "一些错误修复和小幅改进。"
+  },
+  "backup": {
+    "title": "备份与恢复",
+    "description": "将设置导出为 JSON 文件,或从备份中恢复。在迁移到新机器时很有用。",
+    "export": "导出设置",
+    "import": "导入设置",
+    "exported_to": "设置已导出到 {{path}}",
+    "export_error": "无法导出设置。",
+    "imported": "设置已导入。正在重新加载…",
+    "import_error": "无法解析备份文件。请确保它是从 SmoothScroll 导出的。",
+    "confirm_import": "导入将覆盖您当前的设置。是否继续?",
+    "write_locked_title": "设置写入已锁定",
+    "write_locked_future_schema": "磁盘上的配置文件使用了更新的结构版本。已暂停自动保存以防覆盖。",
+    "write_locked_corrupt": "配置文件无法解析并已备份。在重置或解锁前已暂停自动保存。",
+    "write_locked_backup": "备份路径: {{path}}",
+    "reset_and_unlock": "重置为默认并解锁",
+    "unlock_keep_current": "保留当前设置并解锁",
+    "unlocked": "已解锁并保存设置。",
+    "unlock_error": "无法解锁配置文件。",
+    "reset_confirm_prompt": "这将用默认设置替换当前配置并解除写入锁定。是否继续？",
+    "reset_confirm_action": "确认重置",
+    "import_disabled_write_locked": "请先在上方解锁或重置设置，然后再导入备份。",
+    "import_write_locked_error": "设置当前处于写入锁定状态。请先在上方解锁或重置后再导入。",
+    "import_save_error": "备份文件有效，但保存设置失败。"
+  },
+  "apppicker": {
+    "title": "选择应用",
+    "search": "搜索正在运行的应用…",
+    "empty": "无匹配项。请尝试其他名称。",
+    "loading": "正在加载运行中的应用…",
+    "refresh": "刷新"
+  },
+  "onboarding_intro": {
+    "title": "欢迎使用 SmoothScroll",
+    "body": "我们将在一分钟内让您的滚轮变得丝滑顺畅。请在下方选择一种方式。",
+    "just_smooth": "直接平滑(推荐)",
+    "guided": "为我调整(3 个快捷步骤)",
+    "skip": "跳过 — 稍后设置"
+  },
+  "stats": {
+    "title": "您的统计(仅本地)",
+    "description": "这些数据保留在您的设备上,不会上传任何内容。",
+    "sessions": "会话数",
+    "using_for": "使用时长",
+    "reset": "重置统计",
+    "confirm_reset": "这将清除所有本地存储的统计数据。是否继续?",
+    "today": "今日滚动统计",
+    "distance": "距离",
+    "active_time": "活跃",
+    "notches": "刻度",
+    "top_apps": "常用应用",
+    "peak_velocity": "峰值速度",
+    "profile_switches": "配置切换",
+    "notches_sec": "刻度/秒"
+  },
+  "battery": {
+    "low_hint": "电量较低。平滑滚动会增加少量 CPU 开销 — 可以考虑暂时关闭。"
+  },
+  "tabs": {
+    "scroll": {
+      "label": "滚动",
+      "title": "滚动",
+      "description": "开启平滑滚动并选择你喜欢的手感。"
+    },
+    "devices": {
+      "label": "设备",
+      "title": "输入设备",
+      "description": "键盘和触控板平滑。"
+    },
+    "advanced": {
+      "label": "高级",
+      "title": "高级",
+      "description": "微调滚动距离、速度、缓动曲线、方向和缩放。"
+    },
+    "apps": {
+      "label": "应用",
+      "title": "按应用",
+      "description": "针对特定应用的配置和排除项。"
+    },
+    "behavior": {
+      "label": "行为",
+      "title": "行为",
+      "description": "应用行为、热键和减少动画。"
+    },
+    "about": {
+      "label": "关于",
+      "title": "关于",
+      "description": "版本、更新和日志。"
+    },
+    "gamemode": {
+      "label": "游戏模式",
+      "title": "游戏模式",
+      "description": "为已知游戏自动禁用平滑滚动。"
+    },
+    "stats": {
+      "label": "统计",
+      "title": "滚动统计",
+      "description": "每日滚动分析和按应用细分。"
+    }
+  },
+  "presets": {
+    "slow": "慢速",
+    "default": "默认",
+    "fast": "快速",
+    "snappy": "极速",
+    "mac_like": "Mac 风格",
+    "linear": "线性",
+    "office": "办公",
+    "design": "设计",
+    "reading": "阅读",
+    "slow_desc": "步幅短、速度慢，易于跟读",
+    "default_desc": "推荐大多数人使用",
+    "fast_desc": "滚得更远，惯性顺滑",
+    "snappy_desc": "又远又快，停得干脆，适合编程",
+    "mac_like_desc": "macOS 式轻柔滑动，适合浏览",
+    "linear_desc": "无加速，每格滚动距离相同",
+    "office_desc": "适合 Word、Excel 和 PDF 的均匀步幅",
+    "design_desc": "适合 Figma、Photoshop 的小而精准步幅",
+    "reading_desc": "适合长文和电子书的小而柔和步幅",
+    "custom": "自定义设置",
+    "custom_hint": "在{{tab}}中调整",
+    "currently": "当前：{{preset}}"
+  },
+  "settings": {
+    "step_size": {
+      "title": "步长",
+      "desc": "每次滚轮档位的像素数"
+    },
+    "anim_time": {
+      "title": "动画时长",
+      "desc": "每次滚动持续多久"
+    },
+    "max_velocity": {
+      "title": "最大速度",
+      "desc": "加速度达到峰值前的最大滚动速度"
+    },
+    "accel_max": {
+      "title": "最大加速倍数",
+      "desc": "加速倍数的上限"
+    },
+    "tail_ratio": {
+      "title": "尾首比例",
+      "desc": "数值越高曲线下降越陡"
+    },
+    "easing_toggle": {
+      "title": "平滑缓动",
+      "desc": "为每次滚动应用缓动曲线"
+    },
+    "easing_curve": {
+      "title": "缓动曲线",
+      "desc": "减速曲线的形状",
+      "preview": "预览",
+      "ExponentialOut": "指数 Out",
+      "CubicOut": "三次 Out",
+      "QuinticOut": "五次 Out（默认）",
+      "Linear": "线性",
+      "Pulse": "Pulse（Windows）",
+      "Physics": "物理运动",
+      "PhysicsDescription": "Windows 上的有界滚动与减速；启用时替代缓动曲线。",
+      "Flick": "快速拨动惯性",
+      "FlickDescription": "短促加速的滚轮手势可增加有限距离。需要启用物理运动或自适应模式。",
+      "Adaptive": "自适应",
+      "AdaptiveDescription": "单次或慢速滚动使用 Pulse，连续或高分辨率输入使用物理运动。仅适用于受支持的 Windows 路径。",
+      "LegacyMotion": "使用传统运动",
+      "PulseCrossPlatform": "Pulse",
+      "PhysicsDescriptionCrossPlatform": "带有限制滚动与平滑收尾的物理运动。启用时将覆盖缓动曲线。",
+      "AdaptiveDescriptionCrossPlatform": "单格或慢速滚动使用 Pulse，连续滚动或高分辨率输入使用 Physics。"
+    },
+    "reverse_wheel": {
+      "title": "反向滚动",
+      "desc": "反转滚动方向（自然滚动）"
+    },
+    "horizontal_smoothness": {
+      "title": "平滑横向滚轮",
+      "desc": "对物理横向输入或倾斜滚轮输入应用平滑"
+    },
+    "shift_wheel_conversion": {
+      "title": "将 Shift + 滚轮转换为横向滚动",
+      "desc": "明确将纵向 Shift + 滚轮重新映射为横向滚动"
+    },
+    "wheel_output_mode": {
+      "title": "滚轮兼容性",
+      "desc": "选择平滑脉冲、整格滚轮步进或原生输入",
+      "smooth": "平滑脉冲",
+      "notches": "保留整格滚轮步进",
+      "raw": "原生/原始"
+    },
+    "preserve_wheel_shortcuts": {
+      "title": "保留应用的滚轮快捷键",
+      "desc": "平滑 Ctrl、Shift 和 Alt 滚轮操作，但不改变其快捷键"
+    },
+    "horizontal_invert": {
+      "title": "反转水平滚动方向",
+      "desc": "反转水平滚动的方向"
+    },
+    "smooth_zoom": {
+      "title": "平滑缩放",
+      "desc": "为设计软件中的 Ctrl+滚轮缩放应用平滑效果"
+    },
+    "zoom_invert": {
+      "title": "反转缩放方向",
+      "desc": "向上滚动以缩小"
+    },
+    "global_hotkey": {
+      "title": "全局快捷键",
+      "desc": "在任何位置按下所选组合键以切换平滑滚动"
+    },
+    "hotkey_accelerator": {
+      "title": "快捷键组合",
+      "desc": "点击并按下您想使用的按键",
+      "press": "请按下组合键…",
+      "empty": "点击以录制",
+      "aria": "快捷键组合输入框",
+      "saved": "已保存快捷键"
+    },
+    "start_with_os": {
+      "title": "随 Windows 启动",
+      "desc": "登录时自动启动 SmoothScroll"
+    },
+    "start_minimized": {
+      "title": "启动时最小化到托盘",
+      "desc": "启动时隐藏设置窗口"
+    },
+    "theme": {
+      "title": "主题",
+      "desc": "浅色、深色或跟随系统",
+      "Light": "浅色",
+      "Dark": "深色",
+      "System": "跟随系统"
+    },
+    "auto_disable_windows_apps": {
+      "title": "在 Windows 应用中自动禁用",
+      "desc": "在已具备原生平滑滚动的 Windows 内置应用中暂停平滑滚动。切换到其他应用时 SmoothScroll 会自动恢复。"
+    },
+    "force_enable_all": {
+      "title": "强制为所有应用启用平滑",
+      "desc": "覆盖 Windows 原生应用的自动禁用（记事本、Edge 等）"
+    },
+    "reduce_motion": {
+      "title": "尊重系统的减少动画设置",
+      "desc": "当系统请求减少动画时,滚动将变为即时而非平滑",
+      "auto": "自动(跟随系统)",
+      "always": "始终即时",
+      "never": "始终平滑",
+      "status_on": "系统减少动画:开",
+      "status_off": "系统减少动画:关"
+    },
+    "reset_to_default": "恢复默认值",
+    "touchpad": {
+      "detected": "已检测",
+      "source": {
+        "Wheel": "鼠标滚轮",
+        "HighResWheel": "高分辨率滚轮",
+        "Touchpad": "精密触控板"
+      },
+      "enable": {
+        "title": "平滑触控板滚动",
+        "desc": "关闭后将使用应用自带的触摸板行为。"
+      },
+      "pixel_multiplier": {
+        "title": "像素倍率",
+        "desc": "缩放触控板的原始像素增量"
+      },
+      "acceleration": {
+        "title": "加速系数",
+        "desc": "增强快速滑动。0 表示禁用加速。"
+      }
+    },
+    "zoom_sensitivity": {
+      "title": "缩放灵敏度",
+      "desc": "调整 Ctrl+滚轮的缩放速度"
+    },
+    "coast_brake": {
+      "title": "反向滚动惯性制动",
+      "desc": "短暂停顿后反向滚动时干脆地清除残留惯性"
+    },
+    "max_speed_cap": {
+      "title": "最大输出速度上限",
+      "desc": "限制峰值滚动速度并在超过上限时平滑减速",
+      "unlimited": "无限制"
+    },
+    "high_res_soft_knee": {
+      "title": "高分辨率软拐点增益",
+      "desc": "保持微调 1:1 精度，同时平滑增强快速拨动"
+    },
+    "high_res_grab_grace": {
+      "title": "高分辨率停止缓冲",
+      "desc": "高分辨率滚轮停下时平滑收敛残留惯性"
+    },
+    "screen_span_scale": {
+      "title": "屏幕高度比例缩放",
+      "desc": "按显示器高度等比例缩放每次滚动步长"
+    },
+    "precise_scroll_mult": {
+      "title": "精细滚动倍率",
+      "desc": "按住精细修饰键时的速度倍率"
+    },
+    "quick_scroll_mult": {
+      "title": "快速滚动倍率",
+      "desc": "按住快速修饰键时的速度倍率"
+    },
+    "quick_scroll_modifier": {
+      "title": "快速滚动修饰键",
+      "desc": "按住以应用快速滚动倍率的修饰键",
+      "none": "无 (已禁用)",
+      "ctrl": "Ctrl",
+      "alt": "Alt",
+      "shift": "Shift",
+      "ctrl_alt": "Ctrl + Alt"
+    }
+  },
+  "excluded": {
+    "empty": "尚未排除任何应用。平滑滚动在所有应用中均启用。",
+    "add": "添加应用",
+    "remove_aria": "移除 {{name}}",
+    "added": "已将 {{name}} 添加到排除列表",
+    "removed": "已从排除列表中移除 {{name}}",
+    "dialog": {
+      "title": "排除一个应用",
+      "desc": "选择正在运行的应用或输入进程名（不含 .exe）。",
+      "filter": "筛选…",
+      "manual": "或输入进程名…",
+      "manual_button": "添加",
+      "cancel": "取消",
+      "scanning": "正在扫描进程…",
+      "no_match": "没有匹配的进程。"
+    }
+  },
+  "profiles": {
+    "description": "可指定给特定应用的自定义滚动配置。",
+    "empty": "尚无自定义配置。创建一个配置来按应用微调滚动行为。",
+    "create": "创建配置",
+    "created": "已创建配置 \"{{name}}\"",
+    "deleted": "已删除配置 \"{{name}}\"",
+    "saved": "已保存配置 \"{{name}}\"",
+    "delete_confirm": "删除配置 \"{{name}}\"？",
+    "delete_confirm_desc": "此配置将被永久删除。请先取消分配给该配置的应用。",
+    "delete": "删除",
+    "name_required": "配置名称不能为空",
+    "edit_aria": "编辑 {{name}}",
+    "delete_aria": "删除 {{name}}",
+    "edit_title": "编辑配置：{{name}}",
+    "assigned_to": "已分配给 {{count}} 个应用",
+    "assigned_to_plural": "已分配给 {{count}} 个应用",
+    "unassigned": "尚未分配给任何应用",
+    "create_dialog": {
+      "title": "创建配置",
+      "desc": "为新配置命名，下一步可编辑其设置。",
+      "placeholder": "例如：快速、Mac 风格、慢速阅读"
+    },
+    "field": {
+      "name": "配置名称",
+      "name_desc": "在应用列表中显示的友好标签"
+    },
+    "suggest": {
+      "title": "为 {{category}} 推荐",
+      "disable": "禁用平滑滚动",
+      "custom_preset": "自定义预设（{{step}}px，{{ms}}ms）",
+      "use": "使用建议",
+      "pick_manually": "手动选择"
+    },
+    "apply_preset": "应用预设…",
+    "apply_preset_confirm_title": "替换当前设置？",
+    "apply_preset_confirm_body": "这将覆盖步长、动画时长、最大速度和最大加速度。",
+    "apply_preset_confirm": "替换",
+    "preset": "应用预设",
+    "preset_desc": "一键使用预设覆盖滚动手感。可通过下方滑块进行微调。"
+  },
+  "app_profiles": {
+    "description": "选择 SmoothScroll 在特定应用中的行为方式。单个显示器上的绑定优先于应用绑定；应用绑定优先于显示器绑定；显示器绑定优先于全局默认设置。",
+    "empty": "尚无应用覆盖。所有应用都使用全局设置。",
+    "assign": "分配应用",
+    "assigned": "{{name}} → {{profile}}",
+    "removed": "已移除 {{name}} 的覆盖",
+    "remove_aria": "移除 {{name}} 的覆盖",
+    "disabled": "禁用（直接传递）",
+    "unknown_profile": "未知配置",
+    "dialog": {
+      "title": "为应用分配配置",
+      "desc": "选择要使用的配置，然后选择要分配的应用。",
+      "select_profile": "要分配的配置",
+      "select_monitor": "显示器",
+      "all_monitors": "所有显示器",
+      "manual_unix": "或输入进程名（例如 firefox）…"
+    },
+    "vertical_to_horizontal_aria": "为 {{name}} 将垂直滚动转为水平滚动",
+    "vertical_to_horizontal_title": "垂直转水平滚动",
+    "vertical_to_horizontal_desc": "在此应用中将垂直滚轮映射为水平滚动",
+    "select_profile_aria": "{{name}} 的滚动配置"
+  },
+  "monitor_profiles": {
+    "description": "为特定监视器分配滚动配置文件。应用配置文件始终优先。",
+    "global_default": "默认（全局）",
+    "select_profile_aria": "{{name}} 的滚动配置"
+  },
+  "game_mode": {
+    "auto_disable": "游戏中自动禁用",
+    "status_label": "状态",
+    "status_active": "🎮 已启用 — 已暂停平滑滚动",
+    "status_inactive": "未启用",
+    "known_games": "已知游戏",
+    "search_placeholder": "搜索游戏或输入 .exe 名称…",
+    "loading": "正在扫描应用…",
+    "empty_state": "没有找到？输入 .exe 名称后按 Enter。",
+    "search_placeholder_unix": "搜索游戏或输入进程名…",
+    "empty_state_unix": "未找到？请输入进程名并按 Enter。"
+  },
+  "errors": {
+    "autostart_failed": "无法更改开机启动设置",
+    "hotkey_toggle_failed": "无法切换快捷键",
+    "hotkey_save_failed": "无法保存快捷键组合",
+    "excluded_add_failed": "无法添加应用到排除列表",
+    "excluded_remove_failed": "无法从排除列表中移除应用",
+    "profile_create_failed": "无法创建配置",
+    "profile_in_use": "无法删除：配置已分配给 {{count}} 个应用",
+    "profile_in_use_plural": "无法删除：配置已分配给 {{count}} 个应用",
+    "app_profile_assign_failed": "无法为应用分配配置",
+    "app_profile_remove_failed": "无法移除应用覆盖",
+    "save_failed": "保存设置失败。更改保留在内存中但不会持久化。",
+    "save_ok_hotkey_failed": "设置已保存，但全局快捷键注册失败：{{error}}",
+    "profile_update_failed": "无法保存配置",
+    "profile_delete_failed": "无法删除配置",
+    "game_mode_add_failed": "添加游戏失败",
+    "game_mode_remove_failed": "移除游戏失败",
+    "open_logs_failed": "无法打开日志文件夹"
+  },
+  "language": {
+    "select_label": "显示语言",
+    "en": "English",
+    "vi": "Tiếng Việt",
+    "zh": "中文",
+    "fr": "Français",
+    "de": "Deutsch",
+    "hi": "हिन्दी",
+    "id": "Indonesia",
+    "it": "Italiano",
+    "ja": "日本語",
+    "ko": "한국어",
+    "pt-BR": "Português (Brasil)",
+    "es": "Español",
+    "tr": "Türkçe",
+    "ru": "Русский"
+  },
+  "common": {
+    "loading_settings": "正在加载设置…",
+    "load_failed": "加载设置失败: {{error}}",
+    "cancel": "取消",
+    "save": "保存",
+    "add": "添加",
+    "close": "关闭",
+    "load_failed_generic": "无法加载设置。请重试。"
+  },
+  "about": {
+    "version": "版本",
+    "author": "作者",
+    "open_logs": "打开日志文件夹",
+    "rerun_setup": "重新运行设置向导",
+    "homepage": "主页",
+    "homepage_url": "https://github.com/quangtruong2003/SmoothScroll",
+    "updates": "更新",
+    "check_now": "立即检查",
+    "checking": "正在检查…",
+    "up_to_date": "您正在使用最新版本。",
+    "update_available": "有可用更新: v{{version}}",
+    "install_now": "立即安装",
+    "downloading": "正在下载… {{pct}}%",
+    "ready_to_restart": "已安装更新。重新启动以应用。",
+    "restart_now": "立即重启",
+    "show_release_notes": "查看发行说明",
+    "update_check_failed": "无法检查更新。请重试。",
+    "update_install_failed": "无法安装更新。请重试。"
+  },
+  "support": {
+    "title": "支持这个项目",
+    "description": "感谢使用 SmoothScroll。如果觉得有用,可以请我喝杯咖啡:",
+    "buy_me_a_coffee": "请我喝杯咖啡",
+    "or_bank_transfer": "或直接银行转账:",
+    "bank_account": "账户",
+    "bank_name": "银行",
+    "copy_account": "复制账号",
+    "copied_toast": "账号已复制",
+    "copy_failed": "复制失败。手动: {{account}}",
+    "qr_load_failed": "无法加载二维码",
+    "qr_zoom_title": "扫码转账",
+    "qr_alt": "用于银行转账的 VietQR",
+    "donate_button": "点击此处捐赠",
+    "bank_vietnam": "越南银行"
+  },
+  "forced_update": {
+    "title": "必须更新",
+    "description": "有新版本可用，您必须更新 SmoothScroll 才能继续使用。(当前: v{{current}} → 最新: v{{latest}})",
+    "unknown_version": "?",
+    "notes_heading": "更新内容",
+    "install": "下载并安装",
+    "downloading": "正在下载… {{pct}}%",
+    "downloading_btn": "正在下载…",
+    "installed_btn": "已安装",
+    "restarting": "已安装更新。正在重新启动…",
+    "quit": "退出应用",
+    "skip": "跳过（受信任设备）",
+    "error": "更新失败: {{message}}",
+    "error_generic": "更新失败。请重试。"
+  },
+  "tray": {
+    "quick_access": "快速访问",
+    "smooth_scrolling": "平滑滚动",
+    "start_with_windows": "开机启动",
+    "start_with_macos": "登录时启动",
+    "start_with_system": "开机启动",
+    "start_minimized": "启动时最小化",
+    "actions": "操作",
+    "open_settings": "打开设置",
+    "excluded_apps": "排除的应用",
+    "open_log": "打开日志文件",
+    "quit": "退出 SmoothScroll",
+    "status_on": "开",
+    "status_off": "关",
+    "profile_label": "配置",
+    "profile_default": "默认（全局）",
+    "profile_disable": "为此应用禁用",
+    "profile_disabled": "已禁用",
+    "profile_manage": "管理配置…",
+    "current_app": {
+      "heading": "当前应用",
+      "category": "类别：{{category}}",
+      "profile": "配置",
+      "default": "默认",
+      "disabled": "已禁用（直通）",
+      "disable_for_this_app": "为该应用禁用平滑滚动",
+      "smoothing_on": "平滑滚动已开启",
+      "smoothing_off": "平滑滚动已关闭",
+      "toggle_failed": "无法更新此应用的平滑滚动状态。"
+    }
+  },
+  "onboarding": {
+    "skip": "跳过",
+    "back": "返回",
+    "next": "下一步",
+    "finish": "看起来不错 — 完成",
+    "step1": {
+      "title": "您主要做什么?",
+      "subtitle": "我们将为您的工作选择智能默认值。"
+    },
+    "step2": {
+      "title": "您希望的手感如何?",
+      "subtitle": "选择一种起始手感。稍后可以微调。"
+    },
+    "step3": {
+      "title": "试用一下",
+      "subtitle": "滚动下方区域。如果感觉良好,请完成。"
+    },
+    "use_case": {
+      "Reader": {
+        "label": "阅读",
+        "help": "文章、PDF、长页面。"
+      },
+      "Coder": {
+        "label": "编码",
+        "help": "VS Code、JetBrains、终端。"
+      },
+      "Designer": {
+        "label": "设计",
+        "help": "Photoshop、Figma、视频编辑器。"
+      },
+      "General": {
+        "label": "通用",
+        "help": "各种用途的混合。"
+      }
+    },
+    "feel": {
+      "Glide": {
+        "label": "滑行",
+        "help": "缓慢、Mac 风格、平滑。"
+      },
+      "Balanced": {
+        "label": "平衡",
+        "help": "推荐的默认值。"
+      },
+      "Snappy": {
+        "label": "迅捷",
+        "help": "快速、惯性少。"
+      }
+    }
+  },
+  "error_boundary": {
+    "title": "出现了一些问题",
+    "description": "发生了意外错误。应用将尝试继续运行。",
+    "show_details": "显示技术详情",
+    "reload": "重新加载",
+    "report": "报告",
+    "email_subject": "[SmoothScroll] UI Error Report",
+    "unknown_error": "未知错误",
+    "no_stack": "无堆栈跟踪"
+  },
+  "layout": {
+    "nav_primary": "调节",
+    "nav_system": "规则与系统",
+    "more": "更多",
+    "more_menu_title": "菜单与偏好设置",
+    "retry": "重试",
+    "remove_game_aria": "移除 {{name}}"
+  },
+  "device_profiles": {
+    "description": "按物理鼠标 (VID:PID) 自定义平滑滚动或直通。",
+    "refresh": "刷新设备",
+    "empty": "尚未检测到带滚轮的鼠标。",
+    "disconnected": "已断开",
+    "mode_aria": "{{name}} 的模式",
+    "mode_default": "全局默认",
+    "mode_enabled": "强制启用",
+    "mode_disabled": "直通 (原始)",
+    "remove_aria": "移除 {{name}} 的设备覆盖",
+    "speed_mult": "速度倍率",
+    "step_size": "步长",
+    "inherit": "继承全局",
+    "reverse_dir": "反转方向",
+    "reverse_on": "已反转",
+    "reverse_off": "正常",
+    "loading": "正在扫描输入设备…",
+    "load_error": "无法加载输入设备。",
+    "speed_mult_aria": "{{name}} 的速度倍率",
+    "step_size_aria": "{{name}} 的步长",
+    "reset_field": "重置为全局默认",
+    "reset_speed_aria": "重置 {{name}} 的速度倍率",
+    "reset_step_aria": "重置 {{name}} 的步长",
+    "removed": "已移除 {{name}} 的设备覆盖设置"
+  },
+  "announcement": {
+    "badge": "公告",
+    "open_link": "查看详情",
+    "dismiss": "关闭公告"
+  },
+  "native": {}
+}

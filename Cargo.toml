@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/smoothscroll-core",
+  "crates/smoothscroll-platform",
+  "crates/smoothscroll-app",
+]
+default-members = ["crates/smoothscroll-app"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = "FSL-1.1-Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smoothscroll-core = { path = "crates/smoothscroll-core" }
+smoothscroll-platform = { path = "crates/smoothscroll-platform" }
+eframe = { version = "=0.38.1", default-features = false }
+windows = { version = "0.101" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

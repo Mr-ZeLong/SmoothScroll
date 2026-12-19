@@ -1,0 +1,801 @@
+{
+ "motion_v3": {
+  "suspend": "Safety mode · Legacy everywhere",
+  "suspend_desc": "Temporarily suspend all V3 motion, including app and monitor profiles, while retaining your choices. Compositor pacing returns to the legacy timer after restart.",
+  "suspend_active": "Safety mode is active. Engine V3 choices below are saved preferences, not active native motion. A/B remains an independent simulation. Pulse falls back to QuinticOut.",
+  "title": "Engine V3",
+  "description": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported Windows continuous wheel routes only.",
+  "incompatible": "This route uses a legacy scheduler, instant scrolling or compatibility output. V3 motion is inactive.",
+  "mode": "Motion engine",
+  "mode_desc": "Choose the base algorithm; additional options are independent.",
+  "mode_legacy": "Legacy",
+  "mode_pulse": "Pulse",
+  "mode_physics": "Physics",
+  "mode_adaptive": "Adaptive",
+  "pulse_desc": "Normalized Pulse easing shapes the beginning and end of wheel motion.",
+  "precision": "Output precision",
+  "precision_desc": "Fine output uses 1 wheel unit; some apps require larger pulses. Legacy keeps the old route; 12 units explicitly opts into V3.",
+  "precision_legacy": "Legacy (12)",
+  "precision_fine": "Fine (1)",
+  "precision_explicit": "V3 (12)",
+  "reversal": "Responsive reversal",
+  "reversal_desc": "Cancel unpaid travel in the opposite direction on the affected axis.",
+  "cadence": "Detent cadence",
+  "cadence_desc": "Use wheel report timing for acceleration. Physics and Adaptive already use cadence.",
+  "pacing": "Compositor / VSync",
+  "pacing_desc": "Use Windows compositor pacing with automatic timer fallback. Quit and reopen the app to apply.",
+  "pacing_status": "Active pacing worker",
+  "refresh": "Refresh",
+  "environment_override": "A launch environment override controls pacing; the saved choice is not active.",
+  "restart_required": "Saved choice differs from startup. Quit and reopen to apply.",
+  "worker_legacy": "Legacy timer",
+  "worker_compositor-aware": "Compositor-aware",
+  "worker_legacy-fallback": "Legacy fallback",
+  "worker_initializing": "Initializing",
+  "worker_unknown": "Unavailable",
+  "compare": "A/B motion comparison",
+  "compare_desc": "Same simulated wheel input and speed settings, at a logical 120 Hz. Visual travel uses a shared scale. A Legacy side uses the current non-Pulse curve (QuinticOut if Pulse was selected). Native hooks, app compatibility and display pacing are not measured. No settings are saved.",
+  "side_a": "A · Reference",
+  "side_b": "B · Candidate",
+  "scenario": "Input scenario",
+  "demo_single": "Single detent",
+  "demo_rolling": "Repeated scrolling",
+  "demo_reversal": "Direction reversal",
+  "demo_flick": "Accelerating flick",
+  "include_advanced": "Include current V3 precision, reversal, cadence and momentum on non-Legacy sides",
+  "first_output": "First output",
+  "settle": "Settle",
+  "net_units": "Net wheel units",
+  "compare_error": "Could not initialize the comparison. Try again.",
+  "play": "Play comparison",
+  "reset_preview": "Reset preview",
+  "description_cross_platform": "Escolha um motor de movimento e controles de precisão opcionais. Os padrões atuais não mudam; estas opções se aplicam a rotas contínuas de roda suportadas."
+ },
+ "app": {
+  "title": "SmoothScroll",
+  "tagline_on": "A rolagem suave está ativa",
+  "tagline_off": "A rolagem nativa está ativa"
+ },
+ "section": {
+  "scrolling": "Rolagem",
+  "animation": "Animação",
+  "direction": "Direção",
+  "behavior": "Comportamento",
+  "excluded_apps": "Aplicativos excluídos",
+  "monitor_profiles": "Perfis de Monitor",
+  "profiles": "Perfis de rolagem",
+  "app_profiles": "Atribuições por aplicativo",
+  "language": "Idioma",
+  "theme": "Aparência",
+  "touchpad": "Touchpad de precisão",
+  "game_mode": "Modo jogo",
+  "about": "Sobre",
+  "advanced_scroll": "Rolagem avançada",
+  "device_profiles": "Perfis por dispositivo"
+ },
+ "sidebar": {
+  "tabs_aria": "Abas de configurações"
+ },
+ "permission": {
+  "title": "Permissão de Acessibilidade necessária",
+  "body": "O SmoothScroll precisa da permissão Accessibility para capturar eventos da roda do mouse e reemiti-los com animação suave. Abra System Settings → Privacy & Security → Accessibility e ative o SmoothScroll.",
+  "macos_subtitle": "O SmoothScroll precisa da permissão de Acessibilidade",
+  "macos_body": "Abra Ajustes do Sistema → Privacidade e Segurança → Acessibilidade e ative o SmoothScroll. Isso permite que o SmoothScroll capture e suavize os eventos da roda do mouse.",
+  "windows_subtitle": "O SmoothScroll precisa da permissão de Acessibilidade",
+  "open": "Solicitar permissão",
+  "check_now": "Acabei de conceder — verificar agora",
+  "checking": "Verificando…",
+  "still_denied": "Ainda não concedido. Certifique-se de que o SmoothScroll está ativado nos Ajustes do Sistema.",
+  "polling": "Vou detectar quando você conceder a permissão e continuar.",
+  "linux_checking": "Verificando requisitos do sistema…",
+  "linux_retry": "Verificar novamente após a configuração",
+  "linux_retry_hint": "Após executar os comandos acima, clique em 'Verificar novamente'",
+  "linux_uinput_title": "Permissão de acesso necessária",
+  "linux_uinput_body": "O SmoothScroll precisa de acesso ao /dev/uinput para suavizar a rolagem.\n\nExecute os seguintes comandos e saia:\n\n  sudo gpasswd -a $USER input\n  sudo bash -c 'echo \"KERNEL==\\\"uinput\\\", GROUP=\\\"input\\\", MODE=\\\"0660\\\", OPTIONS+=\\\"static_node=uinput\\\"\" > /etc/udev/rules.d/99-smoothscroll.rules'\n  sudo udevadm control --reload-rules\n\nApós fazer login novamente, reinicie o SmoothScroll.",
+  "linux_uinput_hint": "Após executar os comandos acima, saia e faça login novamente, depois reinicie o SmoothScroll.",
+  "linux_uinput_subtitle": "O SmoothScroll precisa de acesso ao /dev/uinput",
+  "linux_wayland_subtitle": "Wayland é o principal e requer acesso a /dev/uinput e /dev/input/event*",
+  "linux_x11_subtitle": "Executando no X11 (fallback de compatibilidade)",
+  "linux_flatpak_title": "SmoothScroll não suporta Flatpak",
+  "linux_flatpak_subtitle": "O SmoothScroll não pode ser executado em um sandbox do Flatpak",
+  "linux_flatpak_body": "O sandbox Flatpak bloqueia o acesso ao /dev/uinput necessário para interceptação de rolagem. Instale o SmoothScroll de .deb ou .AppImage.",
+  "linux_flatpak_hint": "Instale o SmoothScroll de .deb ou .AppImage.",
+  "platform_error": "Não foi possível verificar o status da plataforma. Reinicie o SmoothScroll.",
+  "session_label": "Sessão:",
+  "wayland_hint": "Servidor gráfico principal — precisa de /dev/uinput + /dev/input/event*",
+  "linux_uinput_ok": "/dev/uinput: Pronto",
+  "linux_uinput_denied": "/dev/uinput: Permissão negada",
+  "linux_evdev_ok": "/dev/input/event*: Pronto",
+  "linux_evdev_denied": "/dev/input/event*: Permissão negada",
+  "linux_grant_pkexec": "Conceder permissões (pkexec)",
+  "linux_relogin_hint": "Regra instalada. Faça logout/login se necessário e clique em Verificar novamente.",
+  "linux_pkexec_missing": "pkexec não encontrado. Execute os comandos manuais acima no terminal.",
+  "linux_pkexec_cancelled": "Autenticação cancelada.",
+  "linux_pkexec_failed": "Falha na configuração automática: {{error}}",
+  "linux_x11_hint": "Usa fallback de compatibilidade X11",
+  "linux_input_group_ok": "Grupo input: Membro",
+  "linux_input_group_missing": "Grupo input: Não é membro",
+  "linux_udev_rule_ok": "Regra udev: Instalada",
+  "linux_udev_rule_missing": "Regra udev: Ausente",
+  "linux_group_relogin_hint": "Saia da sessão e entre novamente para aplicar as alterações de grupo.",
+  "linux_manual_commands_label": "Configuração manual no terminal",
+  "linux_copy_commands": "Copiar comandos",
+  "linux_copied": "Copiado",
+  "linux_technical_details": "Detalhes técnicos",
+  "linux_pkexec_helper": "Abre o diálogo de autenticação do sistema"
+ },
+ "feel": {
+  "anim": {
+   "snappy": "ágil",
+   "balanced": "equilibrada",
+   "glide": "deslizante",
+   "dreamy": "sonhadora"
+  },
+  "step": {
+   "fine": "fino",
+   "standard": "padrão",
+   "bold": "marcado",
+   "huge": "enorme"
+  },
+  "accel": {
+   "flat": "plana",
+   "gentle": "suave",
+   "responsive": "responsiva",
+   "aggressive": "agressiva"
+  }
+ },
+ "cheatsheet": {
+  "title": "Atalhos de teclado",
+  "toggle": "Mostrar / ocultar este painel",
+  "toggle_alt": "O mesmo — alternativa",
+  "toggle_smoothing": "Ativar/desativar rolagem suave",
+  "close": "Fechar diálogos / este painel",
+  "tab": "Mover foco entre os controles",
+  "space_slider": "Alternar valor do slider (com foco)",
+  "arrows": "Ajustar slider passo a passo",
+  "hint": "Pressione ? em qualquer lugar para abrir este painel"
+ },
+ "whatsnew": {
+  "title": "Novidades",
+  "dismiss": "Entendi",
+  "version_label": "Versão {{version}}",
+  "tagline": "Veja o que mudou desde a última vez que você abriu o SmoothScroll.",
+  "view_changelog": "Ver changelog completo",
+  "section_added": "Adicionado",
+  "section_fixed": "Corrigido",
+  "section_performance": "Desempenho",
+  "section_changed": "Alterado",
+  "minor_fixes_only": "Algumas correções de bugs e pequenas melhorias."
+ },
+ "backup": {
+  "title": "Backup e restauração",
+  "description": "Exporte suas configurações para um arquivo JSON ou restaure de um backup. Útil ao mudar para uma nova máquina.",
+  "export": "Exportar configurações",
+  "import": "Importar configurações",
+  "exported_to": "Configurações exportadas para {{path}}",
+  "export_error": "Não foi possível exportar as configurações.",
+  "imported": "Configurações importadas. Recarregando…",
+  "import_error": "Não foi possível ler o arquivo de backup. Certifique-se de que foi exportado do SmoothScroll.",
+  "confirm_import": "A importação substituirá suas configurações atuais. Continuar?",
+  "write_locked_title": "Gravação de configurações bloqueada",
+  "write_locked_future_schema": "O arquivo em disco usa uma versão de esquema mais recente. O salvamento automático está pausado.",
+  "write_locked_corrupt": "Não foi possível ler o arquivo de configurações; um backup foi criado. O salvamento automático está pausado.",
+  "write_locked_backup": "Backup salvo em: {{path}}",
+  "reset_and_unlock": "Restaurar padrões e desbloquear",
+  "unlock_keep_current": "Manter atuais e desbloquear",
+  "unlocked": "Configurações desbloqueadas e salvas.",
+  "unlock_error": "Não foi possível desbloquear o arquivo.",
+  "reset_confirm_prompt": "Isso substituirá suas configurações pelos padrões e desbloqueará o salvamento. Continuar?",
+  "reset_confirm_action": "Confirmar redefinição",
+  "import_disabled_write_locked": "Desbloqueie ou redefina as configurações acima antes de importar um backup.",
+  "import_write_locked_error": "As configurações estão bloqueadas para gravação. Desbloqueie ou redefina acima antes de importar.",
+  "import_save_error": "O arquivo de backup é válido, mas falhou ao salvar as configurações."
+ },
+ "apppicker": {
+  "title": "Escolher um aplicativo",
+  "search": "Pesquisar aplicativos em execução…",
+  "empty": "Sem correspondências. Tente outro nome.",
+  "loading": "Carregando aplicativos em execução…",
+  "refresh": "Atualizar"
+ },
+ "onboarding_intro": {
+  "title": "Bem-vindo ao SmoothScroll",
+  "body": "Em menos de um minuto, sua roda ficará suave como manteiga. Escolha um caminho abaixo.",
+  "just_smooth": "Apenas suavizar (recomendado)",
+  "guided": "Configure para mim (3 passos rápidos)",
+  "skip": "Pular — configurarei depois"
+ },
+ "stats": {
+  "title": "Suas estatísticas (apenas locais)",
+  "description": "Estes números permanecem no seu dispositivo. Nada é enviado.",
+  "sessions": "Sessões",
+  "using_for": "Em uso há",
+  "reset": "Redefinir estatísticas",
+  "confirm_reset": "Isso apagará todas as estatísticas armazenadas localmente. Continuar?",
+  "today": "Estatísticas de rolagem de hoje",
+  "distance": "Distância",
+  "active_time": "Ativo",
+  "notches": "Entalhes",
+  "top_apps": "Principais aplicativos",
+  "peak_velocity": "Velocidade de pico",
+  "profile_switches": "Trocas de perfil",
+  "notches_sec": "entalhes/s"
+ },
+ "battery": {
+  "low_hint": "Bateria fraca. A rolagem suave usa um pouco de CPU — considere desativá-la temporariamente."
+ },
+ "tabs": {
+  "scroll": {
+   "label": "Rolagem",
+   "title": "Rolagem",
+   "description": "Ative a rolagem suave e escolha a sensação."
+  },
+  "devices": {
+   "label": "Dispositivos",
+   "title": "Dispositivos de entrada",
+   "description": "Suavização de teclado e touchpad."
+  },
+  "advanced": {
+   "label": "Avançado",
+   "title": "Avançado",
+   "description": "Ajuste distância, velocidade, curva, direção e zoom."
+  },
+  "apps": {
+   "label": "Aplicativos",
+   "title": "Por aplicativo",
+   "description": "Perfis e exclusões adaptados a aplicativos específicos."
+  },
+  "behavior": {
+   "label": "Comportamento",
+   "title": "Comportamento",
+   "description": "Comportamento do app, atalhos e reduzir movimento."
+  },
+  "about": {
+   "label": "Sobre",
+   "title": "Sobre",
+   "description": "Versão, atualizações e logs."
+  },
+  "gamemode": {
+   "label": "Modo jogo",
+   "title": "Modo jogo",
+   "description": "Desativar a rolagem suave automaticamente para jogos conhecidos."
+  },
+  "stats": {
+   "label": "Estatísticas",
+   "title": "Estatísticas de rolagem",
+   "description": "Análises diárias de rolagem e detalhamento por aplicativo."
+  }
+ },
+ "presets": {
+  "slow": "Lento",
+  "default": "Padrão",
+  "fast": "Rápido",
+  "snappy": "Ágil",
+  "mac_like": "Estilo Mac",
+  "linear": "Linear",
+  "office": "Escritório",
+  "design": "Design",
+  "reading": "Leitura",
+  "slow_desc": "Passos curtos e lentos, fáceis de acompanhar",
+  "default_desc": "Recomendado para a maioria",
+  "fast_desc": "Rola mais longe com inércia suave",
+  "snappy_desc": "Longe e rápido, para firme — ótimo para código",
+  "mac_like_desc": "Deslize suave estilo macOS para navegar",
+  "linear_desc": "Sem aceleração, cada passo anda o mesmo",
+  "office_desc": "Passos regulares para Word, Excel e PDF",
+  "design_desc": "Passos pequenos e precisos para Figma e Photoshop",
+  "reading_desc": "Passos pequenos e suaves para textos longos e e-books",
+  "custom": "Configurações personalizadas",
+  "custom_hint": "Ajustar em {{tab}}",
+  "currently": "Atualmente: {{preset}}"
+ },
+ "settings": {
+  "step_size": {
+   "title": "Tamanho do passo",
+   "desc": "Pixels rolados por entalhe da roda"
+  },
+  "anim_time": {
+   "title": "Duração da animação",
+   "desc": "Quanto tempo dura cada movimento de rolagem"
+  },
+  "max_velocity": {
+   "title": "Velocidade máxima",
+   "desc": "Velocidade máxima de rolagem antes da aceleração atingir o pico"
+  },
+  "accel_max": {
+   "title": "Aceleração máxima",
+   "desc": "Limite do multiplicador de aceleração"
+  },
+  "tail_ratio": {
+   "title": "Proporção cauda/cabeça",
+   "desc": "Valores maiores dão uma curva ease-out mais acentuada"
+  },
+  "easing_toggle": {
+   "title": "Suavização",
+   "desc": "Aplicar curva de easing a cada movimento de rolagem"
+  },
+  "easing_curve": {
+   "title": "Curva de easing",
+   "desc": "Forma da curva de desaceleração",
+   "preview": "Pré-visualização",
+   "ExponentialOut": "Exponential Out (padrão)",
+   "CubicOut": "Saída cúbica",
+   "QuinticOut": "Saída quíntica",
+   "Linear": "Linear",
+   "Pulse": "Pulse (Windows)",
+   "Physics": "Física",
+   "PhysicsDescription": "Movimento limitado no Windows; substitui a curva de animação.",
+   "Flick": "Inércia de flick",
+   "FlickDescription": "Um gesto curto e acelerado pode adicionar percurso limitado. Requer Física ou Adaptativo.",
+   "Adaptive": "Adaptativo",
+   "AdaptiveDescription": "Usa Pulse para passos isolados ou lentos e Física para rolagem contínua ou de alta resolução. Apenas em rotas Windows compatíveis.",
+   "LegacyMotion": "Usar movimento legado",
+   "PulseCrossPlatform": "Pulse",
+   "PhysicsDescriptionCrossPlatform": "Movimento baseado em física com rolagem e acomodação limitadas. Substitui a curva de aceleração quando ativado.",
+   "AdaptiveDescriptionCrossPlatform": "Usa Pulse para passos isolados ou lentos e Physics para rolagem contínua ou entrada de alta resolução."
+  },
+  "reverse_wheel": {
+   "title": "Inverter direção",
+   "desc": "Inverter a direção da rolagem (estilo natural)"
+  },
+  "horizontal_smoothness": {
+   "title": "Suavizar a roda horizontal",
+   "desc": "Aplicar suavização à entrada física horizontal ou de roda de inclinação"
+  },
+  "shift_wheel_conversion": {
+   "title": "Converter Shift + roda em horizontal",
+   "desc": "Remapeia explicitamente Shift + roda vertical para rolagem horizontal"
+  },
+  "wheel_output_mode": {
+   "title": "Compatibilidade da roda",
+   "desc": "Escolha pulsos suaves, passos inteiros da roda ou entrada nativa",
+   "smooth": "Pulsos suaves",
+   "notches": "Preservar passos inteiros da roda",
+   "raw": "Nativo/bruto"
+  },
+  "preserve_wheel_shortcuts": {
+   "title": "Preservar atalhos de roda dos aplicativos",
+   "desc": "Suaviza as ações de roda com Ctrl, Shift e Alt sem alterar seus atalhos"
+  },
+  "horizontal_invert": {
+   "title": "Inverter direção horizontal",
+   "desc": "Inverter a direção da rolagem horizontal"
+  },
+  "smooth_zoom": {
+   "title": "Zoom suave",
+   "desc": "Aplicar suavização ao zoom Ctrl+roda em apps de design"
+  },
+  "zoom_invert": {
+   "title": "Inverter direção do zoom",
+   "desc": "Rolar para cima para缩小ar"
+  },
+  "global_hotkey": {
+   "title": "Atalho global",
+   "desc": "Pressione a combinação escolhida em qualquer lugar para alternar a rolagem suave"
+  },
+  "hotkey_accelerator": {
+   "title": "Combinação de teclas",
+   "desc": "Clique e pressione as teclas que deseja usar",
+   "press": "Pressione uma combinação de teclas…",
+   "empty": "Clique para gravar",
+   "aria": "Entrada de combinação de teclas",
+   "saved": "Atalho salvo"
+  },
+  "start_with_os": {
+   "title": "Iniciar com o Windows",
+   "desc": "Iniciar o SmoothScroll ao fazer login"
+  },
+  "start_minimized": {
+   "title": "Iniciar minimizado na bandeja",
+   "desc": "Ocultar a janela de configurações ao iniciar"
+  },
+  "theme": {
+   "title": "Tema",
+   "desc": "Claro, escuro ou seguir o sistema",
+   "Light": "Claro",
+   "Dark": "Escuro",
+   "System": "Sistema"
+  },
+  "auto_disable_windows_apps": {
+   "title": "Desativar automaticamente em aplicativos do Windows",
+   "desc": "Pausa a rolagem suave nos aplicativos integrados do Windows que já possuem rolagem suave nativa. O SmoothScroll será retomado automaticamente quando você trocar de aplicativo."
+  },
+  "force_enable_all": {
+   "title": "Forçar suavização em todos os apps",
+   "desc": "Sobrescrever desativação automática para apps nativos do Windows"
+  },
+  "reduce_motion": {
+   "title": "Respeitar «Reduzir movimento» do sistema",
+   "desc": "Quando o sistema solicita reduzir movimento, a rolagem fica instantânea em vez de suave",
+   "auto": "Auto (seguir o sistema)",
+   "always": "Sempre instantânea",
+   "never": "Sempre suave",
+   "status_on": "Reduzir movimento do sistema: ATIVADO",
+   "status_off": "Reduzir movimento do sistema: DESATIVADO"
+  },
+  "reset_to_default": "Restaurar padrão",
+  "touchpad": {
+   "detected": "Detectado",
+   "source": {
+    "Wheel": "Roda do mouse",
+    "HighResWheel": "Roda de alta resolução",
+    "Touchpad": "Touchpad de precisão"
+   },
+   "enable": {
+    "title": "Rolagem suave do touchpad",
+    "desc": "Desative para usar o comportamento nativo do touchpad do aplicativo."
+   },
+   "pixel_multiplier": {
+    "title": "Multiplicador de pixels",
+    "desc": "Escalar deltas de pixel brutos do touchpad"
+   },
+   "acceleration": {
+    "title": "Fator de aceleração",
+    "desc": "Amplificar gestos rápidos. 0 desativa a aceleração."
+   }
+  },
+  "zoom_sensitivity": {
+   "title": "Sensibilidade do zoom",
+   "desc": "Ajuste a velocidade do zoom com Ctrl+roda"
+  },
+  "coast_brake": {
+   "title": "Freio de inércia na reversão",
+   "desc": "Interrompe a inércia suavemente ao inverter a direção após uma breve pausa"
+  },
+  "max_speed_cap": {
+   "title": "Limite máximo de velocidade",
+   "desc": "Limita a velocidade de pico e desacelera suavemente acima do teto",
+   "unlimited": "Ilimitada"
+  },
+  "high_res_soft_knee": {
+   "title": "Boost soft-knee alta resolução",
+   "desc": "Mantém micromovimentos 1:1 e amplia giros rápidos"
+  },
+  "high_res_grab_grace": {
+   "title": "Tolerância de parada alta resolução",
+   "desc": "Drena a cauda residual ao parar uma roda de alta resolução"
+  },
+  "screen_span_scale": {
+   "title": "Normalização por altura de tela",
+   "desc": "Ajusta o passo proporcionalmente à altura do monitor"
+  },
+  "precise_scroll_mult": {
+   "title": "Multiplicador preciso",
+   "desc": "Fator de velocidade ao segurar o modificador de precisão"
+  },
+  "quick_scroll_mult": {
+   "title": "Multiplicador rápido",
+   "desc": "Fator de velocidade ao segurar o modificador rápido"
+  },
+  "quick_scroll_modifier": {
+   "title": "Modificador de rolagem rápida",
+   "desc": "Tecla modificadora pressionada para aplicar o multiplicador rápido",
+   "none": "Nenhum (desativado)",
+   "ctrl": "Ctrl",
+   "alt": "Alt",
+   "shift": "Shift",
+   "ctrl_alt": "Ctrl + Alt"
+  }
+ },
+ "excluded": {
+  "empty": "Nenhum aplicativo excluído. A rolagem suave está ativa em todo lugar.",
+  "add": "Adicionar aplicativo",
+  "remove_aria": "Remover {{name}}",
+  "added": "{{name}} adicionado à lista de exclusão",
+  "removed": "{{name}} removido da lista de exclusão",
+  "dialog": {
+   "title": "Excluir um aplicativo",
+   "desc": "Escolha um aplicativo em execução ou digite o nome do processo (sem .exe).",
+   "filter": "Filtrar…",
+   "manual": "Ou digite o nome do processo…",
+   "manual_button": "Adicionar",
+   "cancel": "Cancelar",
+   "scanning": "Verificando processos…",
+   "no_match": "Nenhum processo correspondente."
+  }
+ },
+ "profiles": {
+  "description": "Configurações de rolagem personalizadas que podem ser atribuídas a aplicativos específicos.",
+  "empty": "Ainda não há perfis personalizados. Crie um para ajustar a rolagem por aplicativo.",
+  "create": "Criar perfil",
+  "created": "Perfil \"{{name}}\" criado",
+  "deleted": "Perfil \"{{name}}\" excluído",
+  "saved": "Perfil \"{{name}}\" salvo",
+  "delete_confirm": "Excluir o perfil \"{{name}}\"?",
+  "delete_confirm_desc": "Este perfil será removido permanentemente. Os aplicativos atribuídos devem ser desvinculados primeiro.",
+  "delete": "Excluir",
+  "name_required": "O nome do perfil é obrigatório",
+  "edit_aria": "Editar {{name}}",
+  "delete_aria": "Excluir {{name}}",
+  "edit_title": "Editar perfil: {{name}}",
+  "assigned_to": "Atribuído a {{count}} aplicativo",
+  "assigned_to_plural": "Atribuído a {{count}} aplicativos",
+  "unassigned": "Não atribuído a nenhum aplicativo",
+  "create_dialog": {
+   "title": "Criar perfil",
+   "desc": "Dê um nome ao novo perfil. Você poderá editar suas configurações em seguida.",
+   "placeholder": "ex. Rápido, Estilo Mac, Leitura lenta"
+  },
+  "field": {
+   "name": "Nome do perfil",
+   "name_desc": "Rótulo amigável exibido na lista de aplicativos"
+  },
+  "suggest": {
+   "title": "Sugerido para {{category}}",
+   "disable": "Desativar suavização",
+   "custom_preset": "Predefinição personalizada ({{step}}px, {{ms}}ms)",
+   "use": "Usar sugestão",
+   "pick_manually": "Escolher manualmente"
+  },
+  "apply_preset": "Aplicar predefinição…",
+  "apply_preset_confirm_title": "Substituir as configurações atuais?",
+  "apply_preset_confirm_body": "Isso sobrescreverá o tamanho do passo, o tempo de animação, a velocidade máxima e a aceleração máxima.",
+  "apply_preset_confirm": "Substituir",
+  "preset": "Aplicar predefinição",
+  "preset_desc": "Substitua a sensação de rolagem com uma predefinição de um clique. Ajuste os controles abaixo para refinar."
+ },
+ "app_profiles": {
+  "description": "Escolha como o SmoothScroll se comporta em aplicativos específicos. Uma vinculação em um monitor prevalece sobre a do aplicativo; a do aplicativo prevalece sobre a do monitor; a do monitor prevalece sobre o padrão global.",
+  "empty": "Sem substituições por aplicativo. Todos os aplicativos usam suas configurações globais.",
+  "assign": "Atribuir aplicativo",
+  "assigned": "{{name}} → {{profile}}",
+  "removed": "Substituição removida para {{name}}",
+  "remove_aria": "Remover substituição para {{name}}",
+  "disabled": "Desativado (pass-through)",
+  "unknown_profile": "Perfil desconhecido",
+  "dialog": {
+   "title": "Atribuir perfil ao aplicativo",
+   "desc": "Escolha o perfil a ser usado e, em seguida, o aplicativo a ser atribuído.",
+   "select_profile": "Perfil a atribuir",
+   "select_monitor": "Monitor",
+   "all_monitors": "Todos os monitores",
+   "manual_unix": "Ou digite o nome do processo (ex. firefox)…"
+  },
+  "vertical_to_horizontal_aria": "Converter rolagem vertical em horizontal para {{name}}",
+  "vertical_to_horizontal_title": "Vertical para horizontal",
+  "vertical_to_horizontal_desc": "Mapeia a roda vertical para rolagem horizontal neste app",
+  "select_profile_aria": "Perfil de rolagem para {{name}}"
+ },
+ "monitor_profiles": {
+  "description": "Atribua perfis de rolagem a monitores específicos. Perfis de aplicativo sempre têm prioridade.",
+  "global_default": "Padrão (global)",
+  "select_profile_aria": "Perfil de rolagem para {{name}}"
+ },
+ "game_mode": {
+  "auto_disable": "Desativar automaticamente em jogos",
+  "status_label": "Status",
+  "status_active": "🎮 Ativo — rolagem suave em pausa",
+  "status_inactive": "Inativo",
+  "known_games": "Jogos conhecidos",
+  "search_placeholder": "Pesquisar jogos ou digitar um nome .exe…",
+  "loading": "Escaneando aplicativos…",
+  "empty_state": "Sem resultados? Digite o nome .exe e pressione Enter.",
+  "search_placeholder_unix": "Buscar jogos ou digitar nome do processo…",
+  "empty_state_unix": "Sem resultados? Digite o nome do processo e pressione Enter."
+ },
+ "errors": {
+  "autostart_failed": "Falha ao alterar a configuração de inicialização automática",
+  "hotkey_toggle_failed": "Falha ao alternar o atalho",
+  "hotkey_save_failed": "Falha ao salvar a combinação de teclas",
+  "excluded_add_failed": "Falha ao adicionar aplicativo à lista de exclusão",
+  "excluded_remove_failed": "Falha ao remover aplicativo da lista de exclusão",
+  "profile_create_failed": "Falha ao criar perfil",
+  "profile_in_use": "Não é possível excluir: o perfil está atribuído a {{count}} aplicativo",
+  "profile_in_use_plural": "Não é possível excluir: o perfil está atribuído a {{count}} aplicativos",
+  "app_profile_assign_failed": "Falha ao atribuir perfil ao aplicativo",
+  "app_profile_remove_failed": "Falha ao remover substituição do aplicativo",
+  "save_failed": "Falha ao salvar configurações. As alterações ficam na memória, mas não serão persistidas.",
+  "save_ok_hotkey_failed": "As configurações foram salvas, mas o atalho global não pôde ser registrado: {{error}}",
+  "profile_update_failed": "Não foi possível salvar o perfil",
+  "profile_delete_failed": "Não foi possível excluir o perfil",
+  "game_mode_add_failed": "Falha ao adicionar jogo",
+  "game_mode_remove_failed": "Falha ao remover jogo",
+  "open_logs_failed": "Não foi possível abrir a pasta de logs"
+ },
+ "language": {
+  "select_label": "Idioma de exibição",
+  "en": "English",
+  "vi": "Tiếng Việt",
+  "zh": "中文",
+  "fr": "Français",
+  "de": "Deutsch",
+  "hi": "हिन्दी",
+  "id": "Indonesia",
+  "it": "Italiano",
+  "ja": "日本語",
+  "ko": "한국어",
+  "pt-BR": "Português (Brasil)",
+  "es": "Español",
+  "tr": "Türkçe",
+  "ru": "Русский"
+ },
+ "common": {
+  "loading_settings": "Carregando configurações…",
+  "load_failed": "Falha ao carregar configurações: {{error}}",
+  "cancel": "Cancelar",
+  "save": "Salvar",
+  "add": "Adicionar",
+  "close": "Fechar",
+  "load_failed_generic": "Não foi possível carregar as configurações. Tente novamente."
+ },
+ "about": {
+  "version": "Versão",
+  "author": "Autor",
+  "open_logs": "Abrir pasta de logs",
+  "rerun_setup": "Executar assistente de configuração novamente",
+  "homepage": "Página inicial",
+  "homepage_url": "https://github.com/quangtruong2003/SmoothScroll",
+  "updates": "Atualizações",
+  "check_now": "Verificar agora",
+  "checking": "Verificando…",
+  "up_to_date": "Você está usando a versão mais recente.",
+  "update_available": "Atualização disponível: v{{version}}",
+  "install_now": "Instalar agora",
+  "downloading": "Baixando… {{pct}}%",
+  "ready_to_restart": "Atualização instalada. Reinicie para aplicar.",
+  "restart_now": "Reiniciar agora",
+  "show_release_notes": "Mostrar notas de versão",
+  "update_check_failed": "Não foi possível verificar atualizações. Tente novamente.",
+  "update_install_failed": "Não foi possível instalar a atualização. Tente novamente."
+ },
+ "support": {
+  "title": "Apoie este projeto",
+  "description": "Obrigado por usar o SmoothScroll. Se for útil, você pode me pagar um café:",
+  "buy_me_a_coffee": "Pagar um café",
+  "or_bank_transfer": "Ou transferência bancária direta:",
+  "bank_account": "Conta",
+  "bank_name": "Banco",
+  "copy_account": "Copiar número da conta",
+  "copied_toast": "Número da conta copiado",
+  "copy_failed": "Não foi possível copiar. Manual: {{account}}",
+  "qr_load_failed": "Não foi possível carregar o QR",
+  "qr_zoom_title": "Escaneie para transferir",
+  "qr_alt": "VietQR para transferência bancária",
+  "donate_button": "Toque aqui para doar",
+  "bank_vietnam": "Banco do Vietnã"
+ },
+ "forced_update": {
+  "title": "Atualização necessária",
+  "description": "Uma nova versão está disponível. Você deve atualizar o SmoothScroll para continuar usando. (Atual: v{{current}} → Nova: v{{latest}})",
+  "unknown_version": "?",
+  "notes_heading": "Novidades",
+  "install": "Baixar e instalar",
+  "downloading": "Baixando… {{pct}}%",
+  "downloading_btn": "Baixando…",
+  "installed_btn": "Instalado",
+  "restarting": "Atualização instalada. Reiniciando…",
+  "quit": "Sair",
+  "skip": "Pular (dispositivo confiável)",
+  "error": "Atualização falhou: {{message}}",
+  "error_generic": "Falha na atualização. Tente novamente."
+ },
+ "tray": {
+  "quick_access": "Acesso rápido",
+  "smooth_scrolling": "Rolagem suave",
+  "start_with_windows": "Iniciar com o Windows",
+  "start_with_macos": "Iniciar ao fazer login",
+  "start_with_system": "Iniciar com o sistema",
+  "start_minimized": "Iniciar minimizado",
+  "actions": "Ações",
+  "open_settings": "Abrir configurações",
+  "excluded_apps": "Aplicativos excluídos",
+  "open_log": "Abrir arquivo de log",
+  "quit": "Sair do SmoothScroll",
+  "status_on": "ATIVO",
+  "status_off": "INATIVO",
+  "profile_label": "Perfil",
+  "profile_default": "Padrão (global)",
+  "profile_disable": "Desativar para este aplicativo",
+  "profile_disabled": "Desativado",
+  "profile_manage": "Gerenciar perfis…",
+  "current_app": {
+   "heading": "Aplicativo atual",
+   "category": "Categoria: {{category}}",
+   "profile": "Perfil",
+   "default": "Padrão",
+   "disabled": "Desativado (pass-through)",
+   "disable_for_this_app": "Desativar suavização para este aplicativo",
+   "smoothing_on": "Suavização ativa",
+   "smoothing_off": "Suavização desativada",
+   "toggle_failed": "Não foi possível atualizar a suavização deste aplicativo."
+  }
+ },
+ "onboarding": {
+  "skip": "Pular",
+  "back": "Voltar",
+  "next": "Próximo",
+  "finish": "Parece bom — concluir",
+  "step1": {
+   "title": "O que você faz principalmente?",
+   "subtitle": "Escolheremos padrões inteligentes para o seu trabalho."
+  },
+  "step2": {
+   "title": "Como deve ser a sensação?",
+   "subtitle": "Escolha uma sensação inicial. Você pode ajustar depois."
+  },
+  "step3": {
+   "title": "Experimente",
+   "subtitle": "Role a área abaixo. Se parecer certo, conclua."
+  },
+  "use_case": {
+   "Reader": {
+    "label": "Leitura",
+    "help": "Artigos, PDFs, páginas longas."
+   },
+   "Coder": {
+    "label": "Programação",
+    "help": "VS Code, JetBrains, terminais."
+   },
+   "Designer": {
+    "label": "Design",
+    "help": "Photoshop, Figma, editores de vídeo."
+   },
+   "General": {
+    "label": "Geral",
+    "help": "Mistura de tudo."
+   }
+  },
+  "feel": {
+   "Glide": {
+    "label": "Deslizante",
+    "help": "Lento, estilo mac, suave."
+   },
+   "Balanced": {
+    "label": "Equilibrada",
+    "help": "Padrão recomendado."
+   },
+   "Snappy": {
+    "label": "Ágil",
+    "help": "Rápido, com pouca inércia."
+   }
+  }
+ },
+ "error_boundary": {
+  "title": "Algo deu errado",
+  "description": "Ocorreu um erro inesperado. O aplicativo tentará continuar.",
+  "show_details": "Mostrar detalhes técnicos",
+  "reload": "Recarregar",
+  "report": "Relatar",
+  "email_subject": "[SmoothScroll] UI Error Report",
+  "unknown_error": "Erro desconhecido",
+  "no_stack": "Sem rastreamento de pilha"
+ },
+ "layout": {
+  "nav_primary": "Ajustes",
+  "nav_system": "Regras e sistema",
+  "more": "Mais",
+  "more_menu_title": "Menu e preferências",
+  "retry": "Tentar novamente",
+  "remove_game_aria": "Remover {{name}}"
+ },
+ "device_profiles": {
+  "description": "Personalize a suavização ou bypass por mouse físico (VID:PID).",
+  "refresh": "Atualizar dispositivos",
+  "empty": "Nenhum mouse com roda detectado.",
+  "disconnected": "Desconectado",
+  "mode_aria": "Modo para {{name}}",
+  "mode_default": "Padrão global",
+  "mode_enabled": "Forçar ativado",
+  "mode_disabled": "Ignorar (bruto)",
+  "remove_aria": "Remover regra de {{name}}",
+  "speed_mult": "Multiplicador de velocidade",
+  "step_size": "Tamanho do passo",
+  "inherit": "Herdar global",
+  "reverse_dir": "Inverter direção",
+  "reverse_on": "Invertida",
+  "reverse_off": "Normal",
+  "loading": "Procurando dispositivos de entrada…",
+  "load_error": "Não foi possível carregar os dispositivos de entrada.",
+  "speed_mult_aria": "Multiplicador de velocidade para {{name}}",
+  "step_size_aria": "Tamanho do passo para {{name}}",
+  "reset_field": "Restaurar padrão global",
+  "reset_speed_aria": "Restaurar multiplicador de velocidade de {{name}}",
+  "reset_step_aria": "Restaurar tamanho do passo de {{name}}",
+  "removed": "Substituição de dispositivo removida para {{name}}"
+ },
+ "announcement": {
+  "badge": "Aviso",
+  "open_link": "Ver detalhes",
+  "dismiss": "Dispensar aviso"
+ }
+}

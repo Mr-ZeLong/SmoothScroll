@@ -1,0 +1,801 @@
+{
+ "motion_v3": {
+  "suspend": "Safety mode · Legacy everywhere",
+  "suspend_desc": "Temporarily suspend all V3 motion, including app and monitor profiles, while retaining your choices. Compositor pacing returns to the legacy timer after restart.",
+  "suspend_active": "Safety mode is active. Engine V3 choices below are saved preferences, not active native motion. A/B remains an independent simulation. Pulse falls back to QuinticOut.",
+  "title": "Engine V3",
+  "description": "Choose a motion engine and optional precision controls. Existing defaults are unchanged; these options apply to supported Windows continuous wheel routes only.",
+  "incompatible": "This route uses a legacy scheduler, instant scrolling or compatibility output. V3 motion is inactive.",
+  "mode": "Motion engine",
+  "mode_desc": "Choose the base algorithm; additional options are independent.",
+  "mode_legacy": "Legacy",
+  "mode_pulse": "Pulse",
+  "mode_physics": "Physics",
+  "mode_adaptive": "Adaptive",
+  "pulse_desc": "Normalized Pulse easing shapes the beginning and end of wheel motion.",
+  "precision": "Output precision",
+  "precision_desc": "Fine output uses 1 wheel unit; some apps require larger pulses. Legacy keeps the old route; 12 units explicitly opts into V3.",
+  "precision_legacy": "Legacy (12)",
+  "precision_fine": "Fine (1)",
+  "precision_explicit": "V3 (12)",
+  "reversal": "Responsive reversal",
+  "reversal_desc": "Cancel unpaid travel in the opposite direction on the affected axis.",
+  "cadence": "Detent cadence",
+  "cadence_desc": "Use wheel report timing for acceleration. Physics and Adaptive already use cadence.",
+  "pacing": "Compositor / VSync",
+  "pacing_desc": "Use Windows compositor pacing with automatic timer fallback. Quit and reopen the app to apply.",
+  "pacing_status": "Active pacing worker",
+  "refresh": "Refresh",
+  "environment_override": "A launch environment override controls pacing; the saved choice is not active.",
+  "restart_required": "Saved choice differs from startup. Quit and reopen to apply.",
+  "worker_legacy": "Legacy timer",
+  "worker_compositor-aware": "Compositor-aware",
+  "worker_legacy-fallback": "Legacy fallback",
+  "worker_initializing": "Initializing",
+  "worker_unknown": "Unavailable",
+  "compare": "A/B motion comparison",
+  "compare_desc": "Same simulated wheel input and speed settings, at a logical 120 Hz. Visual travel uses a shared scale. A Legacy side uses the current non-Pulse curve (QuinticOut if Pulse was selected). Native hooks, app compatibility and display pacing are not measured. No settings are saved.",
+  "side_a": "A · Reference",
+  "side_b": "B · Candidate",
+  "scenario": "Input scenario",
+  "demo_single": "Single detent",
+  "demo_rolling": "Repeated scrolling",
+  "demo_reversal": "Direction reversal",
+  "demo_flick": "Accelerating flick",
+  "include_advanced": "Include current V3 precision, reversal, cadence and momentum on non-Legacy sides",
+  "first_output": "First output",
+  "settle": "Settle",
+  "net_units": "Net wheel units",
+  "compare_error": "Could not initialize the comparison. Try again.",
+  "play": "Play comparison",
+  "reset_preview": "Reset preview",
+  "description_cross_platform": "Bir hareket motoru ve isteğe bağlı hassasiyet kontrolleri seçin. Mevcut varsayılanlar değişmez; bu seçenekler desteklenen sürekli tekerlek yollarında geçerlidir."
+ },
+ "app": {
+  "title": "SmoothScroll",
+  "tagline_on": "Yumuşak kaydırma etkin",
+  "tagline_off": "Yerel kaydırma etkin"
+ },
+ "section": {
+  "scrolling": "Kaydırma",
+  "animation": "Animasyon",
+  "direction": "Yön",
+  "behavior": "Davranış",
+  "excluded_apps": "Hariç tutulan uygulamalar",
+  "monitor_profiles": "Monitör Profilleri",
+  "profiles": "Kaydırma profilleri",
+  "app_profiles": "Uygulama başına atamalar",
+  "language": "Dil",
+  "theme": "Görünüm",
+  "touchpad": "Hassas dokunmatik yüzey",
+  "game_mode": "Oyun modu",
+  "about": "Hakkında",
+  "advanced_scroll": "Gelişmiş kaydırma",
+  "device_profiles": "Cihaz profilleri"
+ },
+ "sidebar": {
+  "tabs_aria": "Ayarlar sekmeleri"
+ },
+ "permission": {
+  "title": "Erişilebilirlik izni gerekli",
+  "body": "SmoothScroll, fare tekerleği olaylarını yakalayıp yumuşak animasyonla yeniden yayımlamak için Accessibility iznine ihtiyaç duyar. System Settings → Privacy & Security → Accessibility yolunu açıp SmoothScroll'u etkinleştirin.",
+  "macos_subtitle": "SmoothScroll'un Erişilebilirlik iznine ihtiyacı var",
+  "macos_body": "Sistem Ayarları → Gizlilik ve Güvenlik → Erişilebilirlik bölümünü açın ve SmoothScroll'u etkinleştirin. Bu, SmoothScroll'un fare tekerleği olaylarını yakalamasına ve yumuşatmasına olanak tanır.",
+  "windows_subtitle": "SmoothScroll'un Erişilebilirlik iznine ihtiyacı var",
+  "open": "İzin iste",
+  "check_now": "Az önce izin verdim — şimdi kontrol et",
+  "checking": "Kontrol ediliyor…",
+  "still_denied": "Hâlâ verilmedi. Sistem Ayarları'nda SmoothScroll'un açık olduğundan emin olun.",
+  "polling": "İzni verdiğinizde algılayıp devam edeceğim.",
+  "linux_checking": "Sistem gereksinimleri kontrol ediliyor…",
+  "linux_retry": "Kurulumdan sonra tekrar kontrol et",
+  "linux_retry_hint": "Yukarıdaki komutları çalıştırdıktan sonra 'Tekrar kontrol et'e tıklayın",
+  "linux_uinput_title": "Erişim izni gerekli",
+  "linux_uinput_body": "SmoothScroll'un kaydırmayı yumuşatması için /dev/uinput erişimi gerekiyor.\n\nŞu komutları çalıştırın ve çıkış yapın:\n\n  sudo gpasswd -a $USER input\n  sudo bash -c 'echo \"KERNEL==\\\"uinput\\\", GROUP=\\\"input\\\", MODE=\\\"0660\\\", OPTIONS+=\\\"static_node=uinput\\\"\" > /etc/udev/rules.d/99-smoothscroll.rules'\n  sudo udevadm control --reload-rules\n\nYeniden giriş yaptıktan sonra SmoothScroll'u yeniden başlatın.",
+  "linux_uinput_hint": "Yukarıdaki komutları çalıştırdıktan sonra çıkış yapın ve tekrar giriş yapın, ardından SmoothScroll'u yeniden başlatın.",
+  "linux_uinput_subtitle": "SmoothScroll'un /dev/uinput erişimine ihtiyacı var",
+  "linux_wayland_subtitle": "Wayland birincildir ve /dev/uinput ile /dev/input/event* erişimi gerektirir",
+  "linux_x11_subtitle": "X11 üzerinde çalışıyor (uyumluluk yedeği)",
+  "linux_flatpak_title": "SmoothScroll Flatpak'ı desteklemiyor",
+  "linux_flatpak_subtitle": "SmoothScroll bir Flatpak sanal alanında çalışamaz",
+  "linux_flatpak_body": "Flatpak korumalı alanı, kaydırma ele geçirme için gerekli /dev/uinput erişimini engelliyor. SmoothScroll'u .deb veya .AppImage'den kurun.",
+  "linux_flatpak_hint": "SmoothScroll'u .deb veya .AppImage'den kurun.",
+  "platform_error": "Platform durumu kontrol edilemedi. Lütfen SmoothScroll'u yeniden başlatın.",
+  "session_label": "Oturum:",
+  "wayland_hint": "Birincil görüntü sunucusu — /dev/uinput + /dev/input/event* gerekir",
+  "linux_uinput_ok": "/dev/uinput: Hazır",
+  "linux_uinput_denied": "/dev/uinput: İzin reddedildi",
+  "linux_evdev_ok": "/dev/input/event*: Hazır",
+  "linux_evdev_denied": "/dev/input/event*: İzin reddedildi",
+  "linux_grant_pkexec": "İzin Ver (pkexec)",
+  "linux_relogin_hint": "Kural yüklendi. Gerekirse oturumu kapatıp açın, ardından Tekrar Kontrol Et'e tıklayın.",
+  "linux_pkexec_missing": "pkexec bulunamadı. Yukarıdaki komutları uçbirimde çalıştırın.",
+  "linux_pkexec_cancelled": "Kimlik doğrulama iptal edildi.",
+  "linux_pkexec_failed": "Otomatik kurulum başarısız: {{error}}",
+  "linux_x11_hint": "X11 uyumluluk yedeğini kullanıyor",
+  "linux_input_group_ok": "input grubu: Üye",
+  "linux_input_group_missing": "input grubu: Üye değil",
+  "linux_udev_rule_ok": "udev kuralı: Kurulu",
+  "linux_udev_rule_missing": "udev kuralı: Eksik",
+  "linux_group_relogin_hint": "Grup değişikliklerinin geçerli olması için oturumu kapatıp yeniden açın.",
+  "linux_manual_commands_label": "Manuel terminal kurulumu",
+  "linux_copy_commands": "Komutları kopyala",
+  "linux_copied": "Kopyalandı",
+  "linux_technical_details": "Teknik ayrıntılar",
+  "linux_pkexec_helper": "Sistem kimlik doğrulama penceresini açar"
+ },
+ "feel": {
+  "anim": {
+   "snappy": "çevik",
+   "balanced": "dengeli",
+   "glide": "süzülme",
+   "dreamy": "rüyamsı"
+  },
+  "step": {
+   "fine": "ince",
+   "standard": "standart",
+   "bold": "belirgin",
+   "huge": "devasa"
+  },
+  "accel": {
+   "flat": "düz",
+   "gentle": "yumuşak",
+   "responsive": "tepkisel",
+   "aggressive": "agresif"
+  }
+ },
+ "cheatsheet": {
+  "title": "Klavye kısayolları",
+  "toggle": "Bu paneli göster / gizle",
+  "toggle_alt": "Aynı — alternatif",
+  "toggle_smoothing": "Yumuşak kaydırmayı aç/kapat",
+  "close": "İletişim kutularını / bu paneli kapat",
+  "tab": "Kontroller arasında odağı taşı",
+  "space_slider": "Kaydırıcı değerini değiştir (odaktayken)",
+  "arrows": "Kaydırıcıyı adım adım ayarla",
+  "hint": "Bu paneli açmak için herhangi bir yerde ?'a basın"
+ },
+ "whatsnew": {
+  "title": "Yenilikler",
+  "dismiss": "Anladım",
+  "version_label": "Sürüm {{version}}",
+  "tagline": "SmoothScroll'u son açmanızdan bu yana neler değişti.",
+  "view_changelog": "Tüm değişiklik günlüğünü görüntüle",
+  "section_added": "Eklendi",
+  "section_fixed": "Düzeltildi",
+  "section_performance": "Performans",
+  "section_changed": "Değiştirildi",
+  "minor_fixes_only": "Bazı hata düzeltmeleri ve küçük iyileştirmeler."
+ },
+ "backup": {
+  "title": "Yedekleme ve geri yükleme",
+  "description": "Ayarları bir JSON dosyasına dışa aktarın veya bir yedekten geri yükleyin. Yeni bir makineye geçerken kullanışlı.",
+  "export": "Ayarları dışa aktar",
+  "import": "Ayarları içe aktar",
+  "exported_to": "Ayarlar şuraya aktarıldı: {{path}}",
+  "export_error": "Ayarlar dışa aktarılamadı.",
+  "imported": "Ayarlar içe aktarıldı. Yeniden yükleniyor…",
+  "import_error": "Yedek dosyası ayrıştırılamadı. SmoothScroll'tan dışa aktarıldığından emin olun.",
+  "confirm_import": "İçe aktarma mevcut ayarlarınızın üzerine yazacak. Devam edilsin mi?",
+  "write_locked_title": "Ayar yazma kilitli",
+  "write_locked_future_schema": "Diskteki ayar dosyası daha yeni bir şema kullanıyor. Otomatik kaydetme duraklatıldı.",
+  "write_locked_corrupt": "Ayar dosyası okunamadı ve yedeklendi. Sıfırlanana kadar otomatik kaydetme duraklatıldı.",
+  "write_locked_backup": "Yedek konumu: {{path}}",
+  "reset_and_unlock": "Varsayılana sıfırla ve kilidi aç",
+  "unlock_keep_current": "Mevcutları koru ve kilidi aç",
+  "unlocked": "Ayarların kilidi açıldı ve kaydedildi.",
+  "unlock_error": "Ayar dosyası kilidi açılamadı.",
+  "reset_confirm_prompt": "Bu işlem ayarlarınızı varsayılanlarla değiştirir ve kaydetme kilidini açar. Devam edilsin mi?",
+  "reset_confirm_action": "Sıfırlamayı onayla",
+  "import_disabled_write_locked": "Yedek içe aktarmadan önce yukarıdan ayarların kilidini açın veya sıfırlayın.",
+  "import_write_locked_error": "Ayarlar yazmaya kilitli. İçe aktarmadan önce yukarıdan kilidi açın veya sıfırlayın.",
+  "import_save_error": "Yedek dosyası geçerli ancak ayarlar kaydedilemedi."
+ },
+ "apppicker": {
+  "title": "Bir uygulama seç",
+  "search": "Çalışan uygulamaları ara…",
+  "empty": "Eşleşme yok. Başka bir ad deneyin.",
+  "loading": "Çalışan uygulamalar yükleniyor…",
+  "refresh": "Yenile"
+ },
+ "onboarding_intro": {
+  "title": "SmoothScroll'a hoş geldiniz",
+  "body": "Bir dakikadan kısa sürede tekerleğiniz tereyağı gibi yumuşak hissettirecek. Aşağıdan bir yol seçin.",
+  "just_smooth": "Sadece yumuşat (önerilir)",
+  "guided": "Benim için ayarla (3 hızlı adım)",
+  "skip": "Atla — daha sonra ayarlayacağım"
+ },
+ "stats": {
+  "title": "İstatistikleriniz (yalnızca yerel)",
+  "description": "Bu sayılar cihazınızda kalır. Hiçbir şey yüklenmez.",
+  "sessions": "Oturumlar",
+  "using_for": "Kullanım süresi",
+  "reset": "İstatistikleri sıfırla",
+  "confirm_reset": "Bu, yerel olarak depolanmış tüm istatistikleri silecek. Devam edilsin mi?",
+  "today": "Bugünün Kaydırma İstatistikleri",
+  "distance": "Mesafe",
+  "active_time": "Aktif",
+  "notches": "Tık",
+  "top_apps": "Popüler uygulamalar",
+  "peak_velocity": "Tepe hız",
+  "profile_switches": "Profil geçişleri",
+  "notches_sec": "tık/sn"
+ },
+ "battery": {
+  "low_hint": "Pil zayıf. Yumuşak kaydırma az miktarda CPU kullanır — geçici olarak kapatmayı düşünebilirsiniz."
+ },
+ "tabs": {
+  "scroll": {
+   "label": "Kaydırma",
+   "title": "Kaydırma",
+   "description": "Yumuşak kaydırmayı açın ve hissi seçin."
+  },
+  "devices": {
+   "label": "Cihazlar",
+   "title": "Giriş cihazları",
+   "description": "Klavye ve dokunmatik yüzey yumuşatma."
+  },
+  "advanced": {
+   "label": "Gelişmiş",
+   "title": "Gelişmiş",
+   "description": "Kaydırma mesafesi, hız, eğri, yön ve yakınlaştırmayı ayarlayın."
+  },
+  "apps": {
+   "label": "Uygulamalar",
+   "title": "Uygulama başına",
+   "description": "Belirli uygulamalara özel profiller ve hariç tutmalar."
+  },
+  "behavior": {
+   "label": "Davranış",
+   "title": "Davranış",
+   "description": "Uygulama davranışı, kısayollar ve hareketi azalt."
+  },
+  "about": {
+   "label": "Hakkında",
+   "title": "Hakkında",
+   "description": "Sürüm, güncellemeler ve günlükler."
+  },
+  "gamemode": {
+   "label": "Oyun modu",
+   "title": "Oyun modu",
+   "description": "Bilinen oyunlar için yumuşak kaydırmayı otomatik devre dışı bırak."
+  },
+  "stats": {
+   "label": "İstatistikler",
+   "title": "Kaydırma İstatistikleri",
+   "description": "Günlük kaydırma analizi ve uygulama bazında döküm."
+  }
+ },
+ "presets": {
+  "slow": "Yavaş",
+  "default": "Varsayılan",
+  "fast": "Hızlı",
+  "snappy": "Çevik",
+  "mac_like": "Mac tarzı",
+  "linear": "Doğrusal",
+  "office": "Ofis",
+  "design": "Tasarım",
+  "reading": "Okuma",
+  "slow_desc": "Kısa ve yavaş adımlar, takip etmesi kolay",
+  "default_desc": "Çoğu kişi için önerilir",
+  "fast_desc": "Yumuşak ivmeyle daha uzağa kaydırır",
+  "snappy_desc": "Uzağa ve hızlı, net durur — kod için ideal",
+  "mac_like_desc": "macOS tarzı yumuşak kayma, gezinme için",
+  "linear_desc": "İvmesiz, her tık aynı mesafe",
+  "office_desc": "Word, Excel ve PDF için düzenli adımlar",
+  "design_desc": "Figma ve Photoshop için küçük, hassas adımlar",
+  "reading_desc": "Uzun yazılar ve e-kitaplar için küçük, yumuşak adımlar",
+  "custom": "Özel ayarlar",
+  "custom_hint": "{{tab}} bölümünde ayarla",
+  "currently": "Şu an: {{preset}}"
+ },
+ "settings": {
+  "step_size": {
+   "title": "Adım boyutu",
+   "desc": "Tekerlek çentiği başına kaydırılan piksel"
+  },
+  "anim_time": {
+   "title": "Animasyon süresi",
+   "desc": "Her kaydırma hareketi ne kadar sürer"
+  },
+  "max_velocity": {
+   "title": "Maks hız",
+   "desc": "İvme maksimuma ulaşmadan önceki maksimum kaydırma hızı"
+  },
+  "accel_max": {
+   "title": "Maksimum ivme",
+   "desc": "İvme çarpanının üst sınırı"
+  },
+  "tail_ratio": {
+   "title": "Kuyruk/baş oranı",
+   "desc": "Daha yüksek değerler daha keskin bir ease-out eğrisi verir"
+  },
+  "easing_toggle": {
+   "title": "Yumuşatma",
+   "desc": "Her kaydırma hareketine easing eğrisi uygula"
+  },
+  "easing_curve": {
+   "title": "Easing eğrisi",
+   "desc": "Yavaşlama eğrisinin şekli",
+   "preview": "Önizleme",
+   "ExponentialOut": "Exponential Out (varsayılan)",
+   "CubicOut": "Kübik çıkış",
+   "QuinticOut": "Kuintik çıkış",
+   "Linear": "Doğrusal",
+   "Pulse": "Pulse (Windows)",
+   "Physics": "Fizik",
+   "PhysicsDescription": "Windows'ta sınırlı hareket ve yavaşlama; animasyon eğrisinin yerini alır.",
+   "Flick": "Flick momentumu",
+   "FlickDescription": "Kısa ve hızlanan tekerlek hareketi sınırlı ek mesafe sağlayabilir. Fizik veya Uyarlanabilir mod gerekir.",
+   "Adaptive": "Uyarlanabilir",
+   "AdaptiveDescription": "Tek veya yavaş adımlar için Pulse, sürekli veya yüksek çözünürlüklü giriş için Fizik kullanır. Yalnızca desteklenen Windows yollarında.",
+   "LegacyMotion": "Klasik hareketi kullan",
+   "PulseCrossPlatform": "Pulse",
+   "PhysicsDescriptionCrossPlatform": "Sınırlı akış ve duruşa sahip fizik tabanlı hareket. Etkinleştirildiğinde yumuşatma eğrisinin yerini alır.",
+   "AdaptiveDescriptionCrossPlatform": "Tekil veya yavaş adımlar için Pulse, sürekli veya yüksek çözünürlüklü girişler için Physics kullanır."
+  },
+  "reverse_wheel": {
+   "title": "Yönü tersine çevir",
+   "desc": "Kaydırma yönünü tersine çevir (doğal stil)"
+  },
+  "horizontal_smoothness": {
+   "title": "Yatay tekerleği yumuşat",
+   "desc": "Fiziksel yatay veya eğim tekerleği girişine yumuşatma uygula"
+  },
+  "shift_wheel_conversion": {
+   "title": "Shift + Tekerleği yatay kaydırmaya dönüştür",
+   "desc": "Dikey Shift + Tekerleği açıkça yatay kaydırmaya yeniden eşle"
+  },
+  "wheel_output_mode": {
+   "title": "Tekerlek uyumluluğu",
+   "desc": "Yumuşak darbeler, bütün tekerlek adımları veya yerel giriş seçin",
+   "smooth": "Yumuşak darbeler",
+   "notches": "Bütün tekerlek adımlarını koru",
+   "raw": "Yerel/ham"
+  },
+  "preserve_wheel_shortcuts": {
+   "title": "Uygulama tekerleği kısayollarını koru",
+   "desc": "Ctrl, Shift ve Alt tekerlek eylemlerini kısayollarını değiştirmeden yumuşat"
+  },
+  "horizontal_invert": {
+   "title": "Yatay yönü tersine çevir",
+   "desc": "Yatay kaydırma yönünü tersine çevir"
+  },
+  "smooth_zoom": {
+   "title": "Duyarlı yakınlaştırma",
+   "desc": "Tasarım uygulamalarında Ctrl+tekerlek yakınlaştırmasına yumuşatma uygula"
+  },
+  "zoom_invert": {
+   "title": "Yakınlaştırma yönünü tersine çevir",
+   "desc": "Küçültmek için yukarı kaydır"
+  },
+  "global_hotkey": {
+   "title": "Global kısayol",
+   "desc": "Yumuşak kaydırmayı açıp kapatmak için seçilen kombinasyonu herhangi bir yerde kullanın"
+  },
+  "hotkey_accelerator": {
+   "title": "Kısayol kombinasyonu",
+   "desc": "Tıklayın ve kullanmak istediğiniz tuşlara basın",
+   "press": "Bir tuş kombinasyonuna basın…",
+   "empty": "Kaydetmek için tıklayın",
+   "aria": "Kısayol kombinasyonu girişi",
+   "saved": "Kısayol kaydedildi"
+  },
+  "start_with_os": {
+   "title": "Windows ile başlat",
+   "desc": "Oturum açıldığında SmoothScroll'u başlat"
+  },
+  "start_minimized": {
+   "title": "Tepsiye küçültülmüş başlat",
+   "desc": "Başlatıldığında ayarlar penceresini gizle"
+  },
+  "theme": {
+   "title": "Tema",
+   "desc": "Açık, koyu veya sistemi izle",
+   "Light": "Açık",
+   "Dark": "Koyu",
+   "System": "Sistem"
+  },
+  "auto_disable_windows_apps": {
+   "title": "Windows uygulamalarında otomatik devre dışı bırak",
+   "desc": "Yerleşik Windows uygulamalarında, zaten yerel yumuşak kaydırma bulunanlarda yumuşak kaydırmayı duraklatır. Başka bir uygulamaya geçtiğinizde SmoothScroll otomatik olarak devam eder."
+  },
+  "force_enable_all": {
+   "title": "Tüm uygulamalarda kaydırmayı zorla",
+   "desc": "Windows yerel uygulamaları için otomatik devre dışı bırakmayı geçersiz kıl"
+  },
+  "reduce_motion": {
+   "title": "Sistemin 'Hareketi azalt' ayarına saygı göster",
+   "desc": "Sistem hareket azaltma istediğinde, kaydırma yumuşak yerine anında olur",
+   "auto": "Otomatik (sistemi izle)",
+   "always": "Her zaman anında",
+   "never": "Her zaman yumuşak",
+   "status_on": "Sistem hareketi azalt: AÇIK",
+   "status_off": "Sistem hareketi azalt: KAPALI"
+  },
+  "reset_to_default": "Varsayılana sıfırla",
+  "touchpad": {
+   "detected": "Algılandı",
+   "source": {
+    "Wheel": "Fare tekerleği",
+    "HighResWheel": "Yüksek çözünürlüklü tekerlek",
+    "Touchpad": "Hassas dokunmatik yüzey"
+   },
+   "enable": {
+    "title": "Yumuşak dokunmatik yüzey kaydırması",
+    "desc": "Uygulamanın yerel dokunmatik yüzey davranışını kullanmak için kapatın."
+   },
+   "pixel_multiplier": {
+    "title": "Piksel çarpanı",
+    "desc": "Dokunmatik yüzeyden gelen ham piksel deltalarını ölçeklendir"
+   },
+   "acceleration": {
+    "title": "İvme faktörü",
+    "desc": "Büyük hareketleri güçlendir. 0 ivmeyi devre dışı bırakır."
+   }
+  },
+  "zoom_sensitivity": {
+   "title": "Yakınlaştırma hassasiyeti",
+   "desc": "Ctrl+Tekerlek yakınlaştırma hızını ayarla"
+  },
+  "coast_brake": {
+   "title": "Yön değişiminde atalet freni",
+   "desc": "Kısa duraklama sonrası yön tersine döndüğünde ataleti temiz şekilde durdurur"
+  },
+  "max_speed_cap": {
+   "title": "Maksimum hız sınırı",
+   "desc": "Tepe hızı sınırlar ve sınırın üzerinde yumuşakça yavaşlatır",
+   "unlimited": "Sınırsız"
+  },
+  "high_res_soft_knee": {
+   "title": "Yüksek çözünürlük yumuşak artış",
+   "desc": "Mikro hareketleri 1:1 tutarken hızlı kaydırmaları yumuşakça güçlendirir"
+  },
+  "high_res_grab_grace": {
+   "title": "Yüksek çözünürlük durma toleransı",
+   "desc": "Tekerlek durduğunda kalan ataleti temizler"
+  },
+  "screen_span_scale": {
+   "title": "Ekran yüksekliği ölçekleme",
+   "desc": "Adım mesafesini ekran yüksekliğine göre orantılar"
+  },
+  "precise_scroll_mult": {
+   "title": "Hassas kaydırma çarpanı",
+   "desc": "Hassasiyet tuşu basılıyken hız faktörü"
+  },
+  "quick_scroll_mult": {
+   "title": "Hızlı kaydırma çarpanı",
+   "desc": "Hızlı kaydırma tuşu basılıyken hız faktörü"
+  },
+  "quick_scroll_modifier": {
+   "title": "Hızlı kaydırma niteleyici tuşu",
+   "desc": "Hızlı kaydırma çarpanını uygulamak için basılı tutulan niteleyici tuş",
+   "none": "Yok (devre dışı)",
+   "ctrl": "Ctrl",
+   "alt": "Alt",
+   "shift": "Shift",
+   "ctrl_alt": "Ctrl + Alt"
+  }
+ },
+ "excluded": {
+  "empty": "Hariç tutulan uygulama yok. Yumuşak kaydırma her yerde etkin.",
+  "add": "Uygulama ekle",
+  "remove_aria": "{{name}} öğesini kaldır",
+  "added": "{{name}} hariç tutulan uygulamalara eklendi",
+  "removed": "{{name}} hariç tutulan uygulamalardan kaldırıldı",
+  "dialog": {
+   "title": "Bir uygulamayı hariç tut",
+   "desc": "Çalışan bir uygulamayı seçin veya işlem adını yazın (.exe olmadan).",
+   "filter": "Filtrele…",
+   "manual": "Veya işlem adı yazın…",
+   "manual_button": "Ekle",
+   "cancel": "İptal",
+   "scanning": "İşlemler taranıyor…",
+   "no_match": "Eşleşen işlem yok."
+  }
+ },
+ "profiles": {
+  "description": "Belirli uygulamalara atayabileceğiniz özel kaydırma ayarları.",
+  "empty": "Henüz özel profil yok. Uygulama başına kaydırma davranışını ayarlamak için bir tane oluşturun.",
+  "create": "Profil oluştur",
+  "created": "\"{{name}}\" profili oluşturuldu",
+  "deleted": "\"{{name}}\" profili silindi",
+  "saved": "\"{{name}}\" profili kaydedildi",
+  "delete_confirm": "\"{{name}}\" profili silinsin mi?",
+  "delete_confirm_desc": "Bu profil kalıcı olarak kaldırılacak. Atanan uygulamaların önce ataması kaldırılmalıdır.",
+  "delete": "Sil",
+  "name_required": "Profil adı gereklidir",
+  "edit_aria": "{{name}} öğesini düzenle",
+  "delete_aria": "{{name}} öğesini sil",
+  "edit_title": "Profili düzenle: {{name}}",
+  "assigned_to": "{{count}} uygulamaya atandı",
+  "assigned_to_plural": "{{count}} uygulamaya atandı",
+  "unassigned": "Hiçbir uygulamaya atanmadı",
+  "create_dialog": {
+   "title": "Profil oluştur",
+   "desc": "Yeni profilinize bir ad verin. Ayarlarını sonraki adımda düzenleyebilirsiniz.",
+   "placeholder": "örn. Hızlı, Mac tarzı, Yavaş okuma"
+  },
+  "field": {
+   "name": "Profil adı",
+   "name_desc": "Uygulama listesinde gösterilen kullanıcı dostu etiket"
+  },
+  "suggest": {
+   "title": "{{category}} için önerilen",
+   "disable": "Yumuşatmayı devre dışı bırak",
+   "custom_preset": "Özel ön ayar ({{step}}px, {{ms}}ms)",
+   "use": "Öneriyi kullan",
+   "pick_manually": "Manuel olarak seç"
+  },
+  "apply_preset": "Ön ayarı uygula…",
+  "apply_preset_confirm_title": "Geçerli ayarlar değiştirilsin mi?",
+  "apply_preset_confirm_body": "Bu, adım boyutu, animasyon süresi, en yüksek hız ve en yüksek ivmeyi üzerine yazar.",
+  "apply_preset_confirm": "Değiştir",
+  "preset": "Ön ayarı uygula",
+  "preset_desc": "Tek tıklamayla bir ön ayar kullanın. İnce ayar için aşağıdaki kaydırıcıları düzenleyin."
+ },
+ "app_profiles": {
+  "description": "SmoothScroll'un belirli uygulamalarda nasıl davranacağını seçin. Tek bir monitördeki bağlama, uygulama bağlamasından üstündür; uygulama bağlaması monitör bağlamasından üstündür; monitör bağlaması genel varsayılandan üstündür.",
+  "empty": "Uygulama başına geçersiz kılma yok. Tüm uygulamalar global ayarlarınızı kullanır.",
+  "assign": "Uygulama ata",
+  "assigned": "{{name}} → {{profile}}",
+  "removed": "{{name}} için geçersiz kılma kaldırıldı",
+  "remove_aria": "{{name}} için geçersiz kılmayı kaldır",
+  "disabled": "Devre dışı (pass-through)",
+  "unknown_profile": "Bilinmeyen profil",
+  "dialog": {
+   "title": "Uygulamaya profil ata",
+   "desc": "Kullanılacak profili seçin, ardından atanacak uygulamayı seçin.",
+   "select_profile": "Atanacak profil",
+   "select_monitor": "Monitör",
+   "all_monitors": "Tüm monitörler",
+   "manual_unix": "Veya işlem adı yazın (örn. firefox)…"
+  },
+  "vertical_to_horizontal_aria": "{{name}} için dikeyden yataya kaydırma",
+  "vertical_to_horizontal_title": "Dikeyden yataya",
+  "vertical_to_horizontal_desc": "Bu uygulamada dikey tekerleği yatay kaydırmaya eşle",
+  "select_profile_aria": "{{name}} için kaydırma profili"
+ },
+ "monitor_profiles": {
+  "description": "Belirli monitörlere kaydırma profilleri atayın. Uygulama profilleri her zaman önceliklidir.",
+  "global_default": "Varsayılan (genel)",
+  "select_profile_aria": "{{name}} için kaydırma profili"
+ },
+ "game_mode": {
+  "auto_disable": "Oyunlarda otomatik devre dışı bırak",
+  "status_label": "Durum",
+  "status_active": "🎮 Aktif — yumuşak kaydırma duraklatıldı",
+  "status_inactive": "Pasif",
+  "known_games": "Bilinen oyunlar",
+  "search_placeholder": "Oyun ara veya .exe adı yaz…",
+  "loading": "Uygulamalar taranıyor…",
+  "empty_state": "Sonuç yok mu? .exe adını yazıp Enter'a basın.",
+  "search_placeholder_unix": "Oyun ara veya işlem adı yaz…",
+  "empty_state_unix": "Eşleşme yok mu? İşlem adını yazıp Enter'a basın."
+ },
+ "errors": {
+  "autostart_failed": "Otomatik başlatma ayarı değiştirilemedi",
+  "hotkey_toggle_failed": "Kısayol açılıp kapatılamadı",
+  "hotkey_save_failed": "Kısayol kombinasyonu kaydedilemedi",
+  "excluded_add_failed": "Uygulama hariç tutma listesine eklenemedi",
+  "excluded_remove_failed": "Uygulama hariç tutma listesinden kaldırılamadı",
+  "profile_create_failed": "Profil oluşturulamadı",
+  "profile_in_use": "Silinemiyor: profil {{count}} uygulamaya atanmış",
+  "profile_in_use_plural": "Silinemiyor: profil {{count}} uygulamaya atanmış",
+  "app_profile_assign_failed": "Profil uygulamaya atanamadı",
+  "app_profile_remove_failed": "Uygulama geçersiz kılması kaldırılamadı",
+  "save_failed": "Ayarlar kaydedilemedi. Değişiklikler bellekte tutulur ancak kalıcı olmayacak.",
+  "save_ok_hotkey_failed": "Ayarlar kaydedildi, ancak genel kısayol kaydedilemedi: {{error}}",
+  "profile_update_failed": "Profil kaydedilemedi",
+  "profile_delete_failed": "Profil silinemedi",
+  "game_mode_add_failed": "Oyun eklenemedi",
+  "game_mode_remove_failed": "Oyun kaldırılamadı",
+  "open_logs_failed": "Günlük klasörü açılamadı"
+ },
+ "language": {
+  "select_label": "Görüntüleme dili",
+  "en": "English",
+  "vi": "Tiếng Việt",
+  "zh": "中文",
+  "fr": "Français",
+  "de": "Deutsch",
+  "hi": "हिन्दी",
+  "id": "Indonesia",
+  "it": "Italiano",
+  "ja": "日本語",
+  "ko": "한국어",
+  "pt-BR": "Português (Brasil)",
+  "es": "Español",
+  "tr": "Türkçe",
+  "ru": "Русский"
+ },
+ "common": {
+  "loading_settings": "Ayarlar yükleniyor…",
+  "load_failed": "Ayarlar yüklenemedi: {{error}}",
+  "cancel": "İptal",
+  "save": "Kaydet",
+  "add": "Ekle",
+  "close": "Kapat",
+  "load_failed_generic": "Ayarlar yüklenemedi. Lütfen tekrar deneyin."
+ },
+ "about": {
+  "version": "Sürüm",
+  "author": "Yazar",
+  "open_logs": "Günlük klasörünü aç",
+  "rerun_setup": "Kurulum sihirbazını yeniden çalıştır",
+  "homepage": "Ana sayfa",
+  "homepage_url": "https://github.com/quangtruong2003/SmoothScroll",
+  "updates": "Güncellemeler",
+  "check_now": "Şimdi denetle",
+  "checking": "Denetleniyor…",
+  "up_to_date": "En son sürümü kullanıyorsunuz.",
+  "update_available": "Güncelleme mevcut: v{{version}}",
+  "install_now": "Şimdi yükle",
+  "downloading": "İndiriliyor… {{pct}}%",
+  "ready_to_restart": "Güncelleme yüklendi. Uygulamak için yeniden başlatın.",
+  "restart_now": "Şimdi yeniden başlat",
+  "show_release_notes": "Sürüm notlarını göster",
+  "update_check_failed": "Güncellemeler denetlenemedi. Lütfen tekrar deneyin.",
+  "update_install_failed": "Güncelleme yüklenemedi. Lütfen tekrar deneyin."
+ },
+ "support": {
+  "title": "Bu projeyi destekle",
+  "description": "SmoothScroll kullandığın için teşekkürler. Faydalı buluyorsan bana bir kahve ısmarlayabilirsin:",
+  "buy_me_a_coffee": "Bir kahve ısmarla",
+  "or_bank_transfer": "Ya da doğrudan havale:",
+  "bank_account": "Hesap",
+  "bank_name": "Banka",
+  "copy_account": "Hesap numarasını kopyala",
+  "copied_toast": "Hesap numarası kopyalandı",
+  "copy_failed": "Kopyalanamadı. Manuel: {{account}}",
+  "qr_load_failed": "QR yüklenemedi",
+  "qr_zoom_title": "Havale için tara",
+  "qr_alt": "Banka havalesi için VietQR",
+  "donate_button": "Bağış yapmak için dokun",
+  "bank_vietnam": "Vietnam bankası"
+ },
+ "forced_update": {
+  "title": "Güncelleme gerekli",
+  "description": "Yeni bir sürüm mevcut. Kullanmaya devam etmek için SmoothScroll'u güncellemelisiniz. (Mevcut: v{{current}} → Yeni: v{{latest}})",
+  "unknown_version": "?",
+  "notes_heading": "Yenilikler",
+  "install": "İndir ve yükle",
+  "downloading": "İndiriliyor… {{pct}}%",
+  "downloading_btn": "İndiriliyor…",
+  "installed_btn": "Yüklendi",
+  "restarting": "Güncelleme yüklendi. Yeniden başlatılıyor…",
+  "quit": "Çıkış",
+  "skip": "Atla (güvenilir cihaz)",
+  "error": "Güncelleme başarısız: {{message}}",
+  "error_generic": "Güncelleme başarısız oldu. Lütfen tekrar deneyin."
+ },
+ "tray": {
+  "quick_access": "Hızlı erişim",
+  "smooth_scrolling": "Yumuşak kaydırma",
+  "start_with_windows": "Windows ile başlat",
+  "start_with_macos": "Girişte başlat",
+  "start_with_system": "Sistemle birlikte başlat",
+  "start_minimized": "Küçültülmüş başlat",
+  "actions": "Eylemler",
+  "open_settings": "Ayarları aç",
+  "excluded_apps": "Hariç tutulan uygulamalar",
+  "open_log": "Günlük dosyasını aç",
+  "quit": "SmoothScroll'tan çık",
+  "status_on": "AÇIK",
+  "status_off": "KAPALI",
+  "profile_label": "Profil",
+  "profile_default": "Varsayılan (genel)",
+  "profile_disable": "Bu uygulama için devre dışı bırak",
+  "profile_disabled": "Devre dışı",
+  "profile_manage": "Profilleri yönet…",
+  "current_app": {
+   "heading": "Geçerli uygulama",
+   "category": "Kategori: {{category}}",
+   "profile": "Profil",
+   "default": "Varsayılan",
+   "disabled": "Devre dışı (pass-through)",
+   "disable_for_this_app": "Bu uygulama için yumuşatmayı devre dışı bırak",
+   "smoothing_on": "Yumuşatma etkin",
+   "smoothing_off": "Yumuşatma devre dışı",
+   "toggle_failed": "Bu uygulama için yumuşatma güncellenemedi."
+  }
+ },
+ "onboarding": {
+  "skip": "Atla",
+  "back": "Geri",
+  "next": "İleri",
+  "finish": "İyi görünüyor — bitir",
+  "step1": {
+   "title": "Çoğunlukla ne yapıyorsunuz?",
+   "subtitle": "Çalışmanız için akıllı varsayılanlar seçeceğiz."
+  },
+  "step2": {
+   "title": "Nasıl bir his istiyorsunuz?",
+   "subtitle": "Bir başlangıç hissi seçin. Sonra ince ayar yapabilirsiniz."
+  },
+  "step3": {
+   "title": "Deneyin",
+   "subtitle": "Aşağıdaki alanı kaydırın. Hoşunuza giderse bitirin."
+  },
+  "use_case": {
+   "Reader": {
+    "label": "Okuyucu",
+    "help": "Makaleler, PDF'ler, uzun sayfalar."
+   },
+   "Coder": {
+    "label": "Kodlayıcı",
+    "help": "VS Code, JetBrains, terminaller."
+   },
+   "Designer": {
+    "label": "Tasarımcı",
+    "help": "Photoshop, Figma, video editörler."
+   },
+   "General": {
+    "label": "Genel",
+    "help": "Her şeyin karışımı."
+   }
+  },
+  "feel": {
+   "Glide": {
+    "label": "Süzülme",
+    "help": "Yavaş, mac tarzı, yumuşak."
+   },
+   "Balanced": {
+    "label": "Dengeli",
+    "help": "Önerilen varsayılan."
+   },
+   "Snappy": {
+    "label": "Çevik",
+    "help": "Hızlı, az atalet ile."
+   }
+  }
+ },
+ "error_boundary": {
+  "title": "Bir şeyler ters gitti",
+  "description": "Beklenmeyen bir hata oluştu. Uygulama devam etmeyi deneyecek.",
+  "show_details": "Teknik ayrıntıları göster",
+  "reload": "Yeniden yükle",
+  "report": "Bildir",
+  "email_subject": "[SmoothScroll] UI Error Report",
+  "unknown_error": "Bilinmeyen hata",
+  "no_stack": "Yığın izi yok"
+ },
+ "layout": {
+  "nav_primary": "Ayarlama",
+  "nav_system": "Kurallar ve Sistem",
+  "more": "Diğer",
+  "more_menu_title": "Menü ve tercihler",
+  "retry": "Tekrar dene",
+  "remove_game_aria": "{{name}} öğesini kaldır"
+ },
+ "device_profiles": {
+  "description": "Her fiziksel fare (VID:PID) için yumuşatma veya atlama ayarlayın.",
+  "refresh": "Cihazları yenile",
+  "empty": "Kaydırma tekerlekli fare algılanmadı.",
+  "disconnected": "Bağlı değil",
+  "mode_aria": "{{name}} modu",
+  "mode_default": "Genel varsayılan",
+  "mode_enabled": "Zorla etkin",
+  "mode_disabled": "Atla (ham)",
+  "remove_aria": "{{name}} geçersiz kılmasını kaldır",
+  "speed_mult": "Hız çarpanı",
+  "step_size": "Adım boyutu",
+  "inherit": "Genelden al",
+  "reverse_dir": "Yönü ters çevir",
+  "reverse_on": "Ters",
+  "reverse_off": "Normal",
+  "loading": "Giriş aygıtları taranıyor…",
+  "load_error": "Giriş aygıtları yüklenemedi.",
+  "speed_mult_aria": "{{name}} için hız çarpanı",
+  "step_size_aria": "{{name}} için adım boyutu",
+  "reset_field": "Genel varsayılana sıfırla",
+  "reset_speed_aria": "{{name}} hız çarpanını sıfırla",
+  "reset_step_aria": "{{name}} adım boyutunu sıfırla",
+  "removed": "{{name}} için aygıt geçersiz kılma kaldırıldı"
+ },
+ "announcement": {
+  "badge": "Duyuru",
+  "open_link": "Ayrıntıları gör",
+  "dismiss": "Duyuruyu kapat"
+ }
+}

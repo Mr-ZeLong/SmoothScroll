@@ -8,8 +8,17 @@
 //! compositor mode falls back to the high-resolution waitable timer
 //! automatically. If the high-resolution timer cannot be created (pre-Windows
 //! 10 1803), a `timeBeginPeriod(1)` + `Sleep` loop is used.
+//!
+//! When a [`PacerWake`] + active flag are supplied, the pacer is **idle-gated**:
+//! it calls `DwmFlush`/timer waits only while motion is active and blocks on a
+//! manual wake event otherwise. A resident tray runtime must not call
+//! `DwmFlush` 160 times a second all day: that keeps requesting DWM
+//! composition from a background process and was observed to make typing,
+//! cursor movement and app clicks hitch system-wide.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,6 +35,94 @@ use windows::Win32::System::Threading::{
 use crate::{Pacer, PacerMode};
 
 const FALLBACK_SLEEP_SLICE_MS: u32 = 2;
+
+/// Auto-reset wake event shared between the engine worker (which signals it
+/// whenever a wheel starts/retargets motion) and the pacer (which blocks on it
+/// while no motion is active). Cheap to clone; the underlying event is closed
+/// when the last clone is dropped.
+#[derive(Clone)]
+pub struct PacerWake {
+    inner: Arc<WakeInner>,
+}
+
+struct WakeInner {
+    raw: isize,
+}
+
+// SAFETY: the event handle is a kernel object valid across threads; access is
+// only through `SetEvent`/wait APIs.
+unsafe impl Send for WakeInner {}
+unsafe impl Sync for WakeInner {}
+
+impl Drop for WakeInner {
+    fn drop(&mut self) {
+        if self.raw != 0 {
+            // SAFETY: this is the last Arc clone, so the event is no longer used.
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.raw as *mut c_void));
+            }
+        }
+    }
+}
+
+impl PacerWake {
+    /// Create an auto-reset, initially non-signalled wake event. Returns
+    /// `None` if the OS refuses to create it (callers then fall back to an
+    /// ungated pacer).
+    pub fn new() -> Option<Self> {
+        // SAFETY: unnamed auto-reset event, initially non-signalled; closed in
+        // `WakeInner::drop`.
+        let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.ok()?;
+        if event.0.is_null() {
+            return None;
+        }
+        Some(Self {
+            inner: Arc::new(WakeInner {
+                raw: event.0 as isize,
+            }),
+        })
+    }
+
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.inner.raw as *mut c_void)
+    }
+
+    /// Wake the pacer from its idle wait. Safe to call from any thread at any
+    /// time; the signal is remembered until consumed.
+    pub fn signal(&self) {
+        // SAFETY: valid event handle held by `WakeInner`.
+        unsafe {
+            let _ = SetEvent(self.handle());
+        }
+    }
+}
+
+/// Idle gate: while `active` is false the pacer blocks on `[stop, wake]`
+/// instead of calling `DwmFlush` or arming the frame timer.
+struct Gate {
+    active: Arc<AtomicBool>,
+    wake: PacerWake,
+}
+
+impl Gate {
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// True when the pacer should stop (stop event signalled).
+    fn wait(&self, stop_event: HANDLE) -> bool {
+        let handles = [stop_event, self.wake.handle()];
+        // SAFETY: both handles are valid for the wait; INFINITE is intentional
+        // (a wheel signal or stop event always wakes this wait).
+        let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+        match wait.0 {
+            0 => true,  // stop_event
+            1 => false, // wake_event
+            // Unexpected wait failure: avoid a busy spin, poll stop at ~5 ms.
+            _ => stop_wait(stop_event, 5),
+        }
+    }
+}
 
 fn stop_requested(stop_event: HANDLE) -> bool {
     // SAFETY: valid manual-reset event handle; zero timeout is a poll.
@@ -45,7 +142,12 @@ fn stop_wait(stop_event: HANDLE, ms: u32) -> bool {
     unsafe { WaitForSingleObject(stop_event, ms) == WAIT_OBJECT_0 }
 }
 
-fn timer_loop<F: FnMut()>(hz: u32, stop_event: HANDLE, on_tick: &mut F) {
+fn timer_loop<F: FnMut()>(
+    hz: u32,
+    stop_event: HANDLE,
+    gate: &Option<Gate>,
+    on_tick: &mut F,
+) {
     let period_100ns = -(10_000_000i64 / hz as i64).max(1);
     // Prefer a high-resolution waitable timer (Windows 10 1803+).
     // SAFETY: optional name/timer attributes are null; handle is closed below.
@@ -60,6 +162,17 @@ fn timer_loop<F: FnMut()>(hz: u32, stop_event: HANDLE, on_tick: &mut F) {
     if let Ok(timer) = timer {
         if !timer.0.is_null() {
             loop {
+                if stop_requested(stop_event) {
+                    break;
+                }
+                if let Some(g) = gate {
+                    if !g.is_active() {
+                        if g.wait(stop_event) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 let due = period_100ns;
                 // SAFETY: `due` is a relative 100 ns due time; no APC routine or
                 // wake context is used. `timer` is valid until closed below.
@@ -98,6 +211,18 @@ fn timer_loop<F: FnMut()>(hz: u32, stop_event: HANDLE, on_tick: &mut F) {
     let period = Duration::from_nanos(1_000_000_000u64 / hz as u64);
     let mut next = Instant::now() + period;
     loop {
+        if let Some(g) = gate {
+            if !g.is_active() {
+                if g.wait(stop_event) {
+                    // SAFETY: balances the timeBeginPeriod(1) above.
+                    unsafe {
+                        let _ = timeEndPeriod(1);
+                    }
+                    return;
+                }
+                continue;
+            }
+        }
         // Sleep in short slices until the next deadline, checking stop between
         // slices so `stop()` is prompt.
         loop {
@@ -128,15 +253,31 @@ fn timer_loop<F: FnMut()>(hz: u32, stop_event: HANDLE, on_tick: &mut F) {
     }
 }
 
-fn pacer_thread<F: FnMut()>(mode: PacerMode, hz: u32, stop_event: HANDLE, mut on_tick: F) {
+fn pacer_thread<F: FnMut()>(
+    mode: PacerMode,
+    hz: u32,
+    stop_event: HANDLE,
+    gate: Option<Gate>,
+    mut on_tick: F,
+) {
     match mode {
-        PacerMode::Timer => timer_loop(hz, stop_event, &mut on_tick),
+        PacerMode::Timer => timer_loop(hz, stop_event, &gate, &mut on_tick),
         PacerMode::Compositor => {
             let mut errors = 0u32;
             let period_ms = (1000 / hz).max(1);
             loop {
                 if stop_requested(stop_event) {
                     return;
+                }
+                // Idle-gated: block while no motion is active instead of
+                // requesting DWM composition from the background all day.
+                if let Some(g) = &gate {
+                    if !g.is_active() {
+                        if g.wait(stop_event) {
+                            return;
+                        }
+                        continue;
+                    }
                 }
                 // SAFETY: DwmFlush has no arguments; blocks until the next DWM
                 // composition (or returns an error when DWM is unavailable).
@@ -148,7 +289,7 @@ fn pacer_thread<F: FnMut()>(mode: PacerMode, hz: u32, stop_event: HANDLE, mut on
                         errors += 1;
                         if errors >= 2 {
                             // Compositor unavailable: fall back to the timer.
-                            timer_loop(hz, stop_event, &mut on_tick);
+                            timer_loop(hz, stop_event, &gate, &mut on_tick);
                             return;
                         }
                         // Wait one period (interruptible by stop) before retrying
@@ -162,6 +303,11 @@ fn pacer_thread<F: FnMut()>(mode: PacerMode, hz: u32, stop_event: HANDLE, mut on
                 if stop_requested(stop_event) {
                     return;
                 }
+                if let Some(g) = &gate {
+                    if !g.is_active() {
+                        continue;
+                    }
+                }
                 on_tick();
             }
         }
@@ -173,11 +319,26 @@ fn pacer_thread<F: FnMut()>(mode: PacerMode, hz: u32, stop_event: HANDLE, mut on
 /// In `Compositor` mode the thread waits on `DwmFlush` and automatically falls
 /// back to the high-resolution timer when the compositor is unavailable. The
 /// returned [`Pacer`] stops and joins the thread on `stop()`/drop.
-pub fn spawn_pacer<F>(mode: PacerMode, refresh_hz: u32, on_tick: F) -> Pacer
+///
+/// When `active` + `wake` are supplied the pacer is idle-gated: it runs only
+/// while `active` is true and blocks on the wake event otherwise, so an idle
+/// runtime performs no `DwmFlush`/timer wakeups at all. Engine workers must
+/// set `active` and signal `wake` (in that order) when motion starts.
+pub fn spawn_pacer<F>(
+    mode: PacerMode,
+    refresh_hz: u32,
+    active: Option<Arc<AtomicBool>>,
+    wake: Option<PacerWake>,
+    on_tick: F,
+) -> Pacer
 where
     F: FnMut() + Send + 'static,
 {
     let hz = clamp_hz(refresh_hz);
+    let gate = match (active, wake) {
+        (Some(active), Some(wake)) => Some(Gate { active, wake }),
+        _ => None,
+    };
     // SAFETY: unnamed manual-reset, initially non-signalled event; closed in
     // stop_pacer or on spawn failure.
     let event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
@@ -196,7 +357,7 @@ where
             // SAFETY: `raw_event` is the handle created above; it stays open
             // until the parent joins this thread and closes it afterwards.
             let stop_event = HANDLE(raw_event as *mut c_void);
-            pacer_thread(mode, hz, stop_event, on_tick);
+            pacer_thread(mode, hz, stop_event, gate, on_tick);
         }) {
         Ok(join) => join,
         Err(_) => {

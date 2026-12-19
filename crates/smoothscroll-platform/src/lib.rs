@@ -27,12 +27,14 @@ mod hooks;
 mod hotkey;
 mod input;
 mod pacer;
+pub use pacer::PacerWake;
 mod system;
 mod tray;
 mod util;
 
 use smoothscroll_core::routing::{Axis, Modifiers};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -392,11 +394,22 @@ impl HotkeyService {
 /// Spawn a pacing thread calling `on_tick` at the display cadence. In
 /// `Compositor` mode it waits on the DWM compositor (`DwmFlush`), falling back
 /// to a high-resolution timer automatically when unavailable.
-pub fn spawn_pacer<F>(mode: PacerMode, refresh_hz: u32, on_tick: F) -> Pacer
+///
+/// Pass `Some(active)` + `Some(wake)` to idle-gate the pacer: it only runs
+/// while motion is active and otherwise blocks on the wake event (no idle
+/// `DwmFlush`/timer wakeups). With `None` it runs continuously (used by the
+/// platform probe).
+pub fn spawn_pacer<F>(
+    mode: PacerMode,
+    refresh_hz: u32,
+    active: Option<Arc<AtomicBool>>,
+    wake: Option<PacerWake>,
+    on_tick: F,
+) -> Pacer
 where
     F: FnMut() + Send + 'static,
 {
-    pacer::spawn_pacer(mode, refresh_hz, on_tick)
+    pacer::spawn_pacer(mode, refresh_hz, active, wake, on_tick)
 }
 
 impl Pacer {

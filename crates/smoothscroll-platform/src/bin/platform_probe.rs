@@ -767,7 +767,7 @@ fn probe_pacer(log: &mut Logger, checks: &mut Checks) {
     for (label, mode, hz) in cases {
         let ticks = Arc::new(AtomicU32::new(0));
         let ticks_cb = Arc::clone(&ticks);
-        let pacer = platform::spawn_pacer(mode, hz, move || {
+        let pacer = platform::spawn_pacer(mode, hz, None, None, move || {
             ticks_cb.fetch_add(1, Ordering::Relaxed);
         });
         let start = Instant::now();
@@ -787,6 +787,55 @@ fn probe_pacer(log: &mut Logger, checks: &mut Checks) {
             format!(
                 "hz={hz} ticks={count} expected≈{expected} elapsed={:.0}ms rate={rate:.1}Hz ratio={ratio:.2} stop={stop_ms}ms",
                 elapsed * 1000.0
+            ),
+        );
+    }
+}
+
+fn probe_pacer_gate(log: &mut Logger, checks: &mut Checks) {
+    log.section("pacer idle gate");
+    let primary_hz = platform::primary_refresh_hz();
+    let cases: [(&str, platform::PacerMode, u32); 2] = [
+        ("compositor", platform::PacerMode::Compositor, primary_hz),
+        ("timer", platform::PacerMode::Timer, 60),
+    ];
+    for (label, mode, hz) in cases {
+        let active = Arc::new(AtomicBool::new(false));
+        let Some(wake) = platform::PacerWake::new() else {
+            checks.check(log, &format!("pacer gate {label} wake event"), false, "PacerWake::new failed".to_owned());
+            continue;
+        };
+        let ticks = Arc::new(AtomicU32::new(0));
+        let ticks_cb = Arc::clone(&ticks);
+        let pacer = platform::spawn_pacer(mode, hz, Some(active.clone()), Some(wake.clone()), move || {
+            ticks_cb.fetch_add(1, Ordering::Relaxed);
+        });
+        // Idle: nothing should tick (no DwmFlush / timer wakeups).
+        thread::sleep(Duration::from_millis(350));
+        let idle_ticks = ticks.load(Ordering::Relaxed);
+        // Start motion: signal active + wake; the pacer should run at ~hz.
+        active.store(true, Ordering::Release);
+        wake.signal();
+        thread::sleep(Duration::from_millis(350));
+        let active_ticks = ticks.load(Ordering::Relaxed);
+        // Stop motion: the pacer should go quiet again after at most one frame.
+        active.store(false, Ordering::Release);
+        thread::sleep(Duration::from_millis(120));
+        let after_stop = ticks.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(350));
+        let late = ticks.load(Ordering::Relaxed);
+        let stop_start = Instant::now();
+        pacer.stop();
+        let stop_ms = stop_start.elapsed().as_millis();
+        checks.check(
+            log,
+            &format!("pacer gate {label}: idle quiet, wake runs, stops quiet"),
+            idle_ticks == 0
+                && active_ticks >= 3
+                && late == after_stop
+                && stop_ms < 100,
+            format!(
+                "hz={hz} idle_ticks={idle_ticks} active_ticks={active_ticks} after_stop={after_stop} late={late} stop={stop_ms}ms"
             ),
         );
     }
@@ -1160,9 +1209,17 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
 // main
 // ---------------------------------------------------------------------------
 
-fn run(log: &mut Logger) -> i32 {
+fn run(log: &mut Logger, pacer_only: bool) -> i32 {
     let mut checks = Checks::new();
     log.line(format!("platform_probe start: {} (pid {})", platform::local_date_string(), std::process::id()));
+
+    if pacer_only {
+        probe_pacer(log, &mut checks);
+        probe_pacer_gate(log, &mut checks);
+        log.section("summary");
+        log.line(format!("checks: {} passed, {} failed", checks.passed, checks.failed));
+        return if checks.failed == 0 { 0 } else { 1 };
+    }
 
     probe_env(log, &mut checks);
     probe_monitors(log, &mut checks);
@@ -1171,6 +1228,7 @@ fn run(log: &mut Logger) -> i32 {
     probe_tray_and_single_instance(log, &mut checks);
     probe_hotkey(log, &mut checks);
     probe_pacer(log, &mut checks);
+    probe_pacer_gate(log, &mut checks);
     probe_emit_wheel_post(log, &mut checks);
     probe_hook_and_emit(log, &mut checks);
 
@@ -1186,6 +1244,7 @@ fn run(log: &mut Logger) -> i32 {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut log_path: Option<std::path::PathBuf> = None;
+    let mut pacer_only = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1197,8 +1256,12 @@ fn main() {
                     i += 1;
                 }
             }
+            "--pacer-only" => {
+                pacer_only = true;
+                i += 1;
+            }
             other => {
-                eprintln!("platform_probe: ignoring unknown argument {other:?} (usage: platform_probe [--log <path>])");
+                eprintln!("platform_probe: ignoring unknown argument {other:?} (usage: platform_probe [--log <path>] [--pacer-only])");
                 i += 1;
             }
         }
@@ -1214,7 +1277,7 @@ fn main() {
         None => None,
     };
     let mut log = Logger { file };
-    let code = run(&mut log);
+    let code = run(&mut log, pacer_only);
     log.line(format!("RESULT: {}", if code == 0 { "PASS" } else { "FAIL" }));
 
     // Give the OS a beat to release any just-posted messages/handles before exit.

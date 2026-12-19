@@ -28,7 +28,9 @@ the Engine V3 motion engine is preserved.
 - **Native Windows runtime** — Win32 `WH_MOUSE_LL` hook + Raw Input device
   tracking, atomic `SendInput` wheel injection with a self-event marker,
   `Shell_NotifyIcon` tray icon, `RegisterHotKey` global hotkey, timer /
-  `DwmFlush` pacer, per-process `WM_MOUSEWHEEL` target resolution.
+  `DwmFlush` pacer that is **idle-gated** (no `DwmFlush` or timer wakeups at
+  all while no motion is active), per-process `WM_MOUSEWHEEL` target
+  resolution.
 - **Lazy UI child process** — settings and the tray quick panel are rendered by
   an `egui`/`eframe` (glow) child process spawned on demand and reaped when
   closed. The runtime and UI exchange settings and status through atomic JSON

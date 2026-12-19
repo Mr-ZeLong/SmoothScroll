@@ -113,6 +113,7 @@ pub fn run(args: Args) -> i32 {
         routing,
         os_reduce,
         active,
+        wake: None,
         wheel_tx: None,
         engine_thread: None,
         hook: None,
@@ -281,6 +282,7 @@ struct Runtime {
     routing: Arc<RwLock<smoothscroll_core::settings::AppSettings>>,
     os_reduce: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
+    wake: Option<platform::PacerWake>,
     wheel_tx: Option<Sender<EngineMsg>>,
     engine_thread: Option<JoinHandle<()>>,
     hook: Option<platform::MouseHook>,
@@ -307,10 +309,19 @@ impl Runtime {
     fn start_runtime(&mut self) {
         let settings = self.shared.settings();
         let (wheel_tx, wheel_rx) = mpsc::channel::<EngineMsg>();
+        // Shared idle-gate wake event: the engine signals it on each wheel;
+        // the pacer blocks on it while no motion is active instead of calling
+        // DwmFlush continuously from the background.
+        let wake = platform::PacerWake::new();
+        if wake.is_none() {
+            self.paths.log("pacer wake event unavailable; pacer runs continuously");
+        }
+        self.wake = wake.clone();
         self.engine_thread = Some(spawn_engine_worker(
             self.shared.clone(),
             wheel_rx,
             self.active.clone(),
+            wake,
         ));
         self.wheel_tx = Some(wheel_tx.clone());
 
@@ -396,6 +407,7 @@ impl Runtime {
         };
         let refresh = platform::primary_refresh_hz().clamp(30, 240);
         let active = self.active.clone();
+        let wake = self.wake.clone();
         let wheel_tx = match self.wheel_tx.clone() {
             Some(tx) => tx,
             None => return,
@@ -405,7 +417,7 @@ impl Runtime {
             if compositor { "compositor" } else { "timer" },
             refresh
         ));
-        self.pacer = Some(platform::spawn_pacer(mode, refresh, move || {
+        self.pacer = Some(platform::spawn_pacer(mode, refresh, Some(active.clone()), wake, move || {
             if active.load(Ordering::Relaxed) {
                 let now = platform::monotonic_ms() as f64;
                 let _ = wheel_tx.send(EngineMsg::Tick(now));
@@ -966,4 +978,3 @@ fn hook_callback(
         }))
         .is_ok()
 }
-

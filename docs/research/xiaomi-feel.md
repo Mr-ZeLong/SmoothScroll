@@ -236,7 +236,34 @@ app — but native did not fix 公众号, so per-app tuning toward Physics is th
 better direction. Per-page detection is not possible: 公众号 and the other
 WeChat pages share the same `weixin.exe` window/process.
 
-## 7. Caveats
+## 7. System-wide micro-freezes from the idle `DwmFlush` loop (fixed)
+
+Real-use report: after SmoothScroll had been running for a day, typing, cursor
+movement and clicking apps hitched for a moment ("卡住一会") system-wide.
+Stopping the runtime made the hitches disappear immediately.
+
+The native pacer thread ran `DwmFlush` at the 160 Hz display cadence even with
+no wheel motion; the engine gate only skipped `Tick` messages, not the
+`DwmFlush` call itself, so the resident tray process kept requesting DWM
+composition all day. That matches the system-wide (not just scrolling)
+character of the hitches: DWM/compositor stalls delay cursor, typing display
+and window painting for every app while `DwmFlush` is driven from a background
+process.
+
+Fix: idle-gate the pacer. `PacerWake` is an auto-reset event shared by the
+engine worker and pacer; on each captured wheel the engine sets `active=true`
+and signals the event; the pacer runs `DwmFlush`/timer frames only while
+`active` is true and otherwise blocks in `WaitForMultipleObjects([stop, wake])`.
+When the engine finishes the motion it clears `active`; the next pacer loop
+blocks again. Stop remains prompt (stop event is in the wait set). `DwmFlush`
+now happens only during scrolling.
+
+Verified with `platform_probe --pacer-only`: compositor idle 0 ticks/350 ms,
+56 ticks after wake (160 Hz), 0 late ticks after active=false, stop 0 ms;
+timer mode 0 idle / 20 active / 0 late. Runtime idle thread CPU dropped to 0
+and the process no longer wakes 160 times/s while idle.
+
+## 8. Caveats
 
 - No Xiaomi-published scroll curve, duration or deceleration number was found.
   T=260 / am=4 are reasoned mappings from Android's shorter momentum, Xiaomi's

@@ -52,8 +52,9 @@ smoothscroll-app.exe  (tray runtime, ~12 MB)
 │                         with --allow-injected, synthetic wheel events
 ├─ engine worker thread   routing decisions -> ScrollEngine::step -> SendInput,
 │                         notch/distance/active-time/peak-speed stats
-├─ pacer thread           high-resolution waitable timer or DwmFlush; sends
-│                         Tick messages only while the engine is active
+├─ pacer thread           high-resolution waitable timer or DwmFlush; idle-
+│                         gated on a wake event, so it blocks (no DwmFlush /
+│                         timer wakeups) unless a wheel is scrolling
 ├─ tray thread            hidden window + Shell_NotifyIcon, left/double/right
 │                         click, tooltip, TaskbarCreated re-add, OpenSettings /
 │                         Quit signals from other processes
@@ -471,7 +472,8 @@ single/rolling/two-detent, Adaptive, reset; plus
 replaying all 104 high-resolution-input vectors (**104/104 totals, 104/104
 traces exact**; see `docs/evidence/oracle-vector-report.md`).
 
-**Platform probe — 38/38 checks pass** (release, `docs/evidence/platform-probe.log`):
+**Platform probe — 38/38 checks pass** (release, `docs/evidence/platform-probe.log`;
+pacer idle-gate checks added afterwards pass 4/4 via `--pacer-only`):
 monitors/DPI/work area/refresh (160 Hz, 168 dpi), cursor/foreground/
 under-cursor/running-apps/UWP resolution, 3 input devices, tray add/click
 timing/double-click/right-click/tooltip/OpenSettings/stop, single-instance
@@ -496,6 +498,7 @@ way; old install was never modified):
 | Onboarding on fresh config (UI preview) | Fresh config auto-opened the 2-step wizard in `--ui-only`; "Get started" applied the built-in default (step 144, time 260, vel 20, accel 4, Physics, Fine, horizontal smoothness, compositor pacing) and switched to the try-it card; "Looks good — finish" closed the wizard and showed Saved. (`--ui-only` previews do not persist by design; the real UI child saves through the same `patch` → direct-save path already exercised by the hero toggle.) |
 | Old preset config migration (v0) | The live pre-preset config carrying Mac-like values (100/500/15/6) + `Pulse` was loaded with `--ui-only`, migrated once to 144/260/20/4 Fine Physics, saved with `style_default_version=2`, and logged `old preset 'mac_like' -> built-in default`; `enabled=false`, Shift=ConvertToHorizontal and exclusions were preserved |
 | First-default migration (v1) | The live config still on style v1 (144/190/20/8, Fine, QuinticOut) — with Physics + flick/cadence/reversal toggled during manual testing — was upgraded on startup to Physics 144/260/20/4, those experimental toggles cleared, saved with `style_default_version=2`, and logged `v1 Legacy default -> Physics 144/260/20/4`; `enabled`, Shift and all other preferences were kept |
+| Idle pacer gate (`--pacer-only`) | Compositor: 0 ticks / 350 ms idle, 56 ticks after `active=true` + wake (160 Hz), 0 late ticks after `active=false`, stop 0 ms. Timer: 0 idle ticks, 20 ticks / 350 ms active (60 Hz), 0 late ticks, stop 0 ms. 4/4 PASS |
 | New default through the full pipeline (160 Hz compositor, Windows 11) | A scratch runtime loaded a copy of the migrated config with `--allow-injected`; one notch logged `wheel raw=-120 ... step=144 q=1 mode=Physics` and `motion done total=-144 frames=35`; two notches 61 ms apart logged `total=-326 frames=45` with no per-notch velocity reset; matches the oracle trace (35 frames, 7 px max step, 231 ms settle). The scratch runtime's autostart write was restored to `E:\SmoothScrollRust\smoothscroll-native.exe` afterwards |
 | Tray panel + Quit | Runtime 11.9 MB, tray child 78.4 MB; clicking Quit → log `tray quit requested`, clean `shutdown complete`, both processes gone |
 | Single-instance + lazy UI memory | Tray-only 11.8 MB WS / 2.3 MB private → second launch opens UI child 103.3 MB WS / 63.8 MB private (runtime stays 11.9 MB) → close child → runtime 11.9 MB, child gone → second launch opens a new child 103.4 MB → close → runtime 11.9 MB, child gone |
@@ -545,6 +548,12 @@ through the tray panel), and DWM-unavailable fallbacks.
   v4. WeChat now uses the same built-in Physics feel as every other app. If
   needed, a WeChat-specific profile can be assigned in Apps with a different
   `animation_time_ms` / `step_size_px`; see `docs/research/xiaomi-feel.md` §6.
+* **Idle pacer = no background DWM requests.** The first native build ran the
+  compositor pacer's `DwmFlush` loop 160 times/s even with nothing scrolling.
+  Real use showed system-wide micro-freezes (typing, cursor, clicking apps)
+  that disappeared when the runtime was stopped; the pacer is now idle-gated
+  on an auto-reset wake event signalled by the engine worker and performs zero
+  `DwmFlush`/timer wakeups outside active motion.
 * The A/B panel is a simulation in the UI process; it does not capture live
   input or persist anything.
 * **All 174 golden vectors are now row-for-row exact** (70 normal + 104

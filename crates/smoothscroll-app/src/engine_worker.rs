@@ -28,10 +28,11 @@ pub fn spawn_engine_worker(
     shared: Arc<Shared>,
     rx: Receiver<EngineMsg>,
     active: Arc<AtomicBool>,
+    wake: Option<platform::PacerWake>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("smoothscroll-engine".to_owned())
-        .spawn(move || run(shared, rx, active))
+        .spawn(move || run(shared, rx, active, wake))
         .expect("failed to spawn engine worker")
 }
 
@@ -42,7 +43,12 @@ fn axis_idx(axis: Axis) -> usize {
     }
 }
 
-fn run(shared: Arc<Shared>, rx: Receiver<EngineMsg>, active: Arc<AtomicBool>) {
+fn run(
+    shared: Arc<Shared>,
+    rx: Receiver<EngineMsg>,
+    active: Arc<AtomicBool>,
+    wake: Option<platform::PacerWake>,
+) {
     let mut engine = ScrollEngine::new();
     let mut last_process = [String::new(), String::new()];
     let mut last_step_ms: f64 = 0.0;
@@ -84,6 +90,11 @@ fn run(shared: Arc<Shared>, rx: Receiver<EngineMsg>, active: Arc<AtomicBool>) {
                     running = true;
                 }
                 active.store(true, Ordering::Release);
+                // Wake the idle pacer after publishing `active`; the auto-reset
+                // event is remembered if the pacer is between checks.
+                if let Some(wake) = &wake {
+                    wake.signal();
+                }
                 // Count physical notches for stats (high-res/touchpad deltas
                 // are fractional; accumulate).
                 let raw = job.raw_delta.unsigned_abs() as f64;

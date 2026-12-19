@@ -262,6 +262,10 @@ fn load_shared(paths: &AppPaths, args: &Args) -> (Arc<Shared>, config::LoadedSet
     let loaded = config::load_settings(&paths.settings, paths);
     let today = platform::local_date_string();
     let stats = config::load_stats(&paths.stats, &today);
+    if !args.ui_only && !args.ui_child && config::drop_legacy_persisted_keys(paths, &loaded, &stats)
+    {
+        paths.log("config: dropped legacy touchpad_acceleration_factor/profile_switches keys");
+    }
     let shared = Shared::new(
         loaded.settings.clone(),
         stats,
@@ -507,13 +511,11 @@ fn tray_tooltip(settings: &smoothscroll_core::settings::AppSettings) -> String {
     }
 }
 
-/// Signal the running runtime to open settings: use the cookie from
-/// `runtime-cookie` when present (new tray hosts validate it), and also post the
-/// legacy uncookied message (ignored by cookie hosts, accepted by older ones).
+/// Signal the running runtime to open settings using the per-launch cookie and
+/// instance class from `runtime-cookie`.
 fn signal_existing_runtime(paths: &AppPaths) {
     let instance = config::tray_instance_key(&paths.config_dir);
     if let Some(cookie) = config::read_runtime_cookie(paths) {
         let _ = platform::signal_existing_instance_with_cookie_and_instance(cookie, &instance);
     }
-    let _ = platform::signal_existing_instance();
 }

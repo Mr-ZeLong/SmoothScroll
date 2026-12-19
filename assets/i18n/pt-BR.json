@@ -404,10 +404,6 @@
    "pixel_multiplier": {
     "title": "Multiplicador de pixels",
     "desc": "Escalar deltas de pixel brutos do touchpad"
-   },
-   "acceleration": {
-    "title": "Fator de aceleração",
-    "desc": "Amplificar gestos rápidos. 0 desativa a aceleração."
    }
   },
   "zoom_sensitivity": {

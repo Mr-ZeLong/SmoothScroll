@@ -409,10 +409,6 @@
       "pixel_multiplier": {
         "title": "像素倍率",
         "desc": "缩放触控板的原始像素增量"
-      },
-      "acceleration": {
-        "title": "加速系数",
-        "desc": "增强快速滑动。0 表示禁用加速。"
       }
     },
     "zoom_sensitivity": {

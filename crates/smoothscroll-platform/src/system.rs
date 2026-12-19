@@ -348,7 +348,8 @@ pub fn acquire_single_instance(name: &str) -> Option<SingleInstance> {
 /// Returns true when the hidden tray host window was found and `PostMessageW`
 /// succeeded. Posting success does not mean the host accepted the message: it
 /// only acts on it when `wParam` equals the cookie it was spawned with
-/// (`spawn_tray_with_cookie`), so a wrong cookie is delivered and ignored.
+/// (`spawn_tray_with_cookie_and_instance`), so a wrong cookie is delivered and
+/// ignored.
 fn post_tray_message(msg: u32, cookie: u64, instance: &str) -> bool {
     let class_name = crate::classify::window_class(instance);
     let class = wide(&class_name);
@@ -373,18 +374,12 @@ pub fn signal_runtime_quit_with_cookie_and_instance(cookie: u64, instance: &str)
 }
 
 /// Ask the running tray host to quit gracefully, authenticating with `cookie`
-/// (the value passed to `spawn_tray_with_cookie`). Returns true when a tray
+/// (the value passed to `spawn_tray_with_cookie_and_instance`). Returns true when a tray
 /// host window was found and the message was posted; the host ignores it if
 /// the cookie does not match. Used by the on-demand UI child process when the
 /// user chooses "Quit SmoothScroll".
 pub fn signal_runtime_quit_with_cookie(cookie: u64) -> bool {
     signal_runtime_quit_with_cookie_and_instance(cookie, "")
-}
-
-/// Ask the running tray host to quit gracefully. Legacy cookie-0 wrapper; only
-/// works against a tray host spawned with `spawn_tray` (cookie 0).
-pub fn signal_runtime_quit() -> bool {
-    signal_runtime_quit_with_cookie(0)
 }
 
 /// Ask the already-running tray host for `instance` to show settings,
@@ -396,17 +391,11 @@ pub fn signal_existing_instance_with_cookie_and_instance(cookie: u64, instance: 
 }
 
 /// Ask the already-running tray host to show settings, authenticating with
-/// `cookie` (the value passed to `spawn_tray_with_cookie`). Returns true when a
+/// `cookie` (the value passed to `spawn_tray_with_cookie_and_instance`). Returns true when a
 /// tray host window was found and the message was posted; the host ignores it
 /// if the cookie does not match. Used by a second launch of the app.
 pub fn signal_existing_instance_with_cookie(cookie: u64) -> bool {
     signal_existing_instance_with_cookie_and_instance(cookie, "")
-}
-
-/// Ask the already-running tray host to show settings. Legacy cookie-0 wrapper;
-/// only works against a tray host spawned with `spawn_tray` (cookie 0).
-pub fn signal_existing_instance() -> bool {
-    signal_existing_instance_with_cookie(0)
 }
 
 impl Drop for SingleInstance {

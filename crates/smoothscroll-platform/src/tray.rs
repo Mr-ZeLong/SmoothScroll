@@ -16,11 +16,10 @@
 //!   icon id (see [`crate::TrayIcon::icon_id`]); other ids are ignored.
 //! * `TaskbarCreated` (Explorer restart) re-adds the icon.
 //! * `TRAY_SHOW_SETTINGS_MESSAGE` emits `OpenSettings`; `TRAY_QUIT_MESSAGE`
-//!   emits `Quit`. Both are accepted only when `wParam` equals the cookie the
-//!   tray was spawned with (`spawn_tray_with_cookie`; the legacy `spawn_tray`
-//!   uses cookie 0, so it accepts only `wParam == 0`). A mismatched cookie is
-//!   ignored silently — a forged `Quit`/`OpenSettings` post from another
-//!   process needs the per-launch cookie.
+//!   emits `Quit`. Both are accepted only when `wParam` equals the per-launch
+//!   cookie passed to [`spawn_tray_with_cookie_and_instance`]. A mismatched
+//!   cookie is ignored silently — a forged `Quit`/`OpenSettings` post from
+//!   another process needs the per-launch cookie.
 //! * System notifications (best-effort WTS registration + default broadcast
 //!   messages): `WM_WTSSESSION_CHANGE` unlock → `SessionUnlocked`;
 //!   `WM_DISPLAYCHANGE` → `DisplayChanged`; `WM_POWERBROADCAST` resume
@@ -169,7 +168,7 @@ struct TrayState {
     tooltips: Arc<Mutex<String>>,
     taskbar_created_msg: u32,
     /// Per-launch cookie that `TRAY_SHOW_SETTINGS_MESSAGE` / `TRAY_QUIT_MESSAGE`
-    /// must carry in `wParam` (0 for the legacy `spawn_tray` entry point).
+    /// must carry in `wParam`.
     cookie: u64,
     /// True when `WTSRegisterSessionNotification` succeeded (unregister on teardown).
     wts_registered: bool,
@@ -403,7 +402,7 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             TRAY_STATE.with(|cell| {
                 if let Some(state) = cell.borrow().as_ref() {
                     // Cookie check: ignore forged/stale messages with a
-                    // different (or missing) cookie; cookie 0 accepts only 0.
+                    // different (or missing) cookie.
                     if wparam.0 as u64 == state.cookie {
                         let _ = state.events.send(TrayEvent::OpenSettings);
                         crate::signal_main_wake();
@@ -726,35 +725,6 @@ fn run_tray_thread(
 // Public entry points (delegated from lib.rs)
 // ---------------------------------------------------------------------------
 
-/// Create the notification-area icon on a dedicated thread with the legacy
-/// cookie 0 (only `TRAY_SHOW_SETTINGS_MESSAGE`/`TRAY_QUIT_MESSAGE` posted with
-/// `wParam == 0` are accepted). Kept for the platform probe; the runtime should
-/// use [`spawn_tray_with_cookie`].
-pub fn spawn_tray(
-    icon_rgba: Vec<u8>,
-    size: u32,
-    tooltip: &str,
-) -> Result<(TrayIcon, Receiver<TrayEvent>), String> {
-    spawn_tray_with_cookie_and_instance(icon_rgba, size, tooltip, 0, "")
-}
-
-/// Create the notification-area icon on a dedicated thread. Returns once the
-/// icon exists in the tray (or with the Win32 error text).
-///
-/// `cookie` is stored in the tray host; `TRAY_SHOW_SETTINGS_MESSAGE` (show
-/// settings) and `TRAY_QUIT_MESSAGE` (runtime quit) are accepted only when
-/// their `wParam` equals `cookie`. Use [`crate::signal_existing_instance_with_cookie`]
-/// / [`crate::signal_runtime_quit_with_cookie`] to post with the same cookie;
-/// a mismatch is ignored silently. Cookie 0 is the legacy behaviour.
-pub fn spawn_tray_with_cookie(
-    icon_rgba: Vec<u8>,
-    size: u32,
-    tooltip: &str,
-    cookie: u64,
-) -> Result<(TrayIcon, Receiver<TrayEvent>), String> {
-    spawn_tray_with_cookie_and_instance(icon_rgba, size, tooltip, cookie, "")
-}
-
 /// Create the notification-area icon on a dedicated thread for a specific
 /// instance, with a per-launch cookie and a random per-launch icon id.
 ///
@@ -762,8 +732,8 @@ pub fn spawn_tray_with_cookie(
 /// [`crate::TRAY_WINDOW_CLASS`], otherwise `SmoothScrollTrayHostNative_<instance>`
 /// (sanitized to ASCII alphanumeric/`_`/`-`, max 64 chars). This isolates
 /// signal lookups between runtimes that use different config directories.
-/// `cookie` gates `TRAY_SHOW_SETTINGS_MESSAGE`/`TRAY_QUIT_MESSAGE` (see
-/// [`spawn_tray_with_cookie`]); the random icon id gates tray callbacks and is
+/// `cookie` gates `TRAY_SHOW_SETTINGS_MESSAGE`/`TRAY_QUIT_MESSAGE`; the random
+/// icon id gates tray callbacks and is
 /// available via [`crate::TrayIcon::icon_id`].
 pub fn spawn_tray_with_cookie_and_instance(
     icon_rgba: Vec<u8>,

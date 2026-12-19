@@ -404,10 +404,6 @@
    "pixel_multiplier": {
     "title": "Piksel çarpanı",
     "desc": "Dokunmatik yüzeyden gelen ham piksel deltalarını ölçeklendir"
-   },
-   "acceleration": {
-    "title": "İvme faktörü",
-    "desc": "Büyük hareketleri güçlendir. 0 ivmeyi devre dışı bırakır."
    }
   },
   "zoom_sensitivity": {

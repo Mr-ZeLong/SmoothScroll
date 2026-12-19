@@ -786,19 +786,19 @@ fn stats_load_reads_today_and_rolls_over_stale_missing_corrupt() {
 }
 
 #[test]
-fn stats_write_is_atomic_pretty_and_roundtrips_compat_fields() {
+fn stats_write_is_atomic_pretty_and_roundtrips_legacy_fields() {
     let dir = tmp_dir("stats-write");
     let path = dir.join("stats.json");
     let mut stats = DailyStats::new("2026-12-19");
     stats.record_notch(7);
     stats.record_distance("Code.exe", 300.0);
-    stats.profile_switches = 3;
     stats.peak_velocity = 1234.5;
     write_stats(&path, &stats).unwrap();
     let text = fs::read_to_string(&path).unwrap();
-    // Pretty-printed JSON with the compat fields preserved.
+    // Pretty-printed JSON; the never-incremented legacy profile_switches field
+    // is no longer emitted, while real stats round-trip.
     assert!(text.contains('\n'), "stats.json should be pretty-printed");
-    assert!(text.contains("\"profile_switches\": 3"), "{text}");
+    assert!(!text.contains("profile_switches"), "{text}");
     assert!(text.contains("\"peak_velocity\": 1234.5"), "{text}");
     // No stray temp files left behind; destination stays readable.
     let leftovers: Vec<_> = fs::read_dir(&dir)

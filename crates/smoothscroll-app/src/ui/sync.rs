@@ -292,13 +292,10 @@ impl SmoothApp {
             let paths =
                 crate::config::AppPaths::resolve(Some(config_dir.to_string_lossy().as_ref()));
             let instance = crate::config::tray_instance_key(&paths.config_dir);
-            // New tray hosts only accept the cookieed message; also post the
-            // legacy zero-cookie message so older/anonymous hosts still quit.
+            // Tray hosts only accept the cookieed message for this instance.
             if let Some(cookie) = crate::config::read_runtime_cookie(&paths) {
                 let _ = platform::signal_runtime_quit_with_cookie_and_instance(cookie, &instance);
             }
-            let _ = platform::signal_runtime_quit_with_cookie(0);
-            let _ = platform::signal_runtime_quit();
             // The tray host also wakes the runtime via its event; signal
             // directly so a quit request is not lost if the tray is unhealthy.
             platform::signal_main_wake();

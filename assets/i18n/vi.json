@@ -404,10 +404,6 @@
    "pixel_multiplier": {
     "title": "Hệ số pixel",
     "desc": "Điều chỉnh delta pixel thô từ touchpad"
-   },
-   "acceleration": {
-    "title": "Hệ số gia tốc",
-    "desc": "Khuếch đại cú vuốt nhanh. 0 để tắt gia tốc."
    }
   },
   "zoom_sensitivity": {

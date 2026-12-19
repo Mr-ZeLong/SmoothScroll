@@ -14,7 +14,7 @@
 //!   runs on that thread and must return quickly; returning `true` swallows the
 //!   wheel event. Keep `SendInput` (i.e. [`emit_wheel`]) out of the hook
 //!   callback: queue engine output and emit it from the pacer/app thread.
-//! * `tray::spawn_tray`, `hotkey::spawn_hotkey` and `pacer::spawn_pacer` each
+//! * `tray::spawn_tray_with_cookie_and_instance`, `hotkey::spawn_hotkey` and `pacer::spawn_pacer` each
 //!   run their own thread; `stop()`/drop posts `WM_QUIT` (or signals the stop
 //!   event) and joins.
 //! * `MouseHook`, `TrayIcon`, `HotkeyService`, `Pacer` and `SingleInstance` are
@@ -78,8 +78,8 @@ pub const WHEEL_MARKER: usize = 0x534D_4F4F; // "SMOO"
 /// [`spawn_tray_with_cookie_and_instance`]).
 pub const TRAY_WINDOW_CLASS: &str = "SmoothScrollTrayHostNative";
 /// Posted to the tray host to ask it to show settings. `wParam` must equal the
-/// cookie the tray was spawned with (`spawn_tray_with_cookie`; 0 for the legacy
-/// `spawn_tray`); a mismatched cookie is ignored by the host.
+/// cookie the tray was spawned with (`spawn_tray_with_cookie_and_instance`);
+/// a mismatched cookie is ignored by the host.
 pub const TRAY_SHOW_SETTINGS_MESSAGE: u32 = 0x8000 + 0x51; // WM_APP + 0x51
 /// Posted to the tray host to ask the runtime to quit (used by the on-demand
 /// UI child process's "Quit SmoothScroll" action). `wParam` must equal the tray
@@ -353,14 +353,14 @@ pub fn open_url(url: &str) -> Result<(), String> {
 #[cfg(windows)]
 /// Acquire a named single-instance lock. Returns `None` when another instance
 /// already owns it; in that case the caller should call
-/// [`signal_existing_instance`] and exit.
+/// [`signal_existing_instance_with_cookie_and_instance`] and exit.
 pub fn acquire_single_instance(name: &str) -> Option<SingleInstance> {
     system::acquire_single_instance(name)
 }
 
 #[cfg(windows)]
 /// Ask the already-running instance to show settings, authenticating with the
-/// per-launch `cookie` (`spawn_tray_with_cookie`). Returns true when a tray
+/// per-launch `cookie` (`spawn_tray_with_cookie_and_instance`). Returns true when a tray
 /// host window was found and the message was posted; the host ignores the post
 /// if the cookie does not match.
 pub fn signal_existing_instance_with_cookie(cookie: u64) -> bool {
@@ -389,20 +389,6 @@ pub fn signal_runtime_quit_with_cookie(cookie: u64) -> bool {
 /// `instance` (`SmoothScrollTrayHostNative_<instance>`; `""` = default class).
 pub fn signal_runtime_quit_with_cookie_and_instance(cookie: u64, instance: &str) -> bool {
     system::signal_runtime_quit_with_cookie_and_instance(cookie, instance)
-}
-
-#[cfg(windows)]
-/// Legacy cookie-0 wrapper: only reaches a tray host spawned with `spawn_tray`
-/// (cookie 0). Returns true if a tray host window was found and posted to.
-pub fn signal_existing_instance() -> bool {
-    system::signal_existing_instance()
-}
-
-#[cfg(windows)]
-/// Legacy cookie-0 wrapper: only reaches a tray host spawned with `spawn_tray`
-/// (cookie 0).
-pub fn signal_runtime_quit() -> bool {
-    system::signal_runtime_quit()
 }
 
 #[cfg(windows)]
@@ -536,41 +522,6 @@ pub fn emit_wheel_post(hwnd: isize, axis: Axis, delta: i32) -> bool {
 // ---------------------------------------------------------------------------
 // Tray icon + hotkey + pacer
 // ---------------------------------------------------------------------------
-
-#[cfg(windows)]
-/// Create the notification-area icon on a dedicated thread with the legacy
-/// cookie 0. A tray host spawned this way accepts only
-/// `TRAY_SHOW_SETTINGS_MESSAGE`/`TRAY_QUIT_MESSAGE` posts whose `wParam == 0`
-/// (the cookie-0 wrappers [`signal_existing_instance`] / [`signal_runtime_quit`]).
-/// Kept for the platform probe; the runtime should use
-/// [`spawn_tray_with_cookie`].
-pub fn spawn_tray(
-    icon_rgba: Vec<u8>,
-    size: u32,
-    tooltip: &str,
-) -> Result<(TrayIcon, Receiver<TrayEvent>), String> {
-    tray::spawn_tray(icon_rgba, size, tooltip)
-}
-
-#[cfg(windows)]
-/// Create the notification-area icon on a dedicated thread with a per-launch
-/// `cookie`.
-///
-/// `icon_rgba` is straight-alpha RGBA `size`x`size` (fallback: stock
-/// application icon when the pixels are invalid or icon creation fails).
-/// Returns once the icon was added to the tray, plus the event receiver.
-/// `TRAY_SHOW_SETTINGS_MESSAGE` (open settings) and `TRAY_QUIT_MESSAGE` (quit)
-/// are accepted only when their `wParam` equals `cookie`; post them with
-/// [`signal_existing_instance_with_cookie`] / [`signal_runtime_quit_with_cookie`].
-/// A wrong/stale cookie is ignored silently.
-pub fn spawn_tray_with_cookie(
-    icon_rgba: Vec<u8>,
-    size: u32,
-    tooltip: &str,
-    cookie: u64,
-) -> Result<(TrayIcon, Receiver<TrayEvent>), String> {
-    tray::spawn_tray_with_cookie(icon_rgba, size, tooltip, cookie)
-}
 
 #[cfg(windows)]
 /// Create the notification-area icon on a dedicated thread for a specific

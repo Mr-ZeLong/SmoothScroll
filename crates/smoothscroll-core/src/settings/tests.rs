@@ -906,3 +906,21 @@ fn process_list_matching_edges_and_literal_wildcards() {
     assert!(s.is_excluded("*"));
     assert!(s.is_excluded(r"C:\tools\*.EXE"));
 }
+
+#[test]
+fn legacy_touchpad_acceleration_key_is_dropped_on_sanitize() {
+    // v1.41 configs carried touchpad_acceleration_factor; the 2.0.0 UI/engine
+    // have no consumer. Loading tolerates it (goes to `extra`), sanitize drops
+    // it while still preserving genuinely unknown/future fields.
+    let mut s: AppSettings =
+        serde_json::from_str(r#"{"touchpad_acceleration_factor": 2.5, "some_future_field": true}"#)
+            .unwrap();
+    assert!(s.extra.contains_key("touchpad_acceleration_factor"));
+    assert!(s.extra.contains_key("some_future_field"));
+    s.sanitize();
+    assert!(!s.extra.contains_key("touchpad_acceleration_factor"));
+    assert!(s.extra.contains_key("some_future_field"));
+    let out = serde_json::to_string(&s).unwrap();
+    assert!(!out.contains("touchpad_acceleration_factor"), "{out}");
+    assert!(out.contains("some_future_field"), "{out}");
+}

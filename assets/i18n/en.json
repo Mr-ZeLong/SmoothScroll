@@ -408,10 +408,6 @@
       "pixel_multiplier": {
         "title": "Pixel multiplier",
         "desc": "Scale raw pixel deltas from the touchpad"
-      },
-      "acceleration": {
-        "title": "Acceleration factor",
-        "desc": "Boost large flicks. 0 disables acceleration."
       }
     },
     "zoom_sensitivity": {

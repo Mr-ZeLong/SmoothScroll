@@ -404,10 +404,6 @@
    "pixel_multiplier": {
     "title": "Multiplicateur de pixels",
     "desc": "Mettre à l'échelle les deltas bruts du pavé tactile"
-   },
-   "acceleration": {
-    "title": "Facteur d'accélération",
-    "desc": "Amplifier les gestes rapides. 0 désactive l'accélération."
    }
   },
   "zoom_sensitivity": {

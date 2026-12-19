@@ -404,10 +404,6 @@
    "pixel_multiplier": {
     "title": "ピクセル乗数",
     "desc": "タッチパッドからの生のピクセルデルタをスケール"
-   },
-   "acceleration": {
-    "title": "加速係数",
-    "desc": "大きなフリックを強調。0で加速を無効化。"
    }
   },
   "zoom_sensitivity": {

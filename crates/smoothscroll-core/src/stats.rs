@@ -17,9 +17,6 @@ pub struct DailyStats {
     pub total_notches: u64,
     pub active_time_ms: u64,
     pub app_distances: BTreeMap<String, f64>,
-    /// Compatibility field preserved in JSON (the app never incremented it;
-    /// kept so existing `stats.json` files round-trip unchanged).
-    pub profile_switches: u64,
     pub peak_velocity: f64,
 }
 
@@ -31,7 +28,6 @@ impl Default for DailyStats {
             total_notches: 0,
             active_time_ms: 0,
             app_distances: BTreeMap::new(),
-            profile_switches: 0,
             peak_velocity: 0.0,
         }
     }
@@ -114,6 +110,10 @@ mod tests {
         assert_eq!(stats.total_notches, 12862);
         assert_eq!(stats.top_apps(2)[0].0, "msedge");
         assert_eq!(stats.top_apps(2).len(), 2);
+        // `profile_switches` was never incremented; it is dropped on rewrite.
+        assert!(!serde_json::to_string(&stats)
+            .unwrap()
+            .contains("profile_switches"));
     }
 
     #[test]

@@ -469,7 +469,6 @@ pub struct AppSettings {
     pub edge_scroll_modifier: String,
     pub touchpad_smoothing_enabled: bool,
     pub touchpad_pixel_multiplier: f64,
-    pub touchpad_acceleration_factor: f64,
     pub respect_reduce_motion: RespectReduceMotion,
     pub modifier_passthrough: ModifierPassthrough,
     pub smooth_zoom: bool,
@@ -545,7 +544,6 @@ impl Default for AppSettings {
             edge_scroll_modifier: "Alt".to_owned(),
             touchpad_smoothing_enabled: false,
             touchpad_pixel_multiplier: 1.0,
-            touchpad_acceleration_factor: 1.0,
             respect_reduce_motion: RespectReduceMotion::Auto,
             modifier_passthrough: ModifierPassthrough::default(),
             smooth_zoom: false,
@@ -789,8 +787,10 @@ impl AppSettings {
         self.zoom_sensitivity = clamp_finite(self.zoom_sensitivity, 0.25, 4.0, 1.0);
         self.touchpad_pixel_multiplier =
             clamp_finite(self.touchpad_pixel_multiplier, 0.5, 3.0, 1.0);
-        self.touchpad_acceleration_factor =
-            clamp_finite(self.touchpad_acceleration_factor, 0.0, 3.0, 1.0);
+        // Removed in 2.0.0 (the UI control and engine consumer are gone); drop
+        // the legacy key from preserved unknown fields so it does not linger
+        // in rewritten settings.json files.
+        self.extra.remove("touchpad_acceleration_factor");
         self.high_res_soft_knee_boost = clamp_finite(self.high_res_soft_knee_boost, 0.0, 4.0, 0.0);
         self.high_res_grab_grace_ms = clamp_finite(self.high_res_grab_grace_ms, 0.0, 2000.0, 0.0);
         self.edge_scroll_zone_px = clamp_finite(self.edge_scroll_zone_px, 1.0, 500.0, 40.0);

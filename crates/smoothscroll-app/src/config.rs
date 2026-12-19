@@ -10,6 +10,7 @@
 //! re-exported here so callers keep using `crate::config::*`.
 
 mod cookie;
+mod legacy;
 mod lock;
 mod logging;
 mod merge;
@@ -22,6 +23,7 @@ mod tests;
 pub use cookie::{
     generate_runtime_cookie, read_runtime_cookie, remove_runtime_cookie, write_runtime_cookie,
 };
+pub use legacy::drop_legacy_persisted_keys;
 pub use lock::SettingsLock;
 #[allow(unused_imports)] // compatibility re-exports used by tests / internal callers
 pub use lock::{settings_lock_name, SETTINGS_LOCK_TIMEOUT};

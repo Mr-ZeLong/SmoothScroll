@@ -404,10 +404,6 @@
    "pixel_multiplier": {
     "title": "Moltiplicatore di pixel",
     "desc": "Scala i delta di pixel grezzi dal touchpad"
-   },
-   "acceleration": {
-    "title": "Fattore di accelerazione",
-    "desc": "Amplifica i gesti rapidi. 0 disabilita l'accelerazione."
    }
   },
   "zoom_sensitivity": {

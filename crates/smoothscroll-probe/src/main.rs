@@ -4,7 +4,7 @@
 //! app, its settings, or the autostart registry:
 //!   * environment/date/monotonic/reduce-motion/refresh-rate queries
 //!   * monitors, foreground app, app under cursor, running apps, input devices
-//!   * single-instance mutex + `signal_existing_instance` (OpenSettings event)
+//!   * single-instance mutex + `signal_existing_instance_with_cookie_and_instance` (OpenSettings event)
 //!   * tray icon: RGBA HICON add/modify/tooltip, shell rect, click/double-click/
 //!     right-click events, TaskbarCreated class lookup, clean removal
 //!   * hotkey: register, in-use error, invalid error, swap, real key injection
@@ -481,7 +481,7 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
         first.is_some() && second.is_none(),
         format!("first={} second={}", first.is_some(), second.is_some()),
     );
-    let before_signal = platform::signal_existing_instance();
+    let before_signal = platform::signal_existing_instance_with_cookie_and_instance(0, "");
     checks.check(
         log,
         "signal_existing_instance without tray",
@@ -549,38 +549,39 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
 
     // --- cookie validation: OpenSettings only with the matching cookie -----------
     while rx.try_recv().is_ok() {}
-    // Legacy wrappers post wParam 0: delivered but ignored by a non-zero cookie host.
-    let zero_cookie_posted = platform::signal_existing_instance();
-    let zero_cookie_ev = rx.recv_timeout(Duration::from_millis(250)).ok();
+    // A different non-zero cookie matches the class but not the host cookie.
+    let wrong_cookie = cookie ^ 1;
+    let wrong_cookie_posted = platform::signal_existing_instance_with_cookie(wrong_cookie);
+    let wrong_cookie_ev = rx.recv_timeout(Duration::from_millis(250)).ok();
     let signalled = platform::signal_existing_instance_with_cookie(cookie);
     let ev = rx.recv_timeout(Duration::from_millis(800)).ok();
     checks.check(
         log,
-        "tray cookie: OpenSettings accepted only with matching cookie (wParam 0 ignored)",
-        zero_cookie_posted
-            && zero_cookie_ev.is_none()
+        "tray cookie: OpenSettings accepted only with matching cookie (wrong cookie ignored)",
+        wrong_cookie_posted
+            && wrong_cookie_ev.is_none()
             && signalled
             && ev == Some(platform::TrayEvent::OpenSettings),
         format!(
-            "cookie=0x{cookie:016X} zero_cookie_posted={zero_cookie_posted} zero_cookie_event={zero_cookie_ev:?} matched_posted={signalled} event={ev:?}"
+            "cookie=0x{cookie:016X} wrong_cookie=0x{wrong_cookie:016X} wrong_posted={wrong_cookie_posted} wrong_event={wrong_cookie_ev:?} matched_posted={signalled} event={ev:?}"
         ),
     );
 
     // --- cookie validation: Quit only with the matching cookie -------------------
     while rx.try_recv().is_ok() {}
-    let zero_quit_posted = platform::signal_runtime_quit();
-    let zero_quit_ev = rx.recv_timeout(Duration::from_millis(250)).ok();
+    let wrong_quit_posted = platform::signal_runtime_quit_with_cookie(wrong_cookie);
+    let wrong_quit_ev = rx.recv_timeout(Duration::from_millis(250)).ok();
     let quit_posted = platform::signal_runtime_quit_with_cookie(cookie);
     let quit_ev = rx.recv_timeout(Duration::from_millis(800)).ok();
     checks.check(
         log,
-        "tray cookie: Quit accepted only with matching cookie (wParam 0 ignored)",
-        zero_quit_posted
-            && zero_quit_ev.is_none()
+        "tray cookie: Quit accepted only with matching cookie (wrong cookie ignored)",
+        wrong_quit_posted
+            && wrong_quit_ev.is_none()
             && quit_posted
             && quit_ev == Some(platform::TrayEvent::Quit),
         format!(
-            "cookie=0x{cookie:016X} zero_cookie_posted={zero_quit_posted} zero_cookie_event={zero_quit_ev:?} matched_posted={quit_posted} event={quit_ev:?}"
+            "cookie=0x{cookie:016X} wrong_cookie=0x{wrong_cookie:016X} wrong_posted={wrong_quit_posted} wrong_event={wrong_quit_ev:?} matched_posted={quit_posted} event={quit_ev:?}"
         ),
     );
 
@@ -816,7 +817,7 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
     let stop_ms = t0.elapsed().as_millis();
     thread::sleep(Duration::from_millis(120));
     let gone = find_window(platform::TRAY_WINDOW_CLASS).is_none();
-    let signal_after = platform::signal_existing_instance();
+    let signal_after = platform::signal_existing_instance_with_cookie(cookie);
     let rect_stopped = tray_icon_rect(hwnd, icon_id);
     let icon_removed = !rect_stopped.starts_with("rect=");
     checks.check(
@@ -827,46 +828,6 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
             "window_gone={gone} signal_after={signal_after} icon_get_rect_after_stop={rect_stopped} stop={stop_ms}ms"
         ),
     );
-
-    // --- legacy cookie 0 host accepts only wParam 0 ------------------------------
-    match platform::spawn_tray(
-        make_probe_icon(32),
-        32,
-        "SmoothScroll platform_probe (cookie 0)",
-    ) {
-        Ok((tray0, rx0)) => {
-            let hwnd0 = find_window(platform::TRAY_WINDOW_CLASS);
-            while rx0.try_recv().is_ok() {}
-            // Non-zero cookie against a cookie-0 host: delivered but ignored.
-            let nonzero_posted = platform::signal_existing_instance_with_cookie(cookie);
-            let nonzero_ev = rx0.recv_timeout(Duration::from_millis(250)).ok();
-            // Legacy wParam 0 wrapper: accepted by a cookie-0 host.
-            let zero_posted = platform::signal_existing_instance();
-            let zero_ev = rx0.recv_timeout(Duration::from_millis(800)).ok();
-            tray0.stop();
-            checks.check(
-                log,
-                "tray cookie 0: legacy wrappers accepted, non-zero cookie ignored",
-                hwnd0.is_some()
-                    && nonzero_posted
-                    && nonzero_ev.is_none()
-                    && zero_posted
-                    && zero_ev == Some(platform::TrayEvent::OpenSettings),
-                format!(
-                    "hwnd={:?} nonzero_posted={nonzero_posted} nonzero_event={nonzero_ev:?} zero_posted={zero_posted} zero_event={zero_ev:?}",
-                    hwnd0.map(|h| format!("0x{:X}", h.0 as usize))
-                ),
-            );
-        }
-        Err(e) => {
-            checks.check(
-                log,
-                "tray cookie 0: legacy wrappers accepted, non-zero cookie ignored",
-                false,
-                format!("spawn_tray(cookie 0) error: {e}"),
-            );
-        }
-    }
 
     // --- per-config instance classes: isolation + unique icon ids ----------------
     // Two tray hosts in different instance classes must not cross-signal each
@@ -909,7 +870,7 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
             let a_open = rx_a.recv_timeout(Duration::from_millis(800)).ok();
             let b_none_2 = rx_b.recv_timeout(Duration::from_millis(200)).ok();
             // Default-class signal must not find an instance-class tray.
-            let default_sig = platform::signal_existing_instance();
+            let default_sig = platform::signal_existing_instance_with_cookie(0);
             // Quit: correct instance + cookie: only B gets Quit.
             let hit_b_quit =
                 platform::signal_runtime_quit_with_cookie_and_instance(cookie_b, &inst_b);

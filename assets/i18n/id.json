@@ -404,10 +404,6 @@
    "pixel_multiplier": {
     "title": "Pengganda piksel",
     "desc": "Skala delta piksel mentah dari touchpad"
-   },
-   "acceleration": {
-    "title": "Faktor akselerasi",
-    "desc": "Tingkatkan flick besar. 0 menonaktifkan akselerasi."
    }
   },
   "zoom_sensitivity": {

@@ -404,10 +404,6 @@
    "pixel_multiplier": {
     "title": "픽셀 배수",
     "desc": "터치패드의 원시 픽셀 델타 스케일"
-   },
-   "acceleration": {
-    "title": "가속 계수",
-    "desc": "큰 플릭을 강조합니다. 0이면 가속 비활성화."
    }
   },
   "zoom_sensitivity": {

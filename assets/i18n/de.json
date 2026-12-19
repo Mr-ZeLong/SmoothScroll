@@ -404,10 +404,6 @@
    "pixel_multiplier": {
     "title": "Pixel-Multiplikator",
     "desc": "Rohe Pixeldeltas vom Touchpad skalieren"
-   },
-   "acceleration": {
-    "title": "Beschleunigungsfaktor",
-    "desc": "Schnelle Wischbewegungen verstärken. 0 deaktiviert die Beschleunigung."
    }
   },
   "zoom_sensitivity": {

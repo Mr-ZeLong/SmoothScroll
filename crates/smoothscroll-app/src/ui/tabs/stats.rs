@@ -37,10 +37,6 @@ impl SmoothApp {
                     format!("{:.0} px/s", stats.peak_velocity),
                 ),
                 (
-                    self.t("stats.profile_switches"),
-                    format_int(stats.profile_switches as f64),
-                ),
-                (
                     self.t("stats.sessions"),
                     format!("1 · {}", self.t("native.tray_memory")),
                 ),

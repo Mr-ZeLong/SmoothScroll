@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM};
@@ -51,6 +52,21 @@ const USAGE_DIGITIZER_TOUCHPAD: u16 = 0x05;
 struct LastDevice {
     key: Option<Arc<str>>,
     touchpad: bool,
+    /// True once this thread has observed at least one `WM_INPUT`. Until then
+    /// `last_device()` falls back to the process-global seed, so a freshly
+    /// spawned hook thread inherits the device state from before a reinstall.
+    observed: bool,
+}
+
+impl LastDevice {
+    /// True when storing `(key, touchpad)` changes this thread-local snapshot
+    /// (first observation on this thread, or a device/touchpad switch): only
+    /// then must the process-global seed be updated. Repeated `WM_INPUT`s from
+    /// the same device (high-rate mouse movement) skip the global mutex
+    /// entirely.
+    fn needs_seed_update(&self, key: Option<&str>, touchpad: bool) -> bool {
+        !self.observed || self.touchpad != touchpad || self.key.as_deref() != key
+    }
 }
 
 /// Cache of device handle -> (key, touchpad?), so high-rate mouse movement does
@@ -63,12 +79,96 @@ struct CachedDevice {
 
 const HANDLE_CACHE_LIMIT: usize = 128;
 
+/// Thread-local handle -> device cache plus the process-global device
+/// generation it was built from. [`sync_handle_cache`] clears the map whenever
+/// the generation advances (device re-enumeration / touchpad identity refresh),
+/// so mappings derived from a superseded device snapshot cannot persist.
+struct HandleCache {
+    generation: u64,
+    map: HashMap<isize, CachedDevice>,
+}
+
+impl HandleCache {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            map: HashMap::new(),
+        }
+    }
+}
+
 // Both caches are touched only by the hook thread (`WM_INPUT` handler and the
 // low-level hook callback that reads `last_device`), so they are thread-local
 // instead of process-wide mutexes: no lock acquire/release per input event.
+// `LAST_DEVICE_SEED` is only written when the observed device actually changes
+// (see `set_last`), so steady mouse movement stays lock-free too.
 thread_local! {
     static LAST_DEVICE: RefCell<LastDevice> = RefCell::new(LastDevice::default());
-    static HANDLE_CACHE: RefCell<Option<HashMap<isize, CachedDevice>>> = const { RefCell::new(None) };
+    static HANDLE_CACHE: RefCell<Option<HandleCache>> = const { RefCell::new(None) };
+}
+
+/// Process-global seed of the most recent device observation, updated by
+/// [`set_last`] only when the device/touchpad state changes. A new hook thread
+/// (hook reinstall / recovery) reads it in [`last_device`] until it has seen
+/// its own first `WM_INPUT`, so its first physical wheel keeps the prior
+/// device/touchpad classification instead of starting empty.
+/// `observed` is always true for the seed: it is a valid snapshot.
+static LAST_DEVICE_SEED: Mutex<LastDevice> = Mutex::new(LastDevice {
+    key: None,
+    touchpad: false,
+    observed: true,
+});
+
+/// Process-global generation of the device identity snapshot. Bumped whenever
+/// `list_input_devices` / `touchpad_identities` rebuilds `TOUCHPAD_IDENTITIES`
+/// or a new touchpad identity is discovered; hook-thread `HANDLE_CACHE` entries
+/// tagged with an older generation are cleared on the next access.
+static DEVICE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn device_generation() -> u64 {
+    DEVICE_GENERATION.load(Ordering::Acquire)
+}
+
+fn bump_device_generation() {
+    DEVICE_GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// Validate the hook-thread handle cache against `current` (the process-global
+/// device generation), given the `generation` the caller observed.
+///
+/// * returns `false` when `generation != current`: a device re-enumeration
+///   raced with classification, so the cache is cleared and the caller must not
+///   publish entries derived from the superseded snapshot;
+/// * otherwise clears the map if it was built for an older generation (entries
+///   never outlive the device list they were derived from) and returns `true`
+///   so the caller can read/insert entries for the current snapshot.
+fn sync_handle_cache(cache: &mut Option<HandleCache>, generation: u64, current: u64) -> bool {
+    if generation != current {
+        *cache = None;
+        return false;
+    }
+    match cache {
+        Some(existing) if existing.generation == generation => {}
+        _ => *cache = Some(HandleCache::new(generation)),
+    }
+    true
+}
+
+/// Run `f` against the hook-thread handle cache if `generation` is still the
+/// current device generation. Returns `None` when a concurrent re-enumeration
+/// invalidated `generation` (cache cleared, entry must not be published).
+fn with_handle_cache<R>(
+    generation: u64,
+    f: impl FnOnce(&mut HashMap<isize, CachedDevice>) -> R,
+) -> Option<R> {
+    let current = device_generation();
+    HANDLE_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if !sync_handle_cache(&mut guard, generation, current) {
+            return None;
+        }
+        guard.as_mut().map(|cache| f(&mut cache.map))
+    })
 }
 
 /// A precision-touchpad identity: its device key (used in `InputDevice.id` and
@@ -281,21 +381,37 @@ fn touchpad_identities() -> Vec<TouchpadIdentity> {
         }
     }
     let list = enumerate_touchpad_identities();
-    *lock(&TOUCHPAD_IDENTITIES) = Some(list.clone());
+    let mut guard = lock(&TOUCHPAD_IDENTITIES);
+    if let Some(existing) = guard.as_ref() {
+        // Another thread rebuilt the snapshot while we enumerated (e.g.
+        // `list_input_devices`); prefer the stored list, which already bumped
+        // the device generation, over our possibly older enumeration.
+        return existing.clone();
+    }
+    *guard = Some(list.clone());
+    drop(guard);
+    bump_device_generation();
     list
 }
 
 fn add_touchpad_identity(identity: &TouchpadIdentity) {
-    let mut guard = lock(&TOUCHPAD_IDENTITIES);
-    let list = guard.get_or_insert_with(Vec::new);
-    let known = list
-        .iter()
-        .any(|t| t.key == identity.key || (t.prefix.is_some() && t.prefix == identity.prefix));
-    if !known {
-        list.push(identity.clone());
-        // Mouse-handle cache entries may have cached a non-touchpad result for
-        // the companion collection before the HID digitizer was seen.
-        HANDLE_CACHE.with(|cache| *cache.borrow_mut() = None);
+    let added = {
+        let mut guard = lock(&TOUCHPAD_IDENTITIES);
+        let list = guard.get_or_insert_with(Vec::new);
+        let known = list
+            .iter()
+            .any(|t| t.key == identity.key || (t.prefix.is_some() && t.prefix == identity.prefix));
+        if !known {
+            list.push(identity.clone());
+        }
+        !known
+    };
+    if added {
+        // Bumping the global generation invalidates the hook thread's handle
+        // cache on its next access (including from `cached_hid_touchpad`), so
+        // mouse-handle entries that cached a non-touchpad result for the
+        // companion collection before its HID digitizer was seen are dropped.
+        bump_device_generation();
     }
 }
 
@@ -325,25 +441,45 @@ fn match_touchpad(key: Option<&str>, path: &str) -> Option<Arc<str>> {
 // ---------------------------------------------------------------------------
 
 fn set_last(key: Option<Arc<str>>, touchpad: bool) {
-    LAST_DEVICE.with(|cell| {
+    let changed = LAST_DEVICE.with(|cell| {
         let mut last = cell.borrow_mut();
+        if !last.needs_seed_update(key.as_deref(), touchpad) {
+            return false;
+        }
         last.key = key;
         last.touchpad = touchpad;
+        last.observed = true;
+        true
     });
+    if changed {
+        // Publish the device state for hook threads spawned later (hook
+        // reinstall / recovery). No lock is taken for repeated events from the
+        // same device.
+        let snapshot = LAST_DEVICE.with(|cell| {
+            let last = cell.borrow();
+            (last.key.clone(), last.touchpad)
+        });
+        let mut seed = lock(&LAST_DEVICE_SEED);
+        seed.key = snapshot.0;
+        seed.touchpad = snapshot.1;
+    }
 }
 
 fn cached_mouse_device(hdevice: HANDLE) -> (Option<Arc<str>>, bool) {
     let handle_key = hdevice.0 as isize;
-    let cached = HANDLE_CACHE.with(|cache| {
-        cache
-            .borrow()
-            .as_ref()
-            .and_then(|map| map.get(&handle_key))
+    let cached = with_handle_cache(device_generation(), |map| {
+        map.get(&handle_key)
             .map(|cached| (cached.key.clone(), cached.touchpad))
-    });
+    })
+    .flatten();
     if let Some(cached) = cached {
         return cached;
     }
+    // Capture the generation before classifying: if a device re-enumeration
+    // races with the device query / touchpad match below, this result must not
+    // be published to the cache (the next event re-classifies against the new
+    // snapshot).
+    let classify_generation = device_generation();
     let path = query_device_name(hdevice);
     let info = query_device_info(hdevice);
     let raw_key = key_for_device(&path, info.as_ref());
@@ -352,9 +488,7 @@ fn cached_mouse_device(hdevice: HANDLE) -> (Option<Arc<str>>, bool) {
         Some(tp_key) => (Some(tp_key), true),
         None => (raw_key.map(Arc::from), false),
     };
-    HANDLE_CACHE.with(|cache| {
-        let mut guard = cache.borrow_mut();
-        let map = guard.get_or_insert_with(HashMap::new);
+    let _ = with_handle_cache(classify_generation, |map| {
         if map.len() >= HANDLE_CACHE_LIMIT {
             map.clear();
         }
@@ -374,23 +508,22 @@ fn cached_mouse_device(hdevice: HANDLE) -> (Option<Arc<str>>, bool) {
 /// contact reports arrive at a high rate while fingers are down.
 fn cached_hid_touchpad(hdevice: HANDLE) -> Option<Arc<str>> {
     let handle_key = hdevice.0 as isize;
-    // `Some(None)` = cached non-touchpad; `None` = cache miss.
-    let cached = HANDLE_CACHE.with(|cache| {
-        cache
-            .borrow()
-            .as_ref()
-            .and_then(|map| map.get(&handle_key))
-            .map(|cached| {
-                if cached.touchpad {
-                    cached.key.clone()
-                } else {
-                    None
-                }
-            })
-    });
+    // `Some(Some(key))` = cached touchpad; `Some(None)` = cached non-touchpad;
+    // `None` = cache miss (or a concurrent re-enumeration invalidated it).
+    let cached = with_handle_cache(device_generation(), |map| {
+        map.get(&handle_key).map(|cached| {
+            if cached.touchpad {
+                cached.key.clone()
+            } else {
+                None
+            }
+        })
+    })
+    .flatten();
     if let Some(entry) = cached {
         return entry;
     }
+    let classify_generation = device_generation();
     let path = query_device_name(hdevice);
     let info = query_device_info(hdevice);
     let is_touchpad = info.as_ref().map(info_is_touchpad).unwrap_or(false);
@@ -401,9 +534,10 @@ fn cached_hid_touchpad(hdevice: HANDLE) -> Option<Arc<str>> {
     } else {
         (None, false)
     };
-    HANDLE_CACHE.with(|cache| {
-        let mut guard = cache.borrow_mut();
-        let map = guard.get_or_insert_with(HashMap::new);
+    // If `add_touchpad_identity` discovered a new touchpad it bumped the
+    // generation; `with_handle_cache` then clears the cache and skips the
+    // insert (dropping stale mouse-handle mappings, as before).
+    let _ = with_handle_cache(classify_generation, |map| {
         if map.len() >= HANDLE_CACHE_LIMIT {
             map.clear();
         }
@@ -517,11 +651,27 @@ pub(crate) fn note_raw_input(lparam: LPARAM) {
 }
 
 /// `(device_key, touchpad)` for the most recent Raw Input event.
+///
+/// Returns this thread's own last observation once it has received a `WM_INPUT`;
+/// a freshly spawned hook thread (hook reinstall) inherits the process-global
+/// seed until then, so the first physical wheel keeps the prior device/touchpad
+/// classification.
 pub(crate) fn last_device() -> (Option<Arc<str>>, bool) {
-    LAST_DEVICE.with(|cell| {
+    let local = LAST_DEVICE.with(|cell| {
         let last = cell.borrow();
-        (last.key.clone(), last.touchpad)
-    })
+        if last.observed {
+            Some((last.key.clone(), last.touchpad))
+        } else {
+            None
+        }
+    });
+    match local {
+        Some(local) => local,
+        None => {
+            let seed = lock(&LAST_DEVICE_SEED);
+            (seed.key.clone(), seed.touchpad)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -550,6 +700,12 @@ pub(crate) fn register_input(hwnd: HWND) -> Result<(), String> {
     };
     // SAFETY: same as above.
     let _ = unsafe { RegisterRawInputDevices(&[touchpad], size_of::<RAWINPUTDEVICE>() as u32) };
+    // Prewarm the touchpad identity cache on the hook thread before the message
+    // pump starts: the first `WM_INPUT` classification (e.g. mouse movement
+    // from a touchpad's companion collection) then matches against the current
+    // device list without an enumeration on the input path. Best-effort: an
+    // empty/failed enumeration simply leaves the cache unset for lazy rebuild.
+    let _ = touchpad_identities();
     Ok(())
 }
 
@@ -648,6 +804,9 @@ pub fn list_input_devices() -> Vec<InputDevice> {
             }
         }
         *lock(&TOUCHPAD_IDENTITIES) = Some(identities);
+        // A fresh device snapshot invalidates any handle classifications built
+        // from the previous one (hook-thread cache clears on next access).
+        bump_device_generation();
     }
 
     let mut out: Vec<InputDevice> = Vec::new();
@@ -709,4 +868,132 @@ pub fn list_input_devices() -> Vec<InputDevice> {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mouse_key() -> Arc<str> {
+        Arc::from("vid_046d&pid_c52b")
+    }
+
+    fn touchpad_key() -> Arc<str> {
+        Arc::from("vid_04f3&pid_30a4")
+    }
+
+    #[test]
+    fn last_device_seed_update_only_on_observation_or_device_change() {
+        let mut last = LastDevice::default();
+        // The first observation on a fresh thread always updates the seed, even
+        // for an unknown device (`(None, false)`), because it marks the thread
+        // as having observed its own input.
+        assert!(last.needs_seed_update(None, false));
+        last.observed = true;
+        // Repeated identical observations (high-rate mouse movement) skip the
+        // process-global seed lock.
+        assert!(!last.needs_seed_update(None, false));
+        // First real mouse observation.
+        assert!(last.needs_seed_update(Some("vid_046d&pid_c52b"), false));
+        last.key = Some(mouse_key());
+        assert!(!last.needs_seed_update(Some("vid_046d&pid_c52b"), false));
+        // Device switch.
+        assert!(last.needs_seed_update(Some("vid_04f3&pid_30a4"), false));
+        // Same key but the touchpad flag flips.
+        assert!(last.needs_seed_update(Some("vid_046d&pid_c52b"), true));
+        // Touchpad -> mouse switch and touchpad -> unknown device.
+        last.key = Some(touchpad_key());
+        last.touchpad = true;
+        assert!(!last.needs_seed_update(Some("vid_04f3&pid_30a4"), true));
+        assert!(last.needs_seed_update(Some("vid_04f3&pid_30a4"), false));
+        assert!(last.needs_seed_update(None, true));
+    }
+
+    #[test]
+    fn fresh_hook_thread_inherits_last_device_seed() {
+        // Simulate the old hook thread observing a touchpad contact.
+        set_last(Some(touchpad_key()), true);
+        // A newly spawned hook thread has no thread-local observation yet, so
+        // its first physical wheel inherits the process-global seed.
+        let inherited = std::thread::spawn(last_device).join().unwrap();
+        assert_eq!(inherited.0.as_deref(), Some("vid_04f3&pid_30a4"));
+        assert!(inherited.1);
+        // Once a hook thread observes its own WM_INPUT it uses that device even
+        // if the global seed is later overwritten by another thread.
+        let observed = std::thread::spawn(|| {
+            set_last(Some(mouse_key()), false);
+            // A shutting-down / other hook thread overwrites the global seed.
+            std::thread::spawn(|| set_last(Some(touchpad_key()), true))
+                .join()
+                .unwrap();
+            last_device()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(observed.0.as_deref(), Some("vid_046d&pid_c52b"));
+        assert!(!observed.1);
+        // Leave the global seed clean for any other test/thread in this process.
+        *lock(&LAST_DEVICE_SEED) = LastDevice {
+            key: None,
+            touchpad: false,
+            observed: true,
+        };
+    }
+
+    #[test]
+    fn handle_cache_clears_when_device_generation_advances() {
+        let mut cache: Option<HandleCache> = None;
+        // First access creates the cache for the current generation 5.
+        assert!(sync_handle_cache(&mut cache, 5, 5));
+        cache.as_mut().unwrap().map.insert(
+            7,
+            CachedDevice {
+                key: Some(mouse_key()),
+                touchpad: false,
+            },
+        );
+        // Same generation keeps entries and their tagging.
+        assert!(sync_handle_cache(&mut cache, 5, 5));
+        {
+            let cache_ref = cache.as_ref().unwrap();
+            assert_eq!(cache_ref.generation, 5);
+            assert_eq!(cache_ref.map.len(), 1);
+            assert!(cache_ref.map.contains_key(&7));
+        }
+        // A lookup after a bump announces generation 6: stale handle -> device
+        // mappings from generation 5 are cleared before any hit.
+        assert!(sync_handle_cache(&mut cache, 6, 6));
+        {
+            let cache_ref = cache.as_ref().unwrap();
+            assert_eq!(cache_ref.generation, 6);
+            assert!(cache_ref.map.is_empty());
+        }
+        // A classification that started at generation 6 but raced with a bump
+        // to 7 must not publish: the cache is dropped and the caller told to
+        // skip insertion.
+        cache.as_mut().unwrap().map.insert(
+            9,
+            CachedDevice {
+                key: None,
+                touchpad: false,
+            },
+        );
+        assert!(!sync_handle_cache(&mut cache, 6, 7));
+        assert!(cache.is_none());
+        // A later classification observed at 7 (still current) can publish.
+        assert!(sync_handle_cache(&mut cache, 7, 7));
+        let cache_ref = cache.as_ref().unwrap();
+        assert_eq!(cache_ref.generation, 7);
+        assert!(cache_ref.map.is_empty());
+    }
+
+    #[test]
+    fn device_generation_bump_is_monotonic() {
+        let before = device_generation();
+        bump_device_generation();
+        let after = device_generation();
+        assert!(after > before);
+        bump_device_generation();
+        assert!(device_generation() > after);
+    }
 }

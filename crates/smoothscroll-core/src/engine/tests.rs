@@ -1157,3 +1157,777 @@ fn seeded_pending_drain_fuzz_across_modes() {
         );
     }
 }
+
+// -----------------------------------------------------------------------
+// Performance Batch C: bounded ring-mode `segments` growth (prefix
+// compaction of finished, inert segments) without changing observable output.
+// -----------------------------------------------------------------------
+
+#[test]
+fn long_rolling_ring_bursts_keep_segments_bounded() {
+    let dt = 1000.0 / 120.0;
+
+    // Case 1: Legacy q=12 rolling notches every 50 ms for 10 s (200 events).
+    // Before prefix compaction this grew `segments` to one entry per event
+    // (~200); the in-flight window is only T/interval + 1 = ~5 segments, so
+    // the list must stay bounded (and never reallocate past a tiny capacity).
+    let legacy = default_settings(); // Legacy q=12, QuinticOut, T=220, am=10
+    let eff = effective(&legacy);
+    let n = 200usize;
+    let events: Vec<(f64, f64)> = (0..n).map(|i| (i as f64 * 50.0, -120.0)).collect();
+    let mut engine = ScrollEngine::new();
+    let mut ei = 0usize;
+    let mut now = 0.0;
+    let mut total = 0i64;
+    let mut max_len = 0usize;
+    let mut max_cap = 0usize;
+    let mut pending_gap = false;
+    let mut drained = false;
+    for _ in 0..2400 {
+        now += dt;
+        while ei < events.len() && events[ei].0 <= now + 1e-9 {
+            engine.on_wheel(
+                Axis::Vertical,
+                events[ei].1,
+                events[ei].0,
+                &eff,
+                InputSource::Wheel,
+            );
+            ei += 1;
+        }
+        if ei > 0 && ei < events.len() && !engine.has_pending() {
+            pending_gap = true;
+        }
+        for out in engine.step(dt, now) {
+            total += out.delta as i64;
+            assert!(out.delta < 0, "legacy rolling emitted {out:?} at {now}");
+            assert!(out.delta.abs() <= MAX_STEP_OUTPUT);
+        }
+        let st = &engine.axes[0];
+        max_len = max_len.max(st.segments.len());
+        max_cap = max_cap.max(st.segments.capacity());
+        assert!(
+            st.segments.len() <= 8,
+            "legacy burst segments len {} at {now} (event {ei}/{n})",
+            st.segments.len()
+        );
+        assert!(
+            st.segments.capacity() <= 16,
+            "legacy burst segments capacity {} at {now}",
+            st.segments.capacity()
+        );
+        if ei == events.len() && !engine.has_pending() {
+            drained = true;
+            break;
+        }
+    }
+    assert!(drained, "legacy rolling burst did not drain");
+    assert!(
+        !pending_gap,
+        "rolling burst had an idle gap between events (test must be uninterrupted)"
+    );
+    assert!(
+        max_len >= 3,
+        "expected overlapping segments in a rolling burst, max len {max_len}"
+    );
+    let st = &engine.axes[0];
+    assert!(st.segments.is_empty());
+    assert!(st.phys.is_none());
+    assert_eq!(st.emitted, total);
+    assert_eq!(st.emitted, st.final_target);
+    assert_eq!(st.base, st.emitted);
+    assert_eq!(st.batch_magnitude, 0.0);
+    assert_eq!(st.legacy_residual, 0.0);
+    assert_eq!(st.cap_carry, 0.0);
+
+    // Case 2: long high-resolution rolling burst (Pulse + Fine, Legacy ring,
+    // 160 HighResWheel events every 25 ms = 4 s). The soft-knee boost is 0 so
+    // the ring law is shared with case 1; the in-flight window is ~10
+    // segments. `capacity()` is tracked too to show the backing Vec never
+    // grows with the event count.
+    let mut pulse = default_settings();
+    pulse.easing_mode = EasingMode::Pulse;
+    pulse.motion_options.precision = Precision::Unit;
+    let eff_hr = effective(&pulse);
+    let n_hr = 160usize;
+    let events_hr: Vec<(f64, f64)> = (0..n_hr).map(|i| (i as f64 * 25.0, -120.0)).collect();
+    let mut engine = ScrollEngine::new();
+    let mut ei = 0usize;
+    let mut now = 0.0;
+    let mut total = 0i64;
+    let mut max_len = 0usize;
+    let mut max_cap = 0usize;
+    let mut pending_gap = false;
+    let mut drained = false;
+    for _ in 0..2400 {
+        now += dt;
+        while ei < events_hr.len() && events_hr[ei].0 <= now + 1e-9 {
+            engine.on_wheel(
+                Axis::Vertical,
+                events_hr[ei].1,
+                events_hr[ei].0,
+                &eff_hr,
+                InputSource::HighResWheel,
+            );
+            ei += 1;
+        }
+        if ei > 0 && ei < events_hr.len() && !engine.has_pending() {
+            pending_gap = true;
+        }
+        for out in engine.step(dt, now) {
+            total += out.delta as i64;
+            assert!(out.delta < 0, "high-res rolling emitted {out:?} at {now}");
+            assert!(out.delta.abs() <= MAX_STEP_OUTPUT);
+        }
+        let st = &engine.axes[0];
+        max_len = max_len.max(st.segments.len());
+        max_cap = max_cap.max(st.segments.capacity());
+        assert!(
+            st.segments.len() <= 12,
+            "high-res burst segments len {} at {now} (event {ei}/{n_hr})",
+            st.segments.len()
+        );
+        assert!(
+            st.segments.capacity() <= 16,
+            "high-res burst segments capacity {} at {now}",
+            st.segments.capacity()
+        );
+        if ei == events_hr.len() && !engine.has_pending() {
+            drained = true;
+            break;
+        }
+    }
+    assert!(drained, "high-res rolling burst did not drain");
+    assert!(
+        !pending_gap,
+        "high-res burst had an idle gap between events (test must be uninterrupted)"
+    );
+    assert!(
+        max_len >= 6,
+        "expected overlapping segments in a 25 ms high-res burst, max len {max_len}"
+    );
+    let st = &engine.axes[0];
+    assert!(st.segments.is_empty());
+    assert!(st.phys.is_none());
+    assert_eq!(st.emitted, total);
+    assert_eq!(st.emitted, st.final_target);
+    assert_eq!(st.base, st.emitted);
+    assert_eq!(st.batch_magnitude, 0.0);
+    assert_eq!(st.legacy_residual, 0.0);
+    assert_eq!(st.cap_carry, 0.0);
+}
+
+/// Reference "naive accumulator" for the restricted ring configuration used by
+/// [`ring_pruning_matches_naive_accumulator`]: Legacy + Fine (q=1), Linear
+/// easing, `acceleration_max = 1.0` (which neutralises the legacy velocity
+/// term: `extra = (1 - 1) * factor^2 == 0`), 144 px/notch, T=220 ms, no cap,
+/// no coast brake, Wheel source. It keeps every segment forever and applies
+/// the documented additive-segment law and quantizer residual directly; it
+/// shares no pruning/compaction code with `AxisState`.
+struct NaiveLegacyRing {
+    segs: Vec<NaiveSegment>,
+    base: i64,
+    sign: f64,
+    magnitude: f64,
+    residual: f64,
+    emitted: i64,
+    final_target: i64,
+}
+
+struct NaiveSegment {
+    elapsed: f64,
+    rem: f64,
+    e_prev: f64,
+    sign: f64,
+}
+
+impl NaiveLegacyRing {
+    const STEP_PX: f64 = 144.0;
+    const DURATION_MS: f64 = 220.0;
+
+    fn new() -> Self {
+        Self {
+            segs: Vec::new(),
+            base: 0,
+            sign: 0.0,
+            magnitude: 0.0,
+            residual: 0.0,
+            emitted: 0,
+            final_target: 0,
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.segs.is_empty() || self.emitted != self.final_target
+    }
+
+    fn reset(&mut self) {
+        self.segs.clear();
+        self.residual = 0.0;
+        self.base = self.emitted;
+        self.sign = 0.0;
+        self.magnitude = 0.0;
+        self.final_target = self.emitted;
+    }
+
+    fn flush(magnitude: f64) -> i64 {
+        // q=1: round-half-down to the unit quantum.
+        (magnitude - 0.5).ceil().max(0.0) as i64
+    }
+
+    fn on_event(&mut self, delta: f64) {
+        let dir = if delta >= 0.0 { 1.0 } else { -1.0 };
+        let active_dir = self
+            .segs
+            .iter()
+            .rev()
+            .find(|s| (s.elapsed / Self::DURATION_MS).clamp(0.0, 1.0) < 1.0)
+            .map(|s| s.sign)
+            .unwrap_or(0.0);
+        let has_active = active_dir != 0.0;
+        if has_active && active_dir != dir {
+            // Opposite-direction event while travel is pending cancels the
+            // remainder and starts a fresh batch from the current position.
+            self.reset();
+        } else if !self.segs.is_empty() && !has_active && self.emitted == self.final_target {
+            self.reset();
+        }
+        let distance = Self::STEP_PX * delta.abs() / WHEEL_DETENT;
+        let batch_empty = self.segs.is_empty();
+        let rem_init = if batch_empty {
+            (distance - 1.0).max(0.0)
+        } else {
+            distance
+        };
+        if batch_empty {
+            self.base = self.emitted;
+            self.sign = dir;
+            self.magnitude = 0.0;
+            self.residual = dir;
+        }
+        self.magnitude += distance;
+        self.segs.push(NaiveSegment {
+            elapsed: 0.0,
+            rem: rem_init,
+            e_prev: 0.0,
+            sign: dir,
+        });
+        self.final_target = self.base + self.sign as i64 * Self::flush(self.magnitude);
+    }
+
+    fn step(&mut self, dt: f64) -> Option<i32> {
+        if self.segs.is_empty() {
+            if self.emitted != self.final_target {
+                let remaining = self.final_target - self.emitted;
+                let out = remaining.clamp(-(MAX_STEP_OUTPUT as i64), MAX_STEP_OUTPUT as i64) as i32;
+                self.emitted += out as i64;
+                return if out != 0 { Some(out) } else { None };
+            }
+            return None;
+        }
+        for seg in &mut self.segs {
+            seg.elapsed += dt;
+        }
+        let mut all_finished = true;
+        let mut legacy_delta = 0.0_f64;
+        for seg in &mut self.segs {
+            let p = (seg.elapsed / Self::DURATION_MS).clamp(0.0, 1.0);
+            // Linear easing: e_new == p (the engine calls ease(Linear, p, ..)).
+            let e_new = p;
+            let one_minus_old = 1.0 - seg.e_prev;
+            let delta = if one_minus_old > 1e-12 {
+                (e_new - seg.e_prev) * seg.rem / one_minus_old
+            } else {
+                seg.rem
+            };
+            seg.rem -= delta;
+            seg.e_prev = e_new;
+            legacy_delta += seg.sign * delta;
+            if p < 1.0 {
+                all_finished = false;
+            }
+        }
+        let target_total = if all_finished {
+            self.final_target
+        } else {
+            let l30 = legacy_delta + self.residual;
+            let n = l30.trunc();
+            self.residual = l30 - n;
+            self.emitted + n as i64
+        };
+        let want = target_total - self.emitted;
+        let want_out = if want >= 0 {
+            want.min(MAX_STEP_OUTPUT as i64)
+        } else {
+            want.max(-(MAX_STEP_OUTPUT as i64))
+        };
+        if want_out == 0 {
+            if all_finished && self.emitted == self.final_target {
+                self.reset();
+            }
+            return None;
+        }
+        if want_out != want {
+            self.residual += (want - want_out) as f64;
+        }
+        self.emitted += want_out;
+        if all_finished && self.emitted == self.final_target {
+            self.reset();
+        }
+        Some(want_out as i32)
+    }
+}
+
+fn run_naive_legacy_linear(
+    events: &[(f64, f64)],
+    dt: f64,
+    max_steps: usize,
+) -> (Vec<(f64, i32)>, i32, bool) {
+    let mut ring = NaiveLegacyRing::new();
+    let mut rows: Vec<(f64, i32)> = Vec::new();
+    let mut total = 0i32;
+    let mut ei = 0usize;
+    let mut now = 0.0;
+    for _ in 0..max_steps {
+        now += dt;
+        while ei < events.len() && events[ei].0 <= now + 1e-9 {
+            ring.on_event(events[ei].1);
+            ei += 1;
+        }
+        if let Some(delta) = ring.step(dt) {
+            total += delta;
+            rows.push((now, delta));
+        }
+        if ei == events.len() && !ring.has_pending() {
+            break;
+        }
+    }
+    (rows, total, ring.has_pending())
+}
+
+#[test]
+fn ring_pruning_matches_naive_accumulator() {
+    // Mixed rolling / reversal sequence: additive rolling bursts in both
+    // directions, a reversal while travel is active (cancels the remainder),
+    // a reversal after the previous batch has settled, and long pauses.
+    let mut s = default_settings(); // Legacy, 144 px, T=220, mv=20, tail=5
+    s.easing_mode = EasingMode::Linear;
+    s.motion_options.precision = Precision::Unit; // q=1
+    s.acceleration_max = 1.0; // neutralise the legacy velocity term
+    s.coast_brake_on_reversal = false;
+    let eff = effective(&s);
+    assert!(!eff.output.physics_like);
+    assert!(!eff.output.skip_legacy_accel);
+    assert_eq!(eff.quantum, 1);
+    assert!(!eff.instant);
+    #[allow(clippy::type_complexity)]
+    let events: Vec<(f64, f64)> = vec![
+        (0.0, -120.0),
+        (16.0, -120.0),
+        (32.0, -120.0),
+        (48.0, -120.0), // rolling down: four overlapping segments
+        (64.0, 120.0),  // reversal while active -> cancel remainder
+        (80.0, 120.0),
+        (96.0, 240.0),   // rolling up
+        (400.0, -120.0), // settled pause, then rolling down
+        (420.0, -120.0),
+        (440.0, -120.0),
+        (460.0, 120.0), // reversal while active
+        (476.0, 120.0),
+        (900.0, -240.0), // late rolling burst
+        (916.0, -120.0),
+        (932.0, -120.0),
+        (1300.0, 120.0), // reversal after the previous batch settled
+        (1316.0, 120.0),
+        (1332.0, 240.0),
+    ];
+    let dt = 1000.0 / 120.0;
+    let max_steps = 400usize;
+
+    // Run the pruned engine with the same event/step schedule as the naive
+    // reference, collecting rows and checking the segment list stays bounded.
+    let mut engine = ScrollEngine::new();
+    let mut rows: Vec<(f64, i32)> = Vec::new();
+    let mut total = 0i32;
+    let mut ei = 0usize;
+    let mut now = 0.0;
+    let mut max_len = 0usize;
+    for _ in 0..max_steps {
+        now += dt;
+        while ei < events.len() && events[ei].0 <= now + 1e-9 {
+            engine.on_wheel(
+                Axis::Vertical,
+                events[ei].1,
+                events[ei].0,
+                &eff,
+                InputSource::Wheel,
+            );
+            ei += 1;
+        }
+        for out in engine.step(dt, now) {
+            total += out.delta;
+            rows.push((now, out.delta));
+        }
+        max_len = max_len.max(engine.axes[0].segments.len());
+        if ei == events.len() && !engine.has_pending() {
+            break;
+        }
+    }
+    let (naive_rows, naive_total, naive_pending) = run_naive_legacy_linear(&events, dt, max_steps);
+
+    assert!(!engine.has_pending(), "pruned engine still pending");
+    assert!(!naive_pending, "naive reference still pending");
+    assert_eq!(total, naive_total, "totals differ from naive accumulator");
+    assert_eq!(
+        rows, naive_rows,
+        "row-by-row output differs from naive accumulator"
+    );
+    // The batch actually reset on the active reversals: both directions
+    // appear in the output and the sequence ends at a settled 0-net batch
+    // boundary (the final up burst sits after the down burst was cancelled).
+    assert!(rows.iter().any(|r| r.1 < 0));
+    assert!(rows.iter().any(|r| r.1 > 0));
+    // Segment growth is bounded by the overlap window (4 same-frame-ish
+    // rolling events + prefix/placeholder), not by the 18 events.
+    assert!(
+        max_len <= 8,
+        "mixed rolling/reversal max segments {max_len}"
+    );
+    let st = &engine.axes[0];
+    assert!(st.segments.is_empty());
+    assert!(st.phys.is_none());
+    assert_eq!(st.emitted, total as i64);
+    assert_eq!(st.emitted, st.final_target);
+    assert_eq!(st.base, st.emitted);
+    assert_eq!(st.batch_magnitude, 0.0);
+    assert_eq!(st.legacy_residual, 0.0);
+    assert_eq!(st.cap_carry, 0.0);
+
+    // Sanity: a second, independent run of the reference on the same inputs
+    // is deterministic and matches the engine's totals.
+    let (naive_rows2, naive_total2, _) = run_naive_legacy_linear(&events, dt, max_steps);
+    assert_eq!(naive_rows2, naive_rows);
+    assert_eq!(naive_total2, naive_total);
+}
+
+#[test]
+fn ring_pruning_preserves_pending_cap_and_residual_invariants() {
+    let dt = 1000.0 / 120.0;
+
+    // Case A: Legacy q=12 rolling under a 2000 px/s cap with linear
+    // acceleration (144 units per event). The natural per-step delta is far
+    // above the cap, so the batch spends a long tail draining under the cap
+    // after every segment has finished -- exactly the state where finished
+    // segments must still keep the ring open (`segments` non-empty) for the
+    // geometric cap drain and `has_pending()`.
+    let mut s = default_settings();
+    s.max_speed_px_s = Some(2000.0);
+    s.acceleration_max = 1.0;
+    s.motion_options.precision = Precision::Legacy;
+    let eff = effective(&s);
+    assert_eq!(eff.quantum, 12);
+    assert!(!eff.instant);
+    let n = 40usize;
+    let events: Vec<(f64, f64)> = (0..n).map(|i| (i as f64 * 50.0, -120.0)).collect();
+    let mut engine = ScrollEngine::new();
+    let mut ei = 0usize;
+    let mut now = 0.0;
+    let mut total = 0i64;
+    let mut max_len = 0usize;
+    let mut prev_pending: Option<i64> = None;
+    let mut drain_steps = 0usize;
+    let mut drain_residual: Option<f64> = None;
+    let mut drain_final_target: Option<i64> = None;
+    let mut drained = false;
+    let per_frame_cap = 2000.0 * dt / 1000.0;
+    for _ in 0..900 {
+        now += dt;
+        while ei < events.len() && events[ei].0 <= now + 1e-9 {
+            engine.on_wheel(
+                Axis::Vertical,
+                events[ei].1,
+                events[ei].0,
+                &eff,
+                InputSource::Wheel,
+            );
+            ei += 1;
+        }
+        let after_last_event = ei == events.len();
+        let before_emitted = engine.axes[0].emitted;
+        for out in engine.step(dt, now) {
+            assert!(out.delta <= 0, "capped legacy emitted {out:?} at {now}");
+            assert!(out.delta.abs() <= MAX_STEP_OUTPUT);
+            total += out.delta as i64;
+        }
+        let st = &engine.axes[0];
+        max_len = max_len.max(st.segments.len());
+        assert_eq!(st.emitted, total, "emitted/total drift at {now}");
+        assert!(st.phys.is_none());
+        // Segments stay bounded while the ring is open.
+        if !st.segments.is_empty() {
+            assert!(
+                st.segments.len() <= 8,
+                "capped ring segments len {} at {now}",
+                st.segments.len()
+            );
+            assert_eq!(st.batch_sign, -1.0);
+            assert_eq!(st.quantum, 12);
+        }
+        // Pending is exactly "ring open or cap tail not yet emitted": a
+        // finished batch may only keep segments while it is draining.
+        assert_eq!(
+            engine.has_pending(),
+            !st.segments.is_empty() || st.phys.is_some() || st.emitted != st.final_target,
+            "has_pending mismatch at {now}"
+        );
+        if st.emitted != st.final_target {
+            assert!(
+                engine.has_pending(),
+                "unfinished batch reported idle at {now}"
+            );
+            assert!(
+                !st.segments.is_empty(),
+                "ring emptied while cap tail still pending at {now}"
+            );
+            assert!(
+                st.emitted >= st.final_target,
+                "emitted overshot final target at {now}: {} < {}",
+                st.emitted,
+                st.final_target
+            );
+        } else {
+            // Idle/invariant: an empty ring has fully reset batch bookkeeping.
+            assert!(st.segments.is_empty());
+            assert_eq!(st.base, st.emitted);
+            assert_eq!(st.batch_sign, 0.0);
+            assert_eq!(st.quantum, 1);
+            assert_eq!(st.batch_magnitude, 0.0);
+            assert_eq!(st.legacy_residual, 0.0);
+            assert_eq!(st.cap_carry, 0.0);
+        }
+        // Quantizer residual stays inside one quantum while cap output is
+        // emitted in whole units (no ±480 clamp debt in this configuration).
+        assert!(
+            st.legacy_residual.abs() < 12.0 + 1e-9,
+            "legacy residual {} out of quantum at {now}",
+            st.legacy_residual
+        );
+        // Rate-budget carry stays within one frame of budget plus the 1.0
+        // "unused" sentinel, never negative beyond the floor epsilon.
+        assert!(
+            (-1e-6..=1.0 + per_frame_cap + 1e-6).contains(&st.cap_carry),
+            "cap carry {} out of bounds at {now}",
+            st.cap_carry
+        );
+        // After the last event, pending must shrink strictly every frame
+        // (q=12 spends the budget in single units; limit >= 16 per frame).
+        if after_last_event && st.emitted != st.final_target {
+            let pending = (st.final_target - st.emitted).abs();
+            if let Some(prev) = prev_pending {
+                assert!(
+                    pending < prev,
+                    "pending did not shrink at {now}: {prev} -> {pending}"
+                );
+            }
+            assert!(st.emitted < before_emitted, "no cap progress at {now}");
+        }
+        // Cap-drain tail: once every segment is finished the ring still holds
+        // a compact done-accumulator while `emitted != final_target`; the
+        // target and residual stay fixed and the list is tiny.
+        if !st.segments.is_empty()
+            && st.segments.iter().all(|seg| seg.progress() >= 1.0)
+            && st.emitted != st.final_target
+        {
+            drain_steps += 1;
+            assert!(
+                st.segments.len() <= 2,
+                "cap-drain ring len {} at {now}",
+                st.segments.len()
+            );
+            match drain_residual {
+                Some(res) => assert_eq!(
+                    st.legacy_residual, res,
+                    "residual changed during finished cap drain at {now}"
+                ),
+                None => drain_residual = Some(st.legacy_residual),
+            }
+            match drain_final_target {
+                Some(ft) => assert_eq!(ft, st.final_target, "final target moved during drain"),
+                None => drain_final_target = Some(st.final_target),
+            }
+        } else if st.emitted == st.final_target {
+            drain_residual = None;
+            drain_final_target = None;
+        }
+        if after_last_event {
+            prev_pending = Some((st.final_target - st.emitted).abs());
+            if !engine.has_pending() {
+                drained = true;
+                break;
+            }
+        }
+    }
+    assert!(drained, "capped legacy burst did not drain");
+    assert!(
+        drain_steps > 10,
+        "test must exercise a multi-frame finished cap-drain tail, got {drain_steps}"
+    );
+    assert!(
+        max_len >= 3,
+        "expected overlapping segments, max len {max_len}"
+    );
+    assert_eq!(total, -5760, "40 x 144 units under a cap");
+    let st = &engine.axes[0];
+    assert!(st.segments.is_empty());
+    assert!(st.phys.is_none());
+    assert_eq!(st.emitted, st.final_target);
+    assert_eq!(st.base, st.emitted);
+    assert_eq!(st.batch_magnitude, 0.0);
+    assert_eq!(st.legacy_residual, 0.0);
+    assert_eq!(st.cap_carry, 0.0);
+    assert!(!engine.has_pending());
+    // Further steps stay silent and idle.
+    for _ in 0..3 {
+        now += dt;
+        assert!(engine.step(dt, now).is_empty());
+    }
+
+    // Case B: whole-notch compatibility output (q=120) under the 600 px/s
+    // floor cap. The rate budget banks whole 120-unit notches across frames
+    // while the ring is open and during the finished drain: carry must stay
+    // non-negative and bounded by one quantum plus a frame of budget, every
+    // row must be a whole notch within ±480, and the total must be preserved.
+    let mut s = default_settings();
+    s.max_speed_px_s = Some(600.0);
+    s.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+    let eff = effective(&s);
+    assert_eq!(eff.quantum, 120);
+    let n = 16usize;
+    let events: Vec<(f64, f64)> = (0..n).map(|i| (i as f64 * 50.0, -120.0)).collect();
+    let mut engine = ScrollEngine::new();
+    let mut ei = 0usize;
+    let mut now = 0.0;
+    let mut total = 0i64;
+    let mut max_len = 0usize;
+    let mut drain_steps = 0usize;
+    let mut prev_pending: Option<i64> = None;
+    let mut drained = false;
+    let per_frame_cap = 600.0 * dt / 1000.0;
+    for _ in 0..900 {
+        now += dt;
+        while ei < events.len() && events[ei].0 <= now + 1e-9 {
+            engine.on_wheel(
+                Axis::Vertical,
+                events[ei].1,
+                events[ei].0,
+                &eff,
+                InputSource::Wheel,
+            );
+            ei += 1;
+        }
+        let after_last_event = ei == events.len();
+        for out in engine.step(dt, now) {
+            assert!(
+                out.delta < 0 && out.delta % 120 == 0,
+                "whole-notch cap emitted {out:?} at {now}"
+            );
+            assert!(out.delta.abs() <= MAX_STEP_OUTPUT);
+            total += out.delta as i64;
+        }
+        let st = &engine.axes[0];
+        max_len = max_len.max(st.segments.len());
+        assert_eq!(st.emitted, total, "emitted/total drift at {now}");
+        assert!(st.phys.is_none());
+        if !st.segments.is_empty() {
+            assert!(
+                st.segments.len() <= 8,
+                "whole-notch ring segments len {} at {now}",
+                st.segments.len()
+            );
+            assert_eq!(st.quantum, 120);
+            assert_eq!(st.batch_sign, -1.0);
+        }
+        assert_eq!(
+            engine.has_pending(),
+            !st.segments.is_empty() || st.phys.is_some() || st.emitted != st.final_target,
+            "has_pending mismatch at {now}"
+        );
+        if st.emitted != st.final_target {
+            assert!(st.emitted >= st.final_target);
+            assert!(!st.segments.is_empty());
+        } else {
+            assert!(st.segments.is_empty());
+            assert_eq!(st.base, st.emitted);
+            assert_eq!(st.batch_sign, 0.0);
+            assert_eq!(st.quantum, 1);
+            assert_eq!(st.batch_magnitude, 0.0);
+            assert_eq!(st.legacy_residual, 0.0);
+            assert_eq!(st.cap_carry, 0.0);
+        }
+        // Residual stays inside one 120-unit quantum: whole-notch output is
+        // emitted on the quantum grid (no ±480 clamp debt here either).
+        assert!(
+            st.legacy_residual.abs() < 120.0 + 1e-9,
+            "whole-notch residual {} out of quantum at {now}",
+            st.legacy_residual
+        );
+        // Budget banking: unspent budget only accumulates while saving for a
+        // whole notch (bounded by one quantum + one frame of cap).
+        assert!(
+            (-1e-6..=120.0 + per_frame_cap + 1e-6).contains(&st.cap_carry),
+            "whole-notch carry {} out of bounds at {now}",
+            st.cap_carry
+        );
+        // Finished drain: tiny ring, whole-notch output only (possibly a 0
+        // banking frame), pending never grows and shrinks whenever a notch is
+        // emitted (so it reaches 0 within the frame budget).
+        if !st.segments.is_empty()
+            && st.segments.iter().all(|seg| seg.progress() >= 1.0)
+            && st.emitted != st.final_target
+        {
+            drain_steps += 1;
+            assert!(
+                st.segments.len() <= 2,
+                "drain ring len {} at {now}",
+                st.segments.len()
+            );
+        }
+        if after_last_event {
+            let pending = (st.final_target - st.emitted).abs();
+            if let Some(prev) = prev_pending {
+                assert!(
+                    pending <= prev,
+                    "pending grew at {now}: {prev} -> {pending}"
+                );
+            }
+            prev_pending = Some(pending);
+            if !engine.has_pending() {
+                drained = true;
+                break;
+            }
+        }
+    }
+    assert!(drained, "whole-notch capped burst did not drain");
+    assert!(
+        drain_steps > 10,
+        "whole-notch test must exercise the finished cap-drain tail, got {drain_steps}"
+    );
+    // Whole-notch events have `distance == 120 == quantum`, so every segment
+    // is a `short_legacy` one that finishes on its first step; overlapped
+    // compaction never needs more than the done-accumulator plus one new
+    // segment. The multi-frame drain tail is still a finished ring.
+    assert!(
+        max_len <= 2,
+        "whole-notch short segments should compact to <= 2, max len {max_len}"
+    );
+    assert_eq!(total, -1920, "16 whole notches preserved under the cap");
+    let st = &engine.axes[0];
+    assert!(st.segments.is_empty());
+    assert!(st.phys.is_none());
+    assert_eq!(st.emitted, st.final_target);
+    assert_eq!(st.base, st.emitted);
+    assert_eq!(st.batch_magnitude, 0.0);
+    assert_eq!(st.legacy_residual, 0.0);
+    assert_eq!(st.cap_carry, 0.0);
+    assert!(!engine.has_pending());
+}

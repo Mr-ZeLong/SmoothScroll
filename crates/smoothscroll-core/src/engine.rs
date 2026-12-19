@@ -85,6 +85,49 @@ impl Segment {
         let e = ease(self.easing, p, self.tail, self.animation_easing);
         q + (self.distance - q) * e
     }
+
+    /// Whether this segment can be dropped from the ring without changing any
+    /// future output ("finished and inert").
+    ///
+    /// A non-instant segment reaches `p == 1.0` on the step where
+    /// `elapsed_ms >= duration_ms` and stays there (`elapsed_ms` only grows).
+    /// At that point `legacy_e_prev` has just been set to `ease(..., p = 1.0)`,
+    /// which is the same value every later step recomputes, so the next
+    /// `delta = (e_new - e_prev) * rem / (1 - e_prev)` is a signed zero when
+    /// the `one_minus_old > 1e-12` branch is taken (ExponentialOut, whose
+    /// `e(1) < 1`). For the normalized curves (`e(1) == 1.0`), `one_minus_old`
+    /// is zero and the next step takes the `rem` branch, flushing any rounding
+    /// residual left in `legacy_rem`; the segment is only inert once that
+    /// residual is exactly zero. An inert segment's delta is therefore `±0.0`
+    /// on every later step, which is an exact identity when accumulated into
+    /// `legacy_delta` (it also leaves non-finite state untouched so oracle
+    /// edge cases cannot change).
+    ///
+    /// Instant segments are skipped by the delta loop entirely; they only
+    /// contribute `distance` (handoff `pulse_raw`) and the `any_instant` flag,
+    /// both preserved by compaction.
+    fn is_inert_finished(&self) -> bool {
+        if self.instant {
+            return true;
+        }
+        // NaN duration/elapsed never compares true and is never pruned.
+        let finished = self.elapsed_ms >= self.duration_ms && self.progress() >= 1.0;
+        if !finished {
+            return false;
+        }
+        // Only prune state whose future delta is provably a signed zero.
+        if !self.legacy_rem.is_finite() || !self.legacy_e_prev.is_finite() || !self.sign.is_finite()
+        {
+            return false;
+        }
+        if 1.0 - self.legacy_e_prev > 1e-12 {
+            // Future e_new equals legacy_e_prev: numerator is exactly 0.0.
+            true
+        } else {
+            // e(1) == 1.0: next step flushes `rem`; inert once it is zero.
+            self.legacy_rem == 0.0
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -574,6 +617,18 @@ impl PhysState {
 /// * Legacy/Pulse/whole-notch batches, and instant batches of any mode, live
 ///   in `segments` (`phys` is `None`; `final_target` is derived from
 ///   `base + batch_sign * flush_magnitude()`).
+///   Long rolling bursts are bounded by prefix-compacting finished, inert
+///   segments into a single synthetic done-segment after every ring step
+///   (`compact_finished_segments`): with a steady animation duration,
+///   `segments` never grows with the number of events in a burst, only with
+///   the segments still in flight (plus the done-accumulator and at most one
+///   newly finished leading segment). Finished segments that finish out of
+///   order behind an in-flight segment (only possible when the duration
+///   changes mid-batch) stay in place until the prefix reaches them, keeping
+///   the handoff distance order exact; they are still bounded by the
+///   in-flight window. Compaction never empties a non-empty ring, so the
+///   batch-open / speed-cap drain / `has_pending` meaning of
+///   `segments.is_empty()` is unchanged.
 /// * `reset_batch` (also called on `step_phys` completion) resets `phys`,
 ///   `segments` and the batch summary fields together, so an idle axis has
 ///   `emitted == final_target`, `phys.is_none()` and empty `segments`.
@@ -1284,6 +1339,64 @@ impl AxisState {
         (units * q) as i64
     }
 
+    /// Bound ring-mode segment growth during long uninterrupted rolling bursts
+    /// by folding the leading run of finished, inert segments into one
+    /// synthetic done-segment (see [`Segment::is_inert_finished`]).
+    ///
+    /// Equivalence with the unpruned list:
+    /// * Delta loop: inert segments contribute `±0.0` every later step, which
+    ///   leaves the left-to-right `legacy_delta` sum bit-identical.
+    /// * `all_finished` / `any_instant`: the synthetic segment reports `p == 1.0`
+    ///   and carries the OR of the folded segments' `instant` flag.
+    /// * Adaptive Pulse->Physics handoff `pulse_raw`: finished segments
+    ///   contribute `seg.distance` (and instant ones `distance` too). Folding
+    ///   only a *prefix*, in list order, and keeping the accumulator first
+    ///   preserves the exact left-to-right `f64` summation order; the extra
+    ///   `0.0 + total` from `Iterator::sum` is an identity for non-negative
+    ///   finite distances and NaN/inf propagate unchanged.
+    /// * Batch-open semantics: compaction keeps one segment in place, so the
+    ///   list is never emptied while the batch is open. A completed batch that
+    ///   is still draining under `max_speed_px_s` keeps its placeholder until
+    ///   `reset_batch` — the cap drain path (`all_finished`, geometric chunk,
+    ///   `batch_magnitude`) and `has_pending()`/`final_target` accounting are
+    ///   untouched.
+    ///
+    /// Only a prefix of length >= 2 is compacted: a single leading finished
+    /// segment is already bounded, and finished segments that sit behind an
+    /// in-flight segment are left in place so their handoff distance stays in
+    /// insertion order until the prefix reaches them.
+    fn compact_finished_segments(&mut self) {
+        let prefix = self
+            .segments
+            .iter()
+            .take_while(|seg| seg.is_inert_finished())
+            .count();
+        if prefix < 2 {
+            return;
+        }
+        let mut distance = 0.0;
+        let mut instant = false;
+        let mut sign = 0.0;
+        for seg in &self.segments[..prefix] {
+            distance += seg.distance;
+            instant |= seg.instant;
+            sign = seg.sign;
+        }
+        self.segments[0] = Segment {
+            elapsed_ms: 1.0,
+            duration_ms: 1.0,
+            legacy_rem: 0.0,
+            legacy_e_prev: 0.0,
+            distance,
+            sign,
+            easing: EasingMode::Linear,
+            tail: 0.0,
+            animation_easing: false,
+            instant,
+        };
+        self.segments.drain(1..prefix);
+    }
+
     /// Drop all pending motion and batch bookkeeping, leaving the axis idle at
     /// the emitted position. Used for opposite-direction cancellation, the
     /// coast brake and completed-batch cleanup (the state invariant).
@@ -1450,6 +1563,12 @@ impl AxisState {
                 all_finished = false;
             }
         }
+        // The delta loop has advanced every segment's state; finished inert
+        // segments can now be folded away without changing this step's
+        // `legacy_delta` / `all_finished` / `any_instant` locals or any future
+        // output. Keeps `segments` bounded by the in-flight window instead of
+        // the number of events in a long rolling burst.
+        self.compact_finished_segments();
 
         // Non-instant Physics/Adaptive batches are handled by `step_phys`
         // above; the ring path only sees legacy/Pulse/whole-notch segments

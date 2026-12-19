@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
+use crate::text::{normalize_exe_path, strip_verbatim};
 use crate::util::{from_wide, last_error_text, wide, wide_os, win32_error_text};
 use crate::SingleInstance;
 
@@ -149,17 +150,6 @@ fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String>
 // ---------------------------------------------------------------------------
 // Autostart
 // ---------------------------------------------------------------------------
-
-fn strip_verbatim(path: &str) -> String {
-    path.strip_prefix("\\\\?\\").unwrap_or(path).to_owned()
-}
-
-fn normalize_exe_path(raw: &str) -> String {
-    let trimmed = raw.trim().trim_matches('"').trim();
-    strip_verbatim(trimmed)
-        .replace('/', "\\")
-        .to_ascii_lowercase()
-}
 
 fn current_exe_for_registry() -> Option<String> {
     let path = std::env::current_exe().ok()?;
@@ -360,7 +350,7 @@ pub fn acquire_single_instance(name: &str) -> Option<SingleInstance> {
 /// only acts on it when `wParam` equals the cookie it was spawned with
 /// (`spawn_tray_with_cookie`), so a wrong cookie is delivered and ignored.
 fn post_tray_message(msg: u32, cookie: u64, instance: &str) -> bool {
-    let class_name = crate::tray::window_class(instance);
+    let class_name = crate::classify::window_class(instance);
     let class = wide(&class_name);
     // SAFETY: FindWindowW returns a borrowed window handle or null; no
     // allocation or ownership is transferred.
@@ -826,25 +816,5 @@ mod tests {
         allow_any_foreground();
         activate_raw_window(0, true);
         activate_raw_window(0, false);
-    }
-
-    #[test]
-    fn normalize_exe_path_handles_quotes_slashes_case_and_verbatim_prefix() {
-        let expected = r"c:\program files\smoothscroll\smoothscroll-native.exe";
-        assert_eq!(
-            normalize_exe_path(r#""C:\Program Files\SmoothScroll\smoothscroll-native.exe""#),
-            expected
-        );
-        assert_eq!(
-            normalize_exe_path("  C:/Program Files/SmoothScroll/smoothscroll-native.exe  "),
-            expected
-        );
-        assert_eq!(
-            normalize_exe_path(r"\\?\C:\PROGRAM FILES\SmoothScroll\SmoothScroll-Native.EXE"),
-            expected
-        );
-        // A verbatim prefix is stripped even without quotes/whitespace.
-        assert_eq!(strip_verbatim(r"\\?\C:\Apps\app.exe"), r"C:\Apps\app.exe");
-        assert_eq!(strip_verbatim(r"C:\Apps\app.exe"), r"C:\Apps\app.exe");
     }
 }

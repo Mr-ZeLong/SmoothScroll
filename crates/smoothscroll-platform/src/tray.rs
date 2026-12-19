@@ -30,11 +30,9 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::{BOOL, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
@@ -61,6 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_OVERLAPPED, WTS_SESSION_UNLOCK,
 };
 
+use crate::classify::{random_icon_id, window_class};
 use crate::util::{init_dpi_awareness, lock, register_window_class, wide, win32_error_text};
 use crate::{TrayEvent, TrayIcon};
 
@@ -78,57 +77,6 @@ const MAX_LEFT_CLICK_DELAY_MS: u32 = 2000;
 const LEFT_CLICK_MARGIN_MS: u32 = 15;
 /// `NOTIFY_FOR_THIS_SESSION` for `WTSRegisterSessionNotification`.
 const WTS_NOTIFY_FOR_THIS_SESSION: u32 = 0;
-
-/// Counter mixed into [`random_icon_id`] so two icons spawned in the same
-/// clock tick / process still differ.
-static ICON_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Window class for a tray instance: the default class when `instance` is
-/// empty, otherwise `SmoothScrollTrayHostNative_<instance>`.
-///
-/// `instance` is expected to be a short hex/config identifier from the app;
-/// characters outside ASCII alphanumeric / `_` / `-` are dropped and the suffix
-/// is capped at 64 chars so a bad config value cannot produce an invalid or
-/// oversized window class. An instance that sanitizes to empty falls back to
-/// the default class.
-pub(crate) fn window_class(instance: &str) -> String {
-    let suffix: String = instance
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-        .take(64)
-        .collect();
-    if suffix.is_empty() {
-        crate::TRAY_WINDOW_CLASS.to_owned()
-    } else {
-        format!("{}_{}", crate::TRAY_WINDOW_CLASS, suffix)
-    }
-}
-
-/// Per-launch random non-zero tray icon id (`NOTIFYICONDATA.uID`).
-///
-/// Seeded from the wall clock (nanos), process id and a monotonic counter, then
-/// mixed with splitmix64 so icons in one process/launch differ; never zero.
-/// Used both as the shell icon id and as the value the classic callback
-/// carries in `wParam` (mismatches are ignored).
-fn random_icon_id() -> u32 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let counter = ICON_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut x =
-        nanos ^ ((std::process::id() as u64) << 32) ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^= x >> 31;
-    let id = (x as u32) ^ ((x >> 32) as u32);
-    if id == 0 {
-        1
-    } else {
-        id
-    }
-}
 
 type WtsRegisterSessionFn = unsafe extern "system" fn(HWND, u32) -> i32;
 type WtsUnregisterSessionFn = unsafe extern "system" fn(HWND) -> i32;
@@ -424,11 +372,12 @@ fn create_tray_icon(rgba: &[u8], size: u32) -> (HICON, bool) {
 
 /// Best-effort event send from the tray thread (receiver gone = ignored).
 fn send_tray_event(event: TrayEvent) {
-    TRAY_STATE.with(|cell| {
+    let _ = TRAY_STATE.with(|cell| {
         if let Some(state) = cell.borrow().as_ref() {
             let _ = state.events.send(event);
         }
     });
+    crate::signal_main_wake();
 }
 
 /// `catch_unwind` wrapper: a panic inside the tray window proc must never unwind
@@ -457,6 +406,7 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     // different (or missing) cookie; cookie 0 accepts only 0.
                     if wparam.0 as u64 == state.cookie {
                         let _ = state.events.send(TrayEvent::OpenSettings);
+                        crate::signal_main_wake();
                     }
                 }
             });
@@ -467,6 +417,7 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 if let Some(state) = cell.borrow().as_ref() {
                     if wparam.0 as u64 == state.cookie {
                         let _ = state.events.send(TrayEvent::Quit);
+                        crate::signal_main_wake();
                     }
                 }
             });
@@ -503,6 +454,7 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         let _ = KillTimer(Some(state_hwnd), TIMER_LEFT_CLICK);
                     }
                     let _ = events.send(TrayEvent::LeftClick);
+                    crate::signal_main_wake();
                 }
                 return LRESULT(0);
             }
@@ -607,6 +559,7 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         let _ = KillTimer(Some(state.hwnd), TIMER_LEFT_CLICK);
                     }
                     let _ = state.events.send(TrayEvent::LeftDoubleClick);
+                    crate::signal_main_wake();
                 }
                 WM_RBUTTONUP => {
                     let mut pt = POINT::default();
@@ -617,6 +570,7 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     let _ = state
                         .events
                         .send(TrayEvent::RightClick { x: pt.x, y: pt.y });
+                    crate::signal_main_wake();
                 }
                 _ => {}
             }
@@ -655,6 +609,7 @@ fn run_tray_thread(
             Ok(h) => h,
             Err(e) => {
                 let _ = ready_tx.send(Err(format!("GetModuleHandleW failed: {}", e.message())));
+                crate::signal_main_wake();
                 return;
             }
         };
@@ -671,6 +626,7 @@ fn run_tray_thread(
         };
         if let Err(e) = register_window_class(&wc) {
             let _ = ready_tx.send(Err(e));
+            crate::signal_main_wake();
             return;
         }
         let hwnd = match CreateWindowExW(
@@ -691,6 +647,7 @@ fn run_tray_thread(
             Ok(_) => {
                 let _ =
                     ready_tx.send(Err("CreateWindowExW returned NULL for tray host".to_owned()));
+                crate::signal_main_wake();
                 return;
             }
             Err(e) => {
@@ -698,6 +655,7 @@ fn run_tray_thread(
                     "CreateWindowExW(tray host) failed: {}",
                     e.message()
                 )));
+                crate::signal_main_wake();
                 return;
             }
         };
@@ -710,6 +668,7 @@ fn run_tray_thread(
             }
             let _ = DestroyWindow(hwnd);
             let _ = ready_tx.send(Err(e));
+            crate::signal_main_wake();
             return;
         }
 
@@ -744,6 +703,7 @@ fn run_tray_thread(
             }
             return;
         }
+        crate::signal_main_wake();
 
         let mut msg = MSG::default();
         loop {
@@ -896,45 +856,5 @@ pub(crate) fn stop_tray(icon: &mut TrayIcon) {
 impl Drop for TrayIcon {
     fn drop(&mut self) {
         stop_tray(self);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-
-    #[test]
-    fn window_class_names_default_or_sanitized_instance() {
-        // Empty/fully-invalid instances fall back to the default class.
-        assert_eq!(window_class(""), crate::TRAY_WINDOW_CLASS);
-        assert_eq!(window_class(".."), crate::TRAY_WINDOW_CLASS);
-        assert_eq!(window_class("配置 /"), crate::TRAY_WINDOW_CLASS);
-
-        // Hex config ids pass through; invalid characters are dropped.
-        assert_eq!(
-            window_class("prb1234a"),
-            "SmoothScrollTrayHostNative_prb1234a"
-        );
-        assert_eq!(
-            window_class("A-b_9/../x y"),
-            "SmoothScrollTrayHostNative_A-b_9xy"
-        );
-
-        // The suffix is capped at 64 chars (class name stays well below 256).
-        let long = "x".repeat(100);
-        let class = window_class(&long);
-        assert_eq!(
-            class,
-            format!("SmoothScrollTrayHostNative_{}", "x".repeat(64))
-        );
-        assert_eq!(class.len(), crate::TRAY_WINDOW_CLASS.len() + 1 + 64);
-    }
-
-    #[test]
-    fn random_icon_ids_are_nonzero_and_distinct() {
-        let ids: HashSet<u32> = (0..64).map(|_| random_icon_id()).collect();
-        assert_eq!(ids.len(), 64, "icon ids must be distinct: {ids:?}");
-        assert!(!ids.contains(&0), "icon id 0 is reserved/invalid");
     }
 }

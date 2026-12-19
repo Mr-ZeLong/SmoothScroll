@@ -174,6 +174,7 @@ fn hotkey_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         let _ = state.events.send(());
                     }
                 });
+                crate::signal_main_wake();
             }
             return LRESULT(0);
         }
@@ -225,6 +226,7 @@ fn run_hotkey_thread(events: Sender<()>, ready_tx: mpsc::Sender<Result<(u32, isi
             Ok(h) => h,
             Err(e) => {
                 let _ = ready_tx.send(Err(format!("GetModuleHandleW failed: {}", e.message())));
+                crate::signal_main_wake();
                 return;
             }
         };
@@ -240,6 +242,7 @@ fn run_hotkey_thread(events: Sender<()>, ready_tx: mpsc::Sender<Result<(u32, isi
         };
         if let Err(e) = register_window_class(&wc) {
             let _ = ready_tx.send(Err(e));
+            crate::signal_main_wake();
             return;
         }
         let hwnd = match CreateWindowExW(
@@ -261,6 +264,7 @@ fn run_hotkey_thread(events: Sender<()>, ready_tx: mpsc::Sender<Result<(u32, isi
                 let _ = ready_tx.send(Err(
                     "CreateWindowExW returned NULL for hotkey host".to_owned()
                 ));
+                crate::signal_main_wake();
                 return;
             }
             Err(e) => {
@@ -268,6 +272,7 @@ fn run_hotkey_thread(events: Sender<()>, ready_tx: mpsc::Sender<Result<(u32, isi
                     "CreateWindowExW(hotkey host) failed: {}",
                     e.message()
                 )));
+                crate::signal_main_wake();
                 return;
             }
         };
@@ -290,6 +295,7 @@ fn run_hotkey_thread(events: Sender<()>, ready_tx: mpsc::Sender<Result<(u32, isi
             }
             return;
         }
+        crate::signal_main_wake();
 
         let mut msg = MSG::default();
         loop {

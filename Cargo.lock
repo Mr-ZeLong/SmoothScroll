@@ -1843,8 +1843,6 @@ dependencies = [
 name = "smoothscroll-platform"
 version = "2.0.0"
 dependencies = [
- "serde",
- "serde_json",
  "smoothscroll-core",
  "windows",
 ]

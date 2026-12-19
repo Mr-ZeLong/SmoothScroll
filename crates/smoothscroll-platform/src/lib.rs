@@ -22,24 +22,52 @@
 //!   icon/unregisters the hotkey/joins the thread/close the mutex. The lock
 //!   guards [`NamedMutex`] and [`FileLock`] are `Drop`-safe too; a
 //!   [`NamedMutex`] must be dropped on the thread that acquired it.
-#![cfg(windows)]
+//! * Tray/hotkey threads call [`signal_main_wake`] after enqueueing their
+//!   channel events so the runtime can block on a [`WakeEvent`] instead of
+//!   polling; see [`set_main_wake`].
 
+// The crate is cfg-free at the root: pure helper modules are always compiled so
+// `cargo test -p smoothscroll-platform --lib` runs on a Linux host as well as on
+// Windows, while Win32-specific modules/items are gated with `#[cfg(windows)]`.
+// On the host build only the pure helpers are unused outside tests.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+// Always-compiled pure helpers (no Win32 dependency).
+mod classify;
+mod device_key;
+mod text;
+
+#[cfg(windows)]
 mod apps;
+#[cfg(windows)]
 mod hooks;
+#[cfg(windows)]
 mod hotkey;
+#[cfg(windows)]
 mod input;
+#[cfg(windows)]
 mod pacer;
-pub use pacer::PacerWake;
+#[cfg(windows)]
 mod system;
+#[cfg(windows)]
 mod tray;
+#[cfg(windows)]
 mod util;
+#[cfg(windows)]
+mod wake;
+
+#[cfg(windows)]
+pub use pacer::PacerWake;
+#[cfg(windows)]
+pub use wake::{set_main_wake, signal_main_wake, WakeEvent};
 
 use smoothscroll_core::routing::{Axis, Modifiers};
-use std::path::Path;
-use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+#[cfg(windows)]
+use std::{
+    path::Path,
+    sync::{atomic::AtomicBool, mpsc::Receiver, Arc, Mutex},
+    thread::JoinHandle,
+};
 
 /// ExtraInfo marker written into our own injected wheel events so the low-level
 /// hook can ignore them.
@@ -170,12 +198,14 @@ pub enum PacerMode {
     Timer,
 }
 
+#[cfg(windows)]
 /// Handle to the low-level mouse hook thread. Dropping/unhooking stops it.
 pub struct MouseHook {
     pub(crate) thread_id: u32,
     pub(crate) join: Option<JoinHandle<()>>,
 }
 
+#[cfg(windows)]
 pub struct TrayIcon {
     pub(crate) hwnd: isize,
     pub(crate) thread_id: u32,
@@ -188,12 +218,14 @@ pub struct TrayIcon {
     pub(crate) join: Option<JoinHandle<()>>,
 }
 
+#[cfg(windows)]
 pub struct HotkeyService {
     pub(crate) hwnd: isize,
     pub(crate) thread_id: u32,
     pub(crate) join: Option<JoinHandle<()>>,
 }
 
+#[cfg(windows)]
 pub struct Pacer {
     pub(crate) stop_event: isize,
     /// Manual-reset event signalled by the pacer thread as its last action;
@@ -205,6 +237,7 @@ pub struct Pacer {
     pub(crate) join: Option<JoinHandle<()>>,
 }
 
+#[cfg(windows)]
 pub struct SingleInstance {
     pub(crate) handle: isize,
 }
@@ -213,59 +246,71 @@ pub struct SingleInstance {
 // System / app / monitor queries
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 /// Monotonic milliseconds since boot (GetTickCount64).
 pub fn monotonic_ms() -> u64 {
     system::monotonic_ms()
 }
 
+#[cfg(windows)]
 /// Local date as `YYYY-MM-DD`.
 pub fn local_date_string() -> String {
     system::local_date_string()
 }
 
+#[cfg(windows)]
 /// Current display refresh rate of the primary monitor (fallback 60).
 pub fn primary_refresh_hz() -> u32 {
     apps::primary_refresh_hz()
 }
 
+#[cfg(windows)]
 /// Current display refresh rate of the monitor under the cursor (fallback primary).
 pub fn cursor_refresh_hz() -> u32 {
     apps::cursor_refresh_hz()
 }
 
+#[cfg(windows)]
 pub fn list_monitors() -> Vec<MonitorInfo> {
     apps::list_monitors()
 }
 
+#[cfg(windows)]
 /// Resolve the app/window under the cursor.
 pub fn app_under_cursor() -> Option<AppTarget> {
     apps::app_under_cursor()
 }
 
+#[cfg(windows)]
 /// Resolve the current foreground window/app.
 pub fn foreground_app() -> Option<AppTarget> {
     apps::foreground_app()
 }
 
+#[cfg(windows)]
 /// Resolve an arbitrary HWND (root window under cursor).
 pub fn app_from_hwnd(hwnd: isize) -> Option<AppTarget> {
     apps::app_from_hwnd(hwnd)
 }
 
+#[cfg(windows)]
 pub fn cursor_position() -> (i32, i32) {
     apps::cursor_position()
 }
 
+#[cfg(windows)]
 /// Running user-facing apps for pickers (excludes system processes and duplicates).
 pub fn list_running_apps() -> Vec<RunningApp> {
     apps::list_running_apps()
 }
 
+#[cfg(windows)]
 /// Scroll-capable input devices (mice/touchpads) for Device Profiles.
 pub fn list_input_devices() -> Vec<InputDevice> {
     input::list_input_devices()
 }
 
+#[cfg(windows)]
 /// OS "reduce motion"/animation disabled preference.
 pub fn is_os_reduce_motion() -> bool {
     system::is_os_reduce_motion()
@@ -275,31 +320,37 @@ pub fn is_os_reduce_motion() -> bool {
 // Autostart, shell, single instance
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 /// True when `HKCU\...\Run\SmoothScroll` points at the current executable.
 pub fn autostart_enabled() -> bool {
     system::autostart_enabled()
 }
 
+#[cfg(windows)]
 /// Raw `HKCU\...\Run\SmoothScroll` value, if present.
 pub fn autostart_entry() -> Option<String> {
     system::autostart_entry()
 }
 
+#[cfg(windows)]
 /// Enable/disable launch at login for the current executable.
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
     system::set_autostart(enabled)
 }
 
+#[cfg(windows)]
 /// Open a folder in Explorer (creating it when missing).
 pub fn open_folder(path: &Path) -> Result<(), String> {
     system::open_folder(path)
 }
 
+#[cfg(windows)]
 /// Open a URL with the default browser.
 pub fn open_url(url: &str) -> Result<(), String> {
     system::open_url(url)
 }
 
+#[cfg(windows)]
 /// Acquire a named single-instance lock. Returns `None` when another instance
 /// already owns it; in that case the caller should call
 /// [`signal_existing_instance`] and exit.
@@ -307,6 +358,7 @@ pub fn acquire_single_instance(name: &str) -> Option<SingleInstance> {
     system::acquire_single_instance(name)
 }
 
+#[cfg(windows)]
 /// Ask the already-running instance to show settings, authenticating with the
 /// per-launch `cookie` (`spawn_tray_with_cookie`). Returns true when a tray
 /// host window was found and the message was posted; the host ignores the post
@@ -315,6 +367,7 @@ pub fn signal_existing_instance_with_cookie(cookie: u64) -> bool {
     system::signal_existing_instance_with_cookie(cookie)
 }
 
+#[cfg(windows)]
 /// Like [`signal_existing_instance_with_cookie`], but addresses the tray host
 /// for `instance` (`SmoothScrollTrayHostNative_<instance>`; `""` = default
 /// class). Use this when runtimes are isolated by config directory.
@@ -322,6 +375,7 @@ pub fn signal_existing_instance_with_cookie_and_instance(cookie: u64, instance: 
     system::signal_existing_instance_with_cookie_and_instance(cookie, instance)
 }
 
+#[cfg(windows)]
 /// Ask the running tray host to quit gracefully, authenticating with the
 /// per-launch `cookie`. Used by the on-demand UI child process when the user
 /// chooses "Quit SmoothScroll" in the tray panel. Returns true when a tray host
@@ -330,24 +384,28 @@ pub fn signal_runtime_quit_with_cookie(cookie: u64) -> bool {
     system::signal_runtime_quit_with_cookie(cookie)
 }
 
+#[cfg(windows)]
 /// Like [`signal_runtime_quit_with_cookie`], but addresses the tray host for
 /// `instance` (`SmoothScrollTrayHostNative_<instance>`; `""` = default class).
 pub fn signal_runtime_quit_with_cookie_and_instance(cookie: u64, instance: &str) -> bool {
     system::signal_runtime_quit_with_cookie_and_instance(cookie, instance)
 }
 
+#[cfg(windows)]
 /// Legacy cookie-0 wrapper: only reaches a tray host spawned with `spawn_tray`
 /// (cookie 0). Returns true if a tray host window was found and posted to.
 pub fn signal_existing_instance() -> bool {
     system::signal_existing_instance()
 }
 
+#[cfg(windows)]
 /// Legacy cookie-0 wrapper: only reaches a tray host spawned with `spawn_tray`
 /// (cookie 0).
 pub fn signal_runtime_quit() -> bool {
     system::signal_runtime_quit()
 }
 
+#[cfg(windows)]
 impl SingleInstance {
     /// Release the lock explicitly (equivalent to dropping the value).
     pub fn release(self) {}
@@ -359,6 +417,7 @@ impl SingleInstance {
 
 // The implementations (and their detailed docs) live in `system`; re-export
 // them at the crate root so app/runtime code uses `smoothscroll_platform::*`.
+#[cfg(windows)]
 pub use system::{
     acquire_file_lock, acquire_named_mutex, activate_raw_window, allow_any_foreground,
     process_alive, FileLock, NamedMutex, NamedMutexLock,
@@ -368,6 +427,7 @@ pub use system::{
 // Mouse hook + wheel emission
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 /// Install a WH_MOUSE_LL hook on a dedicated thread with a message loop.
 ///
 /// `on_event` runs on the hook thread and MUST return quickly. Return `true` to
@@ -397,6 +457,7 @@ where
     hooks::spawn_mouse_hook(on_event)
 }
 
+#[cfg(windows)]
 impl MouseHook {
     /// Unhook, stop the thread and join it. Dropping has the same effect.
     pub fn stop(mut self) {
@@ -404,6 +465,7 @@ impl MouseHook {
     }
 }
 
+#[cfg(windows)]
 /// Process-wide count of low-level mouse hook callback invocations.
 ///
 /// Incremented for every mouse event the hook sees — movement, buttons, wheel,
@@ -417,6 +479,7 @@ pub fn hook_event_count() -> u64 {
     hooks::hook_event_count()
 }
 
+#[cfg(windows)]
 /// Count of hook callbacks whose target resolution + user callback took at
 /// least 50 ms (process-wide, monotonic; not reset on hook reinstall).
 ///
@@ -428,6 +491,7 @@ pub fn hook_slow_callback_count() -> u64 {
     hooks::hook_slow_callback_count()
 }
 
+#[cfg(windows)]
 /// All-time maximum observed hook callback duration (target resolution + user
 /// callback) in whole milliseconds. Process-wide, monotonic. `0` means every
 /// callback so far completed in under 1 ms.
@@ -435,6 +499,7 @@ pub fn hook_max_callback_ms() -> u32 {
     hooks::hook_max_callback_ms()
 }
 
+#[cfg(windows)]
 /// Round-trip liveness probe for the low-level mouse hook.
 ///
 /// Sends a marker wheel carrying [`WHEEL_MARKER`] at the cursor and returns
@@ -454,12 +519,14 @@ pub fn probe_mouse_hook_alive() -> bool {
     hooks::probe_mouse_hook_alive()
 }
 
+#[cfg(windows)]
 /// Inject a wheel event at the current cursor position with `SendInput`.
 /// Uses `WHEEL_MARKER` in `dwExtraInfo`. Returns true on success.
 pub fn emit_wheel(axis: Axis, delta: i32) -> bool {
     hooks::emit_wheel(axis, delta)
 }
 
+#[cfg(windows)]
 /// Alternative delivery: post WM_MOUSEWHEEL / WM_MOUSEHWHEEL directly to an
 /// HWND. Used only as a fallback for targets where SendInput is ignored.
 pub fn emit_wheel_post(hwnd: isize, axis: Axis, delta: i32) -> bool {
@@ -470,6 +537,7 @@ pub fn emit_wheel_post(hwnd: isize, axis: Axis, delta: i32) -> bool {
 // Tray icon + hotkey + pacer
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 /// Create the notification-area icon on a dedicated thread with the legacy
 /// cookie 0. A tray host spawned this way accepts only
 /// `TRAY_SHOW_SETTINGS_MESSAGE`/`TRAY_QUIT_MESSAGE` posts whose `wParam == 0`
@@ -484,6 +552,7 @@ pub fn spawn_tray(
     tray::spawn_tray(icon_rgba, size, tooltip)
 }
 
+#[cfg(windows)]
 /// Create the notification-area icon on a dedicated thread with a per-launch
 /// `cookie`.
 ///
@@ -503,6 +572,7 @@ pub fn spawn_tray_with_cookie(
     tray::spawn_tray_with_cookie(icon_rgba, size, tooltip, cookie)
 }
 
+#[cfg(windows)]
 /// Create the notification-area icon on a dedicated thread for a specific
 /// `instance`, with a per-launch `cookie` and a random per-launch icon id.
 ///
@@ -523,6 +593,7 @@ pub fn spawn_tray_with_cookie_and_instance(
     tray::spawn_tray_with_cookie_and_instance(icon_rgba, size, tooltip, cookie, instance)
 }
 
+#[cfg(windows)]
 impl TrayIcon {
     /// Random per-launch non-zero tray icon id (`NOTIFYICONDATA.uID`). Classic
     /// tray callback messages carry this id in `wParam`; the tray host ignores
@@ -545,6 +616,7 @@ impl TrayIcon {
     }
 }
 
+#[cfg(windows)]
 /// Start the global hotkey thread. The service is always returned; call
 /// [`HotkeyService::set`] to register the configured accelerator and surface
 /// registration errors (already in use, invalid, etc.).
@@ -552,6 +624,7 @@ pub fn spawn_hotkey() -> (HotkeyService, Receiver<()>) {
     hotkey::spawn_hotkey()
 }
 
+#[cfg(windows)]
 impl HotkeyService {
     /// Register (or replace) the global accelerator, e.g. `Ctrl+Alt+S`.
     ///
@@ -572,6 +645,7 @@ impl HotkeyService {
     }
 }
 
+#[cfg(windows)]
 /// Spawn a pacing thread calling `on_tick` at the display cadence. In
 /// `Compositor` mode it waits on the DWM compositor (`DwmFlush`), falling back
 /// to a high-resolution timer automatically when unavailable.
@@ -600,6 +674,7 @@ where
     pacer::spawn_pacer(mode, refresh_hz, active, wake, on_tick)
 }
 
+#[cfg(windows)]
 impl Pacer {
     /// Signal the pacer to stop and join the thread. Dropping has the same
     /// effect. Returns within a frame (compositor mode) or a few ms (timer); if

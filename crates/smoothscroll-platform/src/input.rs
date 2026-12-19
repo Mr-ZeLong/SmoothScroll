@@ -36,6 +36,7 @@ use windows::Win32::UI::Input::{
     RIM_TYPEHID, RIM_TYPEMOUSE,
 };
 
+use crate::device_key::{hardware_prefix, key_from_vid_pid, parse_vid_pid, sanitize_key_part};
 use crate::util::{from_wide, lock};
 use crate::InputDevice;
 
@@ -95,73 +96,6 @@ struct RawDevice {
 // ---------------------------------------------------------------------------
 // Keys / paths
 // ---------------------------------------------------------------------------
-
-fn sanitize_key_part(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        } else if !out.ends_with('_') {
-            out.push('_');
-        }
-    }
-    out.trim_matches('_').to_owned()
-}
-
-/// Parse a hex run after `token` (4-8 digits) out of a lowercased path.
-fn parse_hex_after(haystack: &str, token: &str) -> Option<u32> {
-    let start = haystack.find(token)? + token.len();
-    let rest = &haystack[start..];
-    let mut digits = String::with_capacity(8);
-    for ch in rest.chars() {
-        if ch.is_ascii_hexdigit() && digits.len() < 8 {
-            digits.push(ch);
-        } else {
-            break;
-        }
-    }
-    if digits.len() < 4 {
-        return None;
-    }
-    u32::from_str_radix(&digits, 16).ok()
-}
-
-/// Parse `vid_xxxx&pid_yyyy` (or Bluetooth-style `VID&010c45_PID&fefe`) from a
-/// Raw Input device path. IDs are kept as u32 so 24-bit Bluetooth device IDs
-/// survive; USB IDs format as 4 lowercase hex digits.
-fn parse_vid_pid(path: &str) -> Option<(u32, u32)> {
-    let lower = path.to_ascii_lowercase();
-    let vid = parse_hex_after(&lower, "vid_").or_else(|| parse_hex_after(&lower, "vid&"))?;
-    let pid = parse_hex_after(&lower, "pid_").or_else(|| parse_hex_after(&lower, "pid&"))?;
-    Some((vid, pid))
-}
-
-fn key_from_vid_pid(vid: u32, pid: u32) -> String {
-    format!("vid_{vid:04x}&pid_{pid:04x}")
-}
-
-/// Hardware-id component of a HID device interface path, normalised so that
-/// sibling top-level collections of the same physical device match:
-/// `\\?\HID#GXTP7863&Col02#...` -> `gxtp7863`,
-/// `\\?\HID#VID_362D&PID_D107&MI_00#...` -> `vid_362d&pid_d107`.
-fn hardware_prefix(path: &str) -> Option<String> {
-    let lower = path.to_ascii_lowercase();
-    let after = lower.split("hid#").nth(1)?;
-    let hwid = after.split('#').next()?;
-    if hwid.is_empty() {
-        return None;
-    }
-    let parts: Vec<&str> = hwid
-        .split('&')
-        .filter(|p| !(p.starts_with("col") || p.starts_with("mi_")))
-        .collect();
-    let joined = parts.join("&");
-    if joined.is_empty() {
-        None
-    } else {
-        Some(joined)
-    }
-}
 
 fn transport_from_path(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();

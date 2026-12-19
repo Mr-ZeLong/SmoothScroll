@@ -8,8 +8,6 @@ description = "Windows platform layer: hooks, wheel emission, tray, hotkeys, pac
 
 [dependencies]
 smoothscroll-core.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

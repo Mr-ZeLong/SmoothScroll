@@ -18,12 +18,17 @@ use smoothscroll_core::settings::{
 use smoothscroll_platform as platform;
 use smoothscroll_platform::RunningApp;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::theme::{bold_font, regular_font};
 use super::widgets as w;
 use super::{file_mtime, SmoothApp, ToastKind};
-use crate::shared::{Tab, UiEvent};
+use crate::shared::Tab;
+
+/// Short settings-lock wait for explicit unlock/reset actions so the frame
+/// thread never stalls for the full 5 s startup budget; on timeout the user gets
+/// an error toast and can retry.
+const DIALOG_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 
 // ---------------------------------------------------------------------------
 // Onboarding
@@ -492,7 +497,16 @@ impl SmoothApp {
             (inner.settings.clone(), inner.config_dir.clone())
         };
         let paths = crate::config::AppPaths::resolve(Some(config_dir.to_string_lossy().as_ref()));
-        let _guard = crate::config::SettingsLock::acquire(&paths.config_dir);
+        let Some(_guard) =
+            crate::config::SettingsLock::acquire_timeout(&paths.config_dir, DIALOG_LOCK_TIMEOUT)
+        else {
+            let msg = self.tf(
+                "native.unlock_fail",
+                &[("error", "settings lock is busy; try again")],
+            );
+            self.push_toast(msg, ToastKind::Error);
+            return;
+        };
         match crate::config::save_settings(&paths.settings, &settings) {
             Ok(()) => {
                 {
@@ -506,7 +520,6 @@ impl SmoothApp {
                 self.client_save_failures = 0;
                 self.client_dirty_since = None;
                 self.client_retry_at = None;
-                let _ = self.tx.send(UiEvent::SettingsChanged);
                 self.push_toast(self.t("native.unlocked"), ToastKind::Ok);
             }
             Err(err) => {
@@ -520,14 +533,19 @@ impl SmoothApp {
         let config_dir = self.shared.lock().config_dir.clone();
         let paths = crate::config::AppPaths::resolve(Some(config_dir.to_string_lossy().as_ref()));
         let mut fresh = AppSettings::default();
+        // Keep the user's language where possible.
         fresh.language = self.language.clone();
         fresh.onboarding_completed_at = Some(SmoothApp::now_unix_ms());
-        // Keep the user's language where possible.
-        let locked = {
-            let inner = self.shared.lock();
-            inner.write_lock.clone()
+        let Some(_guard) =
+            crate::config::SettingsLock::acquire_timeout(&paths.config_dir, DIALOG_LOCK_TIMEOUT)
+        else {
+            let msg = self.tf(
+                "native.unlock_fail",
+                &[("error", "settings lock is busy; try again")],
+            );
+            self.push_toast(msg, ToastKind::Error);
+            return;
         };
-        let _guard = crate::config::SettingsLock::acquire(&paths.config_dir);
         match crate::config::save_settings(&paths.settings, &fresh) {
             Ok(()) => {
                 {
@@ -541,7 +559,6 @@ impl SmoothApp {
                 self.client_save_failures = 0;
                 self.client_dirty_since = None;
                 self.client_retry_at = None;
-                let _ = self.tx.send(UiEvent::SettingsChanged);
                 self.push_toast(self.t("native.unlocked"), ToastKind::Ok);
             }
             Err(err) => {
@@ -549,7 +566,6 @@ impl SmoothApp {
                 self.push_toast(msg, ToastKind::Error);
             }
         }
-        let _ = locked;
     }
 
     pub fn dismiss_onboarding(&mut self) {
@@ -670,11 +686,10 @@ impl SmoothApp {
         let p = self.p;
         let settings = self.settings();
         let id = egui::Id::unique("onboarding_scroll_card");
-        let (rect, resp) =
+        let (rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 150.0), Sense::hover());
         let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-        let response = ui.interact(rect, id, Sense::hover());
-        let _ = (resp, response);
+        let _ = ui.interact(rect, id, Sense::hover());
         let mut scroll_px = scroll;
         if let Some(state) = self.onboarding.as_mut() {
             if scroll_px.abs() > 0.01 {
@@ -1654,7 +1669,7 @@ impl SmoothApp {
                         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     }
                 }
-                crate::config::export_settings(&path, &settings).map_err(|e| e.to_string())
+                crate::config::save_settings(&path, &settings).map_err(|e| e.to_string())
             })();
             match res {
                 Ok(()) => {

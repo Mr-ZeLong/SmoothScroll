@@ -4,10 +4,13 @@
 
 use serde::{Deserialize, Serialize};
 use smoothscroll_core::settings::{AppSettings, CURRENT_SCHEMA_VERSION};
+use smoothscroll_platform as platform;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Rotate the runtime log once it reaches this size; keep the last
 /// [`LOG_ROTATIONS`] generations as `smoothscroll.log.1` … `.3`.
@@ -173,46 +176,95 @@ pub fn load_settings(path: &Path, log_paths: &AppPaths) -> LoadedSettings {
     }
 }
 
-/// Reload settings while the runtime/UI is polling the file. Returns `None`
-/// when the file is missing or still unreadable after retries (e.g. a
-/// concurrent replacement/AV lock): callers keep their current in-memory
-/// settings and retry on the next poll instead of adopting fresh defaults or
-/// latching a corrupt write-lock. A parse error is retried once after a short
-/// delay (an external editor may be rewriting the file in place), then still
-/// returns the backed-up corrupt-lock result so the UI can surface recovery.
-/// Non-UTF8 payloads are treated as corrupt immediately.
-pub fn load_settings_for_poll(path: &Path, log_paths: &AppPaths) -> Option<LoadedSettings> {
-    const PARTIAL_WRITE_RETRY_MS: u64 = 40;
-    let now = unix_now();
-    let mut last_parse_err = None;
-    for attempt in 0..2 {
-        match read_settings_text(path) {
-            Ok(Some(text)) => match serde_json::from_str::<AppSettings>(&text) {
-                Ok(settings) => return Some(interpret_parsed(path, Ok(settings), log_paths, now)),
-                Err(err) => {
-                    last_parse_err = Some(err);
-                    if attempt == 0 {
-                        std::thread::sleep(Duration::from_millis(PARTIAL_WRITE_RETRY_MS));
-                    }
-                }
-            },
-            Ok(None) => return None,
-            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-                // Non-UTF8 bytes: not transient, treat as corrupt right away.
-                return Some(corrupt_result(
-                    path,
-                    log_paths,
-                    now,
-                    "corrupt",
-                    &format!("settings parse failed: {err}"),
-                ));
-            }
-            // Transient sharing/access race: keep current state, retry next poll.
-            Err(_) => return None,
-        }
+/// Identity of a settings file that last failed to load, used to confirm
+/// persistent corruption across poll ticks without sleeping or backing up a
+/// half-written file on first sight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PollFailureKey {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+static POLL_FAILURES: LazyLock<Mutex<HashMap<PathBuf, PollFailureKey>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Remember that `path` failed to load at its current `(mtime, len)`. Returns
+/// `true` only when the same unchanged file already failed on an earlier poll
+/// tick, i.e. corruption is confirmed and a backup may be written. A changed
+/// file or a successful load resets the remembered failure.
+fn poll_failure_confirmed(path: &Path) -> bool {
+    let Some(key) = fs::metadata(path).ok().map(|meta| PollFailureKey {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    }) else {
+        clear_poll_failure(path);
+        return false;
+    };
+    let mut failures = POLL_FAILURES.lock().unwrap_or_else(|p| p.into_inner());
+    if failures.get(path) == Some(&key) {
+        failures.remove(path);
+        true
+    } else {
+        failures.insert(path.to_path_buf(), key);
+        false
     }
-    let err = last_parse_err?;
-    Some(interpret_parsed(path, Err(err), log_paths, now))
+}
+
+fn clear_poll_failure(path: &Path) {
+    POLL_FAILURES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(path);
+}
+
+/// Reload settings while the runtime/UI is polling the file.
+///
+/// This path never sleeps, retries reads, or writes a backup on the first bad
+/// sighting (so a half-written or still-being-flushed file cannot cause backup
+/// churn or a spurious write-lock). Missing files, transient read errors and
+/// first parse/non-UTF8 failures return `None`: callers keep their current
+/// in-memory settings and retry on the next poll tick instead of adopting
+/// fresh defaults or latching a corrupt write-lock.
+///
+/// If a later tick sees the same unchanged file (`mtime` + length) still
+/// unparsable, corruption is confirmed: one backup is written and the
+/// backed-up corrupt-lock result is returned so the UI can surface recovery.
+/// Non-UTF8 payloads follow the same two-tick rule. Startup
+/// [`load_settings`] keeps its bounded read retries and immediate backup.
+pub fn load_settings_for_poll(path: &Path, log_paths: &AppPaths) -> Option<LoadedSettings> {
+    let now = unix_now();
+    match read_settings_text_once(path) {
+        Ok(Some(text)) => match serde_json::from_str::<AppSettings>(&text) {
+            Ok(settings) => {
+                clear_poll_failure(path);
+                Some(interpret_parsed(path, Ok(settings), log_paths, now))
+            }
+            Err(err) => {
+                if !poll_failure_confirmed(path) {
+                    return None;
+                }
+                Some(interpret_parsed(path, Err(err), log_paths, now))
+            }
+        },
+        Ok(None) => {
+            clear_poll_failure(path);
+            None
+        }
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            if !poll_failure_confirmed(path) {
+                return None;
+            }
+            Some(corrupt_result(
+                path,
+                log_paths,
+                now,
+                "corrupt",
+                &format!("settings parse failed: {err}"),
+            ))
+        }
+        // Transient sharing/access race: keep current state, retry next poll.
+        Err(_) => None,
+    }
 }
 
 fn unix_now() -> u64 {
@@ -240,6 +292,16 @@ fn read_settings_text(path: &Path) -> io::Result<Option<String>> {
         }
     }
     Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "settings read failed")))
+}
+
+/// Single non-blocking read for the poll path. `Ok(None)` means missing;
+/// non-UTF8 and sharing/access errors are returned as `Err` to the caller.
+fn read_settings_text_once(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 fn interpret_settings_text(
@@ -439,14 +501,6 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> io::Result<()> {
     write_file_atomic(path, json.as_bytes())
 }
 
-pub fn export_settings(path: &Path, settings: &AppSettings) -> io::Result<()> {
-    let mut to_save = settings.clone();
-    to_save.settings_schema_version = CURRENT_SCHEMA_VERSION;
-    let json = serde_json::to_string_pretty(&to_save)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    write_file_atomic(path, json.as_bytes())
-}
-
 /// Parse an imported backup file. Returns a settings value on success.
 pub fn parse_imported_settings(path: &Path) -> Result<AppSettings, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("cannot read file: {e}"))?;
@@ -583,63 +637,68 @@ fn instance_hash_hex(config_dir: &Path) -> String {
     format!("{hash:016x}")
 }
 
-/// How long the file-lock fallback waits for the exclusive lock before giving
-/// up (bounded so a stuck holder cannot hang the UI/runtime forever).
+/// How long the default settings lock wait lasts for startup/cleanup saves
+/// (bounded so a stuck holder cannot hang the runtime forever). Frame-thread
+/// and toggle saves use shorter explicit timeouts via
+/// [`SettingsLock::acquire_timeout`] / [`update_settings_timeout`].
 pub const SETTINGS_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-const SETTINGS_LOCK_RETRY: Duration = Duration::from_millis(10);
 
 /// Guard holding the cross-process settings lock.
 ///
-/// Primary mechanism on Windows: a named Win32 mutex ([`settings_lock_name`]).
-/// If `CreateMutexW` fails (exotic/non-Windows conditions), or when the caller
-/// explicitly asks for the fallback, an exclusive byte-range lock is taken on
-/// `<config_dir>/settings.lock` (`LockFileEx` on Windows, `flock` on Unix) with
-/// bounded retries. The lock file is a stable, never-deleted sentinel so
-/// waiters cannot end up locking separate unlinked inodes.
-///
-/// Recursive only within the same thread; callers must not nest acquisitions.
+/// Primary mechanism: a named Win32 mutex ([`settings_lock_name`]) owned by
+/// the platform layer. If the mutex cannot be created (exotic conditions), or
+/// when the caller explicitly asks for the fallback, an exclusive byte-range
+/// lock is taken on `<config_dir>/settings.lock` through the platform layer.
+/// The lock file is a stable, never-deleted sentinel so waiters cannot end up
+/// locking separate unlinked inodes. Both guards release on drop.
+#[allow(dead_code)] // the guard field is held for ownership; platform guards release on drop
 pub struct SettingsLock {
     inner: SettingsLockInner,
 }
 
+#[allow(dead_code)] // guards release through their own `Drop`; held for ownership only
 enum SettingsLockInner {
-    #[cfg(windows)]
-    Mutex(*mut core::ffi::c_void),
-    File(std::fs::File),
+    Mutex(platform::NamedMutex),
+    File(platform::FileLock),
 }
 
 impl SettingsLock {
-    /// Acquire the settings lock for `config_dir`: Win32 mutex first, falling
-    /// back to the exclusive `settings.lock` file lock if the mutex cannot be
-    /// created. Returns `None` if both mechanisms time out/fail; callers then
-    /// proceed unlocked (the merge logic still limits clobbering).
+    /// Acquire the settings lock for `config_dir` with the default bounded
+    /// wait (5 s): named mutex first, falling back to the exclusive
+    /// `settings.lock` file lock if the mutex cannot be created.
     pub fn acquire(config_dir: &Path) -> Option<Self> {
-        #[cfg(windows)]
-        {
-            match Self::acquire_mutex(config_dir) {
-                MutexAttempt::Acquired(lock) => return Some(lock),
-                // CreateMutexW itself failed (exotic conditions): use the file lock.
-                MutexAttempt::Unavailable => {}
-                // The named mutex exists but is held too long/errored: do NOT
-                // bypass it via a different lock the holder does not own.
-                MutexAttempt::TimedOut => return None,
+        Self::acquire_timeout(config_dir, SETTINGS_LOCK_TIMEOUT)
+    }
+
+    /// Acquire the settings lock with an explicit bounded wait. Returns `None`
+    /// when the named mutex is held past `timeout` (never bypassed through a
+    /// different lock the holder does not own) or when both mechanisms fail.
+    pub fn acquire_timeout(config_dir: &Path, timeout: Duration) -> Option<Self> {
+        let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        match platform::acquire_named_mutex(&settings_lock_name(config_dir), timeout_ms) {
+            platform::NamedMutexLock::Acquired(mutex) => Some(Self {
+                inner: SettingsLockInner::Mutex(mutex),
+            }),
+            // Mutex creation itself failed (exotic conditions): use the file lock.
+            platform::NamedMutexLock::Unavailable => {
+                Self::acquire_file_lock_timeout(config_dir, timeout)
             }
-            Self::acquire_file_lock(config_dir)
-        }
-        #[cfg(not(windows))]
-        {
-            Self::acquire_file_lock(config_dir)
+            // The named mutex exists but is held too long/errored: do NOT
+            // bypass it via a different lock the holder does not own.
+            platform::NamedMutexLock::TimedOut => None,
         }
     }
 
     /// Fallback (and direct-test) path: exclusive lock on
-    /// `<config_dir>/settings.lock` with the default bounded timeout.
+    /// `<config_dir>/settings.lock` with the default bounded timeout. Used by
+    /// the concurrency tests (and available as an explicit fallback entry).
+    #[allow(dead_code)]
     pub fn acquire_file_lock(config_dir: &Path) -> Option<Self> {
         Self::acquire_file_lock_timeout(config_dir, SETTINGS_LOCK_TIMEOUT)
     }
 
-    /// Exclusive `settings.lock` acquisition with an explicit timeout. Retries
-    /// every 10 ms until `timeout` expires; RAII drop unlocks/releases.
+    /// Exclusive `settings.lock` acquisition with an explicit timeout; the
+    /// platform layer retries until `timeout` expires and releases on drop.
     pub fn acquire_file_lock_timeout(config_dir: &Path, timeout: Duration) -> Option<Self> {
         let lock_path = config_dir.join("settings.lock");
         if let Some(parent) = lock_path.parent() {
@@ -647,216 +706,9 @@ impl SettingsLock {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(&lock_path)
-            .ok()?;
-        let deadline = Instant::now() + timeout;
-        loop {
-            if try_lock_file(&file) {
-                return Some(Self {
-                    inner: SettingsLockInner::File(file),
-                });
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(SETTINGS_LOCK_RETRY);
-        }
-    }
-
-    /// Primary path: named Win32 mutex keyed by the config directory hash.
-    #[cfg(windows)]
-    fn acquire_mutex(config_dir: &Path) -> MutexAttempt {
-        use std::os::windows::ffi::OsStrExt;
-        // Raw kernel32 FFI keeps the lock app-only (no new windows-rs feature).
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn CreateMutexW(
-                attributes: *mut core::ffi::c_void,
-                initial_owner: i32,
-                name: *const u16,
-            ) -> *mut core::ffi::c_void;
-            fn WaitForSingleObject(handle: *mut core::ffi::c_void, ms: u32) -> u32;
-            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
-        }
-        const WAIT_OBJECT_0: u32 = 0;
-        const WAIT_ABANDONED: u32 = 0x80;
-        const WAIT_TIMEOUT: u32 = 0x102;
-        // Bounded wait: mutex wait timeout matches the file-lock fallback bound.
-        const WAIT_MS: u32 = 5000;
-        let wide: Vec<u16> = std::ffi::OsStr::new(&settings_lock_name(config_dir))
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: NUL-terminated UTF-16 name; non-null handle is closed on every
-        // failure path and released+closed in `Drop` on success.
-        unsafe {
-            let handle = CreateMutexW(std::ptr::null_mut(), 0, wide.as_ptr());
-            if handle.is_null() {
-                return MutexAttempt::Unavailable;
-            }
-            let wait = WaitForSingleObject(handle, WAIT_MS);
-            if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
-                MutexAttempt::Acquired(Self {
-                    inner: SettingsLockInner::Mutex(handle),
-                })
-            } else {
-                let _ = CloseHandle(handle);
-                let _ = WAIT_TIMEOUT;
-                MutexAttempt::TimedOut
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-enum MutexAttempt {
-    Acquired(SettingsLock),
-    Unavailable,
-    TimedOut,
-}
-
-/// Non-blocking exclusive lock attempt on one byte at offset 0 of `file`.
-#[cfg(windows)]
-fn try_lock_file(file: &fs::File) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    #[repr(C)]
-    struct Overlapped {
-        internal: usize,
-        internal_high: usize,
-        offset: u32,
-        offset_high: u32,
-        h_event: *mut core::ffi::c_void,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LockFileEx(
-            file: *mut core::ffi::c_void,
-            flags: u32,
-            reserved: u32,
-            bytes_low: u32,
-            bytes_high: u32,
-            overlapped: *mut Overlapped,
-        ) -> i32;
-    }
-    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
-    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
-    let mut ov = Overlapped {
-        internal: 0,
-        internal_high: 0,
-        offset: 0,
-        offset_high: 0,
-        h_event: std::ptr::null_mut(),
-    };
-    // SAFETY: valid file handle, one-byte range at offset 0, stack OVERLAPPED
-    // valid for the duration of the synchronous call.
-    unsafe {
-        LockFileEx(
-            file.as_raw_handle() as *mut core::ffi::c_void,
-            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-            0,
-            1,
-            0,
-            &mut ov,
-        ) != 0
-    }
-}
-
-#[cfg(windows)]
-fn unlock_file(file: &fs::File) {
-    use std::os::windows::io::AsRawHandle;
-    #[repr(C)]
-    struct Overlapped {
-        internal: usize,
-        internal_high: usize,
-        offset: u32,
-        offset_high: u32,
-        h_event: *mut core::ffi::c_void,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn UnlockFileEx(
-            file: *mut core::ffi::c_void,
-            reserved: u32,
-            bytes_low: u32,
-            bytes_high: u32,
-            overlapped: *mut Overlapped,
-        ) -> i32;
-    }
-    let mut ov = Overlapped {
-        internal: 0,
-        internal_high: 0,
-        offset: 0,
-        offset_high: 0,
-        h_event: std::ptr::null_mut(),
-    };
-    // SAFETY: same handle/range as the successful LockFileEx.
-    unsafe {
-        let _ = UnlockFileEx(
-            file.as_raw_handle() as *mut core::ffi::c_void,
-            0,
-            1,
-            0,
-            &mut ov,
-        );
-    }
-}
-
-#[cfg(unix)]
-fn try_lock_file(file: &fs::File) -> bool {
-    use std::os::unix::io::AsRawFd;
-    extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-    }
-    const LOCK_EX: i32 = 2;
-    const LOCK_NB: i32 = 4;
-    // SAFETY: valid file descriptor; non-blocking exclusive advisory lock.
-    unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 }
-}
-
-#[cfg(unix)]
-fn unlock_file(file: &fs::File) {
-    use std::os::unix::io::AsRawFd;
-    extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-    }
-    const LOCK_UN: i32 = 8;
-    // SAFETY: valid file descriptor unlocked on the owning path.
-    unsafe {
-        let _ = flock(file.as_raw_fd(), LOCK_UN);
-    }
-}
-
-#[cfg(not(any(windows, unix)))]
-fn try_lock_file(_file: &fs::File) -> bool {
-    false
-}
-
-#[cfg(not(any(windows, unix)))]
-fn unlock_file(_file: &fs::File) {}
-
-impl Drop for SettingsLock {
-    fn drop(&mut self) {
-        match &mut self.inner {
-            #[cfg(windows)]
-            SettingsLockInner::Mutex(handle) => {
-                #[link(name = "kernel32")]
-                extern "system" {
-                    fn ReleaseMutex(handle: *mut core::ffi::c_void) -> i32;
-                    fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
-                }
-                // SAFETY: handle was obtained from CreateMutexW and is owned by
-                // this guard; ReleaseMutex runs on the acquiring thread.
-                unsafe {
-                    let _ = ReleaseMutex(*handle);
-                    let _ = CloseHandle(*handle);
-                }
-            }
-            SettingsLockInner::File(file) => unlock_file(file),
-        }
+        platform::acquire_file_lock(&lock_path, timeout).map(|lock| Self {
+            inner: SettingsLockInner::File(lock),
+        })
     }
 }
 
@@ -937,11 +789,12 @@ pub enum SettingsSaveOutcome {
 }
 
 /// Serialize a read-modify-write of `settings.json` under the cross-process
-/// settings mutex: reload the latest disk settings, apply `update` to them,
+/// settings lock: reload the latest disk settings, apply `update` to them,
 /// sanitize and atomically save. Returns `WriteLocked` without writing when the
 /// on-disk file is newer-schema or corrupt. A missing file falls back to
-/// `fallback` (fresh install); a transiently unreadable existing file returns
-/// `WouldBlock` so the caller retries instead of clobbering it.
+/// `fallback` (fresh install); a busy settings lock or a transiently unreadable
+/// existing file returns `WouldBlock` so the caller retries instead of
+/// clobbering it. Uses the default 5 s lock wait for startup/cleanup paths.
 pub fn update_settings<F>(
     paths: &AppPaths,
     fallback: &AppSettings,
@@ -953,22 +806,45 @@ where
     update_settings_with(paths, fallback, update, SettingsLock::acquire)
 }
 
-/// Shared implementation behind [`update_settings`], taking the lock-acquire
-/// function explicitly so tests can exercise the file-lock fallback path
-/// (`SettingsLock::acquire_file_lock`) directly on every platform.
-fn update_settings_with<F>(
+/// Like [`update_settings`] but with a short explicit lock wait. Used on the
+/// UI frame thread and the runtime toggle loop, where a held lock should fail
+/// fast (`WouldBlock`) so the caller's pending/dirty retry or save backoff can
+/// handle it instead of stalling the frame/runtime loop.
+pub fn update_settings_timeout<F>(
     paths: &AppPaths,
     fallback: &AppSettings,
     update: F,
-    acquire_lock: fn(&Path) -> Option<SettingsLock>,
+    timeout: Duration,
 ) -> io::Result<SettingsSaveOutcome>
 where
     F: FnOnce(&mut AppSettings),
 {
-    let _guard = acquire_lock(&paths.config_dir);
-    if _guard.is_none() {
-        paths.log("settings lock: mutex + file lock unavailable; proceeding unlocked");
-    }
+    update_settings_with(paths, fallback, update, move |dir: &Path| {
+        SettingsLock::acquire_timeout(dir, timeout)
+    })
+}
+
+/// Shared implementation behind [`update_settings`], taking the lock-acquire
+/// function explicitly so tests can exercise the file-lock fallback path
+/// (`SettingsLock::acquire_file_lock`) directly. If the lock cannot be
+/// acquired within its timeout the call returns `WouldBlock` without reading
+/// or writing settings, so callers retry rather than writing unlocked.
+fn update_settings_with<F, A>(
+    paths: &AppPaths,
+    fallback: &AppSettings,
+    update: F,
+    acquire_lock: A,
+) -> io::Result<SettingsSaveOutcome>
+where
+    F: FnOnce(&mut AppSettings),
+    A: FnOnce(&Path) -> Option<SettingsLock>,
+{
+    let Some(_guard) = acquire_lock(&paths.config_dir) else {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "settings lock busy; retrying",
+        ));
+    };
     let latest = match load_settings_for_poll(&paths.settings, paths) {
         Some(loaded) => {
             if let Some(write_lock) = loaded.write_lock {
@@ -1558,15 +1434,47 @@ mod tests {
         let loaded = load_settings_for_poll(&paths.settings, &paths).expect("poll load");
         assert!(loaded.loaded_from_disk);
         assert!(loaded.write_lock.is_none());
+
+        let corrupt_backups = || -> Vec<String> {
+            fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("settings.corrupt-"))
+                .collect()
+        };
+
+        // First sighting of an unparsable file may be a half-written save or
+        // editor rewrite: return None without sleeping or creating a backup.
         fs::write(&paths.settings, "{ not valid json").unwrap();
+        assert!(load_settings_for_poll(&paths.settings, &paths).is_none());
+        assert!(
+            corrupt_backups().is_empty(),
+            "first bad poll tick must not create a corrupt backup"
+        );
+        // The same unchanged file on a later tick is confirmed corrupt: one
+        // backup + corrupt write-lock are produced and recovery is re-armed.
         let corrupt = load_settings_for_poll(&paths.settings, &paths).expect("corrupt poll");
-        assert_eq!(corrupt.write_lock.unwrap().kind, WriteLockKind::Corrupt);
-        // Non-UTF8 payloads are corrupt (backed up + locked), not skipped.
+        let lock = corrupt.write_lock.expect("corrupt lock");
+        assert_eq!(lock.kind, WriteLockKind::Corrupt);
+        assert!(lock.backup.as_ref().is_some_and(|p| p.exists()));
+
+        // Non-UTF8 payloads follow the same two-tick rule.
         fs::write(&paths.settings, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        assert!(load_settings_for_poll(&paths.settings, &paths).is_none());
         let binary = load_settings_for_poll(&paths.settings, &paths).expect("non-utf8 poll");
         let lock = binary.write_lock.expect("non-utf8 corrupt lock");
         assert_eq!(lock.kind, WriteLockKind::Corrupt);
         assert!(lock.backup.as_ref().is_some_and(|p| p.exists()));
+
+        // A half-written file that completes before the next tick never
+        // creates a backup or latches a write-lock.
+        fs::write(&paths.settings, r#"{"step_size_px": 1"#).unwrap();
+        assert!(load_settings_for_poll(&paths.settings, &paths).is_none());
+        fs::write(&paths.settings, r#"{"step_size_px": 133}"#).unwrap();
+        let recovered = load_settings_for_poll(&paths.settings, &paths).expect("recovered poll");
+        assert!(recovered.write_lock.is_none());
+        assert_eq!(recovered.settings.step_size_px, 133.0);
     }
 
     #[test]
@@ -1756,6 +1664,73 @@ mod tests {
         let again = SettingsLock::acquire_file_lock_timeout(&dir, Duration::from_millis(500));
         assert!(again.is_some(), "lock must be reacquirable after RAII drop");
         drop(again);
+    }
+
+    #[test]
+    fn short_lock_wait_times_out_and_defers_update_without_writing() {
+        let dir = tmp_dir("lock-timeout");
+        let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+        let base = AppSettings::default();
+        save_settings(&paths.settings, &base).unwrap();
+
+        let held_dir = dir.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let guard = SettingsLock::acquire(&held_dir).expect("holder acquires settings lock");
+            ready_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            drop(guard);
+        });
+        ready_rx.recv().unwrap();
+
+        // A short explicit wait gives up bounded and does not bypass the held
+        // mutex through the unrelated file lock.
+        let started = std::time::Instant::now();
+        let got = SettingsLock::acquire_timeout(&dir, Duration::from_millis(80));
+        let elapsed = started.elapsed();
+        assert!(got.is_none(), "must not acquire a held settings mutex");
+        assert!(
+            elapsed >= Duration::from_millis(40) && elapsed < Duration::from_secs(2),
+            "short lock wait must be bounded (took {elapsed:?})"
+        );
+
+        // A short-timeout update fails with WouldBlock instead of writing
+        // unlocked, so callers retry via their pending/dirty backoff.
+        let started = std::time::Instant::now();
+        let err = update_settings_timeout(
+            &paths,
+            &base,
+            |s| s.enabled = !base.enabled,
+            Duration::from_millis(80),
+        )
+        .expect_err("update must defer while lock is held");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "update lock wait must be short"
+        );
+        assert_eq!(
+            load_settings(&paths.settings, &paths).settings.enabled,
+            base.enabled,
+            "deferred update must not modify settings.json"
+        );
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        // Once released the same update succeeds under a short timeout.
+        let saved = update_settings_timeout(
+            &paths,
+            &base,
+            |s| s.enabled = !base.enabled,
+            Duration::from_millis(500),
+        )
+        .expect("update after release");
+        assert!(matches!(saved, SettingsSaveOutcome::Saved { .. }));
+        assert_eq!(
+            load_settings(&paths.settings, &paths).settings.enabled,
+            !base.enabled
+        );
     }
 
     fn concurrent_updates(acquire: fn(&Path) -> Option<SettingsLock>, tag: &str) {

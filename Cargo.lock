@@ -1828,7 +1828,6 @@ dependencies = [
  "serde_json",
  "smoothscroll-core",
  "smoothscroll-platform",
- "windows",
  "winit",
 ]
 

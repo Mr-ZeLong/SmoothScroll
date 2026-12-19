@@ -2,15 +2,13 @@
 //! root eframe window with the settings screen and switches mode in place.
 
 use eframe::egui::{
-    self, Align, Color32, CursorIcon, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2,
+    self, Align, Color32, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2,
 };
-use smoothscroll_core::routing;
-use smoothscroll_core::settings::{canonical_process_key, display_process_name, PROFILE_DISABLED};
-use smoothscroll_platform as platform;
+use smoothscroll_core::settings::{display_process_name, PROFILE_DISABLED};
 
 use super::theme::{bold_font, regular_font};
 use super::widgets as w;
-use super::{SmoothApp, ToastKind, UiMode};
+use super::SmoothApp;
 
 impl SmoothApp {
     pub(crate) fn tray_panel_ui(&mut self, ui: &mut Ui) {
@@ -245,14 +243,6 @@ impl SmoothApp {
                         .font(regular_font(10.5))
                         .color(p.faint),
                 );
-                let _ = (
-                    canonical_process_key,
-                    routing::profile_label,
-                    platform::local_date_string,
-                );
-                let _ = CursorIcon::PointingHand;
-                let _ = (ToastKind::Info, UiMode::TrayPanel);
-                let _ = ui.available_size();
             });
     }
 }

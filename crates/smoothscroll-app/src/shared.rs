@@ -9,7 +9,6 @@ use smoothscroll_core::settings::AppSettings;
 use smoothscroll_core::stats::DailyStats;
 use smoothscroll_platform::AppTarget;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::WriteLockInfo;
@@ -139,8 +138,6 @@ pub struct RuntimeStatus {
     pub pacer_label: String,
     pub hotkey_ok: bool,
     pub hotkey_error: Option<String>,
-    pub tray_ok: bool,
-    pub tray_error: Option<String>,
     pub compositor_active: bool,
 }
 
@@ -157,30 +154,16 @@ pub enum UiRequest {
     },
 }
 
-#[derive(Clone, Debug)]
-pub enum UiEvent {
-    /// Settings changed in the UI; main reloads routing, re-registers hotkey,
-    /// and schedules a debounced save.
-    SettingsChanged,
-    /// The UI window closed (X, focus loss, Escape). The UI thread is exiting.
-    Closed,
-    /// User asked to quit SmoothScroll; main must tear down the runtime.
-    QuitRequested,
-}
-
 pub struct SharedInner {
     pub settings: AppSettings,
     pub stats: DailyStats,
     pub write_lock: Option<WriteLockInfo>,
     pub current_app: Option<AppTarget>,
-    pub current_monitor: String,
     pub runtime: RuntimeStatus,
     pub active_tab: Tab,
     pub os_reduce_motion: bool,
     pub ui_ctx: Option<egui::Context>,
     pub ui_request: Option<UiRequest>,
-    pub ui_open: bool,
-    pub ui_mode: Option<&'static str>,
     pub config_dir: PathBuf,
     pub log_file: PathBuf,
     /// False when this process uses a non-default `--config-dir` override:
@@ -196,9 +179,6 @@ pub struct SharedInner {
 
 pub struct Shared {
     inner: Mutex<SharedInner>,
-    /// True while the settings/chrome UI is open (used by main to decide
-    /// foreground polling and whether tray events should wake the window).
-    pub ui_open_flag: AtomicBool,
 }
 
 impl Shared {
@@ -209,25 +189,17 @@ impl Shared {
         config_dir: PathBuf,
         log_file: PathBuf,
     ) -> Arc<Self> {
-        let current_monitor = smoothscroll_platform::list_monitors()
-            .into_iter()
-            .find(|m| m.is_primary)
-            .map(|m| m.device_name)
-            .unwrap_or_default();
         Arc::new(Self {
             inner: Mutex::new(SharedInner {
                 settings,
                 stats,
                 write_lock,
                 current_app: None,
-                current_monitor,
                 runtime: RuntimeStatus::default(),
                 active_tab: Tab::Scroll,
                 os_reduce_motion: smoothscroll_platform::is_os_reduce_motion(),
                 ui_ctx: None,
                 ui_request: None,
-                ui_open: false,
-                ui_mode: None,
                 config_dir,
                 log_file,
                 autostart_allowed: true,
@@ -235,7 +207,6 @@ impl Shared {
                 no_auto_close: false,
                 initial_scroll: 0.0,
             }),
-            ui_open_flag: AtomicBool::new(false),
         })
     }
 
@@ -251,18 +222,13 @@ impl Shared {
         self.lock().stats.clone()
     }
 
-    pub fn mark_ui_open(&self, open: bool, mode: Option<&'static str>) {
-        self.ui_open_flag.store(open, Ordering::SeqCst);
-        let mut inner = self.lock();
-        inner.ui_open = open;
-        inner.ui_mode = mode;
-        if !open {
-            inner.ui_ctx = None;
-        }
-    }
-
     pub fn set_ui_ctx(&self, ctx: egui::Context) {
         self.lock().ui_ctx = Some(ctx);
+    }
+
+    /// Drop the live egui context reference when the UI run ends.
+    pub fn clear_ui_ctx(&self) {
+        self.lock().ui_ctx = None;
     }
 
     pub fn wake_ui(&self) {

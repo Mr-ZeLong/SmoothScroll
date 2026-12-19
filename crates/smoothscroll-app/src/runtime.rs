@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{self, AppPaths, SettingsSaveOutcome};
 use crate::engine_worker::{spawn_engine_worker, EngineMsg, WheelJob};
-use crate::shared::{RuntimeFile, Shared, UiEvent, UiRequest, UiRequestFile};
+use crate::shared::{RuntimeFile, Shared, UiRequest, UiRequestFile};
 
 #[derive(Clone, Debug, Default)]
 pub struct Args {
@@ -60,6 +60,10 @@ const HOOK_MISSING_RETRY: Duration = Duration::from_millis(5000);
 /// (harmless pass-through) and verify the hook's activity counter advanced.
 const HOOK_ALIVE_PROBE_IDLE: Duration = Duration::from_secs(5);
 const HOOK_ALIVE_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+/// Runtime-owned `enabled` toggle saves wait at most this long for the
+/// cross-process settings lock; on timeout/failure the optimistic toggle stays
+/// pending and is retried with backoff instead of stalling the runtime loop.
+const TOGGLE_SAVE_LOCK_TIMEOUT: Duration = Duration::from_millis(300);
 
 pub fn run(args: Args) -> i32 {
     if args.ui_child {
@@ -234,7 +238,7 @@ fn load_shared(paths: &AppPaths, args: &Args) -> (Arc<Shared>, config::LoadedSet
 
 /// Apply a runtime snapshot written by the tray runtime to a UI child's
 /// shared state.
-fn apply_runtime_file(shared: &Shared, rt: &RuntimeFile) {
+pub(crate) fn apply_runtime_file(shared: &Shared, rt: &RuntimeFile) {
     let mut inner = shared.lock();
     inner.os_reduce_motion = rt.os_reduce_motion;
     inner.runtime.hook_ok = rt.hook_ok;
@@ -270,7 +274,6 @@ fn run_ui_only(args: Args) -> i32 {
     shared.set_runtime(|r| {
         r.hook_ok = true;
         r.hook_error = None;
-        r.tray_ok = true;
         r.hotkey_ok = settings.enable_global_hotkey;
         r.compositor_active = settings.compositor_pacing;
         r.pacer_label = pacer_label(settings.compositor_pacing, preview_refresh_hz);
@@ -306,9 +309,8 @@ fn run_ui_only(args: Args) -> i32 {
         UiRequest::ShowSettings
     };
     shared.request_ui(request);
-    let (tx, _rx) = mpsc::channel::<UiEvent>();
     paths.log("ui-only preview start");
-    crate::ui::run(shared, tx);
+    crate::ui::run(shared);
     paths.log("ui-only preview exit");
     0
 }
@@ -338,8 +340,7 @@ fn run_ui_child(args: Args) -> i32 {
     if let Some(parent_pid) = args.parent_pid {
         spawn_parent_watchdog(parent_pid, shared.clone());
     }
-    let (tx, _rx) = mpsc::channel::<UiEvent>();
-    crate::ui::run_client(shared, tx);
+    crate::ui::run_client(shared);
     paths.log("ui child exited");
     0
 }
@@ -352,7 +353,7 @@ fn spawn_parent_watchdog(parent_pid: u32, shared: Arc<Shared>) {
         .name("smoothscroll-ui-watchdog".to_owned())
         .spawn(move || loop {
             std::thread::sleep(Duration::from_millis(500));
-            if parent_process_alive(parent_pid) {
+            if platform::process_alive(parent_pid) {
                 continue;
             }
             shared.log(&format!(
@@ -364,40 +365,6 @@ fn spawn_parent_watchdog(parent_pid: u32, shared: Arc<Shared>) {
             std::thread::sleep(Duration::from_millis(1500));
             std::process::exit(0);
         });
-}
-
-#[cfg(windows)]
-fn parent_process_alive(pid: u32) -> bool {
-    // Raw kernel32 FFI keeps the watchdog app-only without requiring another
-    // windows-rs feature in Cargo.toml.
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(
-            desired_access: u32,
-            inherit_handle: i32,
-            process_id: u32,
-        ) -> *mut core::ffi::c_void;
-        fn WaitForSingleObject(handle: *mut core::ffi::c_void, milliseconds: u32) -> u32;
-        fn CloseHandle(object: *mut core::ffi::c_void) -> i32;
-    }
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    const WAIT_TIMEOUT: u32 = 0x0000_0102;
-    // SAFETY: access flag/PID are plain values; a non-null handle is closed on
-    // every path and only queried with a zero-timeout wait.
-    unsafe {
-        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
-        if handle.is_null() {
-            return false;
-        }
-        let wait = WaitForSingleObject(handle, 0);
-        let _ = CloseHandle(handle);
-        wait == WAIT_TIMEOUT
-    }
-}
-
-#[cfg(not(windows))]
-fn parent_process_alive(_pid: u32) -> bool {
-    true
 }
 
 fn file_mtime_opt(path: &Path) -> Option<SystemTime> {
@@ -515,17 +482,9 @@ impl Runtime {
             Ok((tray, tray_rx)) => {
                 self.tray = Some(tray);
                 self.tray_rx = Some(tray_rx);
-                self.shared.set_runtime(|r| {
-                    r.tray_ok = true;
-                    r.tray_error = None;
-                });
             }
             Err(err) => {
                 self.paths.log(&format!("tray icon failed: {err}"));
-                self.shared.set_runtime(|r| {
-                    r.tray_ok = false;
-                    r.tray_error = Some(err);
-                });
             }
         }
     }
@@ -964,9 +923,14 @@ impl Runtime {
     /// `pending_enabled` and is retried with backoff.
     fn apply_runtime_enabled(&mut self, desired: bool) {
         let fallback = self.shared.settings();
-        match config::update_settings(&self.paths, &fallback, |s| {
-            s.enabled = desired;
-        }) {
+        match config::update_settings_timeout(
+            &self.paths,
+            &fallback,
+            |s| {
+                s.enabled = desired;
+            },
+            TOGGLE_SAVE_LOCK_TIMEOUT,
+        ) {
             Ok(SettingsSaveOutcome::Saved { settings, mtime }) => {
                 {
                     let mut inner = self.shared.lock();
@@ -1215,22 +1179,15 @@ impl Runtime {
         if let Some(app) = platform::foreground_app() {
             let own_window = is_own_window_pid(app.pid, own_pid, ui_pid);
             if !own_window && !is_shell_process(&app.process_name) {
-                let changed = {
-                    let mut inner = self.shared.lock();
-                    let changed = inner
-                        .current_app
-                        .as_ref()
-                        .map(|a| a.pid != app.pid || a.process_name != app.process_name)
-                        .unwrap_or(true);
-                    if changed {
-                        inner.current_app = Some(app.clone());
-                    }
-                    if !app.monitor_device.is_empty() {
-                        inner.current_monitor = app.monitor_device.clone();
-                    }
-                    changed
-                };
-                let _ = changed;
+                let mut inner = self.shared.lock();
+                let changed = inner
+                    .current_app
+                    .as_ref()
+                    .map(|a| a.pid != app.pid || a.process_name != app.process_name)
+                    .unwrap_or(true);
+                if changed {
+                    inner.current_app = Some(app);
+                }
             }
         }
     }
@@ -1285,7 +1242,7 @@ impl Runtime {
                     // A UI window is already open: hand the request to it via
                     // `ui-request.json` so second-instance activation and tray
                     // clicks focus/switch the existing window.
-                    allow_ui_child_foreground();
+                    platform::allow_any_foreground();
                     let forwarded =
                         UiRequestFile::from_request(&request).write(&self.paths.ui_request);
                     if forwarded {
@@ -1318,7 +1275,7 @@ impl Runtime {
         };
         // Let the freshly spawned UI child call SetForegroundWindow even
         // though this runtime process may not currently own the foreground.
-        allow_ui_child_foreground();
+        platform::allow_any_foreground();
         // Drop any stale request from a previous UI session before spawning;
         // the child applies only requests written after this point.
         let _ = std::fs::remove_file(&self.paths.ui_request);
@@ -1480,17 +1437,6 @@ fn now_unix_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-/// Let the UI child (spawned or already running) bring itself to the
-/// foreground even though this runtime process may not own the foreground.
-fn allow_ui_child_foreground() {
-    #[cfg(windows)]
-    unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
-            windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
-        );
-    }
 }
 
 fn tray_tooltip(settings: &smoothscroll_core::settings::AppSettings) -> String {

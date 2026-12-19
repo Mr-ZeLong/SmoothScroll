@@ -12,12 +12,11 @@ use eframe::egui::{self, Color32, Frame, Key, Margin, Pos2, RichText, Sense, Vec
 use smoothscroll_core::settings::{AppSettings, Theme};
 use smoothscroll_platform as platform;
 use smoothscroll_platform::RunningApp;
-use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::i18n::I18n;
-use crate::shared::{Shared, Tab, UiEvent, UiRequest};
+use crate::shared::{Shared, Tab, UiRequest};
 use dialogs::OnboardingState;
 use theme::Palette;
 
@@ -51,10 +50,13 @@ pub const TRAY_W: f32 = 384.0;
 pub const TRAY_H: f32 = 492.0;
 pub const SETTINGS_W: f32 = 1040.0;
 pub const SETTINGS_H: f32 = 720.0;
+/// Short settings-lock wait for UI-thread saves: the frame thread never blocks
+/// for the full startup/cleanup budget; failures retry via the debounced dirty
+/// save with backoff.
+const CLIENT_SAVE_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub struct SmoothApp {
     pub shared: Arc<Shared>,
-    pub tx: Sender<UiEvent>,
     pub i18n: I18n,
     pub p: Palette,
     pub dark: bool,
@@ -77,7 +79,6 @@ pub struct SmoothApp {
     pub tray_geom: Option<TrayGeom>,
     pub focus_seen: bool,
     pub first_frame: bool,
-    pub closed_sent: bool,
     pub quit_requested: bool,
     pub spawned_at: Instant,
     pub running_apps: Vec<RunningApp>,
@@ -118,7 +119,6 @@ impl SmoothApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         shared: Arc<Shared>,
-        tx: Sender<UiEvent>,
         request: UiRequest,
         direct_save: bool,
     ) -> Self {
@@ -140,11 +140,6 @@ impl SmoothApp {
                 Tab::parse(shared.lock().active_tab.id()),
             ),
         };
-        let mode_str = match mode {
-            UiMode::Settings => "settings",
-            UiMode::TrayPanel => "tray",
-        };
-        shared.mark_ui_open(true, Some(mode_str));
         let i18n = I18n::new(&settings.language);
         let onboarding = if mode == UiMode::Settings && settings.onboarding_completed_at.is_none() {
             Some(OnboardingState::new())
@@ -177,7 +172,6 @@ impl SmoothApp {
         };
         Self {
             shared,
-            tx,
             i18n,
             p,
             dark,
@@ -200,7 +194,6 @@ impl SmoothApp {
             tray_geom,
             focus_seen: false,
             first_frame: true,
-            closed_sent: false,
             quit_requested: false,
             spawned_at: Instant::now(),
             running_apps: Vec::new(),
@@ -269,18 +262,14 @@ impl SmoothApp {
             }
             changed
         };
-        if changed {
-            if self.direct_save {
-                let locked = self.shared.lock().write_lock.is_some();
-                if !locked {
-                    self.client_dirty = true;
-                    self.client_dirty_since = Some(Instant::now());
-                    // A fresh edit gets a fresh debounce window even if the
-                    // previous save attempt is still in backoff.
-                    self.client_retry_at = None;
-                }
-            } else {
-                let _ = self.tx.send(UiEvent::SettingsChanged);
+        if changed && self.direct_save {
+            let locked = self.shared.lock().write_lock.is_some();
+            if !locked {
+                self.client_dirty = true;
+                self.client_dirty_since = Some(Instant::now());
+                // A fresh edit gets a fresh debounce window even if the
+                // previous save attempt is still in backoff.
+                self.client_retry_at = None;
             }
         }
         changed
@@ -309,9 +298,14 @@ impl SmoothApp {
         }
         let base = base.unwrap_or_else(|| edited.clone());
         let paths = crate::config::AppPaths::resolve(Some(dir.to_string_lossy().as_ref()));
-        let outcome = crate::config::update_settings(&paths, &base, |latest| {
-            *latest = crate::config::merge_settings_diff(&base, &edited, latest);
-        });
+        let outcome = crate::config::update_settings_timeout(
+            &paths,
+            &base,
+            |latest| {
+                *latest = crate::config::merge_settings_diff(&base, &edited, latest);
+            },
+            CLIENT_SAVE_LOCK_TIMEOUT,
+        );
         match outcome {
             Ok(crate::config::SettingsSaveOutcome::Saved { settings, mtime }) => {
                 let language = settings.language.clone();
@@ -413,23 +407,7 @@ impl SmoothApp {
         if rt_mtime != self.last_runtime_mtime {
             self.last_runtime_mtime = rt_mtime;
             if let Some(rt) = crate::shared::RuntimeFile::read(&rt_path) {
-                let mut inner = self.shared.lock();
-                inner.os_reduce_motion = rt.os_reduce_motion;
-                inner.runtime.hook_ok = rt.hook_ok;
-                inner.runtime.hook_error = rt.hook_error;
-                inner.runtime.hotkey_ok = rt.hotkey_ok;
-                inner.runtime.hotkey_error = rt.hotkey_error;
-                inner.runtime.compositor_active = rt.compositor_active;
-                inner.runtime.pacer_label = rt.pacer_label;
-                if rt.app_process.is_empty() {
-                    inner.current_app = None;
-                } else {
-                    inner.current_app = Some(smoothscroll_platform::AppTarget {
-                        process_name: rt.app_process,
-                        display_name: rt.app_display,
-                        ..Default::default()
-                    });
-                }
+                crate::runtime::apply_runtime_file(&self.shared, &rt);
             }
         }
 
@@ -575,15 +553,6 @@ impl SmoothApp {
             .unwrap_or(0)
     }
 
-    pub fn send_closed(&mut self) {
-        if !self.closed_sent {
-            self.closed_sent = true;
-            if !self.direct_save {
-                let _ = self.tx.send(UiEvent::Closed);
-            }
-        }
-    }
-
     pub fn request_quit(&mut self, ctx: &egui::Context) {
         self.quit_requested = true;
         if self.direct_save {
@@ -599,14 +568,11 @@ impl SmoothApp {
             }
             let _ = platform::signal_runtime_quit_with_cookie(0);
             let _ = platform::signal_runtime_quit();
-        } else {
-            let _ = self.tx.send(UiEvent::QuitRequested);
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     pub fn close_self(&mut self, ctx: &egui::Context) {
-        self.send_closed();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
@@ -618,7 +584,6 @@ impl SmoothApp {
         }
         self.mode = UiMode::Settings;
         self.focus_seen = false;
-        self.shared.mark_ui_open(true, Some("settings"));
         let commands = [
             egui::ViewportCommand::Decorations(true),
             egui::ViewportCommand::Resizable(true),
@@ -631,7 +596,7 @@ impl SmoothApp {
         for cmd in commands {
             ctx.send_viewport_cmd(cmd);
         }
-        self.activate_window(None, ctx);
+        self.activate_window(ctx);
         if self.onboarding.is_none()
             && !self.onboarding_dismissed
             && self.settings().onboarding_completed_at.is_none()
@@ -650,7 +615,6 @@ impl SmoothApp {
         self.mode = UiMode::TrayPanel;
         self.focus_seen = false;
         self.spawned_at = Instant::now();
-        self.shared.mark_ui_open(true, Some("tray"));
         let size = Vec2::new(TRAY_W, TRAY_H);
         let pos = self.tray_geom.as_ref().map(|g| tray_position(g, size));
         let mut commands = vec![
@@ -669,25 +633,15 @@ impl SmoothApp {
         for cmd in commands {
             ctx.send_viewport_cmd(cmd);
         }
-        let topmost = self.shared.lock().topmost;
-        self.activate_window(Some(topmost), ctx);
+        self.activate_window(ctx);
         ctx.request_repaint();
     }
 
     /// Bring the window to the foreground for tray clicks / test launches.
-    /// When `topmost` is true, set HWND_TOPMOST so screenshots on a locked
-    /// desktop still capture the window above the harness.
-    pub fn activate_window(&self, topmost: Option<bool>, ctx: &egui::Context) {
-        let topmost = topmost.unwrap_or_else(|| self.shared.lock().topmost);
+    /// Native foreground/topmost activation (when needed) is done separately
+    /// through `activate_native`.
+    pub fn activate_window(&self, ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        #[cfg(windows)]
-        {
-            // `ViewportCommand::Focus` is handled on the next winit event; an
-            // explicit SetForegroundWindow/SetWindowPos helps when the window
-            // was spawned from the tray thread under the Windows foreground
-            // lock.
-            let _ = topmost;
-        }
     }
 
     pub fn handle_requests(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -697,7 +651,7 @@ impl SmoothApp {
                     if self.mode == UiMode::TrayPanel {
                         self.switch_to_settings(ctx);
                     } else {
-                        self.activate_window(None, ctx);
+                        self.activate_window(ctx);
                     }
                     // `ViewportCommand::Focus` alone can be blocked by the
                     // Windows foreground lock when a second launch or tray
@@ -717,8 +671,6 @@ impl SmoothApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
-        // Refresh the foreground app and window title state.
-        let _ = frame;
     }
 
     /// Process global keyboard capture for the hotkey recorder and close
@@ -739,9 +691,6 @@ impl SmoothApp {
                         self.hotkey_recording = false;
                         self.hotkey_note = None;
                         break;
-                    }
-                    if is_modifier_only(key) {
-                        continue;
                     }
                     let Some(name) = accelerator_key_name(key) else {
                         continue;
@@ -884,19 +833,19 @@ impl SmoothApp {
     }
 }
 
-pub fn run(shared: Arc<Shared>, tx: Sender<UiEvent>) {
-    run_inner(shared, tx, false);
+pub fn run(shared: Arc<Shared>) {
+    run_inner(shared, false);
 }
 
 /// Run the on-demand UI child process. Settings are persisted straight to the
 /// config file and the tray runtime picks them up by polling the file; this
 /// keeps the background runtime tiny and lets the OS reclaim all UI/GL memory
 /// the moment the window closes.
-pub fn run_client(shared: Arc<Shared>, tx: Sender<UiEvent>) {
-    run_inner(shared, tx, true);
+pub fn run_client(shared: Arc<Shared>) {
+    run_inner(shared, true);
 }
 
-fn run_inner(shared: Arc<Shared>, tx: Sender<UiEvent>, direct_save: bool) {
+fn run_inner(shared: Arc<Shared>, direct_save: bool) {
     let request = shared.take_ui_request().unwrap_or(UiRequest::ShowSettings);
     shared.log(&format!(
         "ui {} start request={:?}",
@@ -906,9 +855,8 @@ fn run_inner(shared: Arc<Shared>, tx: Sender<UiEvent>, direct_save: bool) {
             UiRequest::ShowTray { .. } => "tray",
         }
     ));
-    let options = build_options(&request, &shared);
+    let options = build_options(&request);
     let shared_for_app = shared.clone();
-    let tx_for_app = tx.clone();
     let request_for_app = request.clone();
     let result = eframe::run_native(
         "SmoothScroll",
@@ -917,7 +865,6 @@ fn run_inner(shared: Arc<Shared>, tx: Sender<UiEvent>, direct_save: bool) {
             Ok(Box::new(SmoothApp::new(
                 cc,
                 shared_for_app,
-                tx_for_app,
                 request_for_app,
                 direct_save,
             )))
@@ -927,14 +874,14 @@ fn run_inner(shared: Arc<Shared>, tx: Sender<UiEvent>, direct_save: bool) {
         Ok(()) => shared.log("ui: run_native returned Ok; exiting"),
         Err(err) => shared.log(&format!("eframe run_native failed: {err}")),
     }
-    shared.mark_ui_open(false, None);
+    shared.clear_ui_ctx();
 }
 
 fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
-fn build_options(request: &UiRequest, shared: &Shared) -> eframe::NativeOptions {
+fn build_options(request: &UiRequest) -> eframe::NativeOptions {
     let icon = egui::IconData {
         rgba: include_bytes!("../../../../assets/icons/icon-128.rgba").to_vec(),
         width: 128,
@@ -973,7 +920,6 @@ fn build_options(request: &UiRequest, shared: &Shared) -> eframe::NativeOptions 
                 .with_resizable(true)
                 .with_inner_size(size)
                 .with_min_inner_size(min);
-            let _ = shared;
         }
     }
     eframe::NativeOptions {
@@ -1022,11 +968,6 @@ pub fn resolve_dark(theme: Theme, ctx: &egui::Context) -> bool {
     }
 }
 
-fn is_modifier_only(_key: Key) -> bool {
-    // egui reports modifiers only through `Modifiers`; key events are real keys.
-    false
-}
-
 /// Map egui keys to the accelerator names accepted by `parse_hotkey`.
 pub fn accelerator_key_name(key: Key) -> Option<String> {
     let name = key.name();
@@ -1069,50 +1010,16 @@ pub fn accelerator_key_name(key: Key) -> Option<String> {
     Some(mapped)
 }
 
-#[cfg(windows)]
 fn activate_native(frame: &mut eframe::Frame, topmost: bool) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW,
-    };
     let Ok(handle) = frame.window_handle() else {
         return;
     };
     let RawWindowHandle::Win32(w) = handle.as_raw() else {
         return;
     };
-    let hwnd = HWND(w.hwnd.get() as *mut core::ffi::c_void);
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        if topmost {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
-        } else {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_NOTOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
-        }
-        let _ = SetForegroundWindow(hwnd);
-    }
+    platform::activate_raw_window(w.hwnd.get(), topmost);
 }
-
-#[cfg(not(windows))]
-fn activate_native(_frame: &mut eframe::Frame, _topmost: bool) {}
 
 impl eframe::App for SmoothApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -1134,11 +1041,8 @@ impl eframe::App for SmoothApp {
 
         // Window close (X button / Alt+F4 / focus-loss close).
         if ctx.input(|i| i.viewport().close_requested()) {
-            if !self.closed_sent {
-                self.shared.log("ui: close_requested");
-            }
+            self.shared.log("ui: close_requested");
             self.flush_client_save();
-            self.send_closed();
         }
         if self.direct_save && self.client_dirty {
             let debounce_ready = self

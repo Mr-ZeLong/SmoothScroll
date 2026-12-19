@@ -1,0 +1,184 @@
+//! About tab for the settings window.
+
+use super::*;
+
+impl SmoothApp {
+    pub(crate) fn tab_about(&mut self, ui: &mut Ui) {
+        let p = self.p;
+        w::card(ui, &p, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(tex) = &self.logo {
+                    ui.add(egui::Image::new((tex.id(), Vec2::new(64.0, 64.0))));
+                }
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("SmoothScroll")
+                                .font(bold_font(22.0))
+                                .color(p.text),
+                        );
+                        w::pill(
+                            ui,
+                            &format!("v{}", env!("CARGO_PKG_VERSION")),
+                            p.accent,
+                            p.accent_soft,
+                        );
+                    });
+                    ui.label(
+                        RichText::new(self.t("native.subtitle"))
+                            .font(regular_font(12.5))
+                            .color(p.muted),
+                    );
+                    w::pill(ui, &self.t("native.badge"), p.green, p.green_soft);
+                });
+            });
+            ui.add_space(8.0);
+            w::body(ui, &p, &self.t("native.about_native_body"));
+            ui.add_space(4.0);
+            w::muted(ui, &p, &self.t("native.no_webview_note"));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if w::secondary_button(ui, &p, &self.t("native.release_page"), true) {
+                    let _ = platform::open_url(
+                        "https://github.com/quangtruong2003/SmoothScroll/releases",
+                    );
+                }
+                if w::secondary_button(ui, &p, &self.t("native.logs"), true) {
+                    let dir = self.shared.lock().config_dir.join("logs");
+                    let _ = platform::open_folder(&dir);
+                }
+                if w::secondary_button(ui, &p, &self.t("backup.title"), true) {
+                    self.open_backup();
+                }
+            });
+        });
+        ui.add_space(12.0);
+
+        w::section_label(ui, &p, &self.t("native.welcome_highlights"));
+        w::card(ui, &p, |ui| {
+            let items = [
+                (
+                    self.t("native.engine_v3_native"),
+                    self.t("native.engine_section_desc"),
+                ),
+                (
+                    self.t("native.about_native_title"),
+                    self.t("native.about_native_body"),
+                ),
+                (self.t("native.badge"), self.t("native.no_webview_note")),
+            ];
+            for (i, (title, body)) in items.iter().enumerate() {
+                if i > 0 {
+                    w::hsep(ui, &p);
+                }
+                ui.label(RichText::new(title).font(bold_font(13.0)).color(p.text));
+                ui.label(RichText::new(body).font(regular_font(11.5)).color(p.muted));
+                ui.add_space(2.0);
+            }
+        });
+        ui.add_space(12.0);
+
+        w::section_label(ui, &p, &self.t("native.runtime"));
+        w::card(ui, &p, |ui| {
+            let rt = self.shared.lock().runtime.clone();
+            let settings = self.settings();
+            let rows = [
+                (
+                    self.t("settings.global_hotkey.title"),
+                    if settings.enable_global_hotkey {
+                        format!(
+                            "{}: {}",
+                            if rt.hotkey_ok { "OK" } else { "OFF" },
+                            settings.hotkey_accelerator
+                        )
+                    } else {
+                        self.t("native.hotkey_none")
+                    },
+                ),
+                (
+                    self.t("native.hook_ok"),
+                    if rt.hook_ok {
+                        self.t("native.hook_ok")
+                    } else {
+                        rt.hook_error
+                            .clone()
+                            .unwrap_or_else(|| self.t("native.hook_error"))
+                    },
+                ),
+                (
+                    self.t("native.pacing_compositor"),
+                    if rt.compositor_active {
+                        self.t("native.pacing_compositor")
+                    } else {
+                        self.t("native.pacing_timer")
+                    },
+                ),
+                (
+                    self.t("tray.profile_label"),
+                    routing::profile_label(&settings, "", ""),
+                ),
+                (
+                    self.t("native.os_reduce_motion_on"),
+                    self.t(if self.shared.lock().os_reduce_motion {
+                        "native.os_reduce_motion_on"
+                    } else {
+                        "native.os_reduce_motion_off"
+                    }),
+                ),
+            ];
+            for (i, (k, v)) in rows.iter().enumerate() {
+                if i > 0 {
+                    w::hsep(ui, &p);
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(k).font(regular_font(12.0)).color(p.muted));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(v).font(regular_font(12.0)).color(p.text));
+                    });
+                });
+            }
+        });
+        ui.add_space(12.0);
+
+        w::section_label(ui, &p, &self.t("section.about"));
+        w::card(ui, &p, |ui| {
+            ui.label(
+                RichText::new(self.t("native.credits"))
+                    .font(regular_font(11.5))
+                    .color(p.muted),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(self.t("native.read_only_note"))
+                    .font(regular_font(11.0))
+                    .color(p.faint),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if w::secondary_button(ui, &p, &self.t("native.replay_onboarding"), true) {
+                    self.onboarding = Some(super::super::dialogs::OnboardingState::new());
+                    self.onboarding_dismissed = false;
+                }
+                if w::danger_button(ui, &p, &self.t("settings.reset_to_default"), true) {
+                    self.confirm = Some(ConfirmState {
+                        title: self.t("settings.reset_to_default"),
+                        body: self.t("backup.reset_confirm_prompt"),
+                        confirm_label: self.t("backup.reset_confirm_action"),
+                        danger: true,
+                        action: ConfirmAction::ResetAllSettings,
+                    });
+                }
+            });
+        });
+        ui.add_space(8.0);
+        w::tiny(
+            ui,
+            &p,
+            &format!(
+                "SmoothScroll {} · native Rust (egui {}) · Windows",
+                env!("CARGO_PKG_VERSION"),
+                "0.38"
+            ),
+        );
+    }
+}

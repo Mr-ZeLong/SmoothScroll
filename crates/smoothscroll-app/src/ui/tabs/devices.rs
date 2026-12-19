@@ -1,0 +1,216 @@
+//! Devices tab for the settings window.
+
+use super::*;
+
+impl SmoothApp {
+    pub(crate) fn tab_devices(&mut self, ui: &mut Ui) {
+        let p = self.p;
+        let settings = self.settings();
+        if self
+            .devices_loaded_at
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(10))
+        {
+            self.devices = platform::list_input_devices();
+            self.devices_loaded_at = Some(Instant::now());
+        }
+        w::section_label(ui, &p, &self.t("section.touchpad"));
+        w::card(ui, &p, |ui| {
+            if let Some(v) = w::toggle_row(
+                ui,
+                &p,
+                &self.t("settings.touchpad.enable.title"),
+                Some(&self.t("settings.touchpad.enable.desc")),
+                settings.touchpad_smoothing_enabled,
+                true,
+            ) {
+                self.patch(|s| s.touchpad_smoothing_enabled = v);
+            }
+            let mut mult = settings.touchpad_pixel_multiplier;
+            if w::slider_row(
+                ui,
+                &p,
+                &self.t("settings.touchpad.pixel_multiplier.title"),
+                &self.t("settings.touchpad.pixel_multiplier.desc"),
+                &mut mult,
+                0.25..=3.0,
+                0.05,
+                "×",
+                2,
+                1.0,
+                settings.touchpad_smoothing_enabled,
+            ) {
+                self.patch(|s| s.touchpad_pixel_multiplier = mult);
+            }
+        });
+        ui.add_space(10.0);
+        w::section_label(ui, &p, &self.t("section.device_profiles"));
+        w::muted(ui, &p, &self.t("device_profiles.description"));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if w::link_button(ui, &p, &format!("↻ {}", self.t("device_profiles.refresh"))) {
+                self.devices = platform::list_input_devices();
+                self.devices_loaded_at = Some(Instant::now());
+            }
+            ui.label(
+                RichText::new(format!(
+                    "{}: {}",
+                    self.t("native.detected_source"),
+                    self.devices.len()
+                ))
+                .font(regular_font(11.5))
+                .color(p.muted),
+            );
+        });
+        ui.add_space(6.0);
+        if self.devices.is_empty() {
+            w::card(ui, &p, |ui| {
+                w::muted(ui, &p, &self.t("device_profiles.empty"));
+            });
+            return;
+        }
+        let devices = self.devices.clone();
+        for dev in &devices {
+            let lookup_key = dev.id.clone();
+            let existing = settings
+                .device_profiles
+                .iter()
+                .find(|d| d.device_key.eq_ignore_ascii_case(&lookup_key))
+                .cloned();
+            let is_touchpad = dev.name.to_ascii_lowercase().contains("touchpad")
+                || dev.name.to_ascii_lowercase().contains("precision");
+            w::card(ui, &p, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&dev.name).font(bold_font(13.5)).color(p.text));
+                    w::pill(ui, &dev.transport, p.muted, p.card_soft);
+                    if is_touchpad {
+                        w::pill(
+                            ui,
+                            &self.t("settings.touchpad.source.Touchpad"),
+                            p.accent,
+                            p.accent_soft,
+                        );
+                    } else {
+                        w::pill(
+                            ui,
+                            &self.t("settings.touchpad.source.Wheel"),
+                            p.muted,
+                            p.card_soft,
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(ov) = &existing {
+                            if w::link_button(
+                                ui,
+                                &p,
+                                &self
+                                    .t("device_profiles.remove_aria")
+                                    .replace("{{name}}", &dev.name),
+                            ) {
+                                self.patch(|s| {
+                                    s.device_profiles
+                                        .retain(|d| !d.device_key.eq_ignore_ascii_case(&lookup_key))
+                                });
+                            }
+                            let _ = ov;
+                        }
+                    });
+                });
+                w::tiny(ui, &p, &dev.id);
+                ui.add_space(4.0);
+                let cur_mode = match existing.as_ref().and_then(|d| d.enabled) {
+                    None => 0usize,
+                    Some(true) => 1,
+                    Some(false) => 2,
+                };
+                let mode_labels = [
+                    self.t("device_profiles.mode_default"),
+                    self.t("device_profiles.mode_enabled"),
+                    self.t("device_profiles.mode_disabled"),
+                ];
+                let refs: Vec<&str> = mode_labels.iter().map(|s| s.as_str()).collect();
+                if let Some(i) = w::segmented(ui, &p, &refs, cur_mode, true) {
+                    let enabled = match i {
+                        0 => None,
+                        1 => Some(true),
+                        _ => Some(false),
+                    };
+                    self.patch(|s| {
+                        upsert_device(s, &lookup_key, &dev.name, |d| d.enabled = enabled)
+                    });
+                }
+                let ov_enabled =
+                    existing.is_some() && existing.as_ref().and_then(|d| d.enabled) != Some(false);
+                if existing.is_some() {
+                    ui.add_space(4.0);
+                    let mut step = existing
+                        .as_ref()
+                        .and_then(|d| d.step_size_px)
+                        .unwrap_or(settings.step_size_px);
+                    let step_custom = existing.as_ref().and_then(|d| d.step_size_px).is_some();
+                    let _ = step_custom;
+                    if w::slider_row(
+                        ui,
+                        &p,
+                        &self.t("device_profiles.step_size"),
+                        &self.t("device_profiles.inherit"),
+                        &mut step,
+                        10.0..=500.0,
+                        1.0,
+                        " px",
+                        0,
+                        settings.step_size_px,
+                        ov_enabled,
+                    ) {
+                        self.patch(|s| {
+                            upsert_device(s, &lookup_key, &dev.name, |d| {
+                                d.step_size_px = Some(step)
+                            })
+                        });
+                    }
+                    let mut speed = existing
+                        .as_ref()
+                        .and_then(|d| d.speed_multiplier)
+                        .unwrap_or(1.0);
+                    if w::slider_row(
+                        ui,
+                        &p,
+                        &self.t("device_profiles.speed_mult"),
+                        &self.t("device_profiles.inherit"),
+                        &mut speed,
+                        0.25..=3.0,
+                        0.05,
+                        "×",
+                        2,
+                        1.0,
+                        ov_enabled,
+                    ) {
+                        self.patch(|s| {
+                            upsert_device(s, &lookup_key, &dev.name, |d| {
+                                d.speed_multiplier = Some(speed)
+                            })
+                        });
+                    }
+                    let rev = existing
+                        .as_ref()
+                        .and_then(|d| d.reverse_wheel_direction)
+                        .unwrap_or(false);
+                    if let Some(v) = w::toggle_row(
+                        ui,
+                        &p,
+                        &self.t("device_profiles.reverse_dir"),
+                        None,
+                        rev,
+                        ov_enabled,
+                    ) {
+                        self.patch(|s| {
+                            upsert_device(s, &lookup_key, &dev.name, |d| {
+                                d.reverse_wheel_direction = Some(v)
+                            })
+                        });
+                    }
+                }
+            });
+            ui.add_space(8.0);
+        }
+    }
+}

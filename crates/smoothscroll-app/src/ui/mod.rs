@@ -94,6 +94,12 @@ pub struct SmoothApp {
     /// Disk settings snapshot at the last successful load/save; the base for
     /// the UI diff-merge in `flush_client_save`.
     pub client_base: Option<AppSettings>,
+    /// Cached snapshot of the shared settings for cheap UI reads: every
+    /// `self.settings()` call clones only this `Arc` instead of the full
+    /// `AppSettings` under the shared lock. Refreshed at frame/poll boundaries
+    /// (`logic`/`ui`) and immediately by `patch`; updated after known external
+    /// writes (client save/poll, unlock actions). Never mutate in place.
+    pub settings_cache: Arc<AppSettings>,
     /// Failure streak for the debounced direct save (drives retry backoff and
     /// keeps error toasts from spamming on persistent disk errors).
     pub client_save_failures: u32,
@@ -154,6 +160,7 @@ impl SmoothApp {
                 None
             }
         };
+        let settings_cache = Arc::new(settings.clone());
         let (settings_mtime, runtime_mtime, stats_mtime) = {
             let dir = shared.lock().config_dir.clone();
             (
@@ -204,7 +211,8 @@ impl SmoothApp {
             pending_scroll,
             direct_save,
             client_dirty: false,
-            client_base: Some(settings.clone()),
+            client_base: Some(settings),
+            settings_cache,
             client_save_failures: 0,
             client_dirty_since: None,
             client_retry_at: None,
@@ -239,29 +247,57 @@ impl SmoothApp {
     /// Mutate settings under the shared lock and notify the runtime when
     /// something actually changed. Returns true on change.
     pub fn patch(&mut self, f: impl FnOnce(&mut AppSettings)) -> bool {
-        let changed = {
+        let (changed, language, theme, snapshot) = {
             let mut inner = self.shared.lock();
             let before = inner.settings.clone();
             f(&mut inner.settings);
             inner.settings.sanitize();
             let changed = inner.settings != before;
-            if changed {
-                let lang = inner.settings.language.clone();
-                let theme = inner.settings.theme;
-                drop(inner);
-                self.language = lang;
-                self.theme_pref = theme;
-            }
-            changed
+            // Keep the cached snapshot in sync with the shared state, even if
+            // the closure ended up a no-op on stale cache contents.
+            let snapshot = if changed || inner.settings != *self.settings_cache {
+                Some(Arc::new(inner.settings.clone()))
+            } else {
+                None
+            };
+            let language = changed.then(|| inner.settings.language.clone());
+            let theme = changed.then_some(inner.settings.theme);
+            (changed, language, theme, snapshot)
         };
+        if let Some(language) = language {
+            self.language = language;
+        }
+        if let Some(theme) = theme {
+            self.theme_pref = theme;
+        }
+        if let Some(snapshot) = snapshot {
+            self.settings_cache = snapshot;
+        }
         if changed {
             self.mark_client_dirty();
         }
         changed
     }
 
-    pub fn settings(&self) -> AppSettings {
-        self.shared.settings()
+    /// Cheap cached settings snapshot (`Arc` clone, no lock and no full
+    /// `AppSettings` clone). The cache is refreshed at frame/poll boundaries
+    /// and immediately by [`Self::patch`], so UI reads see the latest state.
+    pub fn settings(&self) -> Arc<AppSettings> {
+        Arc::clone(&self.settings_cache)
+    }
+
+    /// Refresh the cached settings snapshot from the shared state when it
+    /// differs. Comparing under the lock avoids cloning `AppSettings` on the
+    /// common path where nothing changed (one lock + compare per call instead
+    /// of a full clone per `self.settings()` call).
+    pub fn refresh_settings_cache(&mut self) {
+        let inner = self.shared.lock();
+        if inner.settings == *self.settings_cache {
+            return;
+        }
+        let latest = Arc::new(inner.settings.clone());
+        drop(inner);
+        self.settings_cache = latest;
     }
 
     pub fn effective_dark(&self, ctx: &egui::Context) -> bool {
@@ -278,13 +314,13 @@ impl SmoothApp {
     }
 
     pub fn sync_theme_and_locale(&mut self, ctx: &egui::Context) {
-        let settings = self.shared.settings();
-        if settings.language != self.language {
-            self.language = settings.language.clone();
+        self.refresh_settings_cache();
+        if self.settings_cache.language != self.language {
+            self.language = self.settings_cache.language.clone();
             self.i18n.set_locale(&self.language);
         }
-        if settings.theme != self.theme_pref {
-            self.theme_pref = settings.theme;
+        if self.settings_cache.theme != self.theme_pref {
+            self.theme_pref = self.settings_cache.theme;
         }
         self.apply_theme(ctx, false);
     }
@@ -692,6 +728,8 @@ impl eframe::App for SmoothApp {
         self.handle_keyboard(ctx);
         self.on_settings_external_change();
         self.poll_client_files(ctx);
+        // `poll_client_files` may reload settings written by the runtime.
+        self.refresh_settings_cache();
 
         // Auto-start onboarding on a fresh install.
         if self.mode == UiMode::Settings
@@ -709,6 +747,8 @@ impl eframe::App for SmoothApp {
             self.flush_client_save();
         }
         self.drive_client_save(ctx);
+        // A successful save stores the merged settings into the shared state.
+        self.refresh_settings_cache();
 
         // Tray panel: close when focus is lost after it had focus, and close
         // on Escape. `--no-auto-close`/`--topmost` keeps it open for tests.
@@ -759,6 +799,9 @@ impl eframe::App for SmoothApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Safety net: rendering always sees the latest shared settings even if
+        // a `logic` path mutated them outside `patch`/the refresh points above.
+        self.refresh_settings_cache();
         let p = self.p;
         match self.mode {
             UiMode::TrayPanel => {

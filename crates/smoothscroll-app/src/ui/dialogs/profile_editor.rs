@@ -1,0 +1,406 @@
+//! Profile editor dialog for creating and editing style profiles.
+
+use super::*;
+
+impl SmoothApp {
+    pub(crate) fn dialog_profile_editor(&mut self, ctx: &egui::Context) {
+        let Some(mut st) = self.profile_editor.take() else {
+            return;
+        };
+        let p = self.p;
+        let mut save = false;
+        let mut cancel = false;
+        let title = if st.is_new {
+            self.t("native.profile_new")
+        } else {
+            self.tf("native.profile_edit", &[("name", st.draft.name.as_str())])
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(640.0)
+            .min_width(600.0)
+            .max_width(720.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(600.0);
+                ScrollArea::vertical()
+                    .max_height(540.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        w::section_label(ui, &p, &self.t("profiles.field.name"));
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut st.draft.name)
+                                .hint_text(self.t("native.profile_name_placeholder"))
+                                .desired_width(ui.available_width())
+                                .font(regular_font(13.5)),
+                        );
+                        let _ = resp;
+                        ui.add_space(6.0);
+                        w::hsep(ui, &p);
+                        w::section_label(ui, &p, &self.t("tabs.advanced.title"));
+                        w::slider_row(
+                            ui,
+                            &p,
+                            &self.t("settings.step_size.title"),
+                            &self.t("settings.step_size.desc"),
+                            &mut st.draft.step_size_px,
+                            10.0..=500.0,
+                            1.0,
+                            " px",
+                            0,
+                            DEFAULT_STYLE_STEP_PX,
+                            true,
+                        );
+                        w::slider_row(
+                            ui,
+                            &p,
+                            &self.t("settings.anim_time.title"),
+                            &self.t("settings.anim_time.desc"),
+                            &mut st.draft.animation_time_ms,
+                            10.0..=2000.0,
+                            10.0,
+                            " ms",
+                            0,
+                            DEFAULT_STYLE_ANIMATION_MS,
+                            true,
+                        );
+                        w::slider_row(
+                            ui,
+                            &p,
+                            &self.t("settings.max_velocity.title"),
+                            &self.t("settings.max_velocity.desc"),
+                            &mut st.draft.max_velocity,
+                            5.0..=50.0,
+                            1.0,
+                            "",
+                            0,
+                            DEFAULT_STYLE_MAX_VELOCITY,
+                            true,
+                        );
+                        w::slider_row(
+                            ui,
+                            &p,
+                            &self.t("settings.accel_max.title"),
+                            &self.t("settings.accel_max.desc"),
+                            &mut st.draft.acceleration_max,
+                            1.0..=20.0,
+                            0.5,
+                            "×",
+                            1,
+                            DEFAULT_STYLE_ACCELERATION_MAX,
+                            true,
+                        );
+                        w::slider_row(
+                            ui,
+                            &p,
+                            &self.t("settings.tail_ratio.title"),
+                            &self.t("settings.tail_ratio.desc"),
+                            &mut st.draft.tail_to_head_ratio,
+                            1.0..=8.0,
+                            0.1,
+                            "",
+                            1,
+                            DEFAULT_STYLE_TAIL_RATIO,
+                            true,
+                        );
+                        if let Some(v) = w::toggle_row(
+                            ui,
+                            &p,
+                            &self.t("settings.easing_toggle.title"),
+                            Some(&self.t("settings.easing_toggle.desc")),
+                            st.draft.animation_easing,
+                            true,
+                        ) {
+                            st.draft.animation_easing = v;
+                        }
+                        let easing_opts = [
+                            (EasingMode::Linear, self.t("settings.easing_curve.Linear")),
+                            (
+                                EasingMode::CubicOut,
+                                self.t("settings.easing_curve.CubicOut"),
+                            ),
+                            (
+                                EasingMode::QuinticOut,
+                                self.t("settings.easing_curve.QuinticOut"),
+                            ),
+                            (
+                                EasingMode::ExponentialOut,
+                                self.t("settings.easing_curve.ExponentialOut"),
+                            ),
+                            (EasingMode::Pulse, self.t("settings.easing_curve.Pulse")),
+                        ];
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(self.t("settings.easing_curve.title"))
+                                    .font(regular_font(13.0))
+                                    .color(p.text),
+                            );
+                            if let Some(v) = w::select(
+                                ui,
+                                &p,
+                                "profile_easing",
+                                &st.draft.easing_mode,
+                                &easing_opts,
+                                190.0,
+                                true,
+                            ) {
+                                st.draft.easing_mode = v;
+                            }
+                        });
+                        w::motion_options_ui(ui, &p, &self.i18n, &mut st.draft.motion_options);
+                        ui.add_space(6.0);
+                        w::hsep(ui, &p);
+                        w::section_label(ui, &p, &self.t("section.direction"));
+                        if let Some(v) = w::toggle_row(
+                            ui,
+                            &p,
+                            &self.t("settings.reverse_wheel.title"),
+                            Some(&self.t("settings.reverse_wheel.desc")),
+                            st.draft.reverse_wheel_direction,
+                            true,
+                        ) {
+                            st.draft.reverse_wheel_direction = v;
+                        }
+                        if let Some(v) = w::toggle_row(
+                            ui,
+                            &p,
+                            &self.t("settings.horizontal_smoothness.title"),
+                            Some(&self.t("settings.horizontal_smoothness.desc")),
+                            st.draft.horizontal_smoothness,
+                            true,
+                        ) {
+                            st.draft.horizontal_smoothness = v;
+                        }
+                        if let Some(v) = w::toggle_row(
+                            ui,
+                            &p,
+                            &self.t("native.vertical_to_horizontal"),
+                            Some(&self.t("native.vertical_to_horizontal_desc")),
+                            st.draft.vertical_to_horizontal,
+                            true,
+                        ) {
+                            st.draft.vertical_to_horizontal = v;
+                        }
+                        if let Some(v) = w::toggle_row(
+                            ui,
+                            &p,
+                            &self.t("settings.smooth_zoom.title"),
+                            Some(&self.t("settings.smooth_zoom.desc")),
+                            st.draft.smooth_zoom,
+                            true,
+                        ) {
+                            st.draft.smooth_zoom = v;
+                        }
+                        if let Some(v) = w::toggle_row(
+                            ui,
+                            &p,
+                            &self.t("settings.zoom_invert.title"),
+                            Some(&self.t("settings.zoom_invert.desc")),
+                            st.draft.zoom_invert,
+                            true,
+                        ) {
+                            st.draft.zoom_invert = v;
+                        }
+                        w::slider_row(
+                            ui,
+                            &p,
+                            &self.t("settings.zoom_sensitivity.title"),
+                            &self.t("settings.zoom_sensitivity.desc"),
+                            &mut st.draft.zoom_sensitivity,
+                            0.25..=3.0,
+                            0.05,
+                            "×",
+                            2,
+                            1.0,
+                            true,
+                        );
+                        ui.add_space(4.0);
+                        w::hsep(ui, &p);
+                        w::section_label(ui, &p, &self.t("section.behavior"));
+                        let shift_opts = [
+                            (
+                                ShiftWheelBehavior::Preserve,
+                                self.t("settings.shift_wheel_conversion.title"),
+                            ),
+                            (
+                                ShiftWheelBehavior::ConvertToHorizontal,
+                                self.t("settings.shift_wheel_conversion.title"),
+                            ),
+                        ];
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(self.t("settings.shift_wheel_conversion.title"))
+                                    .font(regular_font(13.0))
+                                    .color(p.text),
+                            );
+                            if let Some(v) = w::select(
+                                ui,
+                                &p,
+                                "profile_shift",
+                                &st.draft.shift_wheel_behavior,
+                                &shift_opts,
+                                180.0,
+                                true,
+                            ) {
+                                st.draft.shift_wheel_behavior = v;
+                            }
+                        });
+                        let out_opts = [
+                            (
+                                WheelOutputMode::SmoothPulses,
+                                self.t("settings.wheel_output_mode.smooth"),
+                            ),
+                            (
+                                WheelOutputMode::PreserveWholeNotches,
+                                self.t("settings.wheel_output_mode.notches"),
+                            ),
+                            (
+                                WheelOutputMode::Raw,
+                                self.t("settings.wheel_output_mode.raw"),
+                            ),
+                        ];
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(self.t("settings.wheel_output_mode.title"))
+                                    .font(regular_font(13.0))
+                                    .color(p.text),
+                            );
+                            if let Some(v) = w::select(
+                                ui,
+                                &p,
+                                "profile_out",
+                                &st.draft.wheel_output_mode,
+                                &out_opts,
+                                190.0,
+                                true,
+                            ) {
+                                st.draft.wheel_output_mode = v;
+                            }
+                        });
+                        if let Some(v) = w::toggle_row(
+                            ui,
+                            &p,
+                            &self.t("settings.coast_brake.title"),
+                            Some(&self.t("settings.coast_brake.desc")),
+                            st.draft.coast_brake_on_reversal,
+                            true,
+                        ) {
+                            st.draft.coast_brake_on_reversal = v;
+                        }
+                        let cap_on = st.draft.max_speed_px_s.is_some();
+                        if let Some(v) = w::toggle_row(
+                            ui,
+                            &p,
+                            &self.t("settings.max_speed_cap.title"),
+                            Some(&self.t("settings.max_speed_cap.desc")),
+                            cap_on,
+                            true,
+                        ) {
+                            st.draft.max_speed_px_s = if v { Some(4000.0) } else { None };
+                        }
+                        if let Some(cap) = st.draft.max_speed_px_s.as_mut() {
+                            w::slider_row(
+                                ui,
+                                &p,
+                                &self.t("settings.max_speed_cap.title"),
+                                "",
+                                cap,
+                                600.0..=20000.0,
+                                100.0,
+                                " px/s",
+                                0,
+                                4000.0,
+                                true,
+                            );
+                        }
+                        w::slider_row(
+                            ui,
+                            &p,
+                            &self.t("settings.high_res_soft_knee.title"),
+                            &self.t("settings.high_res_soft_knee.desc"),
+                            &mut st.draft.high_res_soft_knee_boost,
+                            0.0..=4.0,
+                            0.1,
+                            "",
+                            2,
+                            0.0,
+                            true,
+                        );
+                        w::slider_row(
+                            ui,
+                            &p,
+                            &self.t("settings.high_res_grab_grace.title"),
+                            &self.t("settings.high_res_grab_grace.desc"),
+                            &mut st.draft.high_res_grab_grace_ms,
+                            0.0..=1000.0,
+                            25.0,
+                            " ms",
+                            0,
+                            0.0,
+                            true,
+                        );
+                        ui.add_space(6.0);
+                        if let Some(err) = &st.error {
+                            ui.label(RichText::new(err).font(regular_font(12.0)).color(p.red));
+                        }
+                    });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if w::secondary_button(ui, &p, &self.t("common.cancel"), true) {
+                        cancel = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if w::primary_button(ui, &p, &self.t("common.save"), true) {
+                            save = true;
+                        }
+                    });
+                });
+            });
+        if cancel {
+            return;
+        }
+        if save {
+            let name = st.draft.name.trim().to_owned();
+            if name.is_empty() {
+                st.error = Some(self.t("profiles.name_required"));
+                self.profile_editor = Some(st);
+                return;
+            }
+            st.draft.name = name.clone();
+            let is_new = st.is_new;
+            let original_id = st.original_id.clone();
+            let mut draft = st.draft.clone();
+            let mut err: Option<String> = None;
+            let ok = self.patch(|s| {
+                if let Some(orig) = &original_id {
+                    if let Some(existing) = s.profiles.iter_mut().find(|p| &p.id == orig) {
+                        draft.id = existing.id.clone();
+                        *existing = draft.clone();
+                    } else {
+                        draft.id = format!("profile-{}", SmoothApp::now_unix_ms());
+                        s.profiles.push(draft.clone());
+                    }
+                } else {
+                    if draft.id.trim().is_empty() || s.profiles.iter().any(|p| p.id == draft.id) {
+                        draft.id = format!("profile-{}", SmoothApp::now_unix_ms());
+                    }
+                    s.profiles.push(draft.clone());
+                }
+            });
+            if ok {
+                let msg = self.tf("profiles.saved", &[("name", name.as_str())]);
+                self.push_toast(msg, ToastKind::Ok);
+                let _ = is_new;
+            } else {
+                err = Some(self.t("errors.profile_update_failed"));
+            }
+            if let Some(e) = err {
+                st.error = Some(e);
+                self.profile_editor = Some(st);
+            }
+        } else {
+            self.profile_editor = Some(st);
+        }
+    }
+}

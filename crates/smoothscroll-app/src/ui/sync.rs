@@ -129,6 +129,10 @@ impl SmoothApp {
                     "ui child saved settings enabled={} (merged)",
                     settings.enabled
                 ));
+                // Wake the tray runtime immediately so it reloads routing from
+                // the settings file we just wrote; the 150 ms file poll stays
+                // as a fallback if the event is unavailable.
+                platform::signal_main_wake();
             }
             Ok(crate::config::SettingsSaveOutcome::WriteLocked { write_lock }) => {
                 // Disk cannot be written until the user unlocks: keep the edits
@@ -155,7 +159,12 @@ impl SmoothApp {
         // smallest requested delay, so this only tightens the schedule).
         ctx.request_repaint_after(CLIENT_POLL_INTERVAL);
         let now = Instant::now();
-        if !logic::client_poll_due(self.last_file_poll, now) {
+        // The runtime signals the named UI wake event when `ui-runtime.json`
+        // changes or a UI request is forwarded; consume that wake here so the
+        // frame refreshes the files immediately instead of waiting for the
+        // 220 ms gate (which remains the fallback when no event arrives).
+        let woken = self.shared.take_wake_pending();
+        if !woken && !logic::client_poll_due(self.last_file_poll, now) {
             return;
         }
         self.last_file_poll = now;
@@ -164,8 +173,11 @@ impl SmoothApp {
 
         // Forwarded cross-process UI request (second launch / tray activation
         // while this window is already open): switch/focus this window.
+        // A wake from the runtime is either a snapshot change or a forwarded
+        // request, so read the request on a wake even when the mtime matches
+        // (two requests can land within one filesystem timestamp tick).
         let req_mtime = file_mtime(&paths.ui_request);
-        if req_mtime.is_some() && req_mtime != self.last_ui_request_mtime {
+        if req_mtime.is_some() && (woken || req_mtime != self.last_ui_request_mtime) {
             if let Some(req) = crate::shared::UiRequestFile::read(&paths.ui_request) {
                 self.last_ui_request_mtime = req_mtime;
                 let req = req.into_request();
@@ -251,6 +263,9 @@ impl SmoothApp {
         let now = SmoothApp::now_unix_ms();
         match crate::config::write_file_atomic(&path, now.to_string().as_bytes()) {
             Ok(()) => {
+                // Ask the runtime to consume the request right away (it owns
+                // stats.json); the 150 ms file poll is the fallback.
+                platform::signal_main_wake();
                 self.shared.log("ui child requested stats reset");
                 true
             }
@@ -284,6 +299,9 @@ impl SmoothApp {
             }
             let _ = platform::signal_runtime_quit_with_cookie(0);
             let _ = platform::signal_runtime_quit();
+            // The tray host also wakes the runtime via its event; signal
+            // directly so a quit request is not lost if the tray is unhealthy.
+            platform::signal_main_wake();
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }

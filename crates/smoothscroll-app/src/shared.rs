@@ -9,6 +9,7 @@ use smoothscroll_core::settings::AppSettings;
 use smoothscroll_core::stats::DailyStats;
 use smoothscroll_platform::AppTarget;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::WriteLockInfo;
@@ -179,6 +180,11 @@ pub struct SharedInner {
 
 pub struct Shared {
     inner: Mutex<SharedInner>,
+    /// Set when the UI child is woken by the named UI wake event (or an
+    /// in-process `wake_ui`): the next frame must refresh its file snapshot
+    /// immediately instead of waiting for the 220 ms poll gate. The flag is
+    /// consumed by `ui/sync.rs::poll_client_files`.
+    ui_wake_pending: AtomicBool,
 }
 
 impl Shared {
@@ -207,6 +213,7 @@ impl Shared {
                 no_auto_close: false,
                 initial_scroll: 0.0,
             }),
+            ui_wake_pending: AtomicBool::new(false),
         })
     }
 
@@ -232,10 +239,18 @@ impl Shared {
     }
 
     pub fn wake_ui(&self) {
+        self.ui_wake_pending.store(true, Ordering::Release);
         let ctx = self.lock().ui_ctx.clone();
         if let Some(ctx) = ctx {
             ctx.request_repaint();
         }
+    }
+
+    /// Consume a pending UI wake: true when the UI was woken by the runtime's
+    /// wake event since the last poll, so the caller bypasses the 220 ms file
+    /// poll gate and refreshes runtime state on this frame.
+    pub fn take_wake_pending(&self) -> bool {
+        self.ui_wake_pending.swap(false, Ordering::AcqRel)
     }
 
     /// Ask the UI (if it has a live egui context) to close on its next frame.
@@ -312,5 +327,54 @@ impl Shared {
         let tick = smoothscroll_platform::monotonic_ms();
         let line = format!("[{tick}] {msg}\n");
         let _ = crate::config::append_log_line(&path, &line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_shared() -> Arc<Shared> {
+        Shared::new(
+            AppSettings::default(),
+            DailyStats::new("2026-12-19"),
+            None,
+            PathBuf::from("."),
+            PathBuf::from("."),
+        )
+    }
+
+    #[test]
+    fn wake_ui_marks_pending_until_consumed() {
+        let shared = test_shared();
+        assert!(
+            !shared.take_wake_pending(),
+            "fresh shared has no wake pending"
+        );
+        shared.wake_ui();
+        assert!(
+            shared.take_wake_pending(),
+            "wake_ui must mark a pending wake"
+        );
+        assert!(
+            !shared.take_wake_pending(),
+            "taking the pending wake must consume it"
+        );
+        // Multiple wakes coalesce into one pending poll.
+        shared.wake_ui();
+        shared.wake_ui();
+        assert!(shared.take_wake_pending());
+        assert!(!shared.take_wake_pending());
+    }
+
+    #[test]
+    fn request_ui_also_marks_pending_wake() {
+        let shared = test_shared();
+        shared.request_ui(UiRequest::ShowSettings);
+        assert!(shared.take_wake_pending());
+        assert!(matches!(
+            shared.take_ui_request(),
+            Some(UiRequest::ShowSettings)
+        ));
     }
 }

@@ -7,9 +7,7 @@
 
 use eframe::egui::{self, Key, Pos2, Vec2};
 use smoothscroll_core::engine::ScrollEngine;
-use smoothscroll_core::routing::{
-    resolve_route, Axis, EffectiveConfig, InputSource, RouteFlags, RouteInput,
-};
+use smoothscroll_core::routing::{resolve_route, Axis, EffectiveConfig, InputSource, RouteInput};
 use smoothscroll_core::settings::{AppSettings, MotionOptions, Precision, Theme};
 use smoothscroll_core::stats::DailyStats;
 use std::time::{Duration, Instant};
@@ -339,7 +337,6 @@ pub fn simulate(
     let mut first_output = None;
     let mut last_output_ms = 0.0f64;
     let mut rows = 0usize;
-    let flags = RouteFlags::default();
     for _ in 0..2400 {
         now += dt;
         while ei < events.len() && times[ei] <= now + 1e-9 {
@@ -348,7 +345,6 @@ pub fn simulate(
                 events[ei].1,
                 events[ei].0,
                 &eff,
-                &flags,
                 InputSource::Wheel,
             );
             ei += 1;

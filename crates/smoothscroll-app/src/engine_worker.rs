@@ -72,7 +72,6 @@ fn run(
                     job.decision.delta,
                     job.at_ms,
                     &job.decision.effective,
-                    &job.decision.flags,
                     job.decision.source,
                 );
                 if !running {

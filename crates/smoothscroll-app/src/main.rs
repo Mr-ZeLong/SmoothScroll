@@ -20,14 +20,9 @@ fn main() {
     let args = parse_args();
 
     if args.version {
-        // GUI subsystem: write a marker next to the config as well as stdout
-        // (stdout is visible when launched from a console with redirection).
-        let paths = config::AppPaths::resolve(args.config_dir.as_deref());
-        let _ = std::fs::create_dir_all(&paths.config_dir);
-        let _ = std::fs::write(
-            paths.config_dir.join("version.txt"),
-            format!("SmoothScroll {VERSION} (native Rust)\n"),
-        );
+        // Pure version query: print to stdout and exit without touching the
+        // config dir (no directory, log, cookie or version.txt side effects).
+        // stdout is visible when launched from a console / with redirection.
         println!("SmoothScroll {VERSION} (native Rust, no WebView2)");
         return;
     }

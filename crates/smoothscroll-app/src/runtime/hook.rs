@@ -1,0 +1,159 @@
+//! Low-level mouse hook installation, health bookkeeping and the hook callback
+//! that resolves routing and forwards captured wheel jobs to the engine worker.
+
+use smoothscroll_core::routing::{classify_input_source, resolve_route, RouteDecision, RouteInput};
+use smoothscroll_platform::RawWheelEvent;
+
+use crate::engine_worker::WheelJob;
+
+use super::health::is_own_window_pid;
+use super::*;
+
+impl Runtime {
+    /// Install (or reinstall) the low-level mouse hook using the exact same
+    /// routing/pid/allow-injected closures each time. Stops any previous hook
+    /// first: if the OS silently removed the hook the old thread is still alive
+    /// and would otherwise trip `HOOK_ACTIVE` in `spawn_mouse_hook`.
+    pub(super) fn install_hook(&mut self, reason: &str) {
+        if let Some(old) = self.hook.take() {
+            old.stop();
+        }
+        let Some(wheel_tx) = self.wheel_tx.clone() else {
+            return;
+        };
+        let routing = self.routing.clone();
+        let os_reduce = self.os_reduce.clone();
+        let allow_injected = self.args.allow_injected
+            || std::env::var("SMOOTHSCROLL_ALLOW_INJECTED").is_ok_and(|v| v == "1");
+        let own_pid = std::process::id();
+        let diag = self.shared.clone();
+        let ui_pid = self.ui_child_pid.clone();
+        let hook_result = platform::spawn_mouse_hook(move |event: RawWheelEvent| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook_callback(
+                    event,
+                    &routing,
+                    &os_reduce,
+                    allow_injected,
+                    own_pid,
+                    &ui_pid,
+                    &wheel_tx,
+                    &diag,
+                )
+            }))
+            .unwrap_or(false)
+        });
+        self.hook_last_install = Instant::now();
+        self.hook_stall_checks = 0;
+        self.last_hook_event_count = platform::hook_event_count();
+        self.last_cursor_pos = platform::cursor_position();
+        self.last_hook_activity_count = self.last_hook_event_count;
+        self.last_hook_activity_at = Instant::now();
+        self.last_hook_alive_probe = Instant::now();
+        self.hook_alive_failures = 0;
+        match hook_result {
+            Ok(hook) => {
+                self.hook = Some(hook);
+                self.shared.set_runtime(|r| {
+                    r.hook_ok = true;
+                    r.hook_error = None;
+                });
+                if reason == "startup" {
+                    self.paths.log("mouse hook installed");
+                } else {
+                    self.hook_last_reinstall = Instant::now();
+                    self.paths
+                        .log(&format!("mouse hook reinstalled ({reason})"));
+                }
+            }
+            Err(err) => {
+                self.hook = None;
+                self.paths
+                    .log(&format!("mouse hook failed ({reason}): {err}"));
+                self.shared.set_runtime(|r| {
+                    r.hook_ok = false;
+                    r.hook_error = Some(err);
+                });
+            }
+        }
+    }
+}
+
+/// Runs on the low-level hook thread. Must stay fast and never leak the raw
+/// physical event unless it is explicitly captured.
+fn hook_callback(
+    event: RawWheelEvent,
+    routing: &Arc<RwLock<smoothscroll_core::settings::AppSettings>>,
+    os_reduce: &Arc<AtomicBool>,
+    allow_injected: bool,
+    own_pid: u32,
+    ui_child_pid: &Arc<AtomicU32>,
+    wheel_tx: &Sender<EngineMsg>,
+    diag: &Shared,
+) -> bool {
+    // Our own injected output must always reach the target application.
+    if event.extra_info == OWN_MARKER {
+        return false;
+    }
+    if event.injected && !allow_injected {
+        return false;
+    }
+    // `--allow-injected` lets tests drive the full pipeline with SendInput;
+    // injected events do not carry a resolved target, so resolve under cursor.
+    let target = match event.target.clone() {
+        Some(target) => target,
+        None if event.injected && allow_injected => match platform::app_under_cursor() {
+            Some(target) => target,
+            None => return false,
+        },
+        None => return false,
+    };
+    let source = classify_input_source(event.delta, event.touchpad_device);
+    // The on-demand UI is a child process with its own PID: treat both the
+    // runtime PID and the live UI-child PID as "own window" so wheels over
+    // settings/tray panel always pass through (routing also checks own_window).
+    let ui_pid = ui_child_pid.load(Ordering::Acquire);
+    let own_window = is_own_window_pid(target.pid, own_pid, ui_pid);
+    let os_reduce_motion = os_reduce.load(Ordering::Relaxed);
+    let decision: RouteDecision = {
+        let settings = routing.read().unwrap_or_else(|p| p.into_inner());
+        let input = RouteInput {
+            process_name: &target.process_name,
+            monitor_device_name: &target.monitor_device,
+            monitor_height_px: target.monitor_height_px,
+            device_key: event.device_key.as_deref(),
+            modifiers: event.modifiers,
+            axis: event.axis,
+            source,
+            delta: event.delta,
+            target_elevated: target.is_elevated,
+            target_windows_app: target.is_windows_app,
+            os_reduce_motion,
+            own_window,
+        };
+        resolve_route(&settings, &input)
+    };
+    if !decision.capture {
+        if allow_injected && event.injected {
+            diag.log(&format!(
+                "wheel raw={} not captured pass={:?} target={} enabled={}",
+                event.delta,
+                decision.pass,
+                target.process_name,
+                {
+                    let s = routing.read().unwrap_or_else(|p| p.into_inner());
+                    s.enabled
+                }
+            ));
+        }
+        return false;
+    }
+    wheel_tx
+        .send(EngineMsg::Wheel(WheelJob {
+            decision,
+            at_ms: event.time_ms as f64,
+            raw_delta: event.delta,
+            source,
+        }))
+        .is_ok()
+}

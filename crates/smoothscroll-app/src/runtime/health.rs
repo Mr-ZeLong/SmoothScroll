@@ -1,0 +1,241 @@
+//! Hook/session health watchdog, display-refresh tracking and foreground /
+//! reduce-motion polling.
+
+use super::*;
+
+fn is_shell_process(process_name: &str) -> bool {
+    matches!(
+        process_name.to_ascii_lowercase().as_str(),
+        "explorer.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "textinputhost.exe"
+            | "applicationframehost.exe"
+            | "lockapp.exe"
+            | "logonui.exe"
+    )
+}
+
+/// Foreground process names shown on the Windows lock screen / secure desktop.
+/// While one is foreground our low-level hook does not receive user events.
+fn is_lock_screen_process(process_name: &str) -> bool {
+    matches!(
+        process_name.to_ascii_lowercase().as_str(),
+        "lockapp.exe" | "logonui.exe"
+    )
+}
+
+/// True when `target_pid` belongs to this runtime or to the on-demand UI child
+/// that runs the same executable in a separate process. A zero `ui_child_pid`
+/// means "no live UI child" and never matches anything.
+pub(super) fn is_own_window_pid(target_pid: u32, own_pid: u32, ui_child_pid: u32) -> bool {
+    target_pid == own_pid || (ui_child_pid != 0 && target_pid == ui_child_pid)
+}
+
+impl Runtime {
+    /// Foreground/current-app poll cadence: 150 ms while a UI child is alive
+    /// (its current-app row follows the foreground), 1 s tray-only (only the
+    /// OS reduce-motion preference matters then).
+    pub(super) fn foreground_poll_interval(&self) -> Duration {
+        if self.ui_child.is_some() {
+            FOREGROUND_POLL_INTERVAL_UI
+        } else {
+            REDUCE_MOTION_POLL_INTERVAL_IDLE
+        }
+    }
+
+    /// Once-per-second hook health / session-lock watchdog.
+    ///
+    /// `hook_event_count()` advances on every WH_MOUSE_LL callback (all mouse
+    /// events). If the cursor moved since the previous check but the counter is
+    /// unchanged for two consecutive checks, the OS silently dropped our hook:
+    /// stop the old hook thread (it is still alive) and reinstall. While the
+    /// session is locked (`LockApp.exe`/`LogonUI.exe` foreground) events do not
+    /// reach our hook, so stall detection is paused; on unlock both hook and
+    /// pacer are refreshed.
+    pub(super) fn check_hook_and_session_health(&mut self) {
+        let fg = platform::foreground_app();
+        let locked = fg
+            .as_ref()
+            .is_some_and(|app| is_lock_screen_process(&app.process_name));
+        let fg_elevated = fg.as_ref().is_some_and(|app| app.is_elevated);
+        if locked != self.session_locked {
+            self.session_locked = locked;
+            if locked {
+                self.paths
+                    .log("session locked; pausing hook health checks until unlock");
+                self.hook_stall_checks = 0;
+            } else {
+                self.refresh_hook_and_pacer("session unlocked");
+                return;
+            }
+        }
+        if self.session_locked {
+            return;
+        }
+        if self.hook.is_none() {
+            if self.hook_last_install.elapsed() >= HOOK_MISSING_RETRY {
+                self.paths
+                    .log("hook health: hook missing; retrying install");
+                self.install_hook("retry");
+            }
+            return;
+        }
+        let count = platform::hook_event_count();
+        let cursor = platform::cursor_position();
+        if cursor != self.last_cursor_pos && count == self.last_hook_event_count {
+            self.hook_stall_checks = self.hook_stall_checks.saturating_add(1);
+        } else {
+            self.hook_stall_checks = 0;
+        }
+        self.last_hook_event_count = count;
+        self.last_cursor_pos = cursor;
+        if self.hook_stall_checks >= 2 {
+            if self.hook_last_reinstall.elapsed() >= HOOK_REINSTALL_COOLDOWN {
+                self.paths.log(&format!(
+                    "hook health: cursor moved but hook_event_count stayed {count} for 2 checks; reinstalling hook"
+                ));
+                self.install_hook("stalled");
+                return;
+            } else {
+                self.hook_stall_checks = 0;
+            }
+        }
+        // Slow-callback telemetry (target resolution + callback > 50 ms).
+        let slow = platform::hook_slow_callback_count();
+        if slow != self.last_slow_hook_count {
+            let delta = slow.saturating_sub(self.last_slow_hook_count);
+            self.last_slow_hook_count = slow;
+            self.paths.log(&format!(
+                "hook health: {delta} slow callback(s) (>50 ms) detected; max={} ms",
+                platform::hook_max_callback_ms()
+            ));
+        }
+        let max_ms = platform::hook_max_callback_ms();
+        if max_ms > self.last_hook_max_callback_ms {
+            self.last_hook_max_callback_ms = max_ms;
+            self.paths
+                .log(&format!("hook health: new max callback time {max_ms} ms"));
+        }
+        // Liveness probe without cursor movement: while idle, send a zero
+        // delta marker wheel and check the hook's activity counter advanced.
+        // If the hook was silently removed, SendInput passes the zero wheel to
+        // the target harmlessly but the counter stays put.
+        let now = Instant::now();
+        if count != self.last_hook_activity_count {
+            self.last_hook_activity_count = count;
+            self.last_hook_activity_at = now;
+        } else if !fg_elevated
+            && now.duration_since(self.last_hook_activity_at) >= HOOK_ALIVE_PROBE_IDLE
+            && now.duration_since(self.last_hook_alive_probe) >= HOOK_ALIVE_PROBE_INTERVAL
+        {
+            self.last_hook_alive_probe = now;
+            if platform::probe_mouse_hook_alive() {
+                self.hook_alive_failures = 0;
+            } else {
+                // False can also mean the synthetic wheel was UIPI-blocked or
+                // swallowed by the foreground app; require two consecutive
+                // misses before reinstalling.
+                self.hook_alive_failures = self.hook_alive_failures.saturating_add(1);
+                if self.hook_alive_failures >= 2
+                    && self.hook_last_reinstall.elapsed() >= HOOK_REINSTALL_COOLDOWN
+                {
+                    self.paths.log(
+                        "hook health: liveness probe got no hook event twice; reinstalling hook",
+                    );
+                    self.install_hook("liveness");
+                }
+            }
+        }
+    }
+
+    /// Reinstall the hook and restart the pacer after session unlock / system
+    /// resume (the OS may have dropped the low-level hook or changed the
+    /// display mode while locked/asleep).
+    pub(super) fn refresh_hook_and_pacer(&mut self, reason: &str) {
+        self.paths
+            .log(&format!("{reason}; refreshing hook and pacer"));
+        self.install_hook(reason);
+        if self.wheel_tx.is_some() {
+            let compositor = self.shared.settings().compositor_pacing;
+            self.start_pacer(compositor);
+        }
+        self.last_hook_event_count = platform::hook_event_count();
+        self.last_cursor_pos = platform::cursor_position();
+        self.last_hook_activity_count = self.last_hook_event_count;
+        self.last_hook_activity_at = Instant::now();
+        self.last_hook_alive_probe = Instant::now();
+        self.hook_alive_failures = 0;
+        self.hook_stall_checks = 0;
+        self.last_display_check = Instant::now();
+    }
+
+    /// Poll display refresh every ~2 s: timer pacing follows the monitor under
+    /// the cursor (`cursor_refresh_hz`), compositor pacing uses the primary
+    /// refresh for fallback/label. Restart the pacer when the rate changes.
+    pub(super) fn check_display_refresh(&mut self) {
+        if self.session_locked || self.wheel_tx.is_none() {
+            return;
+        }
+        let raw_hz = if self.pacer_compositor {
+            platform::primary_refresh_hz()
+        } else {
+            platform::cursor_refresh_hz()
+        };
+        let hz = raw_hz.clamp(30, 240);
+        if hz != self.pacer_refresh_hz {
+            self.paths.log(&format!(
+                "display refresh changed: {} -> {} Hz ({} mode); restarting pacer",
+                self.pacer_refresh_hz,
+                hz,
+                if self.pacer_compositor {
+                    "compositor"
+                } else {
+                    "timer"
+                }
+            ));
+            let compositor = self.pacer_compositor;
+            self.start_pacer(compositor);
+        }
+    }
+
+    pub(super) fn poll_foreground(&mut self) {
+        self.last_foreground_poll = Instant::now();
+        self.poll_foreground_app();
+        self.poll_reduce_motion();
+    }
+
+    /// Resolve the foreground app + monitor into the shared snapshot. Only
+    /// needed while a UI child is alive or about to be opened.
+    pub(super) fn poll_foreground_app(&self) {
+        let own_pid = std::process::id();
+        let ui_pid = self.ui_child_pid.load(Ordering::Acquire);
+        if let Some(app) = platform::foreground_app() {
+            let own_window = is_own_window_pid(app.pid, own_pid, ui_pid);
+            if !own_window && !is_shell_process(&app.process_name) {
+                let mut inner = self.shared.lock();
+                let changed = inner
+                    .current_app
+                    .as_ref()
+                    .map(|a| a.pid != app.pid || a.process_name != app.process_name)
+                    .unwrap_or(true);
+                if changed {
+                    inner.current_app = Some(app);
+                }
+            }
+        }
+    }
+
+    /// Poll the OS "reduce motion" preference (cheap SPI query); affects
+    /// engine routing even when no UI is open.
+    pub(super) fn poll_reduce_motion(&self) {
+        // OS reduced-motion may change while running.
+        let reduce = platform::is_os_reduce_motion();
+        if self.os_reduce.swap(reduce, Ordering::Relaxed) != reduce {
+            self.shared.lock().os_reduce_motion = reduce;
+            self.shared.wake_ui();
+        }
+    }
+}

@@ -80,6 +80,17 @@ smoothscroll-app.exe --ui-child …  (on-demand UI, ~78–103 MB WS, exits on cl
   Tray left-click / global-hotkey toggles are saved to `settings.json` by the
   runtime; the child reloads it on the next poll. Both directions are verified
   end-to-end (§8).
+* **Event wake (batch 4):** two named auto-reset events per config dir —
+  `Local\SmoothScrollMainWake_<instance>` (runtime blocks on it; tray/hotkey
+  threads and the UI child's save/stats-reset/quit signal it) and
+  `Local\SmoothScrollUiWake_<instance>` (UI child waiter thread repaints; the
+  runtime signals it after writing `ui-runtime.json`/`ui-request.json`). The
+  main loop waits on the main event with a deadline computed from the next
+  due timer (150 ms with a UI child; up to 1000 ms tray-only; dirty-retry
+  deadline; clamped 1–1000 ms), so idle tray-only is ~1 wake/s and
+  tray/hotkey/second-launch/UI-save wake immediately. The 150 ms file poll
+  and 220 ms UI poll remain as fallbacks; files/channels stay the payload and
+  events are wake-only/coalescible.
 * **Single instance:** a named mutex (`SmoothScrollNative`); a second normal
   launch posts `TRAY_SHOW_SETTINGS_MESSAGE` to the running tray host and exits.
 * **Tray panel geometry:** the runtime passes the right-click cursor position,
@@ -105,24 +116,27 @@ Cargo.toml                     workspace (4 crates), MSRV 1.95, release profile 
 crates/smoothscroll-core/      platform-independent, heavily tested
   src/settings.rs              full v1.41 AppSettings schema (schema v3), profiles, hotkey parser,
                                sanitize, canonical process keys, default known games, single
-                               built-in default feel + one-time preset migration
+                               built-in default feel + one-time preset migration; tests in settings/tests.rs
   src/easing.rs                exact frontend easing curves incl. Pulse a(kp)/a(k)
+  src/mode.rs                  neutral EngineMode/OutputPolicy/EffectiveConfig resolution (single source)
   src/engine.rs                Legacy/Pulse + Engine V3 Physics/Adaptive, precision, reversal,
-                               coast brake, flick momentum, high-res shaping, speed cap, quantisation
-  src/routing.rs               input classification, per-app/monitor/profile resolution, V3 gating
-  src/stats.rs                 daily stats + tracker
+                               coast brake, flick momentum, high-res shaping, speed cap, quantisation; tests in engine/tests.rs
+  src/routing.rs               input classification, per-app/monitor/profile resolution, V3 gating; tests in routing/tests.rs
+  src/stats.rs                 pure daily stats (app config owns stats.json load/write)
 crates/smoothscroll-platform/  all Win32: hooks, SendInput, tray, hotkey, pacer, app/monitor/device
-                               queries, single instance, autostart, reduce-motion, open URL/folder
+                               queries, single instance, autostart, reduce-motion, open URL/folder;
+                               pure text/classify/device_key modules + WakeEvent (text/classify/device_key also test on Linux);
+                               apps/ split into window_process/monitor/uwp/running_apps
 crates/smoothscroll-probe/     binary `platform_probe` (55-check on-Windows self-test; separate
                                crate so the platform layer stays a library and builds alone)
 crates/smoothscroll-app/       binary `smoothscroll-app` (rename/copy to smoothscroll-native.exe if desired)
   src/main.rs                  CLI, panic logging, dispatch (runtime / ui-only / ui-child)
-  src/runtime.rs               tray runtime, hook callback, settings reload, UI child spawn, snapshots
+  src/runtime.rs + runtime/    tray runtime, event-wake loop, hook callback, settings reload, UI child spawn, snapshots
   src/engine_worker.rs         engine thread + stats + diagnostics log
-  src/config.rs                paths, atomic load/save, corrupt backup + write lock, backup import/export, log
+  src/config.rs + config/      paths, atomic load/save, corrupt backup + write lock, backup import/export, log, stats I/O, wake names
   src/shared.rs                runtime shared state + RuntimeFile snapshot
-  src/i18n.rs                  embedded 14-locale lookup + native-only complements
-  src/ui/{mod,theme,widgets,tabs,dialogs,tray}.rs  egui UI
+  src/i18n.rs                  embedded 14-locale flattened maps + native-only complements
+  src/ui/{mod,theme,widgets,tray,logic,sync}.rs + ui/tabs/* + ui/dialogs/*  egui UI (pure logic/sync modules, per-tab and per-dialog files)
 assets/
   i18n/{en,zh,de,es,fr,hi,id,it,ja,ko,pt-BR,ru,tr,vi}.json   recovered v1.41 translations
   i18n/extra-{en,zh}.json      native-only strings (V3 descriptions, backup, tray panel, onboarding, …)
@@ -238,8 +252,9 @@ All eight settings tabs from the v1.41 UI are implemented:
   file backed up as `settings.corrupt-<ts>.json` with saves locked until the
   user unlocks/resets, newer-schema files loaded read-only with writes locked,
   unknown fields preserved (`extra`), stats persisted to `stats.json`,
-  append-only log at `<config>/logs/smoothscroll.log`, panic log (`panic.log`),
-  `--version` marker file.
+  append-only log at `<config>/logs/smoothscroll.log`, panic log (`panic.log`).
+  `--version` prints only and is side-effect-free (no config dir, logs or
+  marker file).
 
 ### Not implemented from the old app
 
@@ -431,10 +446,10 @@ and `scripts/windows-env.sh`.
 
 ```bash
 source scripts/windows-env.sh
-cargo build --release                # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
-cargo test -p smoothscroll-core      # 90 unit tests + 174 vectors, Linux host (unset CARGO_BUILD_TARGET)
-cargo test -p smoothscroll-platform --lib   # 9 platform unit tests (Windows)
-cargo test -p smoothscroll-app       # 67 app unit tests (Windows)
+scripts/build-windows.sh             # release -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256)
+env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 94 unit tests + 174 vectors, Linux host
+cargo test -p smoothscroll-platform --lib   # 16 platform tests (Windows; 9 pure also run on Linux host)
+cargo test -p smoothscroll-app       # 84 app unit tests (Windows)
 cargo build --release -p smoothscroll-probe  # -> target/x86_64-pc-windows-gnu/release/platform_probe.exe
 # deploy/run helper (copies to E:\SmoothScrollTest\<name>, screenshots, memory, stops exact PID):
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
@@ -456,6 +471,12 @@ the build warns and links without resources. Verify with
 `objdump -h` (`.rsrc`) and PowerShell `(Get-Item exe).VersionInfo` /
 `ExtractAssociatedIcon`.
 
+Reproducible PE: `build.rs` passes `-Wl,--no-insert-timestamp` (GNU) or
+`/Brepro` (MSVC), so two builds of the same tree are byte-identical (verified:
+timestamp `Thu Jan 1 08:00:00 1970`; two consecutive fat-LTO builds produced
+the same SHA-256). `scripts/build-windows.sh` copies the app to
+`dist/smoothscroll-native.exe` and prints the hash.
+
 ### CLI flags
 
 | Flag | Purpose |
@@ -470,13 +491,13 @@ the build warns and links without resources. Verify with
 | `--tab <scroll\|devices\|advanced\|apps\|gamemode\|behavior\|stats\|about>` | Jump to a tab (screenshots) |
 | `--scroll <px>` | Initial settings scroll offset (screenshots) |
 | `--ui-child` + `--cursor/--work/--dpi` + `--parent-pid` | Internal: UI child spawned by the runtime; watchdog closes it if the parent runtime dies |
-| `--version` | Print version (also writes `version.txt` next to config) |
+| `--version` | Print version to stdout; side-effect-free (no config dir/logs/version file) |
 
 ---
 
 ## 8. Verification performed
 
-**Core tests — 90 unit tests + oracle vector suite pass:** settings
+**Core tests — 94 unit tests + oracle vector suite pass:** settings
 defaults/sanitize/hotkeys, profile resolution & assignments, input
 classification, V3 gating, easing curves vs frontend values, default-style
 migration (old presets, v1 default, v3 WeChat pass-through revert custom/stock, custom), stats, Legacy/Pulse single & multi
@@ -500,6 +521,14 @@ pending/drain fuzz test (60 random scenarios across Legacy/Pulse/Physics/
 Adaptive/WholeNotch/Twelve/cadence; drains within 5000 steps, idle
 afterwards, bounded non-zero total).
 
+Batch-4 structure: engine/routing/settings inline tests moved to
+`src/{engine,routing,settings}/tests.rs` (production files 1689/541/1176
+lines); `ScrollEngine::on_wheel` is 5 args (no unused `RouteFlags`); process
+list matching (`is_game`/`is_excluded`/`is_discrete_wheel_app`/
+`converts_vertical_to_horizontal`) is allocation-free with an equivalence
+test matrix; `StatsTracker` removed (core stats pure; app `config` owns
+`load_stats`/`write_stats`); engine test `run`/`run_eff` share one loop.
+
 **Platform probe — 55/55 checks pass** (release, `docs/evidence/platform-probe.log`,
 desktop unlocked, production runtime stopped); `--pacer-only` passes 5/5
 (`docs/evidence/pacer-gate-probe.log`; idle 0 ticks, 160 Hz wake, 0 late ticks,
@@ -518,18 +547,31 @@ class isolation, display/power notification events, hook liveness probe
 (zero-delta then net-zero ±1 fallback) and slow-callback telemetry, and
 slow-double-click suppression.
 
-**Platform unit tests — 9/9 pass** (`cargo test -p smoothscroll-platform
---lib`, run on Windows): named-mutex acquire/timeout/release, file-lock
+**Platform unit tests — 16/16 pass on Windows** (`cargo test -p
+smoothscroll-platform --lib`), **9/9 pure tests also on Linux host**
+(`env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-platform --lib`):
+named-mutex acquire/timeout/release, file-lock
 contention/timeout, `process_alive` (self/0/absent), best-effort
 foreground/window helpers, and pure helpers for tray window-class
 sanitisation, random icon ids, ASCII case-insensitive path matching,
-autostart exe-path normalization, and shell/builtin app classification.
-**App unit tests — 67/67 pass** on Windows: settings load/save/merge/lock
+autostart exe-path normalization, shell/builtin app classification, device
+key helpers (VID/PID/hardware prefix), and WakeEvent (unnamed/named,
+signal/wait/timeout, main-wake install/signal). Platform modules
+`text`/`classify`/`device_key` are always compiled; `apps.rs` split into
+`apps/{mod,window_process,monitor,uwp,running_apps}`; unused platform
+`serde`/`serde_json` deps removed.
+**App unit tests — 84/84 pass** on Windows: settings load/save/merge/lock
 (including short-timeout WouldBlock), poll two-tick corrupt handling,
 write-lock/migration, i18n, runtime PID helpers, plus 35 UI logic tests
 (tray placement, theme, accelerator keys, formatting, sync state machine,
 stats/request helpers, A/B simulation) extracted into `ui/logic.rs`; UI sync
-methods moved to `ui/sync.rs`.
+methods moved to `ui/sync.rs`. Batch-4 additions: 10 i18n flatten/equivalence
+tests, 10 runtime/config/wake tests (idle/UI wait deadlines, dirty retry,
+named separate wake channels, stats load/write, wake names), settings
+`Arc<AppSettings>` cache, flattened i18n maps, `--version` side-effect test,
+`ui/dialogs/` split into per-dialog modules. Event-wake live smoke: idle CPU
+0 s over 8 s; second launch → UI child spawned 165 ms; forwarded request
+applied 136 ms; close removed `ui-*.json`, runtime stayed alive.
 
 The app crate has no `windows` dependency or raw Win32 FFI: settings lock,
 `process_alive`, `allow_any_foreground` and window activation call the

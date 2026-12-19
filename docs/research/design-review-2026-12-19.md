@@ -42,6 +42,21 @@ i18n hot path, further module splits, release polish), `_flags` compat
 parameter, list-item canonicalisation on legacy alias paths, stats writer
 remaining in app. See `audit-2026-12-19.md` §9.
 
+**Batch-4 status (P2 implemented same day):** event-driven wake (named
+main/ui WakeEvents; idle ~1 wake/s, tray/hotkey/UI-save immediate; polling
+kept as fallback); flattened i18n maps + cached `Arc<AppSettings>`; stats I/O
+owned by app `config` (core stats pure); module splits completed (core
+engine/routing/settings tests, platform `apps/` + pure `text`/`classify`/
+`device_key`, app `config/`, `runtime/`, `ui/tabs/`, `ui/dialogs/`); core
+`_flags` removed, alloc-free process-list matching, simulator helper
+consolidated; `--version` side-effect-free; reproducible PE timestamps +
+`scripts/build-windows.sh` dist/hash; landing icon fetch hermetic. Tests:
+core 94 + 174/174, platform 16 Windows (9 pure on Linux), app 84, probe
+55/55 + pacer 5/5. Deliberately not done: legacy cookie-0 tray wrappers kept
+as compatibility shims (probe exercises them), landing remains upstream
+legacy and is not retargeted for the local-only build, signing/auto-update
+remain absent by design. See `audit-2026-12-19.md` §10.
+
 ## Verdict
 
 The architecture is right for the product. No rewrite, framework change or

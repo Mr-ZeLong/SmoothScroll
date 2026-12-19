@@ -1,17 +1,17 @@
-platform_probe start: 2026-12-19 (pid 2584)
+platform_probe start: 2026-12-19 (pid 21596)
 
 == pacer ==
-pacer: DwmFlush sample avg=5.2ms compositor_throttled=false (an active desktop composes at 1 frame; a locked/idle desktop throttles DwmFlush to hundreds of ms)
-[PASS] pacer timer mode — hz=60 ticks=29 expected≈30 elapsed=500ms rate=57.9Hz ratio=0.97 stop=0ms
-[PASS] pacer compositor mode — hz=160 ticks=80 expected≈80 elapsed=500ms rate=159.8Hz ratio=1.00 stop=5ms
+pacer: DwmFlush sample avg=4.9ms compositor_throttled=false (an active desktop composes at 1 frame; a locked/idle desktop throttles DwmFlush to hundreds of ms)
+[PASS] pacer timer mode — hz=60 ticks=29 expected≈30 elapsed=501ms rate=57.9Hz ratio=0.97 stop=0ms
+[PASS] pacer compositor mode — hz=160 ticks=80 expected≈80 elapsed=501ms rate=159.8Hz ratio=1.00 stop=4ms
 
 == pacer idle gate ==
-pacer gate: DwmFlush sample avg=6.0ms compositor_throttled=false
+pacer gate: DwmFlush sample avg=6.1ms compositor_throttled=false
 [PASS] pacer gate compositor: idle quiet, wake runs, stops quiet — hz=160 started=true throttled=false idle_ticks=0 active_ticks=56 (min 3, active_wait=350ms) after_stop=56 late=56 stop=0ms (limit 100ms)
 [PASS] pacer gate timer: idle quiet, wake runs, stops quiet — hz=60 started=true throttled=false idle_ticks=0 active_ticks=20 (min 3, active_wait=350ms) after_stop=21 late=21 stop=0ms (limit 100ms)
 
 == pacer compositor fallback retry ==
-[PASS] pacer compositor fallback -> timer -> retry returns to compositor (idle-gated) — hz=160 started=true forced_fail_ms=1200 idle_ticks=0 idle_compositor=true/true fallback_ticks=73 (min 40) in_fallback=true after_retry_ticks=493 back_in_compositor=true after_idle=493 late=493 stop=0ms
+[PASS] pacer compositor fallback -> timer -> retry returns to compositor (idle-gated) — hz=160 started=true forced_fail_ms=1200 idle_ticks=0 idle_compositor=true/true fallback_ticks=74 (min 40) in_fallback=true after_retry_ticks=496 back_in_compositor=true after_idle=496 late=496 stop=0ms
 
 == summary ==
 checks: 5 passed, 0 failed, 0 skipped

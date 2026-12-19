@@ -82,7 +82,16 @@ the Engine V3 motion engine is preserved.
   oracle fixture + seeded pending/drain fuzz test, UI pure logic/sync split
   into `ui/logic.rs`/`ui/sync.rs` with 35 new tests, the probe moved to its
   own `smoothscroll-probe` crate, and the no-op touchpad-acceleration slider
-  removed (persisted setting kept for config compat). Remaining
+  removed (persisted setting kept for config compat). A fifth pass completed
+  the P2 list: event-driven main loop / UI wake events (idle ~1 wake/s,
+  tray/hotkey/UI-save wake immediately; 150–220 ms file polls stay as
+  fallback), flattened i18n maps + cached `Arc<AppSettings>` (no per-frame
+  lookup/JSON walk or settings clone), stats file I/O in `config` (core stats
+  pure), core tests extracted to sibling files + alloc-free process-list
+  matching + `on_wheel` flags removed, pure platform modules that also test
+  on Linux, `apps.rs` split, dialog/tab/config/runtime module splits,
+  side-effect-free `--version`, reproducible PE timestamps, and
+  `scripts/build-windows.sh` copying `dist/smoothscroll-native.exe` + SHA-256. Remaining
   known risks are documented
   in
   [docs/research/audit-2026-12-19.md](docs/research/audit-2026-12-19.md).
@@ -152,14 +161,18 @@ Cross-build from WSL2 (Ubuntu) with the bundled toolchain (see
 
 ```bash
 source scripts/windows-env.sh
-cargo build --release --locked
-# -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
-# 90 unit tests + 174 golden vectors (Linux host):
+scripts/build-windows.sh   # release build -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256 printed)
+# 94 unit tests + 174 golden vectors (Linux host):
 env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked
-cargo test -p smoothscroll-platform --lib --locked            # 9 platform unit tests (run on Windows)
-cargo test -p smoothscroll-app --locked                       # 67 app unit tests (run on Windows)
+cargo test -p smoothscroll-platform --lib --locked            # 16 platform tests (Windows; 9 pure also on Linux)
+cargo test -p smoothscroll-app --locked                       # 84 app unit tests (run on Windows)
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
 ```
+
+`scripts/build-windows.sh` wraps the release build, copies the app to
+`dist/smoothscroll-native.exe` and prints its SHA-256. GNU and MSVC links use
+`--no-insert-timestamp` / `/Brepro` so rebuilding the same tree yields
+identical bytes (verified: two consecutive fat-LTO builds matched).
 
 Or on Windows with any Rust toolchain: `cargo build --release --locked`.
 Cargo emits `smoothscroll-app.exe`; copy it to the install path as
@@ -171,7 +184,8 @@ Cargo emits `smoothscroll-app.exe`; copy it to the install path as
 No GitHub CI/release workflow is used. Local verification:
 `cargo fmt --all -- --check`; `env -u CARGO_BUILD_TARGET cargo test -p
 smoothscroll-core --locked`; `cargo test -p smoothscroll-platform --lib
---locked`; `cargo test -p smoothscroll-app --locked`; `cargo clippy -p
+--locked` (16; `env -u CARGO_BUILD_TARGET` runs the 9 pure tests on the host);
+`cargo test -p smoothscroll-app --locked` (84); `cargo clippy -p
 smoothscroll-core --all-targets --locked -- -D warnings`. The platform probe
 (`cargo run --release -p smoothscroll-probe --bin platform_probe`) and the
 scripts in `scripts/` are manual gates: they need an unlocked desktop / running

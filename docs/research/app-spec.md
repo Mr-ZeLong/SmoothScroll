@@ -752,7 +752,7 @@ Covered control-by-control in §3.8 and field values in §2.2. Behavioral requir
 }
 ```
 
-- Conflicts/notes: live `app_distances` keys are **not canonical** (`Code`, `QQ`, `Feishu`, `Weixin`, `msedge` — mixed case); core stats helper canonicalizes keys (lowercase, strip `.exe`) → live writer is Tauri backend or stats keys are display names. Peak velocity unit ambiguous (px/s per core comment vs `stats.notches_sec`; 19.57 is implausible as px/s; likely notches/s or normalized) — verify with backend/engine. `core` `StatsTracker` supports record distance/velocity/profile switch and `top_apps(limit)`; no history/timeframes.
+- Conflicts/notes: live `app_distances` keys are **not canonical** (`Code`, `QQ`, `Feishu`, `Weixin`, `msedge` — mixed case); core stats helper canonicalizes keys (lowercase, strip `.exe`) → live writer is Tauri backend or stats keys are display names. Peak velocity unit ambiguous (px/s per core comment vs `stats.notches_sec`; 19.57 is implausible as px/s; likely notches/s or normalized) — verify with backend/engine. `core` `StatsTracker` supports record distance/velocity/profile switch and `top_apps(limit)`; no history/timeframes. **Native 2.0.0:** `StatsTracker` removed; core `stats` is pure `DailyStats`, app `config` owns `stats.json` load/rollover/write (`load_stats`/`write_stats`).
 
 ### 4.8 Permission gate and platform status (app-level, before Settings)
 

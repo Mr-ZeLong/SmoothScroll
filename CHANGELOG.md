@@ -35,8 +35,9 @@ Tauri history.
   `Authenticated Users: Modify`), HKCU Run autostart, path-scoped
   `scripts/uninstall.ps1` (backup-first, `-WhatIf`), `scripts/run-on-windows.sh`
   scratch deploy/report harness, `scripts/win-capture.ps1`.
-- Local verification baseline (`cargo fmt --check`, core 90 tests + 174
-  vectors + clippy, platform 9 tests, app 67 tests, 55-check platform probe)
+- Local verification baseline (`cargo fmt --check`, core 94 tests + 174
+  vectors + clippy, platform 16 tests (9 pure also on Linux), app 84 tests,
+  55-check platform probe)
   and a local `v2.0.0` tag. No GitHub CI / release automation is used.
 - Windows PE resources via `crates/smoothscroll-app/build.rs` (windres for
   GNU, auto-detected `rc.exe` for MSVC): multi-size app icon (`app.ico`,
@@ -46,7 +47,8 @@ Tauri history.
   `supportedOS`).
 - Platform primitives + unit tests (`NamedMutex`/`FileLock`/`process_alive`/
   foreground/window activation helpers, plus pure tray/util/apps helpers):
-  9 platform unit tests run locally on Windows; `platform_probe` moved to its
+  16 platform unit tests run locally on Windows (9 pure also on Linux);
+  `platform_probe` moved to its
   own `smoothscroll-probe` workspace crate (binary name/path unchanged).
 - Structural cleanup: neutral `mode.rs` with `EngineMode`/`OutputPolicy` and a
   single `EffectiveConfig::resolve` (routing/engine/tests no longer re-derive
@@ -59,14 +61,30 @@ Tauri history.
   No-op touchpad-acceleration slider removed from Devices (persisted
   `touchpad_acceleration_factor` kept for config compatibility; no engine
   consumer).
+- Batch-4 P2 completion: event-driven runtime main loop + UI wake events
+  (`Local\SmoothScrollMainWake_*` / `...UiWake_*`; idle ~1 wake/s, tray/
+  hotkey/UI-save immediate, 150/220 ms polls as fallback); flattened i18n
+  maps + cached `Arc<AppSettings>`; stats file load/write owned by app
+  `config` (core stats pure); core tests extracted to sibling files,
+  allocation-free process-list matching, 5-arg `on_wheel` (unused flags arg
+  removed), simulator-loop consolidation; platform pure modules
+  (`text`/`classify`/`device_key`) host-testable, `apps.rs` split,
+  `WakeEvent` primitives; dialogs split into per-dialog modules; reproducible
+  PE (`--no-insert-timestamp`/`/Brepro`; identical rebuild hashes);
+  `scripts/build-windows.sh` copies `dist/smoothscroll-native.exe` + prints
+  SHA-256; `--version` side-effect-free; landing icon fetch skips cached SVGs
+  (hermetic, offline-safe); `config.rs`/`runtime.rs`/`ui/tabs.rs` split into
+  submodules.
 
 ### Changed
 - Default feel is the single Xiaomi-tuned Physics profile; WeChat uses the
   default Physics feel (the native pass-through experiment was reverted).
 - Effective MSRV is 1.95 (eframe/egui 0.38.1); release profile is fat LTO +
   unwind so `catch_unwind` FFI guards remain effective.
-- Tray-only idle loop wakes ~20×/s and foreground/monitor resolution only runs
-  while a UI child is open; UI file polling runs at ~220 ms.
+- Runtime main loop blocks on a wake event with computed deadlines: idle
+  tray-only ~1 wake/s, UI child ~150 ms; tray/hotkey/second-launch/UI-save
+  wake immediately; foreground/monitor resolution only runs while a UI child
+  is open; 150 ms file poll and 220 ms UI poll remain as fallbacks.
 - Installation stays at the previous `E:\SmoothScrollRust` location (a
   temporary `%LOCALAPPDATA%\Programs\SmoothScroll` relocation was reverted by
   user preference); HKCU Run is reconciled automatically to the current exe.

@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::config::{self, AppPaths};
+use crate::config::{self, AppPaths, SettingsSaveOutcome};
 use crate::engine_worker::{spawn_engine_worker, EngineMsg, WheelJob};
 use crate::shared::{RuntimeFile, Shared, UiEvent, UiRequest, UiRequestFile};
 
@@ -50,6 +50,13 @@ const OWN_MARKER: usize = platform::WHEEL_MARKER;
 /// A stats-reset request older than this is ignored (e.g. left behind by an
 /// orphaned UI child from a previous runtime session).
 const STATS_RESET_REQUEST_MAX_AGE_MS: i64 = 15_000;
+/// Hook health checks run about once per second; display refresh is polled every
+/// two seconds. Stall reinstall needs 2 consecutive "cursor moved, no hook
+/// events" checks and is rate-limited to one reinstall per 5 s.
+const HOOK_HEALTH_INTERVAL: Duration = Duration::from_millis(1000);
+const DISPLAY_REFRESH_INTERVAL: Duration = Duration::from_millis(2000);
+const HOOK_REINSTALL_COOLDOWN: Duration = Duration::from_millis(5000);
+const HOOK_MISSING_RETRY: Duration = Duration::from_millis(5000);
 
 pub fn run(args: Args) -> i32 {
     if args.ui_child {
@@ -71,13 +78,22 @@ pub fn run(args: Args) -> i32 {
         match platform::acquire_single_instance("SmoothScrollNative") {
             Some(instance) => Some(instance),
             None => {
-                platform::signal_existing_instance();
+                signal_existing_runtime(&paths);
                 return 0;
             }
         }
     } else {
         None
     };
+
+    // Random per-runtime tray cookie: second instances and the UI child read
+    // `runtime-cookie` to address this runtime's tray host window. Written
+    // after the single-instance mutex so a second launch never overwrites it.
+    let runtime_cookie = config::generate_runtime_cookie();
+    match config::write_runtime_cookie(&paths, runtime_cookie) {
+        Ok(()) => {}
+        Err(err) => paths.log(&format!("runtime cookie: write failed: {err}")),
+    }
 
     let (shared, loaded) = load_shared(&paths, &args);
     paths.log(&format!(
@@ -144,15 +160,26 @@ pub fn run(args: Args) -> i32 {
         tray_rx: None,
         hotkey: None,
         hotkey_rx: None,
+        cookie: runtime_cookie,
         ui_child: None,
         ui_child_pid,
         dirty: false,
+        pending_enabled: None,
         save_failures: 0,
         dirty_since: None,
+        hotkey_applied: None,
+        pacer_refresh_hz: 0,
+        last_health_check: Instant::now(),
+        last_hook_event_count: platform::hook_event_count(),
+        last_cursor_pos: platform::cursor_position(),
+        hook_stall_checks: 0,
+        hook_last_reinstall: Instant::now() - HOOK_REINSTALL_COOLDOWN,
+        hook_last_install: Instant::now() - HOOK_MISSING_RETRY,
+        session_locked: false,
+        last_display_check: Instant::now(),
         last_stats_saved: shared.stats(),
         last_stats_check: Instant::now(),
         last_foreground_poll: Instant::now() - Duration::from_secs(10),
-        last_settings_saved: loaded.settings.clone(),
         settings_mtime,
         last_file_poll: Instant::now(),
         last_runtime_write: Instant::now() - Duration::from_secs(10),
@@ -221,17 +248,19 @@ fn run_ui_only(args: Args) -> i32 {
     let _ = paths.ensure_dirs();
     let (shared, _loaded) = load_shared(&paths, &args);
     let settings = shared.settings();
+    let preview_refresh_hz = if settings.compositor_pacing {
+        platform::primary_refresh_hz()
+    } else {
+        platform::cursor_refresh_hz()
+    }
+    .clamp(30, 240);
     shared.set_runtime(|r| {
         r.hook_ok = true;
         r.hook_error = None;
         r.tray_ok = true;
         r.hotkey_ok = settings.enable_global_hotkey;
         r.compositor_active = settings.compositor_pacing;
-        r.pacer_label = if settings.compositor_pacing {
-            "Compositor / VSync".to_owned()
-        } else {
-            "High-resolution timer".to_owned()
-        };
+        r.pacer_label = pacer_label(settings.compositor_pacing, preview_refresh_hz);
     });
     // Seed the current-app row for previews (the real runtime polls this
     // continuously and publishes it via ui-runtime.json).
@@ -379,17 +408,34 @@ struct Runtime {
     tray_rx: Option<Receiver<TrayEvent>>,
     hotkey: Option<platform::HotkeyService>,
     hotkey_rx: Option<Receiver<()>>,
+    /// Cookie passed to the tray host; second instances / UI quit messages must
+    /// carry the same value (read from `runtime-cookie`).
+    cookie: u64,
     ui_child: Option<std::process::Child>,
     /// PID of the live UI child (0 when none). Shared with the hook callback
     /// and foreground poll so the child's windows count as own windows.
     ui_child_pid: Arc<AtomicU32>,
     dirty: bool,
+    /// Runtime-owned `enabled` value waiting to be merged onto latest disk
+    /// settings after a failed toggle save.
+    pending_enabled: Option<bool>,
     save_failures: u32,
     dirty_since: Option<Instant>,
+    /// Last `(enable_global_hotkey, hotkey_accelerator)` applied to the hotkey
+    /// service, so unrelated settings reloads do not re-register it.
+    hotkey_applied: Option<(bool, String)>,
+    pacer_refresh_hz: u32,
+    last_health_check: Instant,
+    last_hook_event_count: u64,
+    last_cursor_pos: (i32, i32),
+    hook_stall_checks: u8,
+    hook_last_reinstall: Instant,
+    hook_last_install: Instant,
+    session_locked: bool,
+    last_display_check: Instant,
     last_stats_saved: DailyStats,
     last_stats_check: Instant,
     last_foreground_poll: Instant,
-    last_settings_saved: smoothscroll_core::settings::AppSettings,
     settings_mtime: Option<SystemTime>,
     last_file_poll: Instant,
     last_runtime_write: Instant,
@@ -419,46 +465,7 @@ impl Runtime {
         self.wheel_tx = Some(wheel_tx.clone());
 
         // --- mouse hook ----------------------------------------------------
-        let routing = self.routing.clone();
-        let os_reduce = self.os_reduce.clone();
-        let allow_injected = self.args.allow_injected
-            || std::env::var("SMOOTHSCROLL_ALLOW_INJECTED").is_ok_and(|v| v == "1");
-        let own_pid = std::process::id();
-        let hook_tx = wheel_tx;
-        let diag = self.shared.clone();
-        let ui_pid = self.ui_child_pid.clone();
-        let hook_result = platform::spawn_mouse_hook(move |event: RawWheelEvent| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                hook_callback(
-                    event,
-                    &routing,
-                    &os_reduce,
-                    allow_injected,
-                    own_pid,
-                    &ui_pid,
-                    &hook_tx,
-                    &diag,
-                )
-            }))
-            .unwrap_or(false)
-        });
-        match hook_result {
-            Ok(hook) => {
-                self.hook = Some(hook);
-                self.shared.set_runtime(|r| {
-                    r.hook_ok = true;
-                    r.hook_error = None;
-                });
-                self.paths.log("mouse hook installed");
-            }
-            Err(err) => {
-                self.paths.log(&format!("mouse hook failed: {err}"));
-                self.shared.set_runtime(|r| {
-                    r.hook_ok = false;
-                    r.hook_error = Some(err);
-                });
-            }
-        }
+        self.install_hook("startup");
 
         // --- pacer ---------------------------------------------------------
         self.start_pacer(settings.compositor_pacing);
@@ -472,7 +479,7 @@ impl Runtime {
         // --- tray icon -----------------------------------------------------
         let tooltip = tray_tooltip(&settings);
         let icon: &'static [u8] = include_bytes!("../../../assets/icons/icon-32.rgba");
-        match platform::spawn_tray(icon.to_vec(), 32, &tooltip) {
+        match platform::spawn_tray_with_cookie(icon.to_vec(), 32, &tooltip, self.cookie) {
             Ok((tray, tray_rx)) => {
                 self.tray = Some(tray);
                 self.tray_rx = Some(tray_rx);
@@ -491,6 +498,68 @@ impl Runtime {
         }
     }
 
+    /// Install (or reinstall) the low-level mouse hook using the exact same
+    /// routing/pid/allow-injected closures each time. Stops any previous hook
+    /// first: if the OS silently removed the hook the old thread is still alive
+    /// and would otherwise trip `HOOK_ACTIVE` in `spawn_mouse_hook`.
+    fn install_hook(&mut self, reason: &str) {
+        if let Some(old) = self.hook.take() {
+            old.stop();
+        }
+        let Some(wheel_tx) = self.wheel_tx.clone() else {
+            return;
+        };
+        let routing = self.routing.clone();
+        let os_reduce = self.os_reduce.clone();
+        let allow_injected = self.args.allow_injected
+            || std::env::var("SMOOTHSCROLL_ALLOW_INJECTED").is_ok_and(|v| v == "1");
+        let own_pid = std::process::id();
+        let diag = self.shared.clone();
+        let ui_pid = self.ui_child_pid.clone();
+        let hook_result = platform::spawn_mouse_hook(move |event: RawWheelEvent| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook_callback(
+                    event,
+                    &routing,
+                    &os_reduce,
+                    allow_injected,
+                    own_pid,
+                    &ui_pid,
+                    &wheel_tx,
+                    &diag,
+                )
+            }))
+            .unwrap_or(false)
+        });
+        self.hook_last_install = Instant::now();
+        self.hook_stall_checks = 0;
+        self.last_hook_event_count = platform::hook_event_count();
+        self.last_cursor_pos = platform::cursor_position();
+        match hook_result {
+            Ok(hook) => {
+                self.hook = Some(hook);
+                self.shared.set_runtime(|r| {
+                    r.hook_ok = true;
+                    r.hook_error = None;
+                });
+                if reason == "startup" {
+                    self.paths.log("mouse hook installed");
+                } else {
+                    self.hook_last_reinstall = Instant::now();
+                    self.paths.log(&format!("mouse hook reinstalled ({reason})"));
+                }
+            }
+            Err(err) => {
+                self.hook = None;
+                self.paths.log(&format!("mouse hook failed ({reason}): {err}"));
+                self.shared.set_runtime(|r| {
+                    r.hook_ok = false;
+                    r.hook_error = Some(err);
+                });
+            }
+        }
+    }
+
     fn start_pacer(&mut self, compositor: bool) {
         if let Some(old) = self.pacer.take() {
             old.stop();
@@ -500,7 +569,14 @@ impl Runtime {
         } else {
             PacerMode::Timer
         };
-        let refresh = platform::primary_refresh_hz().clamp(30, 240);
+        // Timer pacing follows the monitor under the cursor; compositor mode is
+        // driven by DwmFlush, with the primary refresh used for fallback/label.
+        let raw_hz = if compositor {
+            platform::primary_refresh_hz()
+        } else {
+            platform::cursor_refresh_hz()
+        };
+        let refresh = raw_hz.clamp(30, 240);
         let active = self.active.clone();
         let wake = self.wake.clone();
         let wheel_tx = match self.wheel_tx.clone() {
@@ -508,9 +584,10 @@ impl Runtime {
             None => return,
         };
         self.paths.log(&format!(
-            "pacer start: mode={} refresh_hz={}",
+            "pacer start: mode={} refresh_hz={} source={}",
             if compositor { "compositor" } else { "timer" },
-            refresh
+            refresh,
+            if compositor { "primary" } else { "cursor" }
         ));
         let pacer = platform::spawn_pacer(mode, refresh, Some(active.clone()), wake, move || {
             if active.load(Ordering::Relaxed) {
@@ -523,17 +600,23 @@ impl Runtime {
         }
         self.pacer = Some(pacer);
         self.pacer_compositor = compositor;
+        self.pacer_refresh_hz = refresh;
         self.shared.set_runtime(|r| {
             r.compositor_active = compositor;
-            r.pacer_label = if compositor {
-                "Compositor / VSync".to_owned()
-            } else {
-                "High-resolution timer".to_owned()
-            };
+            r.pacer_label = pacer_label(compositor, refresh);
         });
     }
 
     fn apply_hotkey(&mut self, settings: &smoothscroll_core::settings::AppSettings) {
+        let desired = (
+            settings.enable_global_hotkey,
+            settings.hotkey_accelerator.clone(),
+        );
+        // Only re-register when enable/accelerator actually changed; unrelated
+        // settings reloads (sliders, theme, ...) must not unregister the hotkey.
+        if self.hotkey_applied.as_ref() == Some(&desired) {
+            return;
+        }
         let Some(hotkey) = self.hotkey.as_ref() else {
             return;
         };
@@ -548,8 +631,17 @@ impl Runtime {
                 Err(err) => Err(err),
             }
         };
+        self.hotkey_applied = Some(desired);
         match result {
             Ok(()) => {
+                if settings.enable_global_hotkey && !settings.hotkey_accelerator.trim().is_empty() {
+                    self.paths.log(&format!(
+                        "hotkey registered: {}",
+                        settings.hotkey_accelerator.trim()
+                    ));
+                } else {
+                    self.paths.log("hotkey disabled");
+                }
                 self.shared.set_runtime(|r| {
                     r.hotkey_ok = settings.enable_global_hotkey;
                     r.hotkey_error = None;
@@ -626,6 +718,16 @@ impl Runtime {
                 self.toggle_smoothing();
             }
 
+            // --- hook health / session lock / display refresh --------------
+            if self.last_health_check.elapsed() >= HOOK_HEALTH_INTERVAL {
+                self.last_health_check = Instant::now();
+                self.check_hook_and_session_health();
+            }
+            if self.last_display_check.elapsed() >= DISPLAY_REFRESH_INTERVAL {
+                self.last_display_check = Instant::now();
+                self.check_display_refresh();
+            }
+
             // --- foreground/monitor polling --------------------------------
             if self.last_foreground_poll.elapsed() >= Duration::from_millis(250) {
                 self.last_foreground_poll = Instant::now();
@@ -647,11 +749,10 @@ impl Runtime {
                 }
             }
 
-            // --- debounced own settings save -------------------------------
-            // `dirty_since` doubles as the next allowed retry time after a
-            // failed save (see `save_settings_now`).
+            // --- retry a failed runtime toggle save with backoff ------------
+            // `dirty_since` is the next allowed retry time after a failure.
             if self.dirty && self.dirty_since.is_none_or(|t| Instant::now() >= t) {
-                self.save_settings_now();
+                self.retry_pending_toggle();
             }
 
             // --- periodic stats save ---------------------------------------
@@ -702,13 +803,24 @@ impl Runtime {
             return;
         };
         self.settings_mtime = Some(m);
-        let settings = loaded.settings;
+        let mut settings = loaded.settings;
+        let write_lock = loaded.write_lock;
+        if write_lock.is_some() {
+            // A renderer/runtime reload found a corrupt/newer-schema file: drop
+            // any pending toggle retry instead of fighting the write lock.
+            self.pending_enabled = None;
+            self.dirty = false;
+            self.dirty_since = None;
+        } else if let Some(pending) = self.pending_enabled {
+            // Keep the optimistic runtime toggle visible until its retry lands.
+            settings.enabled = pending;
+        }
         let changed = {
             let mut inner = self.shared.lock();
             let changed =
-                inner.settings != settings || inner.write_lock != loaded.write_lock;
+                inner.settings != settings || inner.write_lock != write_lock;
             inner.settings = settings.clone();
-            inner.write_lock = loaded.write_lock;
+            inner.write_lock = write_lock;
             changed
         };
         if !changed {
@@ -724,7 +836,6 @@ impl Runtime {
         if settings.compositor_pacing != self.pacer_compositor && self.wheel_tx.is_some() {
             self.start_pacer(settings.compositor_pacing);
         }
-        self.last_settings_saved = settings;
     }
 
     /// Publish current-app/runtime state to `ui-runtime.json`.
@@ -761,20 +872,186 @@ impl Runtime {
     }
 
     fn toggle_smoothing(&mut self) {
-        let settings = {
-            let mut inner = self.shared.lock();
-            inner.settings.enabled = !inner.settings.enabled;
-            inner.settings.sanitize();
-            inner.settings.clone()
-        };
-        {
-            let mut routing = self.routing.write().unwrap_or_else(|p| p.into_inner());
-            *routing = settings.clone();
+        let desired = !self.shared.settings().enabled;
+        self.apply_runtime_enabled(desired);
+    }
+
+    /// Apply the runtime-owned `enabled` toggle. The runtime never writes its
+    /// whole in-memory snapshot: under the cross-process settings mutex it
+    /// reloads the latest disk settings, overlays only `enabled`, and saves, so
+    /// a concurrent UI edit is preserved. On failure the desired value stays in
+    /// `pending_enabled` and is retried with backoff.
+    fn apply_runtime_enabled(&mut self, desired: bool) {
+        let fallback = self.shared.settings();
+        match config::update_settings(&self.paths, &fallback, |s| {
+            s.enabled = desired;
+        }) {
+            Ok(SettingsSaveOutcome::Saved { settings, mtime }) => {
+                {
+                    let mut inner = self.shared.lock();
+                    inner.settings = settings.clone();
+                    inner.write_lock = None;
+                }
+                {
+                    let mut routing = self.routing.write().unwrap_or_else(|p| p.into_inner());
+                    *routing = settings;
+                }
+                self.update_tray_tooltip();
+                self.settings_mtime = mtime;
+                self.pending_enabled = None;
+                self.dirty = false;
+                self.dirty_since = None;
+                self.save_failures = 0;
+                self.paths.log(&format!("toggle smoothing -> {desired}"));
+            }
+            Ok(SettingsSaveOutcome::WriteLocked { write_lock }) => {
+                // Disk is write-locked: keep the toggle in memory only.
+                let mut settings = fallback;
+                settings.enabled = desired;
+                settings.sanitize();
+                {
+                    let mut inner = self.shared.lock();
+                    inner.settings = settings.clone();
+                    inner.write_lock = write_lock;
+                }
+                {
+                    let mut routing = self.routing.write().unwrap_or_else(|p| p.into_inner());
+                    *routing = settings;
+                }
+                self.update_tray_tooltip();
+                self.pending_enabled = None;
+                self.dirty = false;
+                self.dirty_since = None;
+                self.save_failures = 0;
+                self.paths.log(&format!(
+                    "toggle smoothing -> {desired} (in-memory only; settings file is write-locked)"
+                ));
+            }
+            Err(err) => {
+                // Optimistic in-memory flip; a retry merges the toggle onto the
+                // latest disk settings so concurrent UI edits are not lost.
+                let mut settings = fallback;
+                settings.enabled = desired;
+                settings.sanitize();
+                {
+                    let mut inner = self.shared.lock();
+                    inner.settings = settings.clone();
+                }
+                {
+                    let mut routing = self.routing.write().unwrap_or_else(|p| p.into_inner());
+                    *routing = settings;
+                }
+                self.update_tray_tooltip();
+                self.save_failures = self.save_failures.saturating_add(1);
+                let backoff = config::save_retry_backoff(self.save_failures);
+                self.paths.log(&format!(
+                    "toggle smoothing -> {desired}; save failed (attempt {}): {err}; retrying in {} ms",
+                    self.save_failures,
+                    backoff.as_millis()
+                ));
+                self.pending_enabled = Some(desired);
+                self.dirty = true;
+                self.dirty_since = Some(Instant::now() + backoff);
+            }
         }
-        self.update_tray_tooltip();
-        self.paths
-            .log(&format!("toggle smoothing -> {}", settings.enabled));
-        self.save_settings_now();
+    }
+
+    fn retry_pending_toggle(&mut self) {
+        match self.pending_enabled {
+            Some(desired) => self.apply_runtime_enabled(desired),
+            None => {
+                self.dirty = false;
+                self.dirty_since = None;
+            }
+        }
+    }
+
+    /// Once-per-second hook health / session-lock watchdog.
+    ///
+    /// `hook_event_count()` advances on every WH_MOUSE_LL callback (all mouse
+    /// events). If the cursor moved since the previous check but the counter is
+    /// unchanged for two consecutive checks, the OS silently dropped our hook:
+    /// stop the old hook thread (it is still alive) and reinstall. While the
+    /// session is locked (`LockApp.exe`/`LogonUI.exe` foreground) events do not
+    /// reach our hook, so stall detection is paused; on unlock both hook and
+    /// pacer are refreshed.
+    fn check_hook_and_session_health(&mut self) {
+        let locked = platform::foreground_app()
+            .as_ref()
+            .is_some_and(|app| is_lock_screen_process(&app.process_name));
+        if locked != self.session_locked {
+            self.session_locked = locked;
+            if locked {
+                self.paths
+                    .log("session locked; pausing hook health checks until unlock");
+                self.hook_stall_checks = 0;
+            } else {
+                self.paths
+                    .log("session unlocked; refreshing hook and pacer");
+                self.install_hook("session unlock");
+                if self.wheel_tx.is_some() {
+                    let compositor = self.shared.settings().compositor_pacing;
+                    self.start_pacer(compositor);
+                }
+                self.last_hook_event_count = platform::hook_event_count();
+                self.last_cursor_pos = platform::cursor_position();
+                return;
+            }
+        }
+        if self.session_locked {
+            return;
+        }
+        if self.hook.is_none() {
+            if self.hook_last_install.elapsed() >= HOOK_MISSING_RETRY {
+                self.paths.log("hook health: hook missing; retrying install");
+                self.install_hook("retry");
+            }
+            return;
+        }
+        let count = platform::hook_event_count();
+        let cursor = platform::cursor_position();
+        if cursor != self.last_cursor_pos && count == self.last_hook_event_count {
+            self.hook_stall_checks = self.hook_stall_checks.saturating_add(1);
+        } else {
+            self.hook_stall_checks = 0;
+        }
+        self.last_hook_event_count = count;
+        self.last_cursor_pos = cursor;
+        if self.hook_stall_checks >= 2 {
+            if self.hook_last_reinstall.elapsed() >= HOOK_REINSTALL_COOLDOWN {
+                self.paths.log(&format!(
+                    "hook health: cursor moved but hook_event_count stayed {count} for 2 checks; reinstalling hook"
+                ));
+                self.install_hook("stalled");
+            } else {
+                self.hook_stall_checks = 0;
+            }
+        }
+    }
+
+    /// Poll display refresh every ~2 s: timer pacing follows the monitor under
+    /// the cursor (`cursor_refresh_hz`), compositor pacing uses the primary
+    /// refresh for fallback/label. Restart the pacer when the rate changes.
+    fn check_display_refresh(&mut self) {
+        if self.session_locked || self.wheel_tx.is_none() {
+            return;
+        }
+        let raw_hz = if self.pacer_compositor {
+            platform::primary_refresh_hz()
+        } else {
+            platform::cursor_refresh_hz()
+        };
+        let hz = raw_hz.clamp(30, 240);
+        if hz != self.pacer_refresh_hz {
+            self.paths.log(&format!(
+                "display refresh changed: {} -> {} Hz ({} mode); restarting pacer",
+                self.pacer_refresh_hz,
+                hz,
+                if self.pacer_compositor { "compositor" } else { "timer" }
+            ));
+            let compositor = self.pacer_compositor;
+            self.start_pacer(compositor);
+        }
     }
 
     fn poll_foreground(&self) {
@@ -922,41 +1199,6 @@ impl Runtime {
         }
     }
 
-    fn save_settings_now(&mut self) {
-        self.dirty = false;
-        self.dirty_since = None;
-        let (settings, locked) = {
-            let inner = self.shared.lock();
-            (inner.settings.clone(), inner.write_lock.is_some())
-        };
-        if locked {
-            self.save_failures = 0;
-            return;
-        }
-        if settings == self.last_settings_saved {
-            self.save_failures = 0;
-            return;
-        }
-        match config::save_settings(&self.paths.settings, &settings) {
-            Ok(()) => {
-                self.last_settings_saved = settings;
-                self.settings_mtime = file_mtime_opt(&self.paths.settings);
-                self.save_failures = 0;
-            }
-            Err(err) => {
-                self.save_failures = self.save_failures.saturating_add(1);
-                let backoff = config::save_retry_backoff(self.save_failures);
-                self.paths.log(&format!(
-                    "settings save failed (attempt {}): {err}; retrying in {} ms",
-                    self.save_failures,
-                    backoff.as_millis()
-                ));
-                self.dirty = true;
-                self.dirty_since = Some(Instant::now() + backoff);
-            }
-        }
-    }
-
     fn save_stats(&mut self) {
         let snapshot = self.shared.stats();
         if snapshot == self.last_stats_saved {
@@ -1023,19 +1265,27 @@ impl Runtime {
             self.ui_child_pid.store(0, Ordering::Release);
             self.paths.log("ui child terminated");
         }
-        // Persist any unsaved changes unless the file is write-locked.
-        let locked = self.shared.lock().write_lock.is_some();
-        if !locked {
-            let settings = self.shared.settings();
-            if settings != self.last_settings_saved {
-                if let Err(err) = config::save_settings(&self.paths.settings, &settings) {
-                    self.paths.log(&format!("final settings save failed: {err}"));
+        // Flush a pending runtime-owned `enabled` toggle by merging it onto the
+        // latest disk settings (UI edits are never overwritten by the runtime).
+        if let Some(desired) = self.pending_enabled.take() {
+            match config::update_settings(&self.paths, &self.shared.settings(), |s| {
+                s.enabled = desired;
+            }) {
+                Ok(SettingsSaveOutcome::Saved { .. }) => {
+                    self.paths.log("shutdown: pending toggle flushed")
                 }
+                Ok(SettingsSaveOutcome::WriteLocked { .. }) => {
+                    self.paths.log("shutdown: pending toggle skipped (write-locked)")
+                }
+                Err(err) => self
+                    .paths
+                    .log(&format!("shutdown: final toggle save failed: {err}")),
             }
         }
         // Apply a pending stats reset before persisting the final snapshot.
         self.poll_stats_reset_request();
         self.save_stats();
+        config::remove_runtime_cookie(&self.paths);
         self.paths.log("shutdown complete");
     }
 }
@@ -1088,7 +1338,36 @@ fn is_shell_process(process_name: &str) -> bool {
             | "textinputhost.exe"
             | "applicationframehost.exe"
             | "lockapp.exe"
+            | "logonui.exe"
     )
+}
+
+/// Foreground process names shown on the Windows lock screen / secure desktop.
+/// While one is foreground our low-level hook does not receive user events.
+fn is_lock_screen_process(process_name: &str) -> bool {
+    matches!(
+        process_name.to_ascii_lowercase().as_str(),
+        "lockapp.exe" | "logonui.exe"
+    )
+}
+
+/// Human-readable pacer status label including the active refresh rate.
+fn pacer_label(compositor: bool, hz: u32) -> String {
+    if compositor {
+        format!("Compositor / VSync · {hz} Hz")
+    } else {
+        format!("High-resolution timer · {hz} Hz")
+    }
+}
+
+/// Signal the running runtime to open settings: use the cookie from
+/// `runtime-cookie` when present (new tray hosts validate it), and also post the
+/// legacy uncookied message (ignored by cookie hosts, accepted by older ones).
+fn signal_existing_runtime(paths: &AppPaths) {
+    if let Some(cookie) = config::read_runtime_cookie(paths) {
+        let _ = platform::signal_existing_instance_with_cookie(cookie);
+    }
+    let _ = platform::signal_existing_instance();
 }
 
 /// True when `target_pid` belongs to this runtime or to the on-demand UI child

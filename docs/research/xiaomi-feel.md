@@ -273,6 +273,15 @@ true forever (cold Physics target ≤ quantum, Adaptive segment end rounding,
 cap-drain races) — the same audit found these could have re-created the
 idle-gate defeat in edge cases. See `docs/research/audit-2026-12-19.md`.
 
+Round 2 closed the remaining pacer/runtime gaps: timer fallback now probes
+`DwmFlush` every 2 s and returns to compositor pacing when it recovers; the
+runtime polls display refresh (2 s) and restarts the pacer with the new rate
+(compositor uses primary, timer uses cursor monitor); lock/unlock refreshes
+hook + pacer; a hook-activity counter + cursor-move check reinstalls a silently
+dropped `WH_MOUSE_LL`; and tray SHOW_SETTINGS/QUIT messages are gated by a
+per-runtime cookie. The speed cap floor (600 px/s) is now aligned across
+engine, sanitize and UI sliders.
+
 ## 8. Caveats
 
 - No Xiaomi-published scroll curve, duration or deceleration number was found.

@@ -44,9 +44,13 @@ use std::thread::JoinHandle;
 pub const WHEEL_MARKER: usize = 0x534D_4F4F; // "SMOO"
 
 pub const TRAY_WINDOW_CLASS: &str = "SmoothScrollTrayHostNative";
+/// Posted to the tray host to ask it to show settings. `wParam` must equal the
+/// cookie the tray was spawned with (`spawn_tray_with_cookie`; 0 for the legacy
+/// `spawn_tray`); a mismatched cookie is ignored by the host.
 pub const TRAY_SHOW_SETTINGS_MESSAGE: u32 = 0x8000 + 0x51; // WM_APP + 0x51
 /// Posted to the tray host to ask the runtime to quit (used by the on-demand
-/// UI child process's "Quit SmoothScroll" action).
+/// UI child process's "Quit SmoothScroll" action). `wParam` must equal the tray
+/// host cookie; a mismatched cookie is ignored by the host.
 pub const TRAY_QUIT_MESSAGE: u32 = 0x8000 + 0x54; // WM_APP + 0x54 (0x52 is tooltip, 0x53 tray callback)
 
 #[derive(Clone, Debug, PartialEq)]
@@ -174,6 +178,9 @@ pub struct Pacer {
     /// Manual-reset event signalled by the pacer thread as its last action;
     /// lets `stop()` bound the join (see `pacer::stop_pacer`).
     pub(crate) done_event: isize,
+    /// Mirrors whether the compositor loop is currently driving the pacer
+    /// (`false` in timer mode, during timer fallback, after stop/failure).
+    pub(crate) compositor_active: Arc<AtomicBool>,
     pub(crate) join: Option<JoinHandle<()>>,
 }
 
@@ -279,14 +286,30 @@ pub fn acquire_single_instance(name: &str) -> Option<SingleInstance> {
     system::acquire_single_instance(name)
 }
 
-/// Ask the already-running instance to show settings. Returns true if a tray
-/// host window was found and signalled.
+/// Ask the already-running instance to show settings, authenticating with the
+/// per-launch `cookie` (`spawn_tray_with_cookie`). Returns true when a tray
+/// host window was found and the message was posted; the host ignores the post
+/// if the cookie does not match.
+pub fn signal_existing_instance_with_cookie(cookie: u64) -> bool {
+    system::signal_existing_instance_with_cookie(cookie)
+}
+
+/// Ask the running tray host to quit gracefully, authenticating with the
+/// per-launch `cookie`. Used by the on-demand UI child process when the user
+/// chooses "Quit SmoothScroll" in the tray panel. Returns true when a tray host
+/// window was found and the message was posted; the host ignores a wrong cookie.
+pub fn signal_runtime_quit_with_cookie(cookie: u64) -> bool {
+    system::signal_runtime_quit_with_cookie(cookie)
+}
+
+/// Legacy cookie-0 wrapper: only reaches a tray host spawned with `spawn_tray`
+/// (cookie 0). Returns true if a tray host window was found and posted to.
 pub fn signal_existing_instance() -> bool {
     system::signal_existing_instance()
 }
 
-/// Ask the running tray host to quit gracefully. Used by the on-demand UI
-/// child process when the user chooses "Quit SmoothScroll" in the tray panel.
+/// Legacy cookie-0 wrapper: only reaches a tray host spawned with `spawn_tray`
+/// (cookie 0).
 pub fn signal_runtime_quit() -> bool {
     system::signal_runtime_quit()
 }
@@ -319,6 +342,9 @@ impl SingleInstance {
 ///
 /// The hook thread also registers a Raw Input sink, so physical events carry
 /// `device_key` and `touchpad_device` from the last device that generated input.
+///
+/// [`hook_event_count`] counts every hook callback invocation (all mouse
+/// events, not just wheels) so callers can detect a silently removed hook.
 pub fn spawn_mouse_hook<F>(on_event: F) -> Result<MouseHook, String>
 where
     F: Fn(RawWheelEvent) -> bool + Send + 'static,
@@ -331,6 +357,19 @@ impl MouseHook {
     pub fn stop(mut self) {
         hooks::stop_mouse_hook(&mut self);
     }
+}
+
+/// Process-wide count of low-level mouse hook callback invocations.
+///
+/// Incremented for every mouse event the hook sees — movement, buttons, wheel,
+/// foreign and our own `WHEEL_MARKER` frames — before any filtering. Process
+/// lifetime only (monotonic, wrapping `u64`; not reset on reinstall). If cursor
+/// or wheel activity is observed but this count does not advance, the OS has
+/// silently removed the hook: drop the old [`MouseHook`] (its thread exits and
+/// the single-active guard clears) and call [`spawn_mouse_hook`] again from a
+/// non-hook thread.
+pub fn hook_event_count() -> u64 {
+    hooks::hook_event_count()
 }
 
 /// Inject a wheel event at the current cursor position with `SendInput`.
@@ -349,17 +388,37 @@ pub fn emit_wheel_post(hwnd: isize, axis: Axis, delta: i32) -> bool {
 // Tray icon + hotkey + pacer
 // ---------------------------------------------------------------------------
 
-/// Create the notification-area icon on a dedicated thread.
-///
-/// `icon_rgba` is straight-alpha RGBA `size`x`size` (fallback: stock
-/// application icon when the pixels are invalid or icon creation fails).
-/// Returns once the icon was added to the tray, plus the event receiver.
+/// Create the notification-area icon on a dedicated thread with the legacy
+/// cookie 0. A tray host spawned this way accepts only
+/// `TRAY_SHOW_SETTINGS_MESSAGE`/`TRAY_QUIT_MESSAGE` posts whose `wParam == 0`
+/// (the cookie-0 wrappers [`signal_existing_instance`] / [`signal_runtime_quit`]).
+/// Kept for the platform probe; the runtime should use
+/// [`spawn_tray_with_cookie`].
 pub fn spawn_tray(
     icon_rgba: Vec<u8>,
     size: u32,
     tooltip: &str,
 ) -> Result<(TrayIcon, Receiver<TrayEvent>), String> {
     tray::spawn_tray(icon_rgba, size, tooltip)
+}
+
+/// Create the notification-area icon on a dedicated thread with a per-launch
+/// `cookie`.
+///
+/// `icon_rgba` is straight-alpha RGBA `size`x`size` (fallback: stock
+/// application icon when the pixels are invalid or icon creation fails).
+/// Returns once the icon was added to the tray, plus the event receiver.
+/// `TRAY_SHOW_SETTINGS_MESSAGE` (open settings) and `TRAY_QUIT_MESSAGE` (quit)
+/// are accepted only when their `wParam` equals `cookie`; post them with
+/// [`signal_existing_instance_with_cookie`] / [`signal_runtime_quit_with_cookie`].
+/// A wrong/stale cookie is ignored silently.
+pub fn spawn_tray_with_cookie(
+    icon_rgba: Vec<u8>,
+    size: u32,
+    tooltip: &str,
+    cookie: u64,
+) -> Result<(TrayIcon, Receiver<TrayEvent>), String> {
+    tray::spawn_tray_with_cookie(icon_rgba, size, tooltip, cookie)
 }
 
 impl TrayIcon {
@@ -413,6 +472,11 @@ impl HotkeyService {
 /// creation failed), the pacer degrades to a low-rate idle poll of `active` and
 /// still never runs `DwmFlush`/timer frames while idle. With `active = None` it
 /// runs continuously (used by the platform probe).
+///
+/// In `Compositor` mode, if `DwmFlush` fails twice the pacer falls back to the
+/// high-resolution timer and keeps pacing; while motion is active it probes
+/// `DwmFlush` again about every 2 s and returns to compositor pacing as soon as
+/// one succeeds (never while idle-gated).
 pub fn spawn_pacer<F>(
     mode: PacerMode,
     refresh_hz: u32,
@@ -441,5 +505,15 @@ impl Pacer {
     /// assuming smoothing is active.
     pub fn is_running(&self) -> bool {
         self.join.is_some()
+    }
+
+    /// True while the compositor loop is driving the pacer (requested
+    /// `Compositor` mode and not in timer fallback). Seeded `true` when a
+    /// compositor pacer spawns (including while idle-gated), becomes `false`
+    /// while in timer fallback, stays `false` in `Timer` mode and on failed
+    /// start, and flips back to `true` when the ~2 s retry reaches `DwmFlush`
+    /// again.
+    pub fn is_compositor_active(&self) -> bool {
+        self.compositor_active.load(std::sync::atomic::Ordering::Relaxed)
     }
 }

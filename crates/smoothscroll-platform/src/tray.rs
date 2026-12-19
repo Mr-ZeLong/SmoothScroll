@@ -11,7 +11,12 @@
 //!   the trailing `WM_LBUTTONUP` that Windows sends after a double click.
 //! * `WM_RBUTTONUP` emits `RightClick { x, y }` from `GetCursorPos`.
 //! * `TaskbarCreated` (Explorer restart) re-adds the icon.
-//! * `TRAY_SHOW_SETTINGS_MESSAGE` emits `OpenSettings`.
+//! * `TRAY_SHOW_SETTINGS_MESSAGE` emits `OpenSettings`; `TRAY_QUIT_MESSAGE`
+//!   emits `Quit`. Both are accepted only when `wParam` equals the cookie the
+//!   tray was spawned with (`spawn_tray_with_cookie`; the legacy `spawn_tray`
+//!   uses cookie 0, so it accepts only `wParam == 0`). A mismatched cookie is
+//!   ignored silently — a forged `Quit`/`OpenSettings` post from another
+//!   process needs the per-launch cookie.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -88,6 +93,9 @@ struct TrayState {
     /// Shared latest tooltip text (updated by `TrayIcon::set_tooltip`).
     tooltips: Arc<Mutex<String>>,
     taskbar_created_msg: u32,
+    /// Per-launch cookie that `TRAY_SHOW_SETTINGS_MESSAGE` / `TRAY_QUIT_MESSAGE`
+    /// must carry in `wParam` (0 for the legacy `spawn_tray` entry point).
+    cookie: u64,
     /// True after `WM_LBUTTONDBLCLK` so the trailing `WM_LBUTTONUP` is ignored.
     ignore_next_lbuttonup: bool,
 }
@@ -303,7 +311,11 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
         crate::TRAY_SHOW_SETTINGS_MESSAGE => {
             TRAY_STATE.with(|cell| {
                 if let Some(state) = cell.borrow().as_ref() {
-                    let _ = state.events.send(TrayEvent::OpenSettings);
+                    // Cookie check: ignore forged/stale messages with a
+                    // different (or missing) cookie; cookie 0 accepts only 0.
+                    if wparam.0 as u64 == state.cookie {
+                        let _ = state.events.send(TrayEvent::OpenSettings);
+                    }
                 }
             });
             return LRESULT(0);
@@ -311,7 +323,9 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
         crate::TRAY_QUIT_MESSAGE => {
             TRAY_STATE.with(|cell| {
                 if let Some(state) = cell.borrow().as_ref() {
-                    let _ = state.events.send(TrayEvent::Quit);
+                    if wparam.0 as u64 == state.cookie {
+                        let _ = state.events.send(TrayEvent::Quit);
+                    }
                 }
             });
             return LRESULT(0);
@@ -443,6 +457,7 @@ fn run_tray_thread(
     size: u32,
     tooltips: Arc<Mutex<String>>,
     events: Sender<TrayEvent>,
+    cookie: u64,
     ready_tx: mpsc::Sender<Result<(u32, isize), String>>,
 ) {
     init_dpi_awareness();
@@ -522,6 +537,7 @@ fn run_tray_thread(
                 events,
                 tooltips,
                 taskbar_created_msg,
+                cookie,
                 ignore_next_lbuttonup: false,
             });
         });
@@ -556,12 +572,31 @@ fn run_tray_thread(
 // Public entry points (delegated from lib.rs)
 // ---------------------------------------------------------------------------
 
-/// Create the notification-area icon on a dedicated thread. Returns once the
-/// icon exists in the tray (or with the Win32 error text).
+/// Create the notification-area icon on a dedicated thread with the legacy
+/// cookie 0 (only `TRAY_SHOW_SETTINGS_MESSAGE`/`TRAY_QUIT_MESSAGE` posted with
+/// `wParam == 0` are accepted). Kept for the platform probe; the runtime should
+/// use [`spawn_tray_with_cookie`].
 pub fn spawn_tray(
     icon_rgba: Vec<u8>,
     size: u32,
     tooltip: &str,
+) -> Result<(TrayIcon, Receiver<TrayEvent>), String> {
+    spawn_tray_with_cookie(icon_rgba, size, tooltip, 0)
+}
+
+/// Create the notification-area icon on a dedicated thread. Returns once the
+/// icon exists in the tray (or with the Win32 error text).
+///
+/// `cookie` is stored in the tray host; `TRAY_SHOW_SETTINGS_MESSAGE` (show
+/// settings) and `TRAY_QUIT_MESSAGE` (runtime quit) are accepted only when
+/// their `wParam` equals `cookie`. Use [`crate::signal_existing_instance_with_cookie`]
+/// / [`crate::signal_runtime_quit_with_cookie`] to post with the same cookie;
+/// a mismatch is ignored silently. Cookie 0 is the legacy behaviour.
+pub fn spawn_tray_with_cookie(
+    icon_rgba: Vec<u8>,
+    size: u32,
+    tooltip: &str,
+    cookie: u64,
 ) -> Result<(TrayIcon, Receiver<TrayEvent>), String> {
     let shared_tooltip = Arc::new(Mutex::new(tooltip.to_owned()));
     let shared_thread = shared_tooltip.clone();
@@ -571,7 +606,7 @@ pub fn spawn_tray(
     let join = thread::Builder::new()
         .name("smoothscroll-tray".to_owned())
         .spawn(move || {
-            run_tray_thread(icon_rgba, size, shared_thread, event_tx, ready_tx);
+            run_tray_thread(icon_rgba, size, shared_thread, event_tx, cookie, ready_tx);
         })
         .map_err(|e| format!("failed to spawn tray thread: {e}"))?;
 

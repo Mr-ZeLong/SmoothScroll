@@ -18,7 +18,14 @@
 //!   Adaptive selects Pulse for isolated/slow detents and Physics for rolling
 //!   or high-resolution input;
 //! * `max_speed_px_s` caps emitted output speed (carrying the remaining travel
-//!   to later frames) and `MAX_STEP_OUTPUT` mirrors the WASM ±480 clamp.
+//!   to later frames; the WASM/frontend floor is 600 px/s, see
+//!   [`MIN_SPEED_CAP_PX_S`]) and `MAX_STEP_OUTPUT` mirrors the WASM ±480 clamp;
+//! * `PreserveWholeNotches` emits only 120-unit steps; under a speed cap the
+//!   budget accumulates until a whole notch is affordable, so the total is
+//!   preserved and the output stays whole-notch;
+//! * events delivered before the next tick are coalesced into the pending
+//!   target (retargets use the velocity at the last completed step), matching
+//!   the WASM's same-frame behaviour.
 
 use crate::easing::ease;
 use crate::routing::{Axis, EffectiveConfig, InputSource, RouteFlags};
@@ -758,6 +765,65 @@ fn axis_index(axis: Axis) -> usize {
     }
 }
 
+/// Minimum effective `max_speed_px_s` measured from the shipped v1.41
+/// frontend + WASM: the slider starts at 600 px/s and the engine clamps any
+/// positive cap below 600 up to 600. Caps 100/300/500/550/590/600 all emit
+/// exactly 5 units per 120 Hz frame (15 at 25 ms, 30 at 50 ms, 600 px/s);
+/// 601+ scale with the configured value (601 -> 1111 rows vs 1113 for 600 on
+/// rolling 12x-120@50 ms). Zero, negative and non-finite values are
+/// "unlimited" (`None`), matching the WASM.
+pub const MIN_SPEED_CAP_PX_S: f64 = 600.0;
+
+fn effective_speed_cap(cap: Option<f64>) -> Option<f64> {
+    cap.filter(|c| c.is_finite() && *c > 0.0)
+        .map(|c| c.max(MIN_SPEED_CAP_PX_S))
+}
+
+/// Spend a per-step rate budget and return the magnitude that may be emitted
+/// this step, updating `carry`.
+///
+/// * q < 120: byte-for-byte the WASM budget (`out = min(desired, limit)`; when
+///   the limit is hit the fractional remainder is carried, otherwise carry
+///   resets to the 1.0 "unused" sentinel).
+/// * q == 120 (`PreserveWholeNotches`): only whole 120-unit notches may be
+///   emitted. The budget accumulates until it can fund a whole notch (so a
+///   low cap emits one -120 step every 120 / (cap * dt) frames instead of
+///   splitting the notch into 16/17-unit chunks). The total is unchanged; it
+///   just drains in whole-notch steps. Unspent budget is only banked while
+///   there is unmet demand, so idle-until-a-whole-notch cannot overrun the cap.
+fn cap_limited_magnitude(
+    desired_abs: i64,
+    limit: i64,
+    quantum: u32,
+    budget: f64,
+    carry: &mut f64,
+) -> i64 {
+    if quantum >= 120 {
+        let allowed = (limit.min(MAX_STEP_OUTPUT as i64) / 120) * 120;
+        if desired_abs == 0 {
+            *carry = 1.0;
+            0
+        } else if allowed == 0 {
+            // Rate-limited while saving up for a whole notch: bank the full
+            // budget so later frames can fund 120 units.
+            *carry = budget;
+            0
+        } else if desired_abs >= allowed {
+            *carry = budget - allowed as f64;
+            allowed
+        } else {
+            *carry = 1.0;
+            desired_abs
+        }
+    } else if desired_abs >= limit {
+        *carry = budget - limit as f64;
+        limit
+    } else {
+        *carry = 1.0;
+        desired_abs
+    }
+}
+
 fn quantum_for(eff: &EffectiveConfig) -> u32 {
     if eff.wheel_output_mode == WheelOutputMode::PreserveWholeNotches {
         120
@@ -1129,7 +1195,7 @@ impl AxisState {
                     let total_target = self.batch_magnitude + d_total;
                     let remaining = (total_target - pulse_raw).max(0.0);
                     let base = self.base;
-                    let cap = eff.max_speed_px_s;
+                    let cap = effective_speed_cap(eff.max_speed_px_s);
                     let ph = PhysState::from_handoff(
                         total_target,
                         remaining,
@@ -1166,7 +1232,7 @@ impl AxisState {
                 physics_chosen = false;
             } else {
                 let base = self.emitted;
-                let cap = eff.max_speed_px_s;
+                let cap = effective_speed_cap(eff.max_speed_px_s);
                 let ph = PhysState::new_batch(
                     target_distance,
                     0.0,
@@ -1257,7 +1323,7 @@ impl AxisState {
             self.quantum = quantum;
             self.batch_magnitude = 0.0;
             self.batch_physics = physics_chosen;
-            self.max_speed_cap = eff.max_speed_px_s;
+            self.max_speed_cap = effective_speed_cap(eff.max_speed_px_s);
             self.batch_start_ms = at;
             self.cap_carry = 0.0;
             self.legacy_residual = if physics_chosen { 0.0 } else { dirf * quantum as f64 };
@@ -1553,13 +1619,20 @@ impl AxisState {
                         } else {
                             remaining
                         };
-                        let out = desired.clamp(-limit, limit);
+                        // Whole-notch mode keeps capped output on whole 120-unit
+                        // boundaries by banking the rate budget until a notch
+                        // is affordable; q=1/q=12 spend the budget in single
+                        // units exactly like before.
+                        let desired_abs = desired.abs();
+                        let mag = cap_limited_magnitude(
+                            desired_abs,
+                            limit,
+                            self.quantum,
+                            budget,
+                            &mut self.cap_carry,
+                        );
+                        let out = if desired >= 0 { mag } else { -mag };
                         target_total = self.emitted + out;
-                        if out.abs() >= limit {
-                            self.cap_carry = budget - limit as f64;
-                        } else {
-                            self.cap_carry = 1.0;
-                        }
                     }
                 }
             }
@@ -1672,12 +1745,16 @@ impl AxisState {
                 // Oracle axis +456: per-step rate budget with fractional carry.
                 let budget = p.cap_carry + cap * dt_ms / 1000.0;
                 let limit = (budget + 1e-9).floor() as i64;
-                if out_abs >= limit {
-                    out_abs = limit;
-                    p.cap_carry = budget - limit as f64;
-                } else {
-                    p.cap_carry = 1.0;
-                }
+                // q=120 (PreserveWholeNotches) emits whole 120-unit steps and
+                // banks budget until one is affordable; q=1/q=12 mirror the
+                // WASM single-unit budget.
+                out_abs = cap_limited_magnitude(
+                    out_abs,
+                    limit,
+                    p.q,
+                    budget,
+                    &mut p.cap_carry,
+                );
             }
             // Mirror the WASM's per-step output clamp (±480 units). Physics
             // steps were previously unclamped here, so a 25-50 ms frame hitch
@@ -2387,5 +2464,345 @@ mod tests {
         let end_ms = 1016.0;
         assert_eq!(seg.physics_progress_at(end_ms), 1.0);
         assert_eq!(seg.physics_cumulative(end_ms, 1.0), 120.0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 3 leftovers: cap floor 600, whole-notch + cap contract, same-frame
+    // micro-delta residual, dt=0 first-step baseline.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn speed_cap_floor_600_matches_oracle() {
+        let s = AppSettings::default(); // Physics 144/260/20/4, Fine (q=1)
+        let base_eff = effective(&s);
+        let dt = 1000.0 / 120.0;
+
+        // Oracle (WASM + frontend slider min 600): caps 100/300/500/550/590/600
+        // all emit exactly 5 units/frame at 120 Hz: 27 x -5, then 7 x -1, -2
+        // (35 rows, total -144). 601 is still identical on this short trace.
+        let mut expected = vec![-5i32; 27];
+        expected.extend(std::iter::repeat(-1).take(7));
+        expected.push(-2);
+        for cap in [100.0, 300.0, 500.0, 550.0, 590.0, 600.0, 601.0] {
+            let mut eff = base_eff.clone();
+            eff.max_speed_px_s = Some(cap);
+            let (rows, total, pending) = run_eff(&eff, &[(0.0, -120.0)], dt, 400);
+            assert!(!pending, "cap={cap}");
+            assert_eq!(total, -144, "cap={cap}");
+            assert_eq!(
+                rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                expected,
+                "cap={cap}"
+            );
+        }
+
+        // Above the floor the configured value scales the budget: 650 rows
+        // match the oracle (one -6 every few frames, 28 rows).
+        let mut eff = base_eff.clone();
+        eff.max_speed_px_s = Some(650.0);
+        let (rows, total, pending) = run_eff(&eff, &[(0.0, -120.0)], dt, 400);
+        assert!(!pending);
+        assert_eq!(total, -144);
+        assert_eq!(
+            rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+            vec![
+                -5, -5, -6, -5, -6, -5, -5, -6, -5, -6, -5, -6, -5, -5, -6, -5, -6, -5, -5, -6,
+                -5, -6, -5, -6, -5, -5, -3, -1
+            ]
+        );
+
+        // Rolling 12x-120@50ms: caps 590 and 600 both finish in 1113 rows at
+        // 9275 ms (total -5508); cap 601 finishes in 1111 rows at 9258.33 ms.
+        // This pins the floor to 600 (not 590/601), matching the WASM.
+        let events: Vec<(f64, f64)> = (0..12).map(|i| (i as f64 * 50.0, -120.0)).collect();
+        for (cap, n_rows, last_ms) in [
+            (590.0, 1113usize, 9275.0),
+            (600.0, 1113, 9275.0),
+            (601.0, 1111, 9258.333333333334),
+        ] {
+            let mut eff = base_eff.clone();
+            eff.max_speed_px_s = Some(cap);
+            let (rows, total, pending) = run_eff(&eff, &events, dt, 2000);
+            assert!(!pending, "cap={cap}");
+            assert_eq!(total, -5508, "cap={cap}");
+            assert_eq!(rows.len(), n_rows, "cap={cap}");
+            let last = rows.last().expect("rows").0;
+            assert!((last - last_ms).abs() < 1e-3, "cap={cap} last={last}");
+        }
+    }
+
+    #[test]
+    fn whole_notch_cap_emits_only_whole_notches_and_preserves_total() {
+        let dt = 1000.0 / 120.0;
+        let mut legacy = AppSettings::default();
+        legacy.motion_options.precision = Precision::Unit;
+        legacy.motion_options.physics = false;
+        let physics = AppSettings::default();
+        let make_eff = |s: &AppSettings, cap: Option<f64>| -> EffectiveConfig {
+            let mut eff = effective(s);
+            eff.quantum = 120;
+            eff.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+            eff.max_speed_px_s = cap;
+            eff
+        };
+        for (name, s) in [("legacy", &legacy), ("physics", &physics)] {
+            // No-cap single -120: unchanged one-shot whole notch on first step.
+            let (rows, total, pending) = run_eff(&make_eff(s, None), &[(0.0, -120.0)], dt, 400);
+            assert!(!pending, "{name} no-cap");
+            assert_eq!(total, -120, "{name} no-cap");
+            assert_eq!(rows.len(), 1, "{name} no-cap rows={rows:?}");
+            assert_eq!(rows[0].1, -120);
+            assert!((rows[0].0 - dt).abs() < 1e-6, "{name} no-cap ms={}", rows[0].0);
+
+            // Caps <= 600 floor to 600 px/s: 120 units at 600 px/s = 200 ms,
+            // emitted as one whole notch (no -16/-17 chunks).
+            for cap in [500.0, 600.0] {
+                let (rows, total, pending) =
+                    run_eff(&make_eff(s, Some(cap)), &[(0.0, -120.0)], dt, 400);
+                assert!(!pending, "{name} cap={cap}");
+                assert_eq!(total, -120, "{name} cap={cap}");
+                assert_eq!(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                    vec![-120],
+                    "{name} cap={cap} rows={rows:?}"
+                );
+                assert!(
+                    (rows[0].0 - 200.0).abs() < 1e-6,
+                    "{name} cap={cap} ms={}",
+                    rows[0].0
+                );
+            }
+
+            // Cap 2000: headroom is 16.67 units/frame, so the budget needs 8
+            // frames (133.3 units) before one whole notch is affordable at
+            // 66.67 ms.
+            let (rows, total, pending) =
+                run_eff(&make_eff(s, Some(2000.0)), &[(0.0, -120.0)], dt, 400);
+            assert!(!pending, "{name} cap=2000");
+            assert_eq!(total, -120);
+            assert_eq!(rows.iter().map(|r| r.1).collect::<Vec<_>>(), vec![-120]);
+            assert!(
+                (rows[0].0 - 8.0 * dt).abs() < 1e-6,
+                "{name} cap=2000 ms={}",
+                rows[0].0
+            );
+
+            // Rolling three notches: cap preserves the uncapped total, every
+            // row stays a whole multiple of 120, and the state clears.
+            let events = [(0.0, -120.0), (50.0, -120.0), (100.0, -120.0)];
+            let (_, uncapped_total, uncapped_pending) =
+                run_eff(&make_eff(s, None), &events, dt, 4000);
+            assert!(!uncapped_pending, "{name} uncapped rolling");
+            for cap in [500.0, 600.0, 2000.0, 100_000.0] {
+                let (rows, total, pending) =
+                    run_eff(&make_eff(s, Some(cap)), &events, dt, 4000);
+                assert!(!pending, "{name} rolling cap={cap}");
+                assert_eq!(total, uncapped_total, "{name} rolling cap={cap}");
+                assert!(
+                    rows.iter().all(|r| r.1 % 120 == 0),
+                    "{name} rolling cap={cap} rows={rows:?}"
+                );
+                assert!(
+                    rows.iter().all(|r| r.1.abs() <= MAX_STEP_OUTPUT),
+                    "{name} rolling cap={cap} rows={rows:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dt_zero_first_step_emits_baseline_quantum_like_oracle() {
+        fn deltas(engine: &mut ScrollEngine, dt: f64, now: f64) -> Vec<i32> {
+            engine.step(dt, now).iter().map(|o| o.delta).collect()
+        }
+        let dt = 1000.0 / 120.0;
+
+        // Physics Fine (default 144/260/20/4): one baseline unit at dt=0; a
+        // second dt=0 step emits nothing and does not advance time, so the
+        // following 8.33 ms steps are -9, -9 (oracle: -1, 0, -9, -9).
+        let s = AppSettings::default();
+        let eff = effective(&s);
+        let mut engine = ScrollEngine::new();
+        engine.on_wheel(
+            Axis::Vertical,
+            -120.0,
+            0.0,
+            &eff,
+            &RouteFlags::default(),
+            InputSource::Wheel,
+        );
+        assert_eq!(deltas(&mut engine, 0.0, 0.0), vec![-1]);
+        assert_eq!(deltas(&mut engine, 0.0, 0.0), Vec::<i32>::new());
+        assert_eq!(deltas(&mut engine, dt, dt), vec![-9]);
+        assert_eq!(deltas(&mut engine, dt, 2.0 * dt), vec![-9]);
+
+        // dt=1 ms sequence for the same state (oracle: -2,-1,-1,-1,-1,-1).
+        let mut engine = ScrollEngine::new();
+        engine.on_wheel(
+            Axis::Vertical,
+            -120.0,
+            0.0,
+            &eff,
+            &RouteFlags::default(),
+            InputSource::Wheel,
+        );
+        let mut rows = Vec::new();
+        for i in 1..=6 {
+            rows.push(deltas(&mut engine, 1.0, i as f64));
+        }
+        assert_eq!(
+            rows,
+            vec![vec![-2], vec![-1], vec![-1], vec![-1], vec![-1], vec![-1]]
+        );
+
+        // Negative and NaN dt clamp to 0 (`dt_ms.max(0.0)`), behaving like a
+        // zero-length tick; the oracle was not probed for negative dt, but
+        // these cannot advance time or panic.
+        for bad_dt in [-8.0, f64::NAN] {
+            let mut engine = ScrollEngine::new();
+            engine.on_wheel(
+                Axis::Vertical,
+                -120.0,
+                0.0,
+                &eff,
+                &RouteFlags::default(),
+                InputSource::Wheel,
+            );
+            assert_eq!(deltas(&mut engine, bad_dt, 0.0), vec![-1], "dt={bad_dt}");
+            assert_eq!(
+                deltas(&mut engine, 0.0, 0.0),
+                Vec::<i32>::new(),
+                "dt={bad_dt}"
+            );
+        }
+
+        // Legacy/Pulse and q=12: the first dt=0 step emits the baseline
+        // quantum (-q); oracle rows afterwards match exactly.
+        let mut legacy = AppSettings::default();
+        legacy.animation_time_ms = 220.0;
+        legacy.acceleration_max = 10.0;
+        legacy.max_velocity = 20.0;
+        legacy.easing_mode = EasingMode::QuinticOut;
+        legacy.motion_options.precision = Precision::Unit;
+        legacy.motion_options.physics = false;
+        legacy.motion_options.adaptive = false;
+        let cases: [(&str, AppSettings, u32, Vec<i32>, Vec<i32>); 4] = [
+            ("legacy-unit", legacy.clone(), 1, vec![-25], vec![-21]),
+            (
+                "legacy-q12",
+                {
+                    let mut s = legacy.clone();
+                    s.motion_options.precision = Precision::Legacy;
+                    s
+                },
+                12,
+                vec![-12],
+                vec![-24],
+            ),
+            (
+                "pulse-unit",
+                {
+                    let mut s = legacy.clone();
+                    s.easing_mode = EasingMode::Pulse;
+                    s
+                },
+                1,
+                vec![-2],
+                vec![-7],
+            ),
+            (
+                "physics-q12",
+                {
+                    let mut s = AppSettings::default();
+                    s.motion_options.precision = Precision::Twelve;
+                    s.motion_options.physics = true;
+                    s
+                },
+                12,
+                vec![],
+                vec![-12],
+            ),
+        ];
+        for (name, settings, q, third, fourth) in cases {
+            let mut eff = effective(&settings);
+            eff.quantum = q;
+            let mut engine = ScrollEngine::new();
+            engine.on_wheel(
+                Axis::Vertical,
+                -120.0,
+                0.0,
+                &eff,
+                &RouteFlags::default(),
+                InputSource::Wheel,
+            );
+            assert_eq!(
+                deltas(&mut engine, 0.0, 0.0),
+                vec![-(q as i32)],
+                "{name} first"
+            );
+            assert_eq!(
+                deltas(&mut engine, 0.0, 0.0),
+                Vec::<i32>::new(),
+                "{name} second"
+            );
+            assert_eq!(deltas(&mut engine, dt, dt), third, "{name} 8.33ms");
+            assert_eq!(
+                deltas(&mut engine, dt, 2.0 * dt),
+                fourth,
+                "{name} 16.67ms"
+            );
+        }
+    }
+
+    #[test]
+    fn same_frame_tiny_deltas_preserve_totals_known_residual() {
+        // Same-frame clusters with tiny per-event targets (4-10 units) match
+        // the WASM in total and first-frame output, but middle rows can drift
+        // by up to ~1 unit/frame: the exact WASM ramp/decay parameters for
+        // in-frame coalesced micro-deltas are not fully reverse-engineered
+        // (e.g. four -4 @0/2/4/6 ms: oracle -2,-1,-2,-1,... vs core
+        // -2,-1,-1,...; total -19 both). Lock total, first rows and direction
+        // so a future change cannot regress them; the residual is documented
+        // in the audit report.
+        let s = AppSettings::default();
+        let eff = effective(&s);
+        let dt = 1000.0 / 120.0;
+        let cases: [(Vec<(f64, f64)>, i32, &[i32]); 4] = [
+            (
+                vec![(0.0, -4.0), (2.0, -4.0), (4.0, -4.0), (6.0, -4.0)],
+                -19,
+                &[-2, -1],
+            ),
+            (
+                vec![(0.0, -4.0), (5.0, -4.0), (10.0, -4.0), (15.0, -4.0)],
+                -19,
+                &[-1, -1],
+            ),
+            (
+                vec![(0.0, -10.0), (5.0, -10.0), (10.0, -10.0), (15.0, -10.0)],
+                -48,
+                &[-2, -2],
+            ),
+            (
+                vec![(0.0, -10.0), (2.0, -10.0), (4.0, -10.0), (6.0, -10.0)],
+                -48,
+                &[-4, -3],
+            ),
+        ];
+        for (events, expected_total, first_rows) in cases {
+            let (rows, total, pending) = run_eff(&eff, &events, dt, 600);
+            assert!(!pending, "events={events:?}");
+            assert_eq!(total, expected_total, "events={events:?}");
+            assert!(
+                rows.iter().all(|r| r.1 <= 0),
+                "events={events:?} rows={rows:?}"
+            );
+            let ys: Vec<i32> = rows.iter().map(|r| r.1).collect();
+            assert_eq!(
+                &ys[..first_rows.len()],
+                first_rows,
+                "events={events:?} first rows={ys:?}"
+            );
+        }
     }
 }

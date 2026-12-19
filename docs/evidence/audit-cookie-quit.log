@@ -1,0 +1,8 @@
+[1797680812] startup: schema=3 loaded_from_disk=true write_locked=false
+[1797680812] autostart: skipped HKCU Run reconciliation (custom --config-dir E:\SmoothScrollTest\app-audit9\config-cookie)
+[1797680812] mouse hook installed
+[1797680812] pacer start: mode=compositor refresh_hz=160 source=primary
+[1797680812] hotkey disabled
+[1797680816] tray quit requested
+[1797680816] shutdown: stopping runtime
+[1797680816] shutdown complete

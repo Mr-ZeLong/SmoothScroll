@@ -144,7 +144,9 @@ pub struct EffectiveConfig {
     pub shift_wheel_behavior: ShiftWheelBehavior,
     pub wheel_output_mode: WheelOutputMode,
     /// Effective direction/horizontal switches after the
-    /// device > app/monitor profile > global overlay.
+    /// device > app/monitor profile > global overlay. Reverse direction flips
+    /// vertical, converted and physical horizontal deltas; horizontal invert
+    /// composes with it on horizontal axes.
     pub reverse_wheel_direction: bool,
     pub horizontal_smoothness: bool,
     pub coast_brake_on_reversal: bool,
@@ -469,6 +471,8 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
     }
 
     // Effective direction decisions. `sign` multiplies the raw delta.
+    // `reverse_wheel_direction` applies to vertical input, converted
+    // horizontal input and physical horizontal input alike.
     let device_reverse = device.and_then(|d| d.reverse_wheel_direction);
     let device_horizontal = device.and_then(|d| d.horizontal_smoothness);
 
@@ -540,10 +544,17 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
         }
     } else {
         // Physical horizontal wheel / tilt wheel / touchpad horizontal.
+        // `horizontal_smoothness` gates capture; when smoothed, the effective
+        // reverse switch (device > profile > global) and global
+        // `horizontal_invert` both flip the delta and compose with each other.
         if !horizontal_smoothness {
             return RouteDecision::pass(effective, PassReason::HorizontalSmoothingOff, input);
         }
-        sign = if settings.horizontal_invert { -1.0 } else { 1.0 };
+        sign = if reverse_wheel ^ settings.horizontal_invert {
+            -1.0
+        } else {
+            1.0
+        };
     }
 
     // Touchpad requires the dedicated smoothing toggle.
@@ -927,6 +938,43 @@ mod tests {
     }
 
     #[test]
+    fn physical_horizontal_reverse_and_horizontal_invert_compose() {
+        let mut input = base_input();
+        input.axis = Axis::Horizontal;
+
+        // Default (reverse=false, horizontal_invert=false) is unchanged.
+        let s = settings_with_v3();
+        let d = resolve_route(&s, &input);
+        assert!(d.capture);
+        assert_eq!(d.axis, Axis::Horizontal);
+        assert_eq!(d.delta, 120.0);
+        assert!(!d.effective.reverse_wheel_direction);
+
+        // Global reverse flips physical horizontal input.
+        let mut s = settings_with_v3();
+        s.reverse_wheel_direction = true;
+        let d = resolve_route(&s, &input);
+        assert!(d.capture);
+        assert_eq!(d.delta, -120.0);
+
+        // horizontal_invert alone flips it too.
+        let mut s = settings_with_v3();
+        s.horizontal_invert = true;
+        let d = resolve_route(&s, &input);
+        assert!(d.capture);
+        assert_eq!(d.delta, -120.0);
+
+        // reverse + horizontal_invert compose (double flip -> original sign).
+        let mut s = settings_with_v3();
+        s.reverse_wheel_direction = true;
+        s.horizontal_invert = true;
+        let d = resolve_route(&s, &input);
+        assert!(d.capture);
+        assert_eq!(d.delta, 120.0);
+        assert!(d.effective.reverse_wheel_direction);
+    }
+
+    #[test]
     fn shift_conversion_flips_vertical_to_horizontal() {
         let mut s = settings_with_v3();
         s.shift_wheel_behavior = ShiftWheelBehavior::ConvertToHorizontal;
@@ -1024,6 +1072,12 @@ mod tests {
         s.horizontal_smoothness = false;
         let mut input = base_input();
         input.axis = Axis::Horizontal;
+        let d = resolve_route(&s, &input);
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::HorizontalSmoothingOff));
+
+        // Reverse direction does not bypass the horizontal-smoothing gate.
+        s.reverse_wheel_direction = true;
         let d = resolve_route(&s, &input);
         assert!(!d.capture);
         assert_eq!(d.pass, Some(PassReason::HorizontalSmoothingOff));
@@ -1309,6 +1363,19 @@ mod tests {
         assert_eq!(d.axis, Axis::Horizontal);
         assert!(d.flags.shift_converted);
         assert_eq!(d.delta, 120.0);
+
+        // Profile reverse also flips physical horizontal input, and composes
+        // with the global horizontal invert.
+        let d = resolve_route(&shift_settings, &horizontal);
+        assert!(d.capture);
+        assert_eq!(d.axis, Axis::Horizontal);
+        assert_eq!(d.delta, -120.0);
+        assert!(d.effective.reverse_wheel_direction);
+        let mut invert_settings = shift_settings.clone();
+        invert_settings.horizontal_invert = true;
+        let d = resolve_route(&invert_settings, &horizontal);
+        assert!(d.capture);
+        assert_eq!(d.delta, 120.0);
     }
 
     #[test]
@@ -1339,6 +1406,23 @@ mod tests {
         let d = resolve_route(&s, &horizontal);
         assert!(d.capture);
         assert!(d.effective.horizontal_smoothness);
+        // Device reverse=false overrides the profile reverse=true on physical
+        // horizontal input (device also forces horizontal smoothing on).
+        assert_eq!(d.delta, 120.0);
+
+        // A device reverse=true overrides a profile reverse=false.
+        let mut device_rev = settings_with_v3();
+        device_rev.device_profiles.push(DeviceProfile {
+            device_key: "vid_046d&pid_c52b".into(),
+            name: "MX Master".into(),
+            enabled: None,
+            reverse_wheel_direction: Some(true),
+            horizontal_smoothness: Some(true),
+            ..DeviceProfile::default()
+        });
+        let d = resolve_route(&device_rev, &horizontal);
+        assert!(d.capture);
+        assert_eq!(d.delta, -120.0);
 
         // Without a matching device, the profile overrides the global switch.
         let mut unknown_device = base_input();

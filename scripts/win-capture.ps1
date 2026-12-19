@@ -8,6 +8,11 @@
 #   full=<path> size=<W>x<H> foreground=[<title>]
 #   proc pid=<n> name=<name> hwnd=<n> rect=l,t,r,b wsMB=<n> privateMB=<n> title=[...]
 #   window=<path> size=<W>x<H>         (cropped to the process's main window, if found)
+#   note=...                           (when -ProcessId had no window and a same-exe UI
+#                                       child with a main window was used instead)
+#
+# `-ProcessId` may be the tray runtime (which has no window): the on-demand UI
+# child runs the same executable and is selected as a fallback.
 #
 # NOTE: the Windows desktop here is 3840x2160 @ 175% scaling; CopyFromScreen captures
 # physical pixels. A non-DPI-aware process (e.g. the console winapi-check.exe) sees
@@ -58,8 +63,41 @@ $fg = [SsCaptureWin]::ForegroundTitle()
 "full=$full size=$($bounds.Width)x$($bounds.Height) foreground=[$fg]"
 
 $proc = $null
+$requested = $null
 if ($ProcessId -gt 0) {
-    $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+    # The tray runtime has no main window: the on-demand UI child is a separate
+    # process running the same executable. If the requested PID has no window,
+    # fall back to a same-executable sibling that owns a visible main window.
+    $requested = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if ($requested -and $requested.MainWindowHandle -ne 0) {
+        $proc = $requested
+    } else {
+        $exe = $null
+        try {
+            $cim = Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction SilentlyContinue
+            if ($cim) { $exe = $cim.ExecutablePath }
+        } catch {}
+        if (-not $exe -and $requested) {
+            try { $exe = $requested.Path } catch {}
+        }
+        $siblings = @()
+        if ($exe) {
+            $exeName = [System.IO.Path]::GetFileName($exe)
+            $siblings = @(Get-CimInstance Win32_Process -Filter "Name='$exeName'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.ExecutablePath -ieq $exe -and [int]$_.ProcessId -ne $ProcessId } |
+                ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue } |
+                Where-Object { $_ -and $_.MainWindowHandle -ne 0 })
+        }
+        if ($siblings.Count -eq 0 -and $requested) {
+            # Fallback if the image path could not be queried: same process name.
+            $siblings = @(Get-Process -Name $requested.ProcessName -ErrorAction SilentlyContinue |
+                Where-Object { $_.MainWindowHandle -ne 0 -and $_.Id -ne $ProcessId })
+        }
+        $proc = $siblings | Sort-Object WorkingSet64 -Descending | Select-Object -First 1
+        if ($proc) {
+            "note=requested pid $ProcessId has no main window; using same-exe UI child pid $($proc.Id)"
+        }
+    }
 } else {
     $proc = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Sort-Object WorkingSet64 -Descending | Select-Object -First 1
 }

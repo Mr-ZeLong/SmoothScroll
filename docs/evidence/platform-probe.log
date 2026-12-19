@@ -1,87 +1,100 @@
-﻿platform_probe start: 2026-12-19 (pid 26472)
+platform_probe start: 2026-12-19 (pid 19100)
 
 == environment ==
-exe=E:\SmoothScrollTest\platform_probe\platform_probe.exe
-pid=26472
-monotonic_ms=209951960..209951981 (delta=21)
+exe=\\wsl.localhost\Ubuntu\home\zelon\projects\SmoothScroll\target\x86_64-pc-windows-gnu\release\platform_probe.exe
+pid=19100
+monotonic_ms=10199403..10199424 (delta=21)
 local_date=2026-12-19
-cursor_position=(2720,801)
+cursor_position=(2403,1320)
 primary_refresh_hz=160 cursor_refresh_hz=160
 os_reduce_motion=false
 autostart_enabled=false (read-only; not modified by probe)
-[PASS] monotonic_ms advances 鈥?209951960 -> 209951981
-[PASS] local_date_string format 鈥?2026-12-19
-[PASS] refresh rates 鈥?primary=160Hz cursor=160Hz
+[PASS] monotonic_ms advances — 10199403 -> 10199424
+[PASS] local_date_string format — 2026-12-19
+[PASS] refresh rates — primary=160Hz cursor=160Hz
 
 == monitors ==
 [0] device=\\.\DISPLAY1 friendly="Generic PnP Monitor" pos=(0,0) size=3840x2160 work=(0,0) 3840x2076 primary=true refresh=160Hz dpi=168
-[PASS] monitors enumerated 鈥?1 monitor(s), 1 primary, all fields sane
+[PASS] monitors enumerated — 1 monitor(s), 1 primary, all fields sane
 
 == apps ==
-foreground: hwnd=0x12071C pid=30944 process="msedge.exe" display="Microsoft Edge" title="DeepSeek Harness" monitor="\\\\.\\DISPLAY1"/"Generic PnP Monitor" height=2160 elevated=false windows_app=false exe=Some("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe")
-[PASS] foreground_app resolves 鈥?pid=30944 process=msedge.exe title="DeepSeek Harness"
-under_cursor: hwnd=0x12071C pid=30944 process="msedge.exe" display="Microsoft Edge" title="DeepSeek Harness" monitor="\\\\.\\DISPLAY1"/"Generic PnP Monitor" height=2160 elevated=false windows_app=false exe=Some("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe")
-[PASS] app_under_cursor resolves 鈥?pid=30944 process=msedge.exe monitor=\\.\DISPLAY1 elevated=false windows_app=false
-[PASS] app_from_hwnd(foreground.hwnd) consistent 鈥?pid=30944 process=msedge.exe hwnd=0x12071C
-running_apps: count=7
-[0] display="Microsoft Edge" process=msedge.exe pid=30944 title="DeepSeek Harness" exe="C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
-[1] display="Obsidian" process=obsidian.exe pid=31356 title="鏂版爣绛鹃〉 - 鏅鸿兘鐞嗚禂椤圭洰鏂囨。 - Obsidian 1.15.1" exe="E:\\Obsidian\\Obsidian.exe"
-[2] display="Realtek Audio Console" process=rtkuwp.exe pid=28736 title="Realtek Audio Console" exe="C:\\Program Files\\WindowsApps\\RealtekSemiconductorCorp.RealtekAudioControl_1.51.353.0_x64__dt26b99r8h8gj\\RtkUWP.exe"
-[3] display="Visual Studio Code" process=code.exe pid=14468 title="Preview README.md - golang_learn [WSL: Ubuntu] - Visual Studio Code" exe="E:\\VSCode\\Code.exe"
-[4] display="Windows 璧勬簮绠＄悊鍣? process=explorer.exe pid=9668 title="涓嬭浇 - 鏂囦欢璧勬簮绠＄悊鍣? exe="C:\\Windows\\explorer.exe"
-[5] display="搴旂敤鎺ュ姏" process=mismartsharehandoff.exe pid=9064 title="鑻遍泟鑱旂洘鎵嬫父" exe="C:\\Program Files\\MI\\XiaomiPCManager\\5.8.1.140\\MiSmartShareHandoff.exe"
-[6] display="璁剧疆" process=systemsettings.exe pid=29456 title="璁剧疆" exe="C:\\Windows\\ImmersiveControlPanel\\SystemSettings.exe"
-[PASS] list_running_apps sane 鈥?count=7 deduped=true sorted=true excludes_self=true
+foreground: hwnd=0x60962 pid=20572 process="msedge.exe" display="Microsoft Edge" title="凡人修仙传第205集-国创-高清独家在线观看-bilibili-哔哩哔哩 和另外 1 个页面 - 个人 - Microsoft\u{200b} Edge Beta" monitor="\\\\.\\DISPLAY1"/"Generic PnP Monitor" height=2160 elevated=false windows_app=false exe=Some("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe")
+[PASS] foreground_app resolves — pid=20572 process=msedge.exe title="凡人修仙传第205集-国创-高清独家在线观看-bilibili-哔哩哔哩 和另外 1 个页面 - 个人 - Microsoft\u{200b} Edge Beta"
+under_cursor: hwnd=0x60962 pid=20572 process="msedge.exe" display="Microsoft Edge" title="凡人修仙传第205集-国创-高清独家在线观看-bilibili-哔哩哔哩 和另外 1 个页面 - 个人 - Microsoft\u{200b} Edge Beta" monitor="\\\\.\\DISPLAY1"/"Generic PnP Monitor" height=2160 elevated=false windows_app=false exe=Some("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe")
+[PASS] app_under_cursor resolves — pid=20572 process=msedge.exe monitor=\\.\DISPLAY1 elevated=false windows_app=false
+[PASS] app_from_hwnd(foreground.hwnd) consistent — pid=20572 process=msedge.exe hwnd=0x60962
+running_apps: count=6
+[0] display="Microsoft Edge" process=msedge.exe pid=20572 title="凡人修仙传第205集-国创-高清独家在线观看-bilibili-哔哩哔哩 和另外 1 个页面 - 个人 - Microsoft\u{200b} Edge Beta" exe="C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
+[1] display="Realtek Audio Console" process=rtkuwp.exe pid=5868 title="Realtek Audio Console" exe="C:\\Program Files\\WindowsApps\\RealtekSemiconductorCorp.RealtekAudioControl_1.51.353.0_x64__dt26b99r8h8gj\\RtkUWP.exe"
+[2] display="Visual Studio Code" process=code.exe pid=21264 title="main.go - golang_learn [WSL: Ubuntu] - Visual Studio Code" exe="E:\\VSCode\\Code.exe"
+[3] display="Weixin" process=weixin.exe pid=22244 title="微信" exe="E:\\Tencent\\Weixin\\Weixin.exe"
+[4] display="Windows Terminal Host" process=windowsterminal.exe pid=7456 title="Help" exe="C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal_1.25.3131.0_x64__8wekyb3d8bbwe\\WindowsTerminal.exe"
+[5] display="设置" process=systemsettings.exe pid=4584 title="设置" exe="C:\\Windows\\ImmersiveControlPanel\\SystemSettings.exe"
+[PASS] list_running_apps sane — count=6 deduped=true sorted=true excludes_self=true
 
 == input devices ==
 [0] id=vid_27c6&pid_01e0 name="Touchpad (vid_27c6:pid_01e0)" transport=HID
-[1] id=vid_362d&pid_d107 name="Mouse (vid_362d:pid_d107)" transport=HID
-[PASS] list_input_devices 鈥?2 device(s): 1 mouse, 1 touchpad, unique=true
+[1] id=vid_10c45&pid_fefe name="Mouse (vid_10c45:pid_fefe)" transport=Bluetooth
+[2] id=vid_362d&pid_d107 name="Mouse (vid_362d:pid_d107)" transport=HID
+[PASS] list_input_devices — 3 device(s): 2 mouse, 1 touchpad, unique=true
 
 == single instance + tray ==
-[PASS] acquire_single_instance 鈥?first=true second=false
-[PASS] signal_existing_instance without tray 鈥?returned=false (no tray host window yet)
-tray: spawn_tray ok (RGBA 32x32 icon; stock fallback if CreateIconIndirect failed)
-[PASS] tray host window class 鈥?class=SmoothScrollTrayHostNative hwnd=Some("0x2690ED0")
-tray: Shell_NotifyIconGetRect rect=(3087,2076,3143,2160) (informational; overflow may hide it)
-[PASS] tray icon added 鈥?rect=(3087,2076,3143,2160)
-[PASS] signal_existing_instance -> OpenSettings 鈥?signalled=true event=Some(OpenSettings)
-[PASS] tray left click delayed ~250ms 鈥?early=None event=Some(LeftClick) elapsed=241ms
-[PASS] tray double click (no stray single click) 鈥?event=Some(LeftDoubleClick) stray_after_450ms=None
-[PASS] tray right click with cursor position 鈥?event=Some(RightClick { x: 2720, y: 801 }) cursor=(2720, 801)
-[PASS] set_tooltip (NIM_MODIFY) keeps icon alive 鈥?rect=(3087,2076,3143,2160)
-[PASS] tray TaskbarCreated re-add 鈥?msg=0xC08F rect=(3087,2076,3143,2160)
-[PASS] tray stop removes icon+window 鈥?window_gone=true signal_after=false icon_get_rect_after_stop=unavailable (鏈寚瀹氱殑閿欒) stop=6ms
-[PASS] SingleInstance release 鈥?re-acquired after release=true
+[PASS] acquire_single_instance — first=true second=false
+[PASS] signal_existing_instance without tray — returned=false (no tray host window yet)
+tray: spawn_tray_with_cookie ok (cookie=0x53430000004A5CDE; RGBA 32x32 icon; stock fallback if CreateIconIndirect failed)
+[PASS] tray host window class — class=SmoothScrollTrayHostNative hwnd=Some("0x40A3C")
+tray: Shell_NotifyIconGetRect rect=(3038,2076,3094,2160) (informational; overflow may hide it)
+[PASS] tray icon added — rect=(3038,2076,3094,2160)
+[PASS] tray cookie: OpenSettings accepted only with matching cookie (wParam 0 ignored) — cookie=0x53430000004A5CDE zero_cookie_posted=true zero_cookie_event=None matched_posted=true event=Some(OpenSettings)
+[PASS] tray cookie: Quit accepted only with matching cookie (wParam 0 ignored) — cookie=0x53430000004A5CDE zero_cookie_posted=true zero_cookie_event=None matched_posted=true event=Some(Quit)
+[PASS] tray left click delayed by system double-click time — dct=500ms early=None event=Some(LeftClick) elapsed=528ms
+[PASS] tray double click (no stray single click) — event=Some(LeftDoubleClick) stray_after_450ms=None
+[PASS] tray slow double click (>250ms, within system DCT) no stray single click — dct=500ms second_click_at=350ms first=Some(LeftDoubleClick) stray_after_450ms=None
+[PASS] tray right click with cursor position — event=Some(RightClick { x: 2403, y: 1320 }) cursor=(2403, 1320)
+[PASS] set_tooltip (NIM_MODIFY) keeps icon alive — rect=(3038,2076,3094,2160)
+[PASS] tray TaskbarCreated re-add — msg=0xC075 rect=(3038,2076,3094,2160)
+[PASS] tray stop removes icon+window — window_gone=true signal_after=false icon_get_rect_after_stop=unavailable (未指定的错误) stop=1ms
+[PASS] tray cookie 0: legacy wrappers accepted, non-zero cookie ignored — hwnd=Some("0x50A3C") nonzero_posted=true nonzero_event=None zero_posted=true zero_event=Some(OpenSettings)
+[PASS] SingleInstance release — re-acquired after release=true
 
 == hotkey ==
-[PASS] hotkey register 鈥?registered Ctrl+Alt+Shift+F12 (window-scoped id; previous participant errors: 0)
-[PASS] hotkey in-use error surfaced 鈥?failed to register hotkey 'Ctrl+Alt+Shift+F12': 鐑敭宸叉敞鍐屻€?(0x80070581)
-[PASS] hotkey invalid accelerator error 鈥?invalid hotkey accelerator 'NotAKey' (expected e.g. Ctrl+Alt+S; use an empty value to disable)
-[PASS] hotkey kept after invalid accelerator + WM_HOTKEY fires 鈥?accelerator=Ctrl+Alt+Shift+F12 injected=true event_received=true
-[PASS] hotkey swap + WM_HOTKEY fires 鈥?sel=Ctrl+Alt+Shift+F11 set_ok=true injected=true event_received=true
-[PASS] failed hotkey swap restores previous accelerator 鈥?hold_other=true set_result=Err("failed to register hotkey 'Ctrl+Alt+Shift+F12': 鐑敭宸叉敞鍐屻€?(0x80070581); kept previous hotkey 'Ctrl+Alt+Shift+F11'") kept_previous=true previous_still_fires=true
-[PASS] empty accelerator disables hotkey (Ok(())) 鈥?set_result=Ok(()) injected=true no_event_after_600ms=true
-[PASS] hotkey re-enable after disable + WM_HOTKEY fires 鈥?sel=Ctrl+Alt+Shift+F12 set_ok=true injected=true event_received=true
-hotkey: stopped (join 2ms)
+[PASS] hotkey register — registered Ctrl+Alt+Shift+F12 (window-scoped id; previous participant errors: 0)
+[PASS] hotkey in-use error surfaced — failed to register hotkey 'Ctrl+Alt+Shift+F12': 热键已注册。 (0x80070581)
+[PASS] hotkey invalid accelerator error — invalid hotkey accelerator 'NotAKey' (expected e.g. Ctrl+Alt+S; use an empty value to disable)
+[PASS] hotkey kept after invalid accelerator + WM_HOTKEY fires — accelerator=Ctrl+Alt+Shift+F12 injected=true event_received=true
+[PASS] hotkey swap + WM_HOTKEY fires — sel=Ctrl+Alt+Shift+F11 set_ok=true injected=true event_received=true
+[PASS] failed hotkey swap restores previous accelerator — hold_other=true set_result=Err("failed to register hotkey 'Ctrl+Alt+Shift+F12': 热键已注册。 (0x80070581); kept previous hotkey 'Ctrl+Alt+Shift+F11'") kept_previous=true previous_still_fires=true
+[PASS] empty accelerator disables hotkey (Ok(())) — set_result=Ok(()) injected=true no_event_after_600ms=true
+[PASS] hotkey re-enable after disable + WM_HOTKEY fires — sel=Ctrl+Alt+Shift+F12 set_ok=true injected=true event_received=true
+hotkey: stopped (join 1ms)
 
 == pacer ==
-[PASS] pacer timer mode 鈥?hz=60 ticks=29 expected鈮?0 elapsed=500ms rate=58.0Hz ratio=0.97 stop=0ms
-[PASS] pacer compositor mode 鈥?hz=160 ticks=80 expected鈮?0 elapsed=501ms rate=159.8Hz ratio=1.00 stop=2ms
+pacer: DwmFlush sample avg=5.3ms compositor_throttled=false (an active desktop composes at 1 frame; a locked/idle desktop throttles DwmFlush to hundreds of ms)
+[PASS] pacer timer mode — hz=60 ticks=29 expected≈30 elapsed=501ms rate=57.9Hz ratio=0.97 stop=0ms
+[PASS] pacer compositor mode — hz=160 ticks=80 expected≈80 elapsed=500ms rate=159.9Hz ratio=1.00 stop=5ms
+
+== pacer idle gate ==
+pacer gate: DwmFlush sample avg=6.1ms compositor_throttled=false
+[PASS] pacer gate compositor: idle quiet, wake runs, stops quiet — hz=160 started=true throttled=false idle_ticks=0 active_ticks=56 (min 3, active_wait=350ms) after_stop=56 late=56 stop=0ms (limit 100ms)
+[PASS] pacer gate timer: idle quiet, wake runs, stops quiet — hz=60 started=true throttled=false idle_ticks=0 active_ticks=20 (min 3, active_wait=350ms) after_stop=21 late=21 stop=0ms (limit 100ms)
+
+== pacer compositor fallback retry ==
+[PASS] pacer compositor fallback -> timer -> retry returns to compositor (idle-gated) — hz=160 started=true forced_fail_ms=1200 idle_ticks=0 idle_compositor=true/true fallback_ticks=74 (min 40) in_fallback=true after_retry_ticks=495 back_in_compositor=true after_idle=495 late=495 stop=0ms
 
 == emit_wheel_post ==
-[PASS] emit_wheel_post vertical 鈥?sent=true count=1 msg=0x20A delta=-120 pos=(2720,801) cursor=(2720,801)
-[PASS] emit_wheel_post horizontal 鈥?sent=true count=1 msg=0x20E delta=120 pos=(2720,801) cursor=(2720,801)
+[PASS] emit_wheel_post vertical — sent=true count=1 msg=0x20A delta=-120 pos=(2403,1320) cursor=(2403,1320)
+[PASS] emit_wheel_post horizontal — sent=true count=1 msg=0x20E delta=120 pos=(2403,1320) cursor=(2403,1320)
 
 == mouse hook + emit_wheel ==
 hook: installed on dedicated thread (WH_MOUSE_LL + Raw Input sink)
-hook event: axis=Vertical delta=120 injected=true extra_info=0x534D4F4F marker=true target=Some("pid=30944 proc=Some(\"msedge.exe\")") pos=(2720,801) device_key=None touchpad=false time_ms=209956577
-[PASS] emit_wheel(Vertical,+120) -> hook sees injected marker + target 鈥?sendinput=true observed=true latency=1ms detail=axis=Vertical delta=120 injected=true extra_info=0x534D4F4F marker=true target=Some("pid=30944 proc=Some(\"msedge.exe\")") pos=(2720,801) device_key=None touchpad=false time_ms=209956577
-[PASS] emit_wheel(Vertical,-120) sign preserved 鈥?sendinput=true detail=axis=Vertical delta=-120 injected=true extra_info=0x534D4F4F marker=true target=Some("pid=30944 proc=Some(\"msedge.exe\")") pos=(2720,801) device_key=None touchpad=false time_ms=209956578
-[PASS] emit_wheel(Horizontal,-120) + swallow return path 鈥?sendinput=true event_seen=true detail=axis=Horizontal delta=-120 injected=true extra_info=0x534D4F4F marker=true target=Some("pid=30944 proc=Some(\"msedge.exe\")") pos=(2720,801) device_key=None touchpad=false time_ms=209956581
-[PASS] MouseHook::stop joins promptly and unhooks 鈥?stop=4ms
-[PASS] MouseHook re-install after stop 鈥?second install+stop ok in 7ms
+hook event: axis=Vertical delta=120 injected=true extra_info=0x534D4F4F marker=true target=None pos=(2403,1320) device_key=None touchpad=false time_ms=10212894
+[PASS] emit_wheel(Vertical,+120) -> hook sees injected marker, target skipped — sendinput=true observed=true latency=0ms hook_events=0->1 detail=axis=Vertical delta=120 injected=true extra_info=0x534D4F4F marker=true target=None pos=(2403,1320) device_key=None touchpad=false time_ms=10212894
+[PASS] emit_wheel(Vertical,-120) sign preserved — sendinput=true hook_events=1->2 detail=axis=Vertical delta=-120 injected=true extra_info=0x534D4F4F marker=true target=None pos=(2403,1320) device_key=None touchpad=false time_ms=10212895
+[PASS] emit_wheel(Horizontal,-120) + swallow return path — sendinput=true event_seen=true hook_events=2->3 detail=axis=Horizontal delta=-120 injected=true extra_info=0x534D4F4F marker=true target=None pos=(2403,1320) device_key=None touchpad=false time_ms=10212896
+[PASS] hook_event_count increments for non-wheel mouse events (cursor move) — before=3 after=5 (expected >= +2 from two 1px cursor moves; net position unchanged)
+[PASS] MouseHook::stop joins promptly and unhooks — stop=1ms
+[PASS] MouseHook re-install after stop — second install+stop ok in 2ms
 
 == summary ==
-checks: 38 passed, 0 failed
+checks: 45 passed, 0 failed, 0 skipped
 RESULT: PASS

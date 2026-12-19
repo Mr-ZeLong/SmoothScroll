@@ -63,8 +63,14 @@ the Engine V3 motion engine is preserved.
   could leave motion pending forever, Physics ignoring `< 1` speed/scale
   factors, missing per-frame clamp, profile direction/horizontal overlays,
   unreachable Ctrl quick-scroll, UI child counted as a target app, settings
-  save races/backoff, stats reset from the UI child, and more. Remaining
-  known risks are documented in
+  save races/backoff, stats reset from the UI child, and more. A second pass
+  added a cross-process settings lock + diff/merge (no more lost
+  runtime-vs-UI updates), cookie-gated tray messages, hook health watchdog /
+  silent-drop reinstall, lock/unlock + display-refresh refresh, timer→
+  compositor retry, per-wheel trace opt-in, log rotation, stats live refresh,
+  a user-profile install path with user-only ACL, old-Tauri cleanup, and an
+  uninstaller (`scripts/uninstall.ps1`). Remaining known risks are documented
+  in
   [docs/research/audit-2026-12-19.md](docs/research/audit-2026-12-19.md).
 - **Engine V3** — Legacy/Pulse/Physics/Adaptive motion modes, Fine/Legacy/V3
   precision, responsive reversal, coast brake, detent cadence, flick momentum,
@@ -108,8 +114,8 @@ Cross-build from WSL2 (Ubuntu) with the bundled toolchain (see
 source scripts/windows-env.sh
 cargo build --release
 # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
-cargo test -p smoothscroll-core          # 75 unit tests + 174 golden vectors (native Linux)
-cargo test -p smoothscroll-app           # 23 app unit tests (Windows)
+cargo test -p smoothscroll-core          # 80 unit tests + 174 golden vectors (native Linux)
+cargo test -p smoothscroll-app           # 28 app unit tests (Windows)
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
 ```
 
@@ -138,8 +144,10 @@ and can be overridden with `--config-dir <path>`. Useful flags: `--minimized`,
 - [docs/research/xiaomi-feel.md](docs/research/xiaomi-feel.md) — Xiaomi/HyperOS
   scroll-feel research, Android-vs-iOS momentum evidence, and why the single
   default is `144 px / 260 ms / Physics / Fine / accel 4`.
-- [docs/evidence/platform-probe.log](docs/evidence/platform-probe.log) — 38/38
-  platform self-test checks (release build on Windows 11).
+- [docs/evidence/platform-probe.log](docs/evidence/platform-probe.log) — 45/45
+  platform self-test checks (release build on Windows 11, desktop unlocked,
+  runtime stopped; includes tray cookie, hook activity/reinstall, pacer
+  fallback retry and slow-double-click checks).
 - [docs/research/audit-2026-12-19.md](docs/research/audit-2026-12-19.md) —
   full project hazard audit: root cause of the system-wide freeze, fixed
   findings, and remaining known risks; pacer/live evidence in

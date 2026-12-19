@@ -98,6 +98,9 @@ pub struct SmoothApp {
     /// persisted directly to disk and synced with the tray runtime via files.
     pub direct_save: bool,
     pub client_dirty: bool,
+    /// Disk settings snapshot at the last successful load/save; the base for
+    /// the UI diff-merge in `flush_client_save`.
+    pub client_base: Option<AppSettings>,
     /// Failure streak for the debounced direct save (drives retry backoff and
     /// keeps error toasts from spamming on persistent disk errors).
     pub client_save_failures: u32,
@@ -107,6 +110,7 @@ pub struct SmoothApp {
     pub last_file_poll: Instant,
     pub last_settings_mtime: Option<SystemTime>,
     pub last_runtime_mtime: Option<SystemTime>,
+    pub last_stats_mtime: Option<SystemTime>,
     pub last_ui_request_mtime: Option<SystemTime>,
 }
 
@@ -160,11 +164,12 @@ impl SmoothApp {
             let v = shared.lock().initial_scroll;
             if v > 0.0 { Some(v) } else { None }
         };
-        let (settings_mtime, runtime_mtime) = {
+        let (settings_mtime, runtime_mtime, stats_mtime) = {
             let dir = shared.lock().config_dir.clone();
             (
                 file_mtime(&dir.join("settings.json")),
                 file_mtime(&dir.join("ui-runtime.json")),
+                file_mtime(&dir.join("stats.json")),
             )
         };
         Self {
@@ -211,12 +216,14 @@ impl SmoothApp {
             pending_scroll,
             direct_save,
             client_dirty: false,
+            client_base: Some(settings.clone()),
             client_save_failures: 0,
             client_dirty_since: None,
             client_retry_at: None,
             last_file_poll: Instant::now() - Duration::from_secs(10),
             last_settings_mtime: settings_mtime,
             last_runtime_mtime: runtime_mtime,
+            last_stats_mtime: stats_mtime,
             last_ui_request_mtime: None,
         }
     }
@@ -276,30 +283,64 @@ impl SmoothApp {
         changed
     }
 
-    /// Persist settings from the UI child process (atomic write, debounced).
+    /// Persist settings from the UI child process: under the cross-process
+    /// settings mutex, reload the latest disk settings and merge the UI's diff
+    /// (`client_base` → current) onto them, so a runtime `enabled` toggle or
+    /// other concurrent edit is preserved. Then atomically save and update the
+    /// base snapshot.
     pub fn flush_client_save(&mut self) {
         if !self.direct_save || !self.client_dirty {
             return;
         }
-        let (settings, dir, locked) = {
+        let (edited, dir, locked, base) = {
             let inner = self.shared.lock();
-            (inner.settings.clone(), inner.config_dir.clone(), inner.write_lock.is_some())
+            (
+                inner.settings.clone(),
+                inner.config_dir.clone(),
+                inner.write_lock.is_some(),
+                self.client_base.clone(),
+            )
         };
         if locked {
             return;
         }
+        let base = base.unwrap_or_else(|| edited.clone());
         let paths = crate::config::AppPaths::resolve(Some(dir.to_string_lossy().as_ref()));
-        match crate::config::save_settings(&paths.settings, &settings) {
-            Ok(()) => {
+        let outcome = crate::config::update_settings(&paths, &base, |latest| {
+            *latest = crate::config::merge_settings_diff(&base, &edited, latest);
+        });
+        match outcome {
+            Ok(crate::config::SettingsSaveOutcome::Saved { settings, mtime }) => {
+                let language = settings.language.clone();
+                let theme = settings.theme;
+                {
+                    let mut inner = self.shared.lock();
+                    inner.settings = settings.clone();
+                    inner.write_lock = None;
+                }
+                self.language = language;
+                self.theme_pref = theme;
+                self.client_base = Some(settings.clone());
                 self.client_dirty = false;
                 self.client_save_failures = 0;
                 self.client_dirty_since = None;
                 self.client_retry_at = None;
-                self.last_settings_mtime = file_mtime(&paths.settings);
+                self.last_settings_mtime = mtime;
                 self.shared.log(&format!(
-                    "ui child saved settings enabled={}",
+                    "ui child saved settings enabled={} (merged)",
                     settings.enabled
                 ));
+            }
+            Ok(crate::config::SettingsSaveOutcome::WriteLocked { write_lock }) => {
+                // Disk cannot be written until the user unlocks: keep the edits
+                // visible in memory, show the locked banner, and stop retrying.
+                self.shared.lock().write_lock = write_lock;
+                self.client_dirty = false;
+                self.client_save_failures = 0;
+                self.client_dirty_since = None;
+                self.client_retry_at = None;
+                self.shared
+                    .log("ui child save skipped: settings file is write-locked");
             }
             Err(err) => {
                 self.client_save_failures = self.client_save_failures.saturating_add(1);
@@ -389,6 +430,8 @@ impl SmoothApp {
             // `last_settings_mtime` unchanged so the next poll retries.
             if let Some(loaded) = crate::config::load_settings_for_poll(&paths.settings, &paths) {
                 self.last_settings_mtime = set_mtime;
+                // Disk is the new merge base for subsequent UI edits.
+                self.client_base = Some(loaded.settings.clone());
                 let changed = {
                     let mut inner = self.shared.lock();
                     let changed = inner.settings != loaded.settings
@@ -405,6 +448,26 @@ impl SmoothApp {
                     self.client_dirty_since = None;
                     self.client_retry_at = None;
                     self.shared.log("ui child loaded settings from runtime");
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        // Live stats refresh while the UI is open (runtime saves stats.json
+        // atomically; local reset still shows zero immediately and gets the
+        // runtime's persisted zero on the next poll).
+        let stats_mtime = file_mtime(&paths.stats);
+        if stats_mtime.is_some() && stats_mtime != self.last_stats_mtime {
+            if let Ok(text) = std::fs::read_to_string(&paths.stats) {
+                if let Ok(mut stats) =
+                    serde_json::from_str::<smoothscroll_core::stats::DailyStats>(&text)
+                {
+                    let today = platform::local_date_string();
+                    if stats.date != today {
+                        stats = smoothscroll_core::stats::DailyStats::new(today);
+                    }
+                    self.last_stats_mtime = stats_mtime;
+                    self.shared.lock().stats = stats;
                     ctx.request_repaint();
                 }
             }
@@ -515,6 +578,14 @@ impl SmoothApp {
         self.quit_requested = true;
         if self.direct_save {
             self.flush_client_save();
+            let config_dir = self.shared.lock().config_dir.clone();
+            let paths =
+                crate::config::AppPaths::resolve(Some(config_dir.to_string_lossy().as_ref()));
+            // New tray hosts only accept the cookieed message; also post the
+            // legacy zero-cookie message so older/anonymous hosts still quit.
+            if let Some(cookie) = crate::config::read_runtime_cookie(&paths) {
+                let _ = platform::signal_runtime_quit_with_cookie(cookie);
+            }
             let _ = platform::signal_runtime_quit();
         } else {
             let _ = self.tx.send(UiEvent::QuitRequested);

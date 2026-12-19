@@ -14,7 +14,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
@@ -42,6 +42,14 @@ const HOOK_WINDOW_CLASS: &str = "SmoothScrollHookHostNative";
 /// Only one low-level mouse hook per process is supported; this guards the
 /// thread-local callback slot from being clobbered by a second spawn.
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Process-wide count of low-level mouse hook callbacks. Incremented for every
+/// invocation (all mouse events — wheel or not, injected or physical, our
+/// `WHEEL_MARKER` frames or foreign) *before* any filtering/fast-path work, so
+/// the runtime can detect a hook the OS silently removed ("cursor moved but
+/// count unchanged") and reinstall it. Wraps only after 2^64 events; reset only
+/// by process restart (it is not per-hook and is not cleared on reinstall).
+static HOOK_EVENT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 struct ActiveGuard;
 impl Drop for ActiveGuard {
@@ -96,6 +104,9 @@ fn read_modifiers() -> Modifiers {
 
 /// Low-level mouse hook callback. Runs on the hook thread.
 unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Count every invocation before any filtering: this is the liveness signal
+    // used by the runtime's hook-health check (see `hook_event_count`).
+    HOOK_EVENT_COUNT.fetch_add(1, Ordering::Relaxed);
     // SAFETY: `CallNextHookEx` may be called with any code/params; it forwards
     // to the next hook in the chain.
     let pass_through = || unsafe { CallNextHookEx(None, code, wparam, lparam) };
@@ -173,6 +184,17 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     } else {
         pass_through()
     }
+}
+
+/// Process-wide total of low-level mouse hook callback invocations.
+///
+/// Monotonic (wrapping `u64`) for the lifetime of the process; increments for
+/// every mouse event the hook sees, including non-wheel events (movement,
+/// buttons) and our own `WHEEL_MARKER` injected frames. A runtime health check
+/// can treat "cursor/input activity observed but count unchanged" as a silently
+/// removed hook and reinstall it (drop the old `MouseHook`, spawn a new one).
+pub(crate) fn hook_event_count() -> u64 {
+    HOOK_EVENT_COUNT.load(Ordering::Relaxed)
 }
 
 fn run_hook_thread<F>(on_event: F, ready_tx: mpsc::Sender<Result<u32, String>>)

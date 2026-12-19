@@ -3,12 +3,11 @@
 
 use std::ffi::c_void;
 use std::path::Path;
-use std::ptr;
 
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
-    HWND, LPARAM, WPARAM,
+    LPARAM, WPARAM,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
@@ -340,47 +339,55 @@ pub fn acquire_single_instance(name: &str) -> Option<SingleInstance> {
     })
 }
 
-/// Ask the running instance to show settings by posting
-/// `TRAY_SHOW_SETTINGS_MESSAGE` to its tray host window. Returns true when the
-/// hidden tray host window was found and the message was posted.
-/// Post `TRAY_QUIT_MESSAGE` to the tray host window. Returns true when found.
-pub fn signal_runtime_quit() -> bool {
+/// Post `msg` with `cookie` in `wParam` to the running tray host window.
+///
+/// Returns true when the hidden tray host window was found and `PostMessageW`
+/// succeeded. Posting success does not mean the host accepted the message: it
+/// only acts on it when `wParam` equals the cookie it was spawned with
+/// (`spawn_tray_with_cookie`), so a wrong cookie is delivered and ignored.
+fn post_tray_message(msg: u32, cookie: u64) -> bool {
     let class = wide(crate::TRAY_WINDOW_CLASS);
     // SAFETY: FindWindowW returns a borrowed window handle or null; no
     // allocation or ownership is transferred.
-    let hwnd = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) };
-    match hwnd {
-        Ok(h) if !h.0.is_null() => {
-            // SAFETY: valid HWND found by class; PostMessageW is thread-safe.
-            unsafe {
-                PostMessageW(Some(h), crate::TRAY_QUIT_MESSAGE, WPARAM(0), LPARAM(0)).is_ok()
-            }
-        }
-        _ => false,
-    }
-}
-
-pub fn signal_existing_instance() -> bool {
-    let class = wide(crate::TRAY_WINDOW_CLASS);
-    // SAFETY: class string is NUL-terminated; returned HWND is only posted to.
     let found = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) };
     let Ok(hwnd) = found else {
         return false;
     };
-    if hwnd.0.is_null() || hwnd.0 == HWND(ptr::null_mut()).0 {
+    if hwnd.0.is_null() {
         return false;
     }
     // SAFETY: posting a thread-safe WM_APP-range message to the tray window;
-    // no pointers cross the process boundary.
-    unsafe {
-        PostMessageW(
-            Some(hwnd),
-            crate::TRAY_SHOW_SETTINGS_MESSAGE,
-            WPARAM(0),
-            LPARAM(0),
-        )
-        .is_ok()
-    }
+    // no pointers cross the process boundary (the cookie is a plain integer).
+    unsafe { PostMessageW(Some(hwnd), msg, WPARAM(cookie as usize), LPARAM(0)).is_ok() }
+}
+
+/// Ask the running tray host to quit gracefully, authenticating with `cookie`
+/// (the value passed to `spawn_tray_with_cookie`). Returns true when a tray
+/// host window was found and the message was posted; the host ignores it if
+/// the cookie does not match. Used by the on-demand UI child process when the
+/// user chooses "Quit SmoothScroll".
+pub fn signal_runtime_quit_with_cookie(cookie: u64) -> bool {
+    post_tray_message(crate::TRAY_QUIT_MESSAGE, cookie)
+}
+
+/// Ask the running tray host to quit gracefully. Legacy cookie-0 wrapper; only
+/// works against a tray host spawned with `spawn_tray` (cookie 0).
+pub fn signal_runtime_quit() -> bool {
+    signal_runtime_quit_with_cookie(0)
+}
+
+/// Ask the already-running tray host to show settings, authenticating with
+/// `cookie` (the value passed to `spawn_tray_with_cookie`). Returns true when a
+/// tray host window was found and the message was posted; the host ignores it
+/// if the cookie does not match. Used by a second launch of the app.
+pub fn signal_existing_instance_with_cookie(cookie: u64) -> bool {
+    post_tray_message(crate::TRAY_SHOW_SETTINGS_MESSAGE, cookie)
+}
+
+/// Ask the already-running tray host to show settings. Legacy cookie-0 wrapper;
+/// only works against a tray host spawned with `spawn_tray` (cookie 0).
+pub fn signal_existing_instance() -> bool {
+    signal_existing_instance_with_cookie(0)
 }
 
 impl Drop for SingleInstance {

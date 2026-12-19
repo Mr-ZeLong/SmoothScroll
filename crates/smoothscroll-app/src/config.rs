@@ -25,6 +25,9 @@ pub struct AppPaths {
     /// Cross-process UI request written by the runtime when a UI child is
     /// already open (second launch / tray activation).
     pub ui_request: PathBuf,
+    /// Random per-runtime token read by second instances / the UI child so
+    /// tray activation and quit messages carry the matching cookie.
+    pub runtime_cookie: PathBuf,
     pub logs_dir: PathBuf,
     pub log_file: PathBuf,
 }
@@ -41,6 +44,7 @@ impl AppPaths {
             stats: config_dir.join("stats.json"),
             stats_reset_request: config_dir.join("stats-reset.request"),
             ui_request: config_dir.join("ui-request.json"),
+            runtime_cookie: config_dir.join("runtime-cookie"),
             log_file: logs_dir.join("smoothscroll.log"),
             logs_dir,
             config_dir,
@@ -492,6 +496,7 @@ pub fn is_live_config_target(path: &Path, config_dir: &Path) -> bool {
             | "ui-runtime.json"
             | "stats-reset.request"
             | "ui-request.json"
+            | "runtime-cookie"
     ) {
         return false;
     }
@@ -500,6 +505,257 @@ pub fn is_live_config_target(path: &Path, config_dir: &Path) -> bool {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     same_directory(parent, config_dir)
+}
+
+/// Generate a random-looking runtime cookie without a rand dependency: mix
+/// wall-clock nanos, PID and stack/heap addresses with splitmix64. Never 0
+/// (cookie 0 means "legacy uncookied tray").
+pub fn generate_runtime_cookie() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = std::process::id() as u64;
+    let stack_addr = &nanos as *const u64 as u64;
+    let heap = Box::new(0u8);
+    let heap_addr = &*heap as *const u8 as u64;
+    let mut z = nanos
+        ^ pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ stack_addr.rotate_left(17)
+        ^ heap_addr.rotate_left(31)
+        ^ 0xD1B5_4A32_D192_ED03;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    if z == 0 { 1 } else { z }
+}
+
+/// Write the runtime cookie atomically (`runtime-cookie`, 16 hex digits).
+pub fn write_runtime_cookie(paths: &AppPaths, cookie: u64) -> io::Result<()> {
+    write_file_atomic(&paths.runtime_cookie, format!("{cookie:016x}\n").as_bytes())
+}
+
+/// Read the runtime cookie; `None` when missing/unparsable so callers can fall
+/// back to legacy zero-cookie signalling.
+pub fn read_runtime_cookie(paths: &AppPaths) -> Option<u64> {
+    let text = fs::read_to_string(&paths.runtime_cookie).ok()?;
+    u64::from_str_radix(text.trim(), 16).ok()
+}
+
+/// Remove the runtime cookie file at shutdown (best effort).
+pub fn remove_runtime_cookie(paths: &AppPaths) {
+    let _ = fs::remove_file(&paths.runtime_cookie);
+}
+
+/// Stable name of the cross-process settings mutex for `config_dir`. Both the
+/// tray runtime and the on-demand UI child compute the same name, so only one
+/// process at a time read-modify-writes `settings.json`.
+pub fn settings_lock_name(config_dir: &Path) -> String {
+    let norm = normalize_path(config_dir)
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    // FNV-1a 64-bit: deterministic across processes and Rust versions.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in norm.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("Local\\SmoothScrollSettings_{hash:016x}")
+}
+
+/// Guard holding the cross-process settings mutex (see [`settings_lock_name`]).
+/// Recursive only within the same thread; callers must not nest acquisitions.
+pub struct SettingsLock {
+    #[cfg(windows)]
+    handle: *mut core::ffi::c_void,
+    #[cfg(not(windows))]
+    _private: (),
+}
+
+impl SettingsLock {
+    /// Acquire the settings mutex for `config_dir`. Returns `None` if the OS
+    /// refuses to create/open the mutex; callers then proceed unlocked (the
+    /// merge logic still limits clobbering, but a race becomes possible).
+    #[cfg(windows)]
+    pub fn acquire(config_dir: &Path) -> Option<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        // Raw kernel32 FFI keeps the lock app-only (no new windows-rs feature).
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateMutexW(
+                attributes: *mut core::ffi::c_void,
+                initial_owner: i32,
+                name: *const u16,
+            ) -> *mut core::ffi::c_void;
+            fn WaitForSingleObject(handle: *mut core::ffi::c_void, ms: u32) -> u32;
+            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        }
+        const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_ABANDONED: u32 = 0x80;
+        const INFINITE: u32 = 0xFFFF_FFFF;
+        let wide: Vec<u16> = std::ffi::OsStr::new(&settings_lock_name(config_dir))
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: NUL-terminated UTF-16 name; non-null handle is closed on every
+        // failure path and released+closed in `Drop` on success.
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null_mut(), 0, wide.as_ptr());
+            if handle.is_null() {
+                return None;
+            }
+            let wait = WaitForSingleObject(handle, INFINITE);
+            if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                Some(Self { handle })
+            } else {
+                let _ = CloseHandle(handle);
+                None
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn acquire(_config_dir: &Path) -> Option<Self> {
+        Some(Self { _private: () })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SettingsLock {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ReleaseMutex(handle: *mut core::ffi::c_void) -> i32;
+            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        }
+        // SAFETY: handle was obtained from CreateMutexW and is owned by this
+        // guard; ReleaseMutex is called on the acquiring thread.
+        unsafe {
+            let _ = ReleaseMutex(self.handle);
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Merge a UI edit (`base` → `edited`) onto the latest settings read from disk.
+/// Fields the UI did not change keep `latest` (e.g. the runtime's `enabled`
+/// toggle); fields the UI changed are applied. Implemented over JSON values so
+/// nested structs, maps and unknown `extra` fields survive; arrays/scalars the
+/// UI changed replace the latest value.
+pub fn merge_settings_diff(
+    base: &AppSettings,
+    edited: &AppSettings,
+    latest: &AppSettings,
+) -> AppSettings {
+    let (Ok(base_v), Ok(edited_v), Ok(latest_v)) = (
+        serde_json::to_value(base),
+        serde_json::to_value(edited),
+        serde_json::to_value(latest),
+    ) else {
+        return edited.clone();
+    };
+    let merged_v = merge_json_diff(&base_v, &edited_v, &latest_v);
+    let mut merged: AppSettings =
+        serde_json::from_value(merged_v).unwrap_or_else(|_| edited.clone());
+    merged.sanitize();
+    merged
+}
+
+fn merge_json_diff(
+    base: &serde_json::Value,
+    edited: &serde_json::Value,
+    latest: &serde_json::Value,
+) -> serde_json::Value {
+    use serde_json::Value;
+    if base == edited {
+        return latest.clone();
+    }
+    match (base, edited, latest) {
+        (Value::Object(b), Value::Object(e), Value::Object(l)) => {
+            let mut out = l.clone();
+            for (key, edited_value) in e {
+                match b.get(key) {
+                    Some(base_value) => {
+                        let latest_value = l.get(key).unwrap_or(&Value::Null);
+                        out.insert(
+                            key.clone(),
+                            merge_json_diff(base_value, edited_value, latest_value),
+                        );
+                    }
+                    // New key added by the UI.
+                    None => {
+                        out.insert(key.clone(), edited_value.clone());
+                    }
+                }
+            }
+            // Keys the UI deleted (present in base, absent in edited).
+            for key in b.keys() {
+                if !e.contains_key(key) {
+                    out.remove(key);
+                }
+            }
+            Value::Object(out)
+        }
+        // Arrays, scalars or type changes: the UI's changed value wins.
+        _ => edited.clone(),
+    }
+}
+
+/// Result of a merged read-modify-write of `settings.json`.
+#[derive(Debug)]
+pub enum SettingsSaveOutcome {
+    Saved {
+        settings: AppSettings,
+        mtime: Option<SystemTime>,
+    },
+    WriteLocked {
+        write_lock: Option<WriteLockInfo>,
+    },
+}
+
+/// Serialize a read-modify-write of `settings.json` under the cross-process
+/// settings mutex: reload the latest disk settings, apply `update` to them,
+/// sanitize and atomically save. Returns `WriteLocked` without writing when the
+/// on-disk file is newer-schema or corrupt. A missing file falls back to
+/// `fallback` (fresh install); a transiently unreadable existing file returns
+/// `WouldBlock` so the caller retries instead of clobbering it.
+pub fn update_settings<F>(
+    paths: &AppPaths,
+    fallback: &AppSettings,
+    update: F,
+) -> io::Result<SettingsSaveOutcome>
+where
+    F: FnOnce(&mut AppSettings),
+{
+    let _guard = SettingsLock::acquire(&paths.config_dir);
+    let latest = match load_settings_for_poll(&paths.settings, paths) {
+        Some(loaded) => {
+            if let Some(write_lock) = loaded.write_lock {
+                return Ok(SettingsSaveOutcome::WriteLocked {
+                    write_lock: Some(write_lock),
+                });
+            }
+            loaded.settings
+        }
+        None if !paths.settings.exists() => fallback.clone(),
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "settings file is temporarily unreadable",
+            ));
+        }
+    };
+    let mut merged = latest;
+    update(&mut merged);
+    merged.sanitize();
+    save_settings(&paths.settings, &merged)?;
+    let mtime = fs::metadata(&paths.settings)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    Ok(SettingsSaveOutcome::Saved {
+        settings: merged,
+        mtime,
+    })
 }
 
 /// Compare two directories after canonicalization when possible, falling back
@@ -990,5 +1246,156 @@ mod tests {
         assert_eq!(save_retry_backoff(4), Duration::from_millis(4000));
         assert_eq!(save_retry_backoff(5), Duration::from_millis(8000));
         assert_eq!(save_retry_backoff(50), Duration::from_millis(8000));
+    }
+
+    #[test]
+    fn merge_preserves_runtime_toggle_and_ui_edit() {
+        // UI changed step while runtime flipped `enabled` on disk: both kept.
+        let base = AppSettings::default();
+        let mut edited = base.clone();
+        edited.step_size_px = 160.0;
+        let mut latest = base.clone();
+        latest.enabled = !base.enabled;
+        let merged = merge_settings_diff(&base, &edited, &latest);
+        assert_eq!(merged.enabled, latest.enabled);
+        assert_eq!(merged.step_size_px, 160.0);
+
+        // Runtime toggle on disk + UI edit to unrelated field: both kept.
+        let mut edited2 = base.clone();
+        edited2.step_size_px = 200.0;
+        let mut disk = base.clone();
+        disk.enabled = !base.enabled;
+        let merged2 = merge_settings_diff(&base, &edited2, &disk);
+        assert_eq!(merged2.enabled, !base.enabled);
+        assert_eq!(merged2.step_size_px, 200.0);
+    }
+
+    #[test]
+    fn merge_preserves_nested_unknown_and_latest_only_fields() {
+        use serde_json::json;
+        let mut base = AppSettings::default();
+        base.extra.insert("future".into(), json!({"a": 1, "b": 2}));
+        let mut edited = base.clone();
+        edited.motion_options.physics = !base.motion_options.physics;
+        edited.excluded_apps.push("foo.exe".into());
+        edited.extra.insert("ui_added".into(), json!(7));
+        let mut latest = base.clone();
+        latest.enabled = !base.enabled;
+        latest.hotkey_accelerator = "Ctrl+Alt+X".into();
+        latest
+            .extra
+            .insert("future".into(), json!({"a": 1, "b": 9}));
+        latest.extra.insert("only_latest".into(), json!(true));
+        let merged = merge_settings_diff(&base, &edited, &latest);
+        assert_eq!(merged.enabled, latest.enabled);
+        assert_eq!(merged.hotkey_accelerator, "Ctrl+Alt+X");
+        assert_eq!(merged.motion_options.physics, edited.motion_options.physics);
+        assert_eq!(merged.excluded_apps, vec!["foo.exe".to_owned()]);
+        assert_eq!(merged.extra.get("future").unwrap()["b"], 9);
+        assert_eq!(merged.extra.get("only_latest"), Some(&json!(true)));
+        assert_eq!(merged.extra.get("ui_added"), Some(&json!(7)));
+    }
+
+    #[test]
+    fn merge_map_edits_and_unchanged_edited() {
+        let base = AppSettings::default();
+        // Unchanged edit (base == edited) keeps the latest disk state as-is.
+        let mut latest = base.clone();
+        latest.step_size_px = 123.0;
+        latest.enabled = !base.enabled;
+        assert_eq!(merge_settings_diff(&base, &base, &latest), latest);
+
+        // UI removed map key "b"; latest-only key "c" survives.
+        let disabled = smoothscroll_core::settings::PROFILE_DISABLED.to_owned();
+        let mut b = base.clone();
+        b.app_profiles.insert("a".into(), disabled.clone());
+        b.app_profiles.insert("b".into(), disabled.clone());
+        let mut e = b.clone();
+        e.app_profiles.remove("b");
+        let mut l = b.clone();
+        l.app_profiles.insert("c".into(), disabled.clone());
+        l.enabled = !b.enabled;
+        let merged = merge_settings_diff(&b, &e, &l);
+        assert_eq!(merged.enabled, l.enabled);
+        assert_eq!(
+            merged.app_profiles.get("a").map(String::as_str),
+            Some(disabled.as_str())
+        );
+        assert!(merged.app_profiles.get("b").is_none());
+        assert_eq!(
+            merged.app_profiles.get("c").map(String::as_str),
+            Some(disabled.as_str())
+        );
+    }
+
+    #[test]
+    fn update_settings_merges_under_lock_and_respects_write_lock() {
+        let dir = tmp_dir("update-merge");
+        let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+        let base = AppSettings::default();
+
+        // 1) Runtime overlay (enabled) preserves a UI edit already on disk.
+        let mut ui = base.clone();
+        ui.step_size_px = 160.0;
+        save_settings(&paths.settings, &ui).unwrap();
+        let saved = match update_settings(&paths, &base, |s| s.enabled = !base.enabled).unwrap() {
+            SettingsSaveOutcome::Saved { settings, .. } => settings,
+            SettingsSaveOutcome::WriteLocked { .. } => panic!("expected saved"),
+        };
+        assert_eq!(saved.enabled, !base.enabled);
+        assert_eq!(saved.step_size_px, 160.0);
+
+        // 2) UI diff-merge keeps the runtime's enabled change on disk and
+        // applies the UI's step edit.
+        let mut edited = base.clone();
+        edited.step_size_px = 200.0;
+        let saved = match update_settings(&paths, &base, |s| {
+            *s = merge_settings_diff(&base, &edited, s)
+        })
+        .unwrap()
+        {
+            SettingsSaveOutcome::Saved { settings, .. } => settings,
+            SettingsSaveOutcome::WriteLocked { .. } => panic!("expected saved"),
+        };
+        assert_eq!(saved.enabled, !base.enabled);
+        assert_eq!(saved.step_size_px, 200.0);
+
+        // 3) Missing file (fresh install) is created from fallback + update.
+        fs::remove_file(&paths.settings).unwrap();
+        let saved = match update_settings(&paths, &edited, |s| s.language = "zh".into()).unwrap() {
+            SettingsSaveOutcome::Saved { settings, .. } => settings,
+            SettingsSaveOutcome::WriteLocked { .. } => panic!("expected saved"),
+        };
+        assert_eq!(saved.language, "zh");
+        assert_eq!(saved.step_size_px, 200.0);
+        let on_disk = load_settings(&paths.settings, &paths);
+        assert_eq!(on_disk.settings.language, "zh");
+
+        // 4) Newer-schema file is write-locked: update returns WriteLocked and
+        // leaves the disk file untouched.
+        let locked_text = r#"{"settings_schema_version": 99, "step_size_px": 120}"#;
+        fs::write(&paths.settings, locked_text).unwrap();
+        let outcome = update_settings(&paths, &edited, |s| s.enabled = false).unwrap();
+        assert!(matches!(outcome, SettingsSaveOutcome::WriteLocked { .. }));
+        assert_eq!(fs::read_to_string(&paths.settings).unwrap(), locked_text);
+    }
+
+    #[test]
+    fn runtime_cookie_roundtrip_and_lock_name() {
+        let dir = tmp_dir("cookie-lock");
+        let other = tmp_dir("cookie-lock-other");
+        let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+        assert!(read_runtime_cookie(&paths).is_none());
+        let cookie = generate_runtime_cookie();
+        assert_ne!(cookie, 0);
+        assert_ne!(cookie, generate_runtime_cookie());
+        write_runtime_cookie(&paths, cookie).unwrap();
+        assert_eq!(read_runtime_cookie(&paths), Some(cookie));
+        assert!(is_live_config_target(&paths.runtime_cookie, &dir));
+        remove_runtime_cookie(&paths);
+        assert!(read_runtime_cookie(&paths).is_none());
+        assert_eq!(settings_lock_name(&dir), settings_lock_name(&dir));
+        assert_ne!(settings_lock_name(&dir), settings_lock_name(&other));
+        assert!(SettingsLock::acquire(&dir).is_some());
     }
 }

@@ -2,16 +2,20 @@
 //! timer pacing, calling the closure once per display refresh.
 //!
 //! `stop()` signals a manual-reset event and joins, so it returns within one
-//! frame in compositor mode (DwmFlush latency, ~1-17 ms on a live desktop) and
-//! within a couple of milliseconds in timer mode. The join is bounded: if the
-//! thread does not acknowledge within [`STOP_JOIN_TIMEOUT_MS`] (e.g. DWM stopped
-//! composing while the pacer was inside `DwmFlush`), the thread is detached and
-//! its event handles are intentionally leaked so a blocked call can never
-//! deadlock shutdown or a pacer restart. If `DwmFlush` fails (DWM
-//! composition disabled/unavailable, e.g. some VMs/RDP sessions), the
-//! compositor mode falls back to the high-resolution waitable timer
-//! automatically. If the high-resolution timer cannot be created (pre-Windows
-//! 10 1803), a `timeBeginPeriod(1)` + `Sleep` loop is used.
+//! frame in compositor mode (DwmFlush latency, ~1-17 ms on an active desktop)
+//! and within a couple of milliseconds in timer mode. The join is bounded: if
+//! the thread does not acknowledge within [`STOP_JOIN_TIMEOUT_MS`] (e.g. DWM
+//! stopped composing while the pacer was inside `DwmFlush`), the thread is
+//! detached and its event handles are intentionally leaked so a blocked call
+//! can never deadlock shutdown or a pacer restart.
+//!
+//! If `DwmFlush` fails twice (DWM composition unavailable, e.g. some VMs/RDP
+//! sessions), compositor mode falls back to the high-resolution timer and keeps
+//! pacing at `refresh_hz`. The timer fallback retries `DwmFlush` about every
+//! [`COMPOSITOR_RETRY_PERIOD`] while motion is active and returns to compositor
+//! pacing as soon as a retry succeeds; the retry never runs while idle-gated. If
+//! the high-resolution timer cannot be created (pre-Windows 10 1803), a
+//! `timeBeginPeriod(1)` + `Sleep` loop is used.
 //!
 //! When a [`PacerWake`] + active flag are supplied, the pacer is **idle-gated**:
 //! it calls `DwmFlush`/timer waits only while motion is active and blocks on a
@@ -21,6 +25,11 @@
 //! cursor movement and app clicks hitch system-wide. If the wake event could
 //! not be created, the pacer degrades to a low-rate idle poll of the active flag
 //! ([`IDLE_POLL_MS`]) and still never calls `DwmFlush`/timer waits while idle.
+//!
+//! Test seam: `SMOOTHSCROLL_TEST_FORCE_COMPOSITOR_FAIL_MS` (read once per
+//! compositor pacer thread; unset in production) makes `DwmFlush` count as
+//! failing for that many milliseconds so `platform_probe --pacer-only` can
+//! exercise the fallback + retry path while the real DWM is healthy.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +60,16 @@ const IDLE_POLL_MS: u32 = 25;
 /// `DwmFlush` itself is stuck because DWM stopped composing (locked session,
 /// display off, disconnected RDP, hung driver).
 const STOP_JOIN_TIMEOUT_MS: u32 = 2000;
+/// While in timer fallback (compositor unavailable), how often the pacer probes
+/// `DwmFlush` again while motion is active. A successful probe returns to
+/// compositor pacing; idle-gated periods never probe.
+const COMPOSITOR_RETRY_PERIOD: Duration = Duration::from_secs(2);
+/// Test-only env seam: an integer "N" makes the first N ms of a compositor
+/// pacer thread behave as if `DwmFlush` fails, so the timer fallback and its
+/// compositor retry can be exercised deterministically without disabling DWM.
+/// Read once per compositor pacer thread; unset in production (a missing or
+/// malformed value is ignored).
+const TEST_FORCE_COMPOSITOR_FAIL_ENV: &str = "SMOOTHSCROLL_TEST_FORCE_COMPOSITOR_FAIL_MS";
 
 /// Auto-reset wake event shared between the engine worker (which signals it
 /// whenever a wheel starts/retargets motion) and the pacer (which blocks on it
@@ -166,15 +185,78 @@ fn stop_wait(stop_event: HANDLE, ms: u32) -> bool {
     unsafe { WaitForSingleObject(stop_event, ms) == WAIT_OBJECT_0 }
 }
 
+/// Cancels and closes a waitable timer on every exit path (stop, error, panic).
+struct TimerHandle(HANDLE);
+impl Drop for TimerHandle {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was created by CreateWaitableTimerExW and is owned here.
+        unsafe {
+            let _ = CancelWaitableTimer(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Balances `timeBeginPeriod(1)` / `timeEndPeriod(1)` on every exit path of the
+/// Sleep fallback (including early stop and panic unwinds).
+struct TimePeriod;
+impl TimePeriod {
+    fn begin() -> Self {
+        // SAFETY: balanced by `timeEndPeriod(1)` in Drop.
+        let _ = unsafe { timeBeginPeriod(1) };
+        Self
+    }
+}
+impl Drop for TimePeriod {
+    fn drop(&mut self) {
+        // SAFETY: balances `TimePeriod::begin`.
+        let _ = unsafe { timeEndPeriod(1) };
+    }
+}
+
+/// Forced-failure deadline for the test seam; `None` in production.
+fn forced_failure_until() -> Option<Instant> {
+    std::env::var(TEST_FORCE_COMPOSITOR_FAIL_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(|ms| Instant::now() + Duration::from_millis(ms))
+}
+
+/// True when DWM composition completed a frame (`DwmFlush` succeeded), or when
+/// the test seam is still inside its forced-failure window. `false` means
+/// compositor pacing is unavailable right now.
+fn compositor_flush(fail_before: Option<Instant>) -> bool {
+    if let Some(deadline) = fail_before {
+        if Instant::now() < deadline {
+            return false;
+        }
+    }
+    // SAFETY: DwmFlush takes no arguments; Ok awaits the next composition (a
+    // frame boundary), Err reports that DWM composition is unavailable.
+    unsafe { DwmFlush() }.is_ok()
+}
+
+/// Timer pacing loop. Returns `true` only when `retry_compositor` is set and the
+/// periodic `DwmFlush` probe succeeded (caller resumes compositor pacing);
+/// `false` when stopped or the timer could not run.
+///
+/// The compositor probe runs only after the idle gate (never while inactive)
+/// and at most once per [`COMPOSITOR_RETRY_PERIOD`]. A successful probe counts
+/// as that frame's pacing (it waits for one composition and ticks), keeping the
+/// frame cadence continuous across the switch back to `DwmFlush`.
 fn timer_loop<F: FnMut()>(
     hz: u32,
     stop_event: HANDLE,
     gate: &Option<Gate>,
     on_tick: &mut F,
-) {
+    retry_compositor: bool,
+    fail_before: Option<Instant>,
+) -> bool {
     let period_100ns = -(10_000_000i64 / hz as i64).max(1);
     // Prefer a high-resolution waitable timer (Windows 10 1803+).
-    // SAFETY: optional name/timer attributes are null; handle is closed below.
+    // SAFETY: optional name/timer attributes are null; the handle is owned by
+    // the `TimerHandle` guard for the whole loop.
     let timer = unsafe {
         CreateWaitableTimerExW(
             None,
@@ -185,76 +267,92 @@ fn timer_loop<F: FnMut()>(
     };
     if let Ok(timer) = timer {
         if !timer.0.is_null() {
+            let timer = TimerHandle(timer);
+            let mut next_retry = Instant::now() + COMPOSITOR_RETRY_PERIOD;
             loop {
                 if stop_requested(stop_event) {
-                    break;
+                    return false;
                 }
                 if let Some(g) = gate {
                     if !g.is_active() {
                         if g.wait(stop_event) {
-                            break;
+                            return false;
                         }
                         continue;
                     }
                 }
+                // Periodic compositor probe (only while motion is active). On
+                // success the flush is this frame's pacing: tick if still active
+                // and hand back to the compositor loop.
+                if retry_compositor && Instant::now() >= next_retry {
+                    if compositor_flush(fail_before) {
+                        if stop_requested(stop_event) {
+                            return false;
+                        }
+                        let still_active = gate.as_ref().is_none_or(|g| g.is_active());
+                        if still_active {
+                            on_tick();
+                        }
+                        return true;
+                    }
+                    next_retry = Instant::now() + COMPOSITOR_RETRY_PERIOD;
+                }
                 let due = period_100ns;
                 // SAFETY: `due` is a relative 100 ns due time; no APC routine or
-                // wake context is used. `timer` is valid until closed below.
-                if unsafe { SetWaitableTimerEx(timer, &due, 0, None, None, None, 0) }.is_err() {
-                    break;
+                // wake context is used. `timer.0` stays open for the whole loop.
+                if unsafe { SetWaitableTimerEx(timer.0, &due, 0, None, None, None, 0) }.is_err() {
+                    return false;
                 }
                 // Wait for either the timer or the stop event, so `stop()` wakes
                 // us immediately instead of waiting out the period.
                 // SAFETY: both handles are valid; slice has two elements.
-                let wait = unsafe { WaitForMultipleObjects(&[timer, stop_event], false, INFINITE) };
+                let wait = unsafe { WaitForMultipleObjects(&[timer.0, stop_event], false, INFINITE) };
                 if wait == WAIT_OBJECT_0 {
                     if stop_requested(stop_event) {
-                        break;
+                        return false;
                     }
                     on_tick();
                 } else {
                     // Stop event signalled (WAIT_OBJECT_0 + 1) or wait failed.
-                    break;
+                    return false;
                 }
             }
-            // SAFETY: cancel and close the timer we created.
-            unsafe {
-                let _ = CancelWaitableTimer(timer);
-                let _ = CloseHandle(timer);
-            }
-            return;
         }
     }
 
     // Fallback: 1 ms multimedia timer resolution + Sleep. Stop latency is one
     // sleep slice (~1-2 ms plus scheduler granularity).
-    // SAFETY: timeBeginPeriod/timeEndPeriod are balanced around the loop.
-    unsafe {
-        let _ = timeBeginPeriod(1);
-    }
+    let _period = TimePeriod::begin();
     let period = Duration::from_nanos(1_000_000_000u64 / hz as u64);
     let mut next = Instant::now() + period;
+    let mut next_retry = Instant::now() + COMPOSITOR_RETRY_PERIOD;
     loop {
         if let Some(g) = gate {
             if !g.is_active() {
                 if g.wait(stop_event) {
-                    // SAFETY: balances the timeBeginPeriod(1) above.
-                    unsafe {
-                        let _ = timeEndPeriod(1);
-                    }
-                    return;
+                    return false;
                 }
                 continue;
             }
+        }
+        if retry_compositor && Instant::now() >= next_retry {
+            if compositor_flush(fail_before) {
+                if stop_requested(stop_event) {
+                    return false;
+                }
+                let still_active = gate.as_ref().is_none_or(|g| g.is_active());
+                if still_active {
+                    on_tick();
+                }
+                return true;
+            }
+            next_retry = Instant::now() + COMPOSITOR_RETRY_PERIOD;
         }
         // Sleep in short slices until the next deadline, checking stop between
         // slices so `stop()` is prompt.
         loop {
             if stop_requested(stop_event) {
-                unsafe {
-                    let _ = timeEndPeriod(1);
-                }
-                return;
+                return false;
             }
             let now = Instant::now();
             if now >= next {
@@ -282,38 +380,49 @@ fn pacer_thread<F: FnMut()>(
     hz: u32,
     stop_event: HANDLE,
     gate: Option<Gate>,
+    compositor_active: Arc<AtomicBool>,
     mut on_tick: F,
 ) {
     match mode {
-        PacerMode::Timer => timer_loop(hz, stop_event, &gate, &mut on_tick),
+        PacerMode::Timer => {
+            let _ = timer_loop(hz, stop_event, &gate, &mut on_tick, false, None);
+        }
         PacerMode::Compositor => {
-            let mut errors = 0u32;
+            let fail_before = forced_failure_until();
             let period_ms = (1000 / hz).max(1);
             loop {
-                if stop_requested(stop_event) {
-                    return;
-                }
-                // Idle-gated: block while no motion is active instead of
-                // requesting DWM composition from the background all day.
-                if let Some(g) = &gate {
-                    if !g.is_active() {
-                        if g.wait(stop_event) {
-                            return;
+                compositor_active.store(true, Ordering::Relaxed);
+                let mut errors = 0u32;
+                loop {
+                    if stop_requested(stop_event) {
+                        return;
+                    }
+                    // Idle-gated: block while no motion is active instead of
+                    // requesting DWM composition from the background all day.
+                    if let Some(g) = &gate {
+                        if !g.is_active() {
+                            if g.wait(stop_event) {
+                                return;
+                            }
+                            continue;
                         }
-                        continue;
                     }
-                }
-                // SAFETY: DwmFlush has no arguments; blocks until the next DWM
-                // composition (or returns an error when DWM is unavailable).
-                match unsafe { DwmFlush() } {
-                    Ok(()) => {
+                    // SAFETY: `compositor_flush` calls `DwmFlush` (no args);
+                    // it blocks until the next DWM composition or returns an
+                    // error when composition is unavailable.
+                    if compositor_flush(fail_before) {
                         errors = 0;
-                    }
-                    Err(_) => {
+                    } else {
                         errors += 1;
                         if errors >= 2 {
-                            // Compositor unavailable: fall back to the timer.
-                            timer_loop(hz, stop_event, &gate, &mut on_tick);
+                            // Compositor unavailable: pace with the timer and
+                            // probe DWM every ~2 s while motion is active. On a
+                            // successful probe the timer loop returns `true` and
+                            // the outer loop resumes compositor pacing.
+                            compositor_active.store(false, Ordering::Relaxed);
+                            if timer_loop(hz, stop_event, &gate, &mut on_tick, true, fail_before) {
+                                break;
+                            }
                             return;
                         }
                         // Wait one period (interruptible by stop) before retrying
@@ -323,16 +432,16 @@ fn pacer_thread<F: FnMut()>(
                         }
                         continue;
                     }
-                }
-                if stop_requested(stop_event) {
-                    return;
-                }
-                if let Some(g) = &gate {
-                    if !g.is_active() {
-                        continue;
+                    if stop_requested(stop_event) {
+                        return;
                     }
+                    if let Some(g) = &gate {
+                        if !g.is_active() {
+                            continue;
+                        }
+                    }
+                    on_tick();
                 }
-                on_tick();
             }
         }
     }
@@ -341,8 +450,10 @@ fn pacer_thread<F: FnMut()>(
 /// Spawn a pacing thread calling `on_tick` at the display cadence.
 ///
 /// In `Compositor` mode the thread waits on `DwmFlush` and automatically falls
-/// back to the high-resolution timer when the compositor is unavailable. The
-/// returned [`Pacer`] stops and joins the thread on `stop()`/drop.
+/// back to the high-resolution timer when the compositor is unavailable; while
+/// motion is active it retries `DwmFlush` about every 2 s and returns to
+/// compositor pacing on success. The returned [`Pacer`] stops and joins the
+/// thread on `stop()`/drop.
 ///
 /// When `active` + `wake` are supplied the pacer is idle-gated: it runs only
 /// while `active` is true and blocks on the wake event otherwise, so an idle
@@ -384,6 +495,11 @@ where
     };
     let raw_event = stop_event.0 as isize;
     let raw_done = done_event.0 as isize;
+    // Seed from the requested mode: a successful compositor spawn reports
+    // "compositor active" immediately (even while idle-gated); the thread
+    // flips it to false only when it actually enters timer fallback.
+    let compositor_active = Arc::new(AtomicBool::new(mode == PacerMode::Compositor));
+    let thread_compositor_active = Arc::clone(&compositor_active);
     let join = match thread::Builder::new()
         .name("smoothscroll-pacer".to_owned())
         .spawn(move || {
@@ -400,7 +516,14 @@ where
                 }
             }
             let _done = DoneGuard(raw_done);
-            pacer_thread(mode, hz, stop_event, gate, on_tick);
+            pacer_thread(
+                mode,
+                hz,
+                stop_event,
+                gate,
+                thread_compositor_active,
+                on_tick,
+            );
         }) {
         Ok(join) => join,
         Err(_) => {
@@ -415,6 +538,7 @@ where
     Pacer {
         stop_event: raw_event,
         done_event: raw_done,
+        compositor_active,
         join: Some(join),
     }
 }
@@ -423,6 +547,7 @@ fn dead_pacer() -> Pacer {
     Pacer {
         stop_event: 0,
         done_event: 0,
+        compositor_active: Arc::new(AtomicBool::new(false)),
         join: None,
     }
 }

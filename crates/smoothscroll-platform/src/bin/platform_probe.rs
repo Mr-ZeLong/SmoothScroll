@@ -13,6 +13,8 @@
 //!     (-120), verify injected/extra_info/delta/axis and that our own marker
 //!     frames skip target/device resolution, swallow return path, stop latency
 //!     and re-install
+//!   * pacer: timer/compositor cadence, idle gating, and (via the pacer test
+//!     seam) forced compositor-failure -> timer fallback -> compositor retry
 //!
 //! Output goes to stdout and, with `--log <path>`, to a UTF-8 file (avoids
 //! console-codepage issues when launched from WSL). Exit code 0 = all checks
@@ -36,7 +38,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT,
+    KEYEVENTF_KEYUP, MOUSEEVENTF_MOVE, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU,
+    VK_SHIFT, INPUT_MOUSE,
 };
 use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -398,17 +401,27 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
         format!("returned={before_signal} (no tray host window yet)"),
     );
 
-    // --- tray spawn ------------------------------------------------------------
+    // --- tray spawn with a per-launch cookie -----------------------------------
+    // Non-zero, unique-ish per run: only posts carrying this exact wParam may
+    // open settings / quit the host.
+    let cookie: u64 = 0x5343_0000_0000_C0DE ^ ((std::process::id() as u64) << 8);
     let icon = make_probe_icon(32);
-    let (tray, rx) = match platform::spawn_tray(icon, 32, "SmoothScroll platform_probe") {
+    let (tray, rx) = match platform::spawn_tray_with_cookie(
+        icon,
+        32,
+        "SmoothScroll platform_probe",
+        cookie,
+    ) {
         Ok(v) => v,
         Err(e) => {
-            checks.check(log, "spawn_tray", false, format!("error: {e}"));
+            checks.check(log, "spawn_tray_with_cookie", false, format!("error: {e}"));
             let _ = first.map(|i| i.release());
             return;
         }
     };
-    log.line("tray: spawn_tray ok (RGBA 32x32 icon; stock fallback if CreateIconIndirect failed)");
+    log.line(format!(
+        "tray: spawn_tray_with_cookie ok (cookie=0x{cookie:016X}; RGBA 32x32 icon; stock fallback if CreateIconIndirect failed)"
+    ));
 
     let hwnd = find_window(platform::TRAY_WINDOW_CLASS);
     checks.check(
@@ -428,15 +441,41 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
     log.line(format!("tray: Shell_NotifyIconGetRect {rect} (informational; overflow may hide it)"));
     checks.check(log, "tray icon added", rect.starts_with("rect="), format!("{rect}"));
 
-    // --- signal_existing_instance -> OpenSettings -------------------------------
+    // --- cookie validation: OpenSettings only with the matching cookie -----------
     while rx.try_recv().is_ok() {}
-    let signalled = platform::signal_existing_instance();
+    // Legacy wrappers post wParam 0: delivered but ignored by a non-zero cookie host.
+    let zero_cookie_posted = platform::signal_existing_instance();
+    let zero_cookie_ev = rx.recv_timeout(Duration::from_millis(250)).ok();
+    let signalled = platform::signal_existing_instance_with_cookie(cookie);
     let ev = rx.recv_timeout(Duration::from_millis(800)).ok();
     checks.check(
         log,
-        "signal_existing_instance -> OpenSettings",
-        signalled && ev == Some(platform::TrayEvent::OpenSettings),
-        format!("signalled={signalled} event={ev:?}"),
+        "tray cookie: OpenSettings accepted only with matching cookie (wParam 0 ignored)",
+        zero_cookie_posted
+            && zero_cookie_ev.is_none()
+            && signalled
+            && ev == Some(platform::TrayEvent::OpenSettings),
+        format!(
+            "cookie=0x{cookie:016X} zero_cookie_posted={zero_cookie_posted} zero_cookie_event={zero_cookie_ev:?} matched_posted={signalled} event={ev:?}"
+        ),
+    );
+
+    // --- cookie validation: Quit only with the matching cookie -------------------
+    while rx.try_recv().is_ok() {}
+    let zero_quit_posted = platform::signal_runtime_quit();
+    let zero_quit_ev = rx.recv_timeout(Duration::from_millis(250)).ok();
+    let quit_posted = platform::signal_runtime_quit_with_cookie(cookie);
+    let quit_ev = rx.recv_timeout(Duration::from_millis(800)).ok();
+    checks.check(
+        log,
+        "tray cookie: Quit accepted only with matching cookie (wParam 0 ignored)",
+        zero_quit_posted
+            && zero_quit_ev.is_none()
+            && quit_posted
+            && quit_ev == Some(platform::TrayEvent::Quit),
+        format!(
+            "cookie=0x{cookie:016X} zero_cookie_posted={zero_quit_posted} zero_cookie_event={zero_quit_ev:?} matched_posted={quit_posted} event={quit_ev:?}"
+        ),
     );
 
     // --- simulated classic tray callbacks ---------------------------------------
@@ -567,6 +606,42 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
         ),
     );
 
+    // --- legacy cookie 0 host accepts only wParam 0 ------------------------------
+    match platform::spawn_tray(make_probe_icon(32), 32, "SmoothScroll platform_probe (cookie 0)") {
+        Ok((tray0, rx0)) => {
+            let hwnd0 = find_window(platform::TRAY_WINDOW_CLASS);
+            while rx0.try_recv().is_ok() {}
+            // Non-zero cookie against a cookie-0 host: delivered but ignored.
+            let nonzero_posted = platform::signal_existing_instance_with_cookie(cookie);
+            let nonzero_ev = rx0.recv_timeout(Duration::from_millis(250)).ok();
+            // Legacy wParam 0 wrapper: accepted by a cookie-0 host.
+            let zero_posted = platform::signal_existing_instance();
+            let zero_ev = rx0.recv_timeout(Duration::from_millis(800)).ok();
+            tray0.stop();
+            checks.check(
+                log,
+                "tray cookie 0: legacy wrappers accepted, non-zero cookie ignored",
+                hwnd0.is_some()
+                    && nonzero_posted
+                    && nonzero_ev.is_none()
+                    && zero_posted
+                    && zero_ev == Some(platform::TrayEvent::OpenSettings),
+                format!(
+                    "hwnd={:?} nonzero_posted={nonzero_posted} nonzero_event={nonzero_ev:?} zero_posted={zero_posted} zero_event={zero_ev:?}",
+                    hwnd0.map(|h| format!("0x{:X}", h.0 as usize))
+                ),
+            );
+        }
+        Err(e) => {
+            checks.check(
+                log,
+                "tray cookie 0: legacy wrappers accepted, non-zero cookie ignored",
+                false,
+                format!("spawn_tray(cookie 0) error: {e}"),
+            );
+        }
+    }
+
     let _ = first.map(|i| i.release());
     let third = platform::acquire_single_instance(&name);
     checks.check(
@@ -599,6 +674,37 @@ fn send_key(vk: VIRTUAL_KEY, up: bool) {
     unsafe {
         SendInput(&[input], size_of::<INPUT>() as i32);
     }
+}
+
+fn mouse_move_input(dx: i32, dy: i32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+/// Move the cursor 1 px toward the screen interior and immediately back, so the
+/// low-level hook sees real non-wheel mouse events for the activity counter
+/// while the cursor ends where it started (net displacement 0).
+///
+/// Returns false when `SendInput` inserted fewer than both moves (e.g. blocked
+/// by UIPI because the foreground window belongs to an elevated process).
+fn jiggle_cursor_once() -> bool {
+    let (x, _) = platform::cursor_position();
+    let dx = if x > 0 { -1 } else { 1 };
+    let inputs = [mouse_move_input(dx, 0), mouse_move_input(-dx, 0)];
+    // SAFETY: two fully initialised mouse INPUTs; SendInput only reads them.
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    sent == 2
 }
 
 /// Synthesize the accelerator through `SendInput` so the registered hotkey's
@@ -934,6 +1040,114 @@ fn dwm_flush_avg_ms() -> Option<f64> {
     Some(total_us as f64 / SAMPLES as f64 / 1000.0)
 }
 
+/// True when `DwmFlush` currently succeeds (DWM composition available). Cheap
+/// on an active desktop (one frame); on a locked/idle desktop it waits for the
+/// next throttled composition (~0.2-0.3 s).
+fn dwm_compositor_available() -> bool {
+    // SAFETY: DwmFlush takes no arguments.
+    unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_ok()
+}
+
+/// Compositor fallback -> timer -> compositor retry.
+///
+/// DWM cannot be made unavailable on demand, so the pacer's test seam
+/// (`SMOOTHSCROLL_TEST_FORCE_COMPOSITOR_FAIL_MS`, read once by the pacer
+/// thread; see `pacer.rs`) makes `DwmFlush` count as failing for the first
+/// 1200 ms. That drives two compositor errors -> timer fallback at
+/// `refresh_hz`; the ~2 s retry (after the forced window) then sees a real
+/// `DwmFlush` succeed and the pacer returns to compositor pacing. Idle gating
+/// is checked before, during and after: the forced failure is never observed
+/// while idle (no DwmFlush at all), and the pacer goes quiet again after
+/// `active=false`.
+fn probe_pacer_compositor_retry(log: &mut Logger, checks: &mut Checks) {
+    log.section("pacer compositor fallback retry");
+    const FORCE_FAIL_ENV: &str = "SMOOTHSCROLL_TEST_FORCE_COMPOSITOR_FAIL_MS";
+    const FORCED_FAIL_MS: u64 = 1200;
+    const NAME: &str = "pacer compositor fallback -> timer -> retry returns to compositor (idle-gated)";
+    if !dwm_compositor_available() {
+        checks.skip(
+            log,
+            NAME,
+            "DwmFlush is unavailable on this desktop; compositor mode stays in timer fallback by design",
+        );
+        return;
+    }
+    let primary_hz = platform::primary_refresh_hz();
+    std::env::set_var(FORCE_FAIL_ENV, FORCED_FAIL_MS.to_string());
+    let active = Arc::new(AtomicBool::new(false));
+    let Some(wake) = platform::PacerWake::new() else {
+        std::env::remove_var(FORCE_FAIL_ENV);
+        checks.check(log, NAME, false, "PacerWake::new failed".to_owned());
+        return;
+    };
+    let ticks = Arc::new(AtomicU32::new(0));
+    let ticks_cb = Arc::clone(&ticks);
+    let pacer = platform::spawn_pacer(
+        platform::PacerMode::Compositor,
+        primary_hz,
+        Some(active.clone()),
+        Some(wake.clone()),
+        move || {
+            ticks_cb.fetch_add(1, Ordering::Relaxed);
+        },
+    );
+    let started = pacer.is_running();
+    let idle_compositor = pacer.is_compositor_active();
+    // Idle: the forced failure must not trigger — the gate blocks before any
+    // DwmFlush, so no ticks and the pacer stays in the compositor loop.
+    thread::sleep(Duration::from_millis(350));
+    let idle_ticks = ticks.load(Ordering::Relaxed);
+    let idle_still_compositor = pacer.is_compositor_active();
+
+    // Motion: two forced failures switch to timer fallback at ~refresh_hz.
+    active.store(true, Ordering::Release);
+    wake.signal();
+    thread::sleep(Duration::from_millis(500));
+    let fallback_ticks = ticks.load(Ordering::Relaxed);
+    let in_fallback = !pacer.is_compositor_active();
+
+    // Wait past the ~2 s retry: the forced-failure window has expired, so the
+    // retry's real DwmFlush succeeds (allow ~0.3 s on a locked/idle desktop
+    // where DWM throttles composition) and the pacer returns to compositor
+    // pacing.
+    thread::sleep(Duration::from_millis(2700));
+    let after_retry_ticks = ticks.load(Ordering::Relaxed);
+    let back_in_compositor = pacer.is_compositor_active();
+
+    // Idle gating again in compositor mode: quiet after active=false.
+    active.store(false, Ordering::Release);
+    thread::sleep(Duration::from_millis(700));
+    let after_idle = ticks.load(Ordering::Relaxed);
+    thread::sleep(Duration::from_millis(350));
+    let late = ticks.load(Ordering::Relaxed);
+
+    let stop_start = Instant::now();
+    pacer.stop();
+    let stop_ms = stop_start.elapsed().as_millis();
+    std::env::remove_var(FORCE_FAIL_ENV);
+
+    // Timer fallback runs at `refresh_hz` for the ~0.5 s sample; require at
+    // least half the expected frames (and >= 6) to allow scheduler jitter.
+    let min_fallback_ticks = (((primary_hz as u64 * 500) / 1000) / 2).max(6) as u32;
+    checks.check(
+        log,
+        NAME,
+        started
+            && idle_compositor
+            && idle_still_compositor
+            && idle_ticks == 0
+            && in_fallback
+            && fallback_ticks >= min_fallback_ticks
+            && back_in_compositor
+            && after_retry_ticks > fallback_ticks
+            && late == after_idle
+            && stop_ms < 500,
+        format!(
+            "hz={primary_hz} started={started} forced_fail_ms={FORCED_FAIL_MS} idle_ticks={idle_ticks} idle_compositor={idle_compositor}/{idle_still_compositor} fallback_ticks={fallback_ticks} (min {min_fallback_ticks}) in_fallback={in_fallback} after_retry_ticks={after_retry_ticks} back_in_compositor={back_in_compositor} after_idle={after_idle} late={late} stop={stop_ms}ms"
+        ),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // emit_wheel_post to a probe-owned window
 // ---------------------------------------------------------------------------
@@ -1186,9 +1400,11 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
 
     // --- pass-through phase: callback returns false ----------------------------
     swallow.store(false, Ordering::SeqCst);
+    let activity_before_up = platform::hook_event_count();
     let t0 = Instant::now();
     let sent_v_up = platform::emit_wheel(Axis::Vertical, 120);
     let ev_v_up = poll_hook_marker(&seen, Duration::from_millis(2000), &mut foreign);
+    let activity_after_up = platform::hook_event_count();
     let latency_ms = t0.elapsed().as_millis();
     match &ev_v_up {
         Some(rec) => log.line(format!("hook event: {}", describe_hook_event(rec))),
@@ -1207,6 +1423,9 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
                 && rec.target_process.is_none()
                 && rec.device_key.is_none()
                 && !rec.touchpad
+                // Health counter advances for every hook callback, including
+                // our own (fast-path) marker frames.
+                && activity_after_up > activity_before_up
         }
         None => false,
     };
@@ -1215,15 +1434,17 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
         "emit_wheel(Vertical,+120) -> hook sees injected marker, target skipped",
         sent_v_up && ok_v_up,
         format!(
-            "sendinput={sent_v_up} observed={} latency={latency_ms}ms detail={}",
+            "sendinput={sent_v_up} observed={} latency={latency_ms}ms hook_events={activity_before_up}->{activity_after_up} detail={}",
             ev_v_up.is_some(),
             ev_v_up.as_ref().map(describe_hook_event).unwrap_or_else(|| "<none>".to_owned())
         ),
     );
 
     // --- negative vertical delta -------------------------------------------------
+    let activity_before_down = platform::hook_event_count();
     let sent_v_down = platform::emit_wheel(Axis::Vertical, -120);
     let ev_v_down = poll_hook_marker(&seen, Duration::from_millis(2000), &mut foreign);
+    let activity_after_down = platform::hook_event_count();
     let ok_v_down = matches!(
         &ev_v_down,
         Some(rec) if rec.injected
@@ -1231,21 +1452,24 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
             && rec.axis == Axis::Vertical
             && rec.delta == -120
             && rec.target_pid.is_none()
+            && activity_after_down > activity_before_down
     );
     checks.check(
         log,
         "emit_wheel(Vertical,-120) sign preserved",
         sent_v_down && ok_v_down,
         format!(
-            "sendinput={sent_v_down} detail={}",
+            "sendinput={sent_v_down} hook_events={activity_before_down}->{activity_after_down} detail={}",
             ev_v_down.as_ref().map(describe_hook_event).unwrap_or_else(|| "<none>".to_owned())
         ),
     );
 
     // --- swallow phase: callback returns true for our marker --------------------
     swallow.store(true, Ordering::SeqCst);
+    let activity_before_h = platform::hook_event_count();
     let sent_h = platform::emit_wheel(Axis::Horizontal, -120);
     let ev_h = poll_hook_marker(&seen, Duration::from_millis(2000), &mut foreign);
+    let activity_after_h = platform::hook_event_count();
     let ok_h = matches!(
         &ev_h,
         Some(rec) if rec.injected
@@ -1253,13 +1477,14 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
             && rec.axis == Axis::Horizontal
             && rec.delta == -120
             && rec.target_pid.is_none()
+            && activity_after_h > activity_before_h
     );
     checks.check(
         log,
         "emit_wheel(Horizontal,-120) + swallow return path",
         ok_h,
         format!(
-            "sendinput={sent_h} event_seen={} detail={}",
+            "sendinput={sent_h} event_seen={} hook_events={activity_before_h}->{activity_after_h} detail={}",
             ev_h.is_some(),
             ev_h.as_ref().map(describe_hook_event).unwrap_or_else(|| "<none>".to_owned())
         ),
@@ -1271,6 +1496,41 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
             foreign.len(),
             describe_hook_event(&foreign[0])
         ));
+    }
+
+    // --- activity counter: non-wheel mouse events count too -----------------------
+    // The runtime uses `hook_event_count` to detect a silently removed hook:
+    // "cursor moved but the count did not advance". Move the cursor 1 px and
+    // immediately back (net position unchanged) and require the counter to
+    // advance for the resulting non-wheel events.
+    let before_move = platform::hook_event_count();
+    let injected = jiggle_cursor_once();
+    if !injected {
+        checks.skip(
+            log,
+            "hook_event_count increments for non-wheel mouse events (cursor move)",
+            format!(
+                "SendInput(cursor move) inserted < 2 events (UIPI/elevated foreground?); cannot inject a non-wheel event to test the counter; before={before_move}"
+            ),
+        );
+    } else {
+        let move_start = Instant::now();
+        let mut moved_count = before_move;
+        while move_start.elapsed() < Duration::from_millis(1500) {
+            moved_count = platform::hook_event_count();
+            if moved_count >= before_move.saturating_add(2) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        checks.check(
+            log,
+            "hook_event_count increments for non-wheel mouse events (cursor move)",
+            moved_count >= before_move.saturating_add(2),
+            format!(
+                "before={before_move} after={moved_count} (expected >= +2 from two 1px cursor moves; net position unchanged)"
+            ),
+        );
     }
 
     // --- stop latency / cleanup ---------------------------------------------------
@@ -1313,6 +1573,7 @@ fn run(log: &mut Logger, pacer_only: bool) -> i32 {
     if pacer_only {
         probe_pacer(log, &mut checks);
         probe_pacer_gate(log, &mut checks);
+        probe_pacer_compositor_retry(log, &mut checks);
         log.section("summary");
         log.line(format!(
             "checks: {} passed, {} failed, {} skipped",
@@ -1347,6 +1608,7 @@ fn run(log: &mut Logger, pacer_only: bool) -> i32 {
     probe_hotkey(log, &mut checks);
     probe_pacer(log, &mut checks);
     probe_pacer_gate(log, &mut checks);
+    probe_pacer_compositor_retry(log, &mut checks);
     probe_emit_wheel_post(log, &mut checks);
     probe_hook_and_emit(log, &mut checks);
 

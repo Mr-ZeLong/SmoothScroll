@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use super::theme::{bold_font, regular_font};
 use super::widgets as w;
-use super::{SmoothApp, ToastKind};
+use super::{file_mtime, SmoothApp, ToastKind};
 use crate::shared::{Tab, UiEvent};
 
 // ---------------------------------------------------------------------------
@@ -468,9 +468,20 @@ impl SmoothApp {
             (inner.settings.clone(), inner.config_dir.clone())
         };
         let paths = crate::config::AppPaths::resolve(Some(config_dir.to_string_lossy().as_ref()));
+        let _guard = crate::config::SettingsLock::acquire(&paths.config_dir);
         match crate::config::save_settings(&paths.settings, &settings) {
             Ok(()) => {
-                self.shared.lock().write_lock = None;
+                {
+                    let mut inner = self.shared.lock();
+                    inner.write_lock = None;
+                    inner.settings = settings.clone();
+                }
+                self.client_base = Some(settings);
+                self.last_settings_mtime = file_mtime(&paths.settings);
+                self.client_dirty = false;
+                self.client_save_failures = 0;
+                self.client_dirty_since = None;
+                self.client_retry_at = None;
                 let _ = self.tx.send(UiEvent::SettingsChanged);
                 self.push_toast(self.t("native.unlocked"), ToastKind::Ok);
             }
@@ -492,13 +503,20 @@ impl SmoothApp {
             let inner = self.shared.lock();
             inner.write_lock.clone()
         };
+        let _guard = crate::config::SettingsLock::acquire(&paths.config_dir);
         match crate::config::save_settings(&paths.settings, &fresh) {
             Ok(()) => {
                 {
                     let mut inner = self.shared.lock();
-                    inner.settings = fresh;
+                    inner.settings = fresh.clone();
                     inner.write_lock = None;
                 }
+                self.client_base = Some(fresh);
+                self.last_settings_mtime = file_mtime(&paths.settings);
+                self.client_dirty = false;
+                self.client_save_failures = 0;
+                self.client_dirty_since = None;
+                self.client_retry_at = None;
                 let _ = self.tx.send(UiEvent::SettingsChanged);
                 self.push_toast(self.t("native.unlocked"), ToastKind::Ok);
             }
@@ -785,7 +803,7 @@ impl SmoothApp {
                             st.draft.max_speed_px_s = if v { Some(4000.0) } else { None };
                         }
                         if let Some(cap) = st.draft.max_speed_px_s.as_mut() {
-                            w::slider_row(ui, &p, &self.t("settings.max_speed_cap.title"), "", cap, 500.0..=20000.0, 100.0, " px/s", 0, 4000.0, true);
+                            w::slider_row(ui, &p, &self.t("settings.max_speed_cap.title"), "", cap, 600.0..=20000.0, 100.0, " px/s", 0, 4000.0, true);
                         }
                         w::slider_row(ui, &p, &self.t("settings.high_res_soft_knee.title"), &self.t("settings.high_res_soft_knee.desc"), &mut st.draft.high_res_soft_knee_boost, 0.0..=4.0, 0.1, "", 2, 0.0, true);
                         w::slider_row(ui, &p, &self.t("settings.high_res_grab_grace.title"), &self.t("settings.high_res_grab_grace.desc"), &mut st.draft.high_res_grab_grace_ms, 0.0..=1000.0, 25.0, " ms", 0, 0.0, true);

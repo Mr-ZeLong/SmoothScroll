@@ -839,7 +839,9 @@ impl AppSettings {
         self.quick_scroll_multiplier =
             clamp_finite(self.quick_scroll_multiplier, 1.0, 10.0, 2.5);
         if let Some(cap) = self.max_speed_px_s {
-            self.max_speed_px_s = Some(clamp_finite(cap, 100.0, 100_000.0, 5000.0));
+            // The V3 engine floors the effective cap at 600 px/s (matches the
+            // v1.41 slider minimum); keep the stored value consistent.
+            self.max_speed_px_s = Some(clamp_finite(cap, 600.0, 100_000.0, 5000.0));
         }
         if self.hotkey_accelerator.trim().is_empty() {
             self.hotkey_accelerator = "Ctrl+Alt+S".to_owned();
@@ -1009,7 +1011,7 @@ fn sanitize_profile(profile: &mut ScrollProfile) {
     profile.high_res_grab_grace_ms =
         clamp_finite(profile.high_res_grab_grace_ms, 0.0, 2000.0, 0.0);
     if let Some(cap) = profile.max_speed_px_s {
-        profile.max_speed_px_s = Some(clamp_finite(cap, 100.0, 100_000.0, 5000.0));
+        profile.max_speed_px_s = Some(clamp_finite(cap, 600.0, 100_000.0, 5000.0));
     }
 }
 

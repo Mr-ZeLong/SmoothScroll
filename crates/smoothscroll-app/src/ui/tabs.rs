@@ -477,7 +477,7 @@ impl SmoothApp {
                 self.patch(|s| s.max_speed_px_s = if v { Some(4000.0) } else { None });
             }
             if let Some(mut cap) = settings.max_speed_px_s {
-                if w::slider_row(ui, &p, &self.t("settings.max_speed_cap.title"), &self.t("settings.max_speed_cap.unlimited"), &mut cap, 500.0..=20000.0, 100.0, " px/s", 0, 4000.0, true) {
+                if w::slider_row(ui, &p, &self.t("settings.max_speed_cap.title"), &self.t("settings.max_speed_cap.unlimited"), &mut cap, 600.0..=20000.0, 100.0, " px/s", 0, 4000.0, true) {
                     self.patch(|s| s.max_speed_px_s = Some(cap));
                 }
             }

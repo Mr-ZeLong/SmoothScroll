@@ -1845,62 +1845,42 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
         );
     }
 
-    // --- hook liveness probe: marker wheel roundtrip ------------------------------
-    // Drain any leftover records (the probe callback records marker frames),
-    // then let `probe_mouse_hook_alive` inject its marker wheel(s): the hook
-    // must count them (event counter advances) and the fast path must deliver
-    // them as injected marker frames with no target/device work.
-    //
-    // `probe_mouse_hook_alive` first tries a zero-delta wheel (harmless no-op);
-    // current Windows builds drop zero-delta wheel input before WH_MOUSE_LL, so
-    // it falls back to a minimal +1/-1 marker pair: each is 1/120 notch and the
-    // pair has net zero wheel travel (apps that require a full notch ignore or
-    // accumulate it; others get +1 then -1). Either way the delivered marker
-    // deltas must have |delta| <= 1 and sum to 0.
+    // --- hook liveness roundtrip: same-position marker move ----------------------
+    // `probe_mouse_hook_alive` is a diagnostic helper; the runtime itself
+    // detects a silently removed hook from physical Raw Input activity vs hook
+    // callbacks and injects nothing while idle. The helper sends one absolute
+    // same-position mouse move carrying WHEEL_MARKER: the cursor stays put, no
+    // WM_MOUSEMOVE reaches the foreground window, and the hook swallows the
+    // marker move before the callback while still advancing its event counter.
+    // Verify that roundtrip, that no marker wheel is emitted (the old +/-1
+    // wheel pair could drive fullscreen video volume), and that the callback
+    // did no target/device work.
     while seen.lock().map(|mut g| g.drain(..).count()).unwrap_or(0) > 0 {}
     let before_alive = platform::hook_event_count();
     let alive_with_hook = platform::probe_mouse_hook_alive();
     let after_alive = platform::hook_event_count();
-    let wait_start = Instant::now();
-    let alive_records: Vec<HookRecord> = loop {
-        {
-            let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
-            let has_marker = guard
-                .iter()
-                .any(|r| r.injected && r.extra_info == platform::WHEEL_MARKER);
-            if has_marker || wait_start.elapsed() >= Duration::from_millis(500) {
-                break guard.drain(..).collect();
-            }
-        }
-        thread::sleep(Duration::from_millis(5));
-    };
-    let marker: Vec<&HookRecord> = alive_records
+    thread::sleep(Duration::from_millis(80));
+    let probe_records: Vec<HookRecord> = seen
+        .lock()
+        .map(|mut g| g.drain(..).collect())
+        .unwrap_or_default();
+    let no_marker_wheel = probe_records
         .iter()
-        .filter(|r| r.injected && r.extra_info == platform::WHEEL_MARKER)
-        .collect();
-    let deltas: Vec<i32> = marker.iter().map(|r| r.delta).collect();
-    let net_zero = !deltas.is_empty()
-        && deltas.iter().all(|d| d.abs() <= 1)
-        && deltas.iter().sum::<i32>() == 0;
-    let fast_path = !marker.is_empty()
-        && marker.iter().all(|r| {
-            r.target_pid.is_none()
-                && r.target_process.is_none()
-                && r.device_key.is_none()
-                && !r.touchpad
-        });
+        .all(|r| !(r.injected && r.extra_info == platform::WHEEL_MARKER));
     checks.check(
         log,
-        "probe_mouse_hook_alive() true (marker wheel roundtrip; zero-delta or net-zero +/-1 pair; target skipped)",
-        alive_with_hook && after_alive > before_alive && net_zero && fast_path,
+        "probe_mouse_hook_alive() true (same-position marker move; no wheel emitted; counter advances)",
+        alive_with_hook && after_alive > before_alive && no_marker_wheel,
         format!(
-            "alive={alive_with_hook} hook_events={before_alive}->{after_alive} marker_deltas={deltas:?} net_zero={net_zero} fast_path={fast_path}"
+            "alive={alive_with_hook} hook_events={before_alive}->{after_alive} marker_wheel_emitted={} callback_records={}",
+            !no_marker_wheel,
+            probe_records.len()
         ),
     );
 
-    // Telemetry after the probe's events: all of them used the marker fast path
-    // (no target resolution), so there must be no slow callbacks and the max
-    // callback time stays well under the 50 ms threshold.
+    // Telemetry after the probe move: the marker fast path performs no target
+    // resolution, so there must be no slow callbacks and the max callback time
+    // stays well under the 50 ms threshold.
     let slow_after = platform::hook_slow_callback_count();
     let max_after = platform::hook_max_callback_ms();
     checks.check(
@@ -1908,7 +1888,7 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
         "hook callback telemetry: no slow callbacks (<50ms) in probe, max recorded",
         slow_after == 0 && max_after < 50,
         format!(
-            "slow_count={slow_after} max_callback_ms={max_after} (threshold 50ms; marker fast path only)"
+            "slow_count={slow_after} max_callback_ms={max_after} (threshold 50ms; marker move fast path only)"
         ),
     );
 
@@ -1923,9 +1903,10 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
         format!("stop={stop_ms}ms"),
     );
 
-    // After unhook the liveness probe must report false: the zero-delta wheel is
-    // still injected (harmless, delta 0) but no hook callback runs, so the event
-    // counter does not advance.
+    // After unhook the liveness probe must report false: the same-position
+    // marker move is still injected (the cursor does not move and no wheel
+    // event is generated) but no hook callback runs, so the event counter does
+    // not advance.
     let alive_without_hook = platform::probe_mouse_hook_alive();
     checks.check(
         log,

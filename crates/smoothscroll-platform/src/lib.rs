@@ -476,14 +476,31 @@ impl MouseHook {
 /// Process-wide count of low-level mouse hook callback invocations.
 ///
 /// Incremented for every mouse event the hook sees — movement, buttons, wheel,
-/// foreign and our own `WHEEL_MARKER` frames — before any filtering. Process
-/// lifetime only (monotonic, wrapping `u64`; not reset on reinstall). If cursor
-/// or wheel activity is observed but this count does not advance, the OS has
-/// silently removed the hook: drop the old [`MouseHook`] (its thread exits and
-/// the single-active guard clears) and call [`spawn_mouse_hook`] again from a
-/// non-hook thread.
+/// foreign and our own `WHEEL_MARKER` frames/moves — before any filtering.
+/// Process lifetime only (monotonic, wrapping `u64`; not reset on reinstall).
+/// If cursor movement, physical mouse Raw Input activity
+/// ([`raw_mouse_activity_count`]) or wheel activity is observed but this count
+/// does not advance, the OS has silently removed the hook: drop the old
+/// [`MouseHook`] (its thread exits and the single-active guard clears) and call
+/// [`spawn_mouse_hook`] again from a non-hook thread.
 pub fn hook_event_count() -> u64 {
     hooks::hook_event_count()
+}
+
+#[cfg(windows)]
+/// Process-wide count of physical mouse Raw Input events (`RIM_TYPEMOUSE`
+/// with a real device handle: movement, buttons and wheel). Monotonic, wrapping
+/// `u64`; never reset.
+///
+/// Incremented on the hook thread's hidden Raw Input sink window independently
+/// of `WH_MOUSE_LL`: injected input (`SendInput`) carries a NULL `hDevice` and
+/// is not counted, and touchpad HID contact reports (`RIM_TYPEHID`) are not
+/// counted. The runtime compares this with [`hook_event_count`] to detect a
+/// silently removed low-level hook from real user activity — with no synthetic
+/// wheel or mouse probe that apps could observe or that would reset the
+/// Windows idle timer.
+pub fn raw_mouse_activity_count() -> u64 {
+    input::raw_mouse_activity_count()
 }
 
 #[cfg(windows)]
@@ -507,21 +524,22 @@ pub fn hook_max_callback_ms() -> u32 {
 }
 
 #[cfg(windows)]
-/// Round-trip liveness probe for the low-level mouse hook.
+/// Diagnostic round-trip liveness probe for the low-level mouse hook (probe
+/// crate/tests only; the runtime does not use it).
 ///
-/// Sends a marker wheel carrying [`WHEEL_MARKER`] at the cursor and returns
-/// `true` iff [`hook_event_count`] advances within ~250 ms. It first tries a
-/// **zero-delta** wheel (marker fast path, no target resolution; runtime passes
-/// it through; a delta-0 `WM_MOUSEWHEEL` is a no-op). Current Windows builds
-/// drop zero-delta wheel input before `WH_MOUSE_LL` (even though `SendInput`
-/// succeeds), so when that is not observed the probe falls back to a minimal
-/// `+1` then `-1` marker pair — net zero wheel travel, each 1/120 notch: apps
-/// that require a full notch ignore/accumulate it, others receive `+1` then
-/// `-1` (net zero). Markers skip target/device/modifier resolution and the
-/// runtime passes them through. `false` means the hook is gone/removed — or
-/// that the injection itself was blocked (e.g. an elevated foreground window
-/// under UIPI) — so only repeated `false` results should be treated as an
-/// unhealthy hook.
+/// Injects one **same-position** absolute marker mouse move ([`WHEEL_MARKER`])
+/// and returns `true` iff [`hook_event_count`] advances within ~250 ms. The
+/// cursor does not move, Windows delivers no `WM_MOUSEMOVE` to the target
+/// window, and the hook swallows the marker move on the fast path; unlike the
+/// former zero-delta/±1 wheel probe, apps see no wheel event at all. `false`
+/// means the hook is gone/removed — or that the injection itself was blocked
+/// (e.g. an elevated foreground window under UIPI) — so only repeated `false`
+/// results should be treated as an unhealthy hook.
+///
+/// Runtime hook health does **not** call this: any `SendInput` resets the
+/// Windows idle timer (keeping the machine awake), so the runtime instead
+/// compares [`raw_mouse_activity_count`] with [`hook_event_count`] from real
+/// user input.
 pub fn probe_mouse_hook_alive() -> bool {
     hooks::probe_mouse_hook_alive()
 }

@@ -47,10 +47,10 @@ impl Runtime {
         self.hook_stall_checks = 0;
         self.last_hook_event_count = platform::hook_event_count();
         self.last_cursor_pos = platform::cursor_position();
-        self.last_hook_activity_count = self.last_hook_event_count;
-        self.last_hook_activity_at = Instant::now();
-        self.last_hook_alive_probe = Instant::now();
-        self.hook_alive_failures = 0;
+        self.raw_hook_liveness.reset(
+            platform::raw_mouse_activity_count(),
+            self.last_hook_event_count,
+        );
         match hook_result {
             Ok(hook) => {
                 self.hook = Some(hook);

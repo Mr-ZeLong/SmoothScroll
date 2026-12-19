@@ -74,11 +74,6 @@ const HOOK_HEALTH_INTERVAL: Duration = Duration::from_millis(1000);
 const DISPLAY_REFRESH_INTERVAL: Duration = Duration::from_millis(2000);
 const HOOK_REINSTALL_COOLDOWN: Duration = Duration::from_millis(5000);
 const HOOK_MISSING_RETRY: Duration = Duration::from_millis(5000);
-/// Silently-dropped hooks are also detected without cursor movement: when no
-/// hook events have arrived for a few seconds, send a zero-delta marker wheel
-/// (harmless pass-through) and verify the hook's activity counter advanced.
-const HOOK_ALIVE_PROBE_IDLE: Duration = Duration::from_secs(5);
-const HOOK_ALIVE_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 /// Runtime-owned `enabled` toggle saves wait at most this long for the
 /// cross-process settings lock; on timeout/failure the optimistic toggle stays
 /// pending and is retried with backoff instead of stalling the runtime loop.
@@ -239,12 +234,12 @@ pub fn run(args: Args) -> i32 {
         last_health_check: Instant::now(),
         last_hook_event_count: platform::hook_event_count(),
         last_cursor_pos: platform::cursor_position(),
-        last_hook_activity_count: platform::hook_event_count(),
-        last_hook_activity_at: Instant::now(),
-        last_hook_alive_probe: Instant::now(),
+        raw_hook_liveness: health::RawHookTracker::new(
+            platform::raw_mouse_activity_count(),
+            platform::hook_event_count(),
+        ),
         last_slow_hook_count: platform::hook_slow_callback_count(),
         last_hook_max_callback_ms: platform::hook_max_callback_ms(),
-        hook_alive_failures: 0,
         hook_stall_checks: 0,
         hook_last_reinstall: Instant::now() - HOOK_REINSTALL_COOLDOWN,
         hook_last_install: Instant::now() - HOOK_MISSING_RETRY,
@@ -256,7 +251,6 @@ pub fn run(args: Args) -> i32 {
         last_foreground_hwnd: 0,
         last_foreground_resolve: Instant::now() - FOREGROUND_CACHE_TTL,
         foreground_locked: false,
-        foreground_elevated: false,
         foreground_app: None,
         settings_mtime,
         last_file_poll: Instant::now(),
@@ -351,12 +345,13 @@ struct Runtime {
     last_health_check: Instant,
     last_hook_event_count: u64,
     last_cursor_pos: (i32, i32),
-    last_hook_activity_count: u64,
-    last_hook_activity_at: Instant,
-    last_hook_alive_probe: Instant,
+    /// Physical Raw Input vs low-level hook callback liveness tracker; a
+    /// silently removed hook is detected from real mouse activity (no
+    /// synthetic wheel/move probe is injected, so apps and the Windows idle
+    /// timer are never touched while idle).
+    raw_hook_liveness: health::RawHookTracker,
     last_slow_hook_count: u64,
     last_hook_max_callback_ms: u32,
-    hook_alive_failures: u8,
     hook_stall_checks: u8,
     hook_last_reinstall: Instant,
     hook_last_install: Instant,
@@ -372,7 +367,6 @@ struct Runtime {
     last_foreground_hwnd: isize,
     last_foreground_resolve: Instant,
     foreground_locked: bool,
-    foreground_elevated: bool,
     foreground_app: Option<AppTarget>,
     settings_mtime: Option<SystemTime>,
     last_file_poll: Instant,

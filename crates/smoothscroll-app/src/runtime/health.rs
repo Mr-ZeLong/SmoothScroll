@@ -3,6 +3,81 @@
 
 use super::*;
 
+/// Outcome of comparing one health-tick sample of physical mouse Raw Input
+/// activity with low-level hook callbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RawHookStatus {
+    /// Hook callbacks arrived for the physical input, or no physical mouse
+    /// input was seen: nothing to do.
+    Healthy,
+    /// Physical Raw Input advanced while hook callbacks did not. The hook
+    /// callback for the same event can still be pending on the hook thread
+    /// (Raw Input and `WH_MOUSE_LL` are delivered independently), so wait for
+    /// the next health tick before reinstalling.
+    Suspect,
+    /// The previous tick was [`RawHookStatus::Suspect`] and the hook callback
+    /// count still has not advanced: the OS silently removed the hook.
+    Reinstall,
+}
+
+/// Two-tick detector for a silently removed low-level hook that needs **no
+/// synthetic input**.
+///
+/// Physical mouse Raw Input events (`raw_mouse_activity_count`: movement,
+/// buttons, wheel) reach our hidden Raw Input sink independently of
+/// `WH_MOUSE_LL`. If Raw Input advances while `hook_event_count` stays put,
+/// either the hook callback for that event is still in flight (a one-tick
+/// ordering race; the next tick sees the hook count advance and clears it) or
+/// the hook was removed (the next tick reinstalls it). Injected `SendInput`
+/// output has a NULL Raw Input `hDevice` and never advances the Raw Input
+/// counter, so our own wheel frames cannot mask a dead hook.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RawHookTracker {
+    last_raw: u64,
+    last_hook: u64,
+    suspect: bool,
+}
+
+impl RawHookTracker {
+    pub(super) fn new(raw: u64, hook: u64) -> Self {
+        Self {
+            last_raw: raw,
+            last_hook: hook,
+            suspect: false,
+        }
+    }
+
+    /// Re-baseline after installing/reinstalling the hook.
+    pub(super) fn reset(&mut self, raw: u64, hook: u64) {
+        *self = Self::new(raw, hook);
+    }
+
+    /// Feed one health-tick sample (`raw` = physical Raw Input events, `hook`
+    /// = low-level hook callbacks; both process-wide monotonic counters).
+    pub(super) fn observe(&mut self, raw: u64, hook: u64) -> RawHookStatus {
+        let raw_advanced = raw != self.last_raw;
+        let hook_advanced = hook != self.last_hook;
+        let status = if self.suspect {
+            self.suspect = false;
+            if hook_advanced {
+                // Caught up: the earlier Raw Input event did reach the hook, so
+                // the previous tick only raced the Raw Input/hook delivery.
+                RawHookStatus::Healthy
+            } else {
+                RawHookStatus::Reinstall
+            }
+        } else if raw_advanced && !hook_advanced {
+            self.suspect = true;
+            RawHookStatus::Suspect
+        } else {
+            RawHookStatus::Healthy
+        };
+        self.last_raw = raw;
+        self.last_hook = hook;
+        status
+    }
+}
+
 fn is_shell_process(process_name: &str) -> bool {
     matches!(
         process_name.to_ascii_lowercase().as_str(),
@@ -76,7 +151,6 @@ impl Runtime {
         self.foreground_locked = app
             .as_ref()
             .is_some_and(|app| is_lock_screen_process(&app.process_name));
-        self.foreground_elevated = app.as_ref().is_some_and(|app| app.is_elevated);
         self.foreground_app = app;
     }
 
@@ -84,11 +158,14 @@ impl Runtime {
     ///
     /// `hook_event_count()` advances on every WH_MOUSE_LL callback (all mouse
     /// events). If the cursor moved since the previous check but the counter is
-    /// unchanged for two consecutive checks, the OS silently dropped our hook:
-    /// stop the old hook thread (it is still alive) and reinstall. While the
-    /// session is locked (`LockApp.exe`/`LogonUI.exe` foreground) events do not
-    /// reach our hook, so stall detection is paused; on unlock both hook and
-    /// pacer are refreshed.
+    /// unchanged for two consecutive checks, or physical mouse Raw Input
+    /// advanced without any hook callback (a wheel-only scroll with no cursor
+    /// movement; confirmed on the following tick to allow for Raw
+    /// Input/hook delivery ordering), the OS silently dropped our hook: stop
+    /// the old hook thread (it is still alive) and reinstall. No synthetic
+    /// input is injected. While the session is locked
+    /// (`LockApp.exe`/`LogonUI.exe` foreground) events do not reach our hook,
+    /// so detection is paused; on unlock both hook and pacer are refreshed.
     pub(super) fn check_hook_and_session_health(&mut self) {
         // Cached foreground resolution: reuses the last app while the
         // foreground HWND is unchanged, so tray-only does not pay the full
@@ -96,7 +173,6 @@ impl Runtime {
         // changes the foreground HWND (or yields 0) and resolves immediately.
         self.refresh_foreground_if_stale();
         let locked = self.foreground_locked;
-        let fg_elevated = self.foreground_elevated;
         if locked != self.session_locked {
             self.session_locked = locked;
             if locked {
@@ -139,6 +215,24 @@ impl Runtime {
                 self.hook_stall_checks = 0;
             }
         }
+        // Physical-input liveness check (no synthetic probe): Raw Input keeps
+        // arriving even if the OS silently removed WH_MOUSE_LL. A one-tick
+        // mismatch is only "suspect" because the Raw Input event and the hook
+        // callback for it are delivered independently; reinstall only when the
+        // next tick still sees no hook callback.
+        let raw = platform::raw_mouse_activity_count();
+        match self.raw_hook_liveness.observe(raw, count) {
+            RawHookStatus::Healthy | RawHookStatus::Suspect => {}
+            RawHookStatus::Reinstall => {
+                if self.hook_last_reinstall.elapsed() >= HOOK_REINSTALL_COOLDOWN {
+                    self.paths.log(&format!(
+                        "hook health: physical mouse input was observed but hook_event_count stayed {count}; reinstalling hook"
+                    ));
+                    self.install_hook("stalled");
+                    return;
+                }
+            }
+        }
         // Slow-callback telemetry (target resolution + callback > 50 ms).
         let slow = platform::hook_slow_callback_count();
         if slow != self.last_slow_hook_count {
@@ -155,36 +249,6 @@ impl Runtime {
             self.paths
                 .log(&format!("hook health: new max callback time {max_ms} ms"));
         }
-        // Liveness probe without cursor movement: while idle, send a zero
-        // delta marker wheel and check the hook's activity counter advanced.
-        // If the hook was silently removed, SendInput passes the zero wheel to
-        // the target harmlessly but the counter stays put.
-        let now = Instant::now();
-        if count != self.last_hook_activity_count {
-            self.last_hook_activity_count = count;
-            self.last_hook_activity_at = now;
-        } else if !fg_elevated
-            && now.duration_since(self.last_hook_activity_at) >= HOOK_ALIVE_PROBE_IDLE
-            && now.duration_since(self.last_hook_alive_probe) >= HOOK_ALIVE_PROBE_INTERVAL
-        {
-            self.last_hook_alive_probe = now;
-            if platform::probe_mouse_hook_alive() {
-                self.hook_alive_failures = 0;
-            } else {
-                // False can also mean the synthetic wheel was UIPI-blocked or
-                // swallowed by the foreground app; require two consecutive
-                // misses before reinstalling.
-                self.hook_alive_failures = self.hook_alive_failures.saturating_add(1);
-                if self.hook_alive_failures >= 2
-                    && self.hook_last_reinstall.elapsed() >= HOOK_REINSTALL_COOLDOWN
-                {
-                    self.paths.log(
-                        "hook health: liveness probe got no hook event twice; reinstalling hook",
-                    );
-                    self.install_hook("liveness");
-                }
-            }
-        }
     }
 
     /// Reinstall the hook and restart the pacer after session unlock / system
@@ -200,10 +264,10 @@ impl Runtime {
         }
         self.last_hook_event_count = platform::hook_event_count();
         self.last_cursor_pos = platform::cursor_position();
-        self.last_hook_activity_count = self.last_hook_event_count;
-        self.last_hook_activity_at = Instant::now();
-        self.last_hook_alive_probe = Instant::now();
-        self.hook_alive_failures = 0;
+        self.raw_hook_liveness.reset(
+            platform::raw_mouse_activity_count(),
+            self.last_hook_event_count,
+        );
         self.hook_stall_checks = 0;
         self.last_display_check = Instant::now();
     }

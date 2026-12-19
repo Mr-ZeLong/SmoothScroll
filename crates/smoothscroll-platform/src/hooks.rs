@@ -20,18 +20,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    PostMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WINDOW_EX_STYLE,
-    WM_INPUT, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPED,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetMessageW, GetSystemMetrics, PostMessageW, PostThreadMessageW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG,
+    MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    WH_MOUSE_LL, WINDOW_EX_STYLE, WM_INPUT, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+    WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use crate::util::{init_dpi_awareness, register_window_class, wide};
@@ -46,10 +49,12 @@ static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Process-wide count of low-level mouse hook callbacks. Incremented for every
 /// invocation (all mouse events — wheel or not, injected or physical, our
-/// `WHEEL_MARKER` frames or foreign) *before* any filtering/fast-path work, so
-/// the runtime can detect a hook the OS silently removed ("cursor moved but
-/// count unchanged") and reinstall it. Wraps only after 2^64 events; reset only
-/// by process restart (it is not per-hook and is not cleared on reinstall).
+/// `WHEEL_MARKER` frames or probe moves, or foreign) *before* any
+/// filtering/fast-path work, so the runtime can detect a hook the OS silently
+/// removed (physical Raw Input activity that never reaches this counter, or
+/// cursor movement with an unchanged counter) and reinstall it. Wraps only
+/// after 2^64 events; reset only by process restart (it is not per-hook and is
+/// not cleared on reinstall).
 static HOOK_EVENT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Callback-latency telemetry (threshold 50 ms): number of hook callbacks whose
@@ -60,13 +65,9 @@ const SLOW_CALLBACK_MS: u32 = 50;
 static HOOK_SLOW_CALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
 static HOOK_MAX_CALLBACK_MS: AtomicU32 = AtomicU32::new(0);
 
-/// How long `probe_mouse_hook_alive` waits in total for its marker wheel(s) to
-/// show up in [`HOOK_EVENT_COUNT`].
+/// How long `probe_mouse_hook_alive` waits for its marker move to show up in
+/// [`HOOK_EVENT_COUNT`].
 const PROBE_ROUNDTRIP_TIMEOUT_MS: u64 = 250;
-/// How long the harmless zero-delta attempt is given before falling back to the
-/// minimal +/-1 marker pair (current Windows builds drop zero-delta wheel input
-/// before WH_MOUSE_LL; see `probe_mouse_hook_alive`).
-const PROBE_ZERO_DELTA_WAIT_MS: u64 = 50;
 
 struct ActiveGuard;
 impl Drop for ActiveGuard {
@@ -145,6 +146,20 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         return pass_through();
     }
     let msg = (wparam.0 & 0xFFFF) as u32;
+    if msg == WM_MOUSEMOVE {
+        // SAFETY: for WH_MOUSE_LL with code >= 0, lparam points to a valid
+        // MSLLHOOKSTRUCT valid for the duration of the callback.
+        let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        let injected = (info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0;
+        if injected && info.dwExtraInfo == WHEEL_MARKER {
+            // Same-position marker move from `probe_mouse_hook_alive`: swallow
+            // it so no window receives even a zero-displacement WM_MOUSEMOVE.
+            // The event was already counted in HOOK_EVENT_COUNT above, so the
+            // diagnostic probe and hook-health checks still see the roundtrip.
+            return LRESULT(1);
+        }
+        return pass_through();
+    }
     if msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL {
         return pass_through();
     }
@@ -262,46 +277,103 @@ fn wait_event_count_change(baseline: u64, deadline: Instant) -> bool {
     }
 }
 
-/// Inject a marker wheel at the cursor and report whether the low-level hook
-/// saw it, i.e. whether the hook is alive.
+/// Map a physical desktop pixel to the `SendInput` normalized absolute
+/// coordinate for the virtual desktop (`MOUSEEVENTF_VIRTUALDESK`).
 ///
-/// Preferred frame: a **zero-delta** vertical wheel carrying [`WHEEL_MARKER`]
-/// (marker fast path, no target resolution; the runtime passes it through; the
-/// window under the cursor receives a harmless `WM_MOUSEWHEEL` with delta 0).
-/// Current Windows builds do not deliver zero-delta wheel input to
-/// `WH_MOUSE_LL` at all (`SendInput` still reports success), so if the
-/// zero-delta attempt is not observed within [`PROBE_ZERO_DELTA_WAIT_MS`] the
-/// probe falls back to a minimal marker pair: delta `+1` then `-1` (each
-/// 1/120 notch, net wheel travel zero). Apps that honour sub-notch deltas get
-/// `+1` then `-1`; apps that require a full notch ignore/accumulate them. Both
-/// frames take the marker fast path (no target/device/modifier work) and are
-/// passed through by the runtime.
+/// Ceiling division (never below the exact position) makes the OS's inverse
+/// mapping land back on the same pixel whether it truncates or rounds; the
+/// trade-off is at most one 1/65535 step of upward bias, i.e. a small fraction
+/// of a pixel. Clamped to `0..=65535`; a 1-pixel or degenerate span maps to 0.
+fn absolute_virtual_desktop_coords(
+    x: i32,
+    y: i32,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32) {
+    fn axis(value: i32, origin: i32, span: i32) -> i32 {
+        if span <= 1 || value <= origin {
+            return 0;
+        }
+        if value >= origin + span - 1 {
+            return 65535;
+        }
+        let offset = i64::from(value - origin);
+        let denom = i64::from(span - 1);
+        ((offset * 65535 + denom - 1) / denom) as i32
+    }
+    (axis(x, left, width), axis(y, top, height))
+}
+
+/// Inject a **same-position** marker mouse move: an absolute move to the
+/// current cursor position carrying [`WHEEL_MARKER`].
 ///
-/// Returns `true` iff [`hook_event_count`] advances within
-/// [`PROBE_ROUNDTRIP_TIMEOUT_MS`]; `false` when the hook is gone/removed or when
-/// `SendInput` itself was blocked (e.g. an elevated foreground window / UIPI),
-/// so callers should only treat repeated `false` as unhealthy.
+/// `SendInput` moves to the same pixel, so the cursor does not move and Windows
+/// does not deliver a `WM_MOUSEMOVE` to the window under the cursor; the
+/// low-level hook still receives and counts the event, then swallows it on the
+/// marker fast path (see `mouse_hook_proc`). A zero-delta relative move or
+/// zero-delta wheel is dropped before `WH_MOUSE_LL` on current Windows builds,
+/// which is why this uses an absolute same-position move.
+///
+/// Returns true when `SendInput` inserted exactly one event.
+fn emit_probe_move() -> bool {
+    let mut pt = POINT::default();
+    // SAFETY: plain Win32 queries with valid out-pointers / metric indices.
+    let (left, top, width, height) = unsafe {
+        if GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    let (nx, ny) = absolute_virtual_desktop_coords(pt.x, pt.y, left, top, width, height);
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: nx,
+                dy: ny,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dwExtraInfo: WHEEL_MARKER,
+            },
+        },
+    };
+    // SAFETY: one fully initialised INPUT (CBUFFER size passed explicitly);
+    // SendInput only reads the slice.
+    let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+    sent == 1
+}
+
+/// Diagnostic round-trip liveness probe for the low-level mouse hook: injects
+/// one same-position marker mouse move ([`emit_probe_move`]) and reports
+/// whether [`hook_event_count`] advances within
+/// [`PROBE_ROUNDTRIP_TIMEOUT_MS`].
+///
+/// This helper is for the platform probe/tests only. The runtime does **not**
+/// call it: synthetic input resets the Windows idle timer (so a periodic probe
+/// would keep the machine awake), and older wheel-based versions were visible
+/// to apps (fullscreen video players map wheel to volume). Runtime hook
+/// liveness uses physical Raw Input activity vs [`hook_event_count`] instead
+/// (`raw_mouse_activity_count`), so nothing is injected while idle.
+///
+/// Returns `false` when the hook is gone/removed or when `SendInput` itself was
+/// blocked (e.g. an elevated foreground window / UIPI).
 pub fn probe_mouse_hook_alive() -> bool {
-    let start = Instant::now();
-    let deadline = start + Duration::from_millis(PROBE_ROUNDTRIP_TIMEOUT_MS);
-
-    // 1) Zero-delta marker wheel (harmless; delivered on some builds/drivers).
-    let before_zero = hook_event_count();
-    if emit_wheel(Axis::Vertical, 0) {
-        let zero_deadline = (start + Duration::from_millis(PROBE_ZERO_DELTA_WAIT_MS)).min(deadline);
-        if wait_event_count_change(before_zero, zero_deadline) {
-            return true;
-        }
+    let before = hook_event_count();
+    if !emit_probe_move() {
+        return false;
     }
-
-    // 2) Minimal +/-1 marker pair: net zero wheel travel, observable delivery.
-    let before_pair = hook_event_count();
-    if emit_wheel(Axis::Vertical, 1) && emit_wheel(Axis::Vertical, -1) {
-        if wait_event_count_change(before_pair, deadline) {
-            return true;
-        }
-    }
-    false
+    wait_event_count_change(
+        before,
+        Instant::now() + Duration::from_millis(PROBE_ROUNDTRIP_TIMEOUT_MS),
+    )
 }
 
 fn run_hook_thread<F>(on_event: F, ready_tx: mpsc::Sender<Result<u32, String>>)
@@ -552,5 +624,86 @@ pub fn emit_wheel_post(hwnd: isize, axis: Axis, delta: i32) -> bool {
             LPARAM(lparam),
         )
         .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::absolute_virtual_desktop_coords;
+
+    /// The probe move must land on the exact same pixel: ceiling-normalised
+    /// coordinates survive either a truncating or a rounding inverse mapping
+    /// on the virtual desktop (including monitors with negative origins).
+    #[test]
+    fn probe_move_coordinates_round_trip_to_same_pixel() {
+        let layouts = [
+            (0, 0, 3840, 2160),
+            (0, 0, 2194, 1234),
+            (-1920, 0, 5760, 2160),
+            (0, -1080, 3840, 3240),
+            (-1280, -200, 5120, 1440),
+        ];
+        for (left, top, width, height) in layouts {
+            let xs = [
+                left,
+                left + 1,
+                left + width / 2,
+                left + width - 2,
+                left + width - 1,
+            ];
+            let ys = [
+                top,
+                top + 1,
+                top + height / 2,
+                top + height - 2,
+                top + height - 1,
+            ];
+            for (i, &x) in xs.iter().enumerate() {
+                let y = ys[i];
+                let (nx, ny) = absolute_virtual_desktop_coords(x, y, left, top, width, height);
+                assert!((0..=65535).contains(&nx));
+                assert!((0..=65535).contains(&ny));
+                // Truncating and rounding inverse mappings must both hit the
+                // original pixel (never one below/above).
+                let trunc_x = left + (i64::from(nx) * i64::from(width - 1) / 65535) as i32;
+                let round_x =
+                    left + (f64::from(nx) * f64::from(width - 1) / 65535.0).round() as i32;
+                let trunc_y = top + (i64::from(ny) * i64::from(height - 1) / 65535) as i32;
+                let round_y =
+                    top + (f64::from(ny) * f64::from(height - 1) / 65535.0).round() as i32;
+                assert_eq!(trunc_x, x, "trunc x layout={left},{top},{width},{height}");
+                assert_eq!(round_x, x, "round x layout={left},{top},{width},{height}");
+                assert_eq!(trunc_y, y, "trunc y layout={left},{top},{width},{height}");
+                assert_eq!(round_y, y, "round y layout={left},{top},{width},{height}");
+            }
+            // Exact endpoints and a 1-pixel/degenerate span.
+            assert_eq!(
+                absolute_virtual_desktop_coords(left, top, left, top, width, height),
+                (0, 0)
+            );
+            assert_eq!(
+                absolute_virtual_desktop_coords(
+                    left + width - 1,
+                    top + height - 1,
+                    left,
+                    top,
+                    width,
+                    height
+                ),
+                (65535, 65535)
+            );
+        }
+        assert_eq!(
+            absolute_virtual_desktop_coords(10, 20, 10, 20, 1, 1),
+            (0, 0)
+        );
+        assert_eq!(
+            absolute_virtual_desktop_coords(-5, -5, 0, 0, 100, 100),
+            (0, 0)
+        );
+        assert_eq!(
+            absolute_virtual_desktop_coords(200, 200, 0, 0, 100, 100),
+            (65535, 65535)
+        );
     }
 }

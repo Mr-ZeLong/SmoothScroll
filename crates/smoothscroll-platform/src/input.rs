@@ -125,8 +125,26 @@ static LAST_DEVICE_SEED: Mutex<LastDevice> = Mutex::new(LastDevice {
 /// tagged with an older generation are cleared on the next access.
 static DEVICE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Process-wide count of physical mouse Raw Input events (`RIM_TYPEMOUSE` with
+/// a real device handle): movement, buttons and wheel. Injected input
+/// (`SendInput`) carries a NULL `hDevice` and is ignored before this counter;
+/// touchpad HID contact reports are a separate `RIM_TYPEHID` stream and are
+/// not counted here.
+///
+/// Raw Input reaches our hidden window independently of `WH_MOUSE_LL`, so the
+/// runtime compares this counter with `hook_event_count`: a physical mouse
+/// event that advances Raw Input but never reaches the low-level hook means
+/// the OS silently removed the hook. No synthetic input is injected.
+static RAW_MOUSE_ACTIVITY: AtomicU64 = AtomicU64::new(0);
+
 fn device_generation() -> u64 {
     DEVICE_GENERATION.load(Ordering::Acquire)
+}
+
+/// Monotonic count of physical mouse Raw Input events (see
+/// [`RAW_MOUSE_ACTIVITY`]).
+pub(crate) fn raw_mouse_activity_count() -> u64 {
+    RAW_MOUSE_ACTIVITY.load(Ordering::Relaxed)
 }
 
 fn bump_device_generation() {
@@ -645,6 +663,11 @@ pub(crate) fn note_raw_input(lparam: LPARAM) {
             set_last(Some(touchpad_key), true);
         }
     } else if header.dwType == RIM_TYPEMOUSE.0 {
+        // Physical mouse activity (movement/buttons/wheel). Counted here,
+        // before any device-cache work, so the runtime can detect a silently
+        // removed low-level hook from real user input without injecting a
+        // probe wheel or move.
+        RAW_MOUSE_ACTIVITY.fetch_add(1, Ordering::Relaxed);
         let (key, touchpad) = cached_mouse_device(hdevice);
         set_last(key, touchpad);
     }

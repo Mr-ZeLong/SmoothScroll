@@ -1,6 +1,6 @@
 //! Unit tests for the runtime module (moved from the former inline test module).
 
-use super::health::{foreground_cache_fresh, is_own_window_pid};
+use super::health::{foreground_cache_fresh, is_own_window_pid, RawHookStatus, RawHookTracker};
 use super::settings::{persist_stats_if_changed, publish_routing_snapshot};
 use super::snapshot::snapshot_unchanged;
 use super::wake::{next_loop_wait_ms, LoopWaitInputs};
@@ -17,6 +17,35 @@ fn own_window_pid_covers_runtime_and_ui_child() {
     assert!(!is_own_window_pid(30, 10, 20));
     // A zero UI-child PID must never make PID 0 / unknown match.
     assert!(!is_own_window_pid(0, 10, 0));
+}
+
+#[test]
+fn raw_hook_tracker_reinstalls_only_after_confirmed_raw_only_activity() {
+    // Idle: neither counter advances -> healthy, no synthetic probe needed.
+    let mut tracker = RawHookTracker::new(10, 20);
+    assert_eq!(tracker.observe(10, 20), RawHookStatus::Healthy);
+    // Normal physical mouse input: Raw Input and hook callbacks advance
+    // together (movement, buttons or wheel).
+    assert_eq!(tracker.observe(14, 24), RawHookStatus::Healthy);
+    // Raw Input arrives one tick before the hook callback for the same event:
+    // suspect only, never an immediate reinstall (ordering race).
+    assert_eq!(tracker.observe(16, 24), RawHookStatus::Suspect);
+    assert_eq!(tracker.observe(16, 25), RawHookStatus::Healthy);
+    // Raw Input advances and the hook count never catches up: reinstall on the
+    // confirmed second tick. This covers a single physical wheel event that
+    // moved no cursor while the hook was already gone.
+    assert_eq!(tracker.observe(17, 25), RawHookStatus::Suspect);
+    assert_eq!(tracker.observe(17, 25), RawHookStatus::Reinstall);
+    // After a reinstall the tracker re-baselines on both counters.
+    tracker.reset(30, 40);
+    assert_eq!(tracker.observe(30, 40), RawHookStatus::Healthy);
+    // Hook-only activity (own injected marker frames, foreign injected input)
+    // does not advance Raw Input, and is healthy: injected output can never
+    // mask or fake a physical-input liveness signal.
+    assert_eq!(tracker.observe(30, 44), RawHookStatus::Healthy);
+    // Multiple raw-only ticks in a row: suspect, then reinstall.
+    assert_eq!(tracker.observe(31, 44), RawHookStatus::Suspect);
+    assert_eq!(tracker.observe(32, 44), RawHookStatus::Reinstall);
 }
 
 #[test]

@@ -17,6 +17,14 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    // Reproducible PE: drop the link-time timestamp on GNU and use /Brepro on
+    // MSVC so two builds of the same tree produce identical bytes (matching
+    // SHA-256 checksums in scripts/READMEs).
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/Brepro");
+    } else {
+        println!("cargo:rustc-link-arg-bins=-Wl,--no-insert-timestamp");
+    }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let assets = manifest_dir.join("../../assets");

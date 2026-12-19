@@ -56,11 +56,20 @@ async function fetchIcon(collection, slug, outName) {
 }
 
 async function main() {
+  // The 17 SVGs are checked into git; only hit iconify.design when an icon is
+  // missing (or when explicitly forced), so landing builds are hermetic and
+  // offline/CI network flakes cannot break them.
+  const force = process.argv.includes('--force') || process.env.FORCE_BRAND_ICONS === '1'
   if (!existsSync(OUT_DIR)) {
     await mkdir(OUT_DIR, { recursive: true })
   }
-  console.log(`Fetching ${ICONS.length} brand icons to ${OUT_DIR}`)
+  console.log(`Brand icons -> ${OUT_DIR}${force ? ' (forced refresh)' : ''}`)
   for (const { slug, name } of ICONS) {
+    const outPath = join(OUT_DIR, `${name}.svg`)
+    if (!force && existsSync(outPath)) {
+      console.log(`  ${name}.svg (cached)`)
+      continue
+    }
     const collection = COLLECTIONS[slug]
     await fetchIcon(collection, slug, name)
   }

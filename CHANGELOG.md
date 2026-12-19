@@ -39,8 +39,9 @@ Tauri history.
 - Local verification baseline (`cargo fmt --check`, core 101 tests + 174
   vectors + clippy, platform 24 tests (9 pure also on Linux), app 118 tests,
   54-check platform probe)
-  and a `v2.0.0` tag (pushed to origin). No GitHub CI / release automation is
-  used.
+  and a `v2.0.0` tag (pushed to origin) plus a GitHub Release carrying only
+  the portable `smoothscroll-native.exe` (SHA-256 `efedfb77…b9d236c`). No
+  GitHub CI / release automation is used.
 - Windows PE resources via `crates/smoothscroll-app/build.rs` (windres for
   GNU, auto-detected `rc.exe` for MSVC): multi-size app icon (`app.ico`,
   generated from the RGBA assets by `scripts/gen-app-ico.py`), VERSIONINFO

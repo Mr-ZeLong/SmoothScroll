@@ -178,9 +178,12 @@ the Engine V3 motion engine is preserved.
 
 ## Install / upgrade
 
-This is a local-first build: there is no CI or auto-publish; the executable is
-cross-built in WSL with the bundled toolchain and copied to the Windows
-machine. No installer/UAC prompt is needed.
+Prebuilt release: download the single portable `smoothscroll-native.exe` from
+[GitHub Releases](https://github.com/Mr-ZeLong/SmoothScroll/releases/tag/v2.0.0)
+(Windows 10/11 x64; SHA-256 is in the release notes). There is no installer,
+no CI/auto-publish and no auto-updater: releases are built locally in WSL with
+the bundled toolchain, and the executable imports only stock Windows system
+DLLs — the `.exe` is all you need. No installer/UAC prompt is needed.
 
 1. Exit SmoothScroll from its tray menu.
 2. Copy `smoothscroll-native.exe` to `E:\SmoothScrollRust\smoothscroll-native.exe`

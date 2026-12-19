@@ -29,8 +29,9 @@ the Engine V3 motion engine is preserved.
   tracking, atomic `SendInput` wheel injection with a self-event marker,
   `Shell_NotifyIcon` tray icon, `RegisterHotKey` global hotkey, timer /
   `DwmFlush` pacer that is **idle-gated** (no `DwmFlush` or timer wakeups at
-  all while no motion is active), per-process `WM_MOUSEWHEEL` target
-  resolution.
+  all while no motion is active) with a bounded 2 s stop, per-process
+  `WM_MOUSEWHEEL` target resolution, and a fast path that skips target/device
+  work for our own injected frames.
 - **Lazy UI child process** — settings and the tray quick panel are rendered by
   an `egui`/`eframe` (glow) child process spawned on demand and reaped when
   closed. The runtime and UI exchange settings and status through atomic JSON
@@ -54,7 +55,17 @@ the Engine V3 motion engine is preserved.
   [docs/research/xiaomi-feel.md](docs/research/xiaomi-feel.md).
 - **v1.41 config compatibility** — same `%APPDATA%\SmoothScroll\SmoothScroll\config`
   layout, schema v3, unknown fields preserved, corrupt-file backup + write
-  lock, newer-schema read-only lock, atomic saves, daily stats, logs.
+  lock, newer-schema read-only lock, atomic unique-temp saves, daily stats,
+  and a size-rotated log (4 MiB × 3). Per-wheel tracing is opt-in via
+  `SMOOTHSCROLL_TRACE=1`; `motion done`/lifecycle lines stay on.
+- **Reliability hardening (2026-12-19 audit)** — found and fixed the idle
+  `DwmFlush` system-freeze cause plus edge bugs: Adaptive/Physics states that
+  could leave motion pending forever, Physics ignoring `< 1` speed/scale
+  factors, missing per-frame clamp, profile direction/horizontal overlays,
+  unreachable Ctrl quick-scroll, UI child counted as a target app, settings
+  save races/backoff, stats reset from the UI child, and more. Remaining
+  known risks are documented in
+  [docs/research/audit-2026-12-19.md](docs/research/audit-2026-12-19.md).
 - **Engine V3** — Legacy/Pulse/Physics/Adaptive motion modes, Fine/Legacy/V3
   precision, responsive reversal, coast brake, detent cadence, flick momentum,
   compositor/VSync pacing, safety mode (`suspend_v3_motion`), high-res
@@ -97,7 +108,8 @@ Cross-build from WSL2 (Ubuntu) with the bundled toolchain (see
 source scripts/windows-env.sh
 cargo build --release
 # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
-cargo test -p smoothscroll-core          # 55 unit tests + 174 golden vectors (native Linux)
+cargo test -p smoothscroll-core          # 75 unit tests + 174 golden vectors (native Linux)
+cargo test -p smoothscroll-app           # 23 app unit tests (Windows)
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
 ```
 
@@ -128,6 +140,11 @@ and can be overridden with `--config-dir <path>`. Useful flags: `--minimized`,
   default is `144 px / 260 ms / Physics / Fine / accel 4`.
 - [docs/evidence/platform-probe.log](docs/evidence/platform-probe.log) — 38/38
   platform self-test checks (release build on Windows 11).
+- [docs/research/audit-2026-12-19.md](docs/research/audit-2026-12-19.md) —
+  full project hazard audit: root cause of the system-wide freeze, fixed
+  findings, and remaining known risks; pacer/live evidence in
+  [docs/evidence/pacer-gate-probe.log](docs/evidence/pacer-gate-probe.log) and
+  `docs/evidence/audit-*.log`.
 
 ## Upstream project
 

@@ -10,8 +10,9 @@
 //!   * hotkey: register, in-use error, invalid error, swap, real key injection
 //!   * `emit_wheel_post` delivered to a probe-owned window (wparam/lparam)
 //!   * low-level hook: install, `emit_wheel` vertical (+120/-120) and horizontal
-//!     (-120), verify injected/extra_info/delta/axis, swallow return path,
-//!     stop latency and re-install
+//!     (-120), verify injected/extra_info/delta/axis and that our own marker
+//!     frames skip target/device resolution, swallow return path, stop latency
+//!     and re-install
 //!
 //! Output goes to stdout and, with `--log <path>`, to a UTF-8 file (avoids
 //! console-codepage issues when launched from WSL). Exit code 0 = all checks
@@ -34,8 +35,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT,
+    GetDoubleClickTime, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -76,11 +77,12 @@ impl Logger {
 struct Checks {
     passed: usize,
     failed: usize,
+    skipped: usize,
 }
 
 impl Checks {
     fn new() -> Self {
-        Self { passed: 0, failed: 0 }
+        Self { passed: 0, failed: 0, skipped: 0 }
     }
     fn check(&mut self, log: &mut Logger, name: &str, ok: bool, detail: impl AsRef<str>) -> bool {
         if ok {
@@ -91,6 +93,12 @@ impl Checks {
             log.line(format!("[FAIL] {name} — {}", detail.as_ref()));
         }
         ok
+    }
+    /// Record a check that cannot be evaluated in this environment (e.g. DWM
+    /// composition cadence while the desktop is locked/idle). Does not fail the run.
+    fn skip(&mut self, log: &mut Logger, name: &str, detail: impl AsRef<str>) {
+        self.skipped += 1;
+        log.line(format!("[SKIP] {name} — {}", detail.as_ref()));
     }
 }
 
@@ -439,18 +447,22 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
         };
     };
 
-    // Single click: expected only after the 250 ms timer (not before).
+    // Single click: expected only after the system double-click time (+margin),
+    // never before it.
+    let dct_ms = unsafe { GetDoubleClickTime() };
     post_cb(WM_LBUTTONDOWN);
     post_cb(WM_LBUTTONUP);
     let single_start = Instant::now();
     let early = rx.recv_timeout(Duration::from_millis(120)).ok();
-    let click = rx.recv_timeout(Duration::from_millis(600)).ok();
+    let click = rx.recv_timeout(Duration::from_millis(2600)).ok();
     let single_ms = single_start.elapsed().as_millis();
     checks.check(
         log,
-        "tray left click delayed ~250ms",
-        early.is_none() && click == Some(platform::TrayEvent::LeftClick) && (220..=900).contains(&single_ms),
-        format!("early={early:?} event={click:?} elapsed={single_ms}ms"),
+        "tray left click delayed by system double-click time",
+        early.is_none()
+            && click == Some(platform::TrayEvent::LeftClick)
+            && (200..=2800).contains(&single_ms),
+        format!("dct={dct_ms}ms early={early:?} event={click:?} elapsed={single_ms}ms"),
     );
 
     // Double click: WM_LBUTTONDBLCLK cancels the pending single click, trailing
@@ -466,6 +478,30 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
         "tray double click (no stray single click)",
         dbl == Some(platform::TrayEvent::LeftDoubleClick) && stray.is_none(),
         format!("event={dbl:?} stray_after_450ms={stray:?}"),
+    );
+
+    // Slow double click: the second click lands after the old hardcoded 250 ms
+    // window but still inside the system double-click time. Must emit only
+    // LeftDoubleClick (no stray LeftClick toggling smoothing first).
+    let second_delay_ms = if dct_ms >= 320 {
+        dct_ms.saturating_sub(150)
+    } else {
+        (dct_ms / 2).max(60)
+    };
+    post_cb(WM_LBUTTONDOWN);
+    post_cb(WM_LBUTTONUP);
+    thread::sleep(Duration::from_millis(second_delay_ms as u64));
+    post_cb(WM_LBUTTONDBLCLK);
+    post_cb(WM_LBUTTONUP);
+    let slow_first = rx.recv_timeout(Duration::from_millis(1500)).ok();
+    let slow_stray = rx.recv_timeout(Duration::from_millis(450)).ok();
+    checks.check(
+        log,
+        "tray slow double click (>250ms, within system DCT) no stray single click",
+        slow_first == Some(platform::TrayEvent::LeftDoubleClick) && slow_stray.is_none(),
+        format!(
+            "dct={dct_ms}ms second_click_at={second_delay_ms}ms first={slow_first:?} stray_after_450ms={slow_stray:?}"
+        ),
     );
 
     // Right click: cursor position captured at event time.
@@ -760,6 +796,12 @@ fn probe_hotkey(log: &mut Logger, checks: &mut Checks) {
 fn probe_pacer(log: &mut Logger, checks: &mut Checks) {
     log.section("pacer");
     let primary_hz = platform::primary_refresh_hz();
+    let dwm_avg_ms = dwm_flush_avg_ms();
+    let compositor_throttled = dwm_avg_ms.map(|ms| ms > 40.0).unwrap_or(false);
+    log.line(format!(
+        "pacer: DwmFlush sample avg={:.1}ms compositor_throttled={compositor_throttled} (an active desktop composes at 1 frame; a locked/idle desktop throttles DwmFlush to hundreds of ms)",
+        dwm_avg_ms.unwrap_or(-1.0)
+    ));
     let cases: [(&str, platform::PacerMode, u32); 2] = [
         ("timer", platform::PacerMode::Timer, 60),
         ("compositor", platform::PacerMode::Compositor, primary_hz),
@@ -777,6 +819,18 @@ fn probe_pacer(log: &mut Logger, checks: &mut Checks) {
         let stop_start = Instant::now();
         pacer.stop();
         let stop_ms = stop_start.elapsed().as_millis();
+        if mode == platform::PacerMode::Compositor && compositor_throttled {
+            checks.skip(
+                log,
+                &format!("pacer {label} mode"),
+                format!(
+                    "DWM composition throttled (DwmFlush avg {:.0}ms; desktop locked/idle/display off): cadence check skipped; observed ticks={count} in {:.0}ms, stop={stop_ms}ms",
+                    dwm_avg_ms.unwrap_or(0.0),
+                    elapsed * 1000.0
+                ),
+            );
+            continue;
+        }
         let rate = if elapsed > 0.0 { count as f64 / elapsed } else { 0.0 };
         let ratio = if hz > 0 { rate / hz as f64 } else { 0.0 };
         let expected = (hz as f64 * elapsed).round() as u32;
@@ -795,11 +849,26 @@ fn probe_pacer(log: &mut Logger, checks: &mut Checks) {
 fn probe_pacer_gate(log: &mut Logger, checks: &mut Checks) {
     log.section("pacer idle gate");
     let primary_hz = platform::primary_refresh_hz();
+    let dwm_avg_ms = dwm_flush_avg_ms();
+    let compositor_throttled = dwm_avg_ms.map(|ms| ms > 40.0).unwrap_or(false);
+    log.line(format!(
+        "pacer gate: DwmFlush sample avg={:.1}ms compositor_throttled={compositor_throttled}",
+        dwm_avg_ms.unwrap_or(-1.0)
+    ));
     let cases: [(&str, platform::PacerMode, u32); 2] = [
         ("compositor", platform::PacerMode::Compositor, primary_hz),
         ("timer", platform::PacerMode::Timer, 60),
     ];
     for (label, mode, hz) in cases {
+        // When DWM composition is throttled (locked/idle desktop), the
+        // compositor pacer can only tick at DWM's throttled cadence. Still
+        // verify the gate invariants (idle quiet, wake produces ticks, goes
+        // quiet after active=false, stop is prompt/bounded), but allow a
+        // longer active window and fewer ticks.
+        let throttled = mode == platform::PacerMode::Compositor && compositor_throttled;
+        let active_wait_ms: u64 = if throttled { 1200 } else { 350 };
+        let min_active_ticks: u32 = if throttled { 2 } else { 3 };
+        let stop_limit_ms: u128 = if throttled { 2600 } else { 100 };
         let active = Arc::new(AtomicBool::new(false));
         let Some(wake) = platform::PacerWake::new() else {
             checks.check(log, &format!("pacer gate {label} wake event"), false, "PacerWake::new failed".to_owned());
@@ -810,13 +879,14 @@ fn probe_pacer_gate(log: &mut Logger, checks: &mut Checks) {
         let pacer = platform::spawn_pacer(mode, hz, Some(active.clone()), Some(wake.clone()), move || {
             ticks_cb.fetch_add(1, Ordering::Relaxed);
         });
+        let started = pacer.is_running();
         // Idle: nothing should tick (no DwmFlush / timer wakeups).
         thread::sleep(Duration::from_millis(350));
         let idle_ticks = ticks.load(Ordering::Relaxed);
         // Start motion: signal active + wake; the pacer should run at ~hz.
         active.store(true, Ordering::Release);
         wake.signal();
-        thread::sleep(Duration::from_millis(350));
+        thread::sleep(Duration::from_millis(active_wait_ms));
         let active_ticks = ticks.load(Ordering::Relaxed);
         // Stop motion: the pacer should go quiet again after at most one frame.
         active.store(false, Ordering::Release);
@@ -830,15 +900,38 @@ fn probe_pacer_gate(log: &mut Logger, checks: &mut Checks) {
         checks.check(
             log,
             &format!("pacer gate {label}: idle quiet, wake runs, stops quiet"),
-            idle_ticks == 0
-                && active_ticks >= 3
+            started
+                && idle_ticks == 0
+                && active_ticks >= min_active_ticks
                 && late == after_stop
-                && stop_ms < 100,
+                && stop_ms < stop_limit_ms,
             format!(
-                "hz={hz} idle_ticks={idle_ticks} active_ticks={active_ticks} after_stop={after_stop} late={late} stop={stop_ms}ms"
+                "hz={hz} started={started} throttled={throttled} idle_ticks={idle_ticks} active_ticks={active_ticks} (min {min_active_ticks}, active_wait={active_wait_ms}ms) after_stop={after_stop} late={late} stop={stop_ms}ms (limit {stop_limit_ms}ms)"
             ),
         );
     }
+}
+
+/// Average `DwmFlush` latency over a few samples.
+///
+/// On an active/unlocked desktop DWM composes at the display refresh, so a call
+/// blocks for one frame (~6-17 ms). When the desktop is locked, the display is
+/// off or the session is idle/throttled, DWM may stop composing and each call
+/// can block for hundreds of milliseconds (measured ~264 ms on the lock screen).
+/// The compositor cadence checks are only meaningful in the former state; the
+/// idle-gate invariants are still checked in both (with relaxed tick counts).
+fn dwm_flush_avg_ms() -> Option<f64> {
+    const SAMPLES: u32 = 4;
+    let mut total_us = 0u128;
+    for _ in 0..SAMPLES {
+        let start = Instant::now();
+        // SAFETY: DwmFlush takes no arguments; a failure (DWM unavailable) is
+        // logged via the caller-visible average and handled by the pacer's own
+        // compositor -> timer fallback.
+        let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
+        total_us += start.elapsed().as_micros();
+    }
+    Some(total_us as f64 / SAMPLES as f64 / 1000.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1107,15 +1200,19 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
                 && rec.extra_info == platform::WHEEL_MARKER
                 && rec.axis == Axis::Vertical
                 && rec.delta == 120
-                && rec.target_pid.is_some()
-                && rec.target_process.is_some()
                 && rec.time_ms > 0
+                // Fast path: our own marker frames skip target/device/modifier
+                // resolution on the hook thread.
+                && rec.target_pid.is_none()
+                && rec.target_process.is_none()
+                && rec.device_key.is_none()
+                && !rec.touchpad
         }
         None => false,
     };
     checks.check(
         log,
-        "emit_wheel(Vertical,+120) -> hook sees injected marker + target",
+        "emit_wheel(Vertical,+120) -> hook sees injected marker, target skipped",
         sent_v_up && ok_v_up,
         format!(
             "sendinput={sent_v_up} observed={} latency={latency_ms}ms detail={}",
@@ -1133,7 +1230,7 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
             && rec.extra_info == platform::WHEEL_MARKER
             && rec.axis == Axis::Vertical
             && rec.delta == -120
-            && rec.target_pid.is_some()
+            && rec.target_pid.is_none()
     );
     checks.check(
         log,
@@ -1155,7 +1252,7 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
             && rec.extra_info == platform::WHEEL_MARKER
             && rec.axis == Axis::Horizontal
             && rec.delta == -120
-            && rec.target_pid.is_some()
+            && rec.target_pid.is_none()
     );
     checks.check(
         log,
@@ -1217,8 +1314,29 @@ fn run(log: &mut Logger, pacer_only: bool) -> i32 {
         probe_pacer(log, &mut checks);
         probe_pacer_gate(log, &mut checks);
         log.section("summary");
-        log.line(format!("checks: {} passed, {} failed", checks.passed, checks.failed));
+        log.line(format!(
+            "checks: {} passed, {} failed, {} skipped",
+            checks.passed, checks.failed, checks.skipped
+        ));
         return if checks.failed == 0 { 0 } else { 1 };
+    }
+
+    // The full probe registers a tray host / global hotkeys and injects real
+    // input; running it while a SmoothScroll runtime is active would post
+    // OpenSettings/tray-callback messages to the live tray host (same window
+    // class) and synthesize keystrokes in the desktop. Refuse instead of
+    // disturbing the running app; `--pacer-only` stays live-safe.
+    if find_window(platform::TRAY_WINDOW_CLASS).is_some() {
+        let msg = format!(
+            "refusing to run the full probe: a SmoothScroll tray host ({}) is already running; \
+             stop it first or run with --pacer-only",
+            platform::TRAY_WINDOW_CLASS
+        );
+        log.line(&msg);
+        eprintln!("platform_probe: {msg}");
+        log.section("summary");
+        log.line("checks: 0 passed, 0 failed, 0 skipped (refused: live tray host present)");
+        return 2;
     }
 
     probe_env(log, &mut checks);
@@ -1233,7 +1351,10 @@ fn run(log: &mut Logger, pacer_only: bool) -> i32 {
     probe_hook_and_emit(log, &mut checks);
 
     log.section("summary");
-    log.line(format!("checks: {} passed, {} failed", checks.passed, checks.failed));
+    log.line(format!(
+        "checks: {} passed, {} failed, {} skipped",
+        checks.passed, checks.failed, checks.skipped
+    ));
     if checks.failed == 0 {
         0
     } else {

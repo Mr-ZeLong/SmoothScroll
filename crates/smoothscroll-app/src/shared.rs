@@ -76,17 +76,54 @@ impl RuntimeFile {
         let Ok(json) = serde_json::to_string(self) else {
             return false;
         };
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_err() {
+        crate::config::write_file_atomic(path, json.as_bytes()).is_ok()
+    }
+
+    pub fn read(path: &std::path::Path) -> Option<Self> {
+        let text = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+}
+
+/// Cross-process request written by the tray runtime when the UI child is
+/// already open (second launch, tray double-click or right-click). The child
+/// polls `ui-request.json` and feeds the request back into `Shared::request_ui`
+/// so the existing window can switch/focus instead of the request being dropped.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UiRequestFile {
+    Settings,
+    Tray {
+        cursor: (i32, i32),
+        work: (i32, i32, i32, i32),
+        dpi: u32,
+    },
+}
+
+impl UiRequestFile {
+    pub fn from_request(request: &UiRequest) -> Self {
+        match request {
+            UiRequest::ShowSettings => Self::Settings,
+            UiRequest::ShowTray { cursor, work, dpi } => Self::Tray {
+                cursor: *cursor,
+                work: *work,
+                dpi: *dpi,
+            },
+        }
+    }
+
+    pub fn into_request(self) -> UiRequest {
+        match self {
+            Self::Settings => UiRequest::ShowSettings,
+            Self::Tray { cursor, work, dpi } => UiRequest::ShowTray { cursor, work, dpi },
+        }
+    }
+
+    pub fn write(&self, path: &std::path::Path) -> bool {
+        let Ok(json) = serde_json::to_string(self) else {
             return false;
-        }
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => true,
-            Err(_) => {
-                let _ = std::fs::remove_file(path);
-                std::fs::rename(&tmp, path).is_ok()
-            }
-        }
+        };
+        crate::config::write_file_atomic(path, json.as_bytes()).is_ok()
     }
 
     pub fn read(path: &std::path::Path) -> Option<Self> {
@@ -146,6 +183,9 @@ pub struct SharedInner {
     pub ui_mode: Option<&'static str>,
     pub config_dir: PathBuf,
     pub log_file: PathBuf,
+    /// False when this process uses a non-default `--config-dir` override:
+    /// HKCU Run autostart belongs to the default config only.
+    pub autostart_allowed: bool,
     /// For screenshots / validation: keep the window topmost.
     pub topmost: bool,
     /// For tray-panel screenshots: do not auto-close on focus loss.
@@ -190,6 +230,7 @@ impl Shared {
                 ui_mode: None,
                 config_dir,
                 log_file,
+                autostart_allowed: true,
                 topmost: false,
                 no_auto_close: false,
                 initial_scroll: 0.0,
@@ -228,6 +269,14 @@ impl Shared {
         let ctx = self.lock().ui_ctx.clone();
         if let Some(ctx) = ctx {
             ctx.request_repaint();
+        }
+    }
+
+    /// Ask the UI (if it has a live egui context) to close on its next frame.
+    pub fn request_ui_close(&self) {
+        let ctx = self.lock().ui_ctx.clone();
+        if let Some(ctx) = ctx {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -282,8 +331,7 @@ impl Shared {
 
     pub fn reset_stats(&self) {
         let mut inner = self.lock();
-        let date = inner.stats.date.clone();
-        inner.stats = DailyStats::new(date);
+        inner.stats = DailyStats::new(smoothscroll_platform::local_date_string());
     }
 
     pub fn ensure_stats_date(&self, today: &str) -> bool {
@@ -295,14 +343,9 @@ impl Shared {
     /// Append a line to the runtime log file (used for wheel/engine traces).
     pub fn log(&self, msg: &str) {
         let path = self.lock().log_file.clone();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            use std::io::Write;
-            let tick = smoothscroll_platform::monotonic_ms();
-            let _ = writeln!(f, "[{tick}] {msg}");
-        }
+        let tick = smoothscroll_platform::monotonic_ms();
+        let line = format!("[{tick}] {msg}\n");
+        let _ = crate::config::append_log_line(&path, &line);
     }
 
 }

@@ -5,7 +5,8 @@
 //! running app (`FindWindowW` + `TRAY_SHOW_SETTINGS_MESSAGE`).
 //!
 //! Classic (non-`NOTIFYICON_VERSION_4`) callback messages are handled:
-//! * `WM_LBUTTONUP` arms a 250 ms timer; `WM_TIMER` emits `LeftClick`.
+//! * `WM_LBUTTONUP` arms a timer sized to the system double-click time
+//!   (`GetDoubleClickTime` + margin); `WM_TIMER` emits `LeftClick`.
 //! * `WM_LBUTTONDBLCLK` cancels the timer, emits `LeftDoubleClick` and ignores
 //!   the trailing `WM_LBUTTONUP` that Windows sends after a double click.
 //! * `WM_RBUTTONUP` emits `RightClick { x, y }` from `GetCursorPos`.
@@ -28,6 +29,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW,
@@ -49,7 +51,30 @@ const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 0x53;
 /// Internal: `set_tooltip` posts this to the tray thread.
 const TRAY_TOOLTIP_MESSAGE: u32 = WM_APP + 0x52;
 const TIMER_LEFT_CLICK: usize = 1;
-const LEFT_CLICK_DELAY_MS: u32 = 250;
+/// Used only if `GetDoubleClickTime` ever reports 0 (it does not in practice).
+const DEFAULT_DOUBLE_CLICK_MS: u32 = 500;
+const MIN_LEFT_CLICK_DELAY_MS: u32 = 200;
+const MAX_LEFT_CLICK_DELAY_MS: u32 = 2000;
+/// Extra margin beyond the system double-click time so the shell's
+/// `WM_LBUTTONDBLCLK` always reaches us before the single-click timer fires.
+const LEFT_CLICK_MARGIN_MS: u32 = 15;
+
+/// Delay before a single left click is emitted as `LeftClick`.
+///
+/// Must exceed the system double-click time (`GetDoubleClickTime`, 500 ms by
+/// default): with a hardcoded 250 ms a double-click whose second click lands
+/// 250-500 ms after the first emitted `LeftClick` (toggling smoothing) and then
+/// `LeftDoubleClick` (opening settings).
+fn left_click_delay_ms() -> u32 {
+    // SAFETY: GetDoubleClickTime takes no arguments and cannot fail.
+    let dct = unsafe { GetDoubleClickTime() };
+    let base = if dct == 0 {
+        DEFAULT_DOUBLE_CLICK_MS
+    } else {
+        dct.clamp(MIN_LEFT_CLICK_DELAY_MS, MAX_LEFT_CLICK_DELAY_MS)
+    };
+    base.saturating_add(LEFT_CLICK_MARGIN_MS)
+}
 
 // ---------------------------------------------------------------------------
 // Thread-local state for the tray window proc (runs on the tray thread)
@@ -256,12 +281,24 @@ fn create_tray_icon(rgba: &[u8], size: u32) -> (HICON, bool) {
 // Tray window proc
 // ---------------------------------------------------------------------------
 
+/// `catch_unwind` wrapper: a panic inside the tray window proc must never unwind
+/// across the FFI boundary (it would abort the process).
 unsafe extern "system" fn tray_wndproc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tray_wndproc_inner(hwnd, msg, wparam, lparam)
+    })) {
+        Ok(result) => result,
+        // SAFETY: default handling for a message whose handler panicked.
+        Err(_) => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         crate::TRAY_SHOW_SETTINGS_MESSAGE => {
             TRAY_STATE.with(|cell| {
@@ -280,25 +317,32 @@ unsafe extern "system" fn tray_wndproc(
             return LRESULT(0);
         }
         TRAY_TOOLTIP_MESSAGE => {
-            TRAY_STATE.with(|cell| {
-                if let Some(state) = cell.borrow().as_ref() {
-                    let tip = lock(&state.tooltips).clone();
-                    notify_icon_modify_tip(state.hwnd, state.icon, &tip);
-                }
+            // Copy what we need out of the shared state, then call the shell
+            // without holding the RefCell borrow.
+            let payload = TRAY_STATE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|state| (state.hwnd, state.icon, lock(&state.tooltips).clone()))
             });
+            if let Some((state_hwnd, icon, tip)) = payload {
+                notify_icon_modify_tip(state_hwnd, icon, &tip);
+            }
             return LRESULT(0);
         }
         WM_TIMER => {
             if wparam.0 == TIMER_LEFT_CLICK {
-                TRAY_STATE.with(|cell| {
-                    if let Some(state) = cell.borrow().as_ref() {
-                        // SAFETY: best-effort timer cleanup; no pointers.
-                        unsafe {
-                            let _ = KillTimer(Some(state.hwnd), TIMER_LEFT_CLICK);
-                        }
-                        let _ = state.events.send(TrayEvent::LeftClick);
-                    }
+                let payload = TRAY_STATE.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .map(|state| (state.hwnd, state.events.clone()))
                 });
+                if let Some((state_hwnd, events)) = payload {
+                    // SAFETY: best-effort timer cleanup; no pointers.
+                    unsafe {
+                        let _ = KillTimer(Some(state_hwnd), TIMER_LEFT_CLICK);
+                    }
+                    let _ = events.send(TrayEvent::LeftClick);
+                }
                 return LRESULT(0);
             }
         }
@@ -310,29 +354,33 @@ unsafe extern "system" fn tray_wndproc(
         _ => {}
     }
 
-    // Messages that need dynamic ids / mutable TLS state. No Win32 call inside
-    // this closure can synchronously re-enter this window proc, so holding the
-    // RefCell borrow is safe.
-    let handled = TRAY_STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let state = guard.as_mut()?;
-
-        if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-            // Explorer restarted: re-add the icon (NIM_ADD, or NIM_MODIFY when
-            // the shell still has an entry).
-            let tip = lock(&state.tooltips).clone();
-            let nid = make_nid(state.hwnd, state.icon, &tip);
-            // SAFETY: valid NOTIFYICONDATAW tied to this thread's window.
-            unsafe {
-                if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
-                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-                }
+    // Explorer restarted: re-add the icon (NIM_ADD, or NIM_MODIFY when the shell
+    // still has an entry). Read shared state, then call the shell outside the
+    // RefCell borrow so a re-entrant message cannot panic on a double borrow.
+    let taskbar = TRAY_STATE.with(|cell| {
+        let guard = cell.borrow();
+        guard.as_ref().and_then(|state| {
+            (state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg).then(|| {
+                (state.hwnd, state.icon, lock(&state.tooltips).clone())
+            })
+        })
+    });
+    if let Some((state_hwnd, icon, tip)) = taskbar {
+        let nid = make_nid(state_hwnd, icon, &tip);
+        // SAFETY: valid NOTIFYICONDATAW tied to this thread's window.
+        unsafe {
+            if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
             }
-            return Some(LRESULT(0));
         }
+        return LRESULT(0);
+    }
 
-        if msg == TRAY_CALLBACK_MESSAGE {
-            let mouse_msg = (lparam.0 as u32) & 0xFFFF;
+    if msg == TRAY_CALLBACK_MESSAGE {
+        let mouse_msg = (lparam.0 as u32) & 0xFFFF;
+        let handled = TRAY_STATE.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let state = guard.as_mut()?;
             match mouse_msg {
                 WM_LBUTTONDOWN => {
                     // A fresh click resets any pending double-click suppression.
@@ -343,13 +391,13 @@ unsafe extern "system" fn tray_wndproc(
                         state.ignore_next_lbuttonup = false;
                     } else {
                         // SAFETY: best-effort timer on our own window; the
-                        // WM_TIMER handler emits LeftClick after 250 ms.
+                        // WM_TIMER handler emits LeftClick after the delay.
                         unsafe {
                             let _ = KillTimer(Some(state.hwnd), TIMER_LEFT_CLICK);
                             let _ = SetTimer(
                                 Some(state.hwnd),
                                 TIMER_LEFT_CLICK,
-                                LEFT_CLICK_DELAY_MS,
+                                left_click_delay_ms(),
                                 None,
                             );
                         }
@@ -373,15 +421,17 @@ unsafe extern "system" fn tray_wndproc(
                 }
                 _ => {}
             }
-            return Some(LRESULT(0));
-        }
-        None
-    });
-    match handled {
-        Some(result) => result,
-        // SAFETY: default window proc handles everything else (WM_CLOSE etc.).
-        None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            Some(LRESULT(0))
+        });
+        return match handled {
+            Some(result) => result,
+            // SAFETY: default window proc when the tray state is not ready.
+            None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        };
     }
+
+    // SAFETY: default window proc handles everything else (WM_CLOSE etc.).
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 // ---------------------------------------------------------------------------

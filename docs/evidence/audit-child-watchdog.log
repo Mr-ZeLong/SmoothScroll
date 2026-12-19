@@ -1,0 +1,6 @@
+[1797676929] ui child starting
+[6175677] ui child start request="settings"
+[6179180] ui child: parent runtime pid=1756 is gone; closing
+[6179216] ui: close_requested
+[6179454] ui: run_native returned Ok; exiting
+[1797676933] ui child exited

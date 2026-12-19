@@ -10,7 +10,7 @@ use smoothscroll_core::stats::DailyStats;
 use smoothscroll_platform as platform;
 use smoothscroll_platform::{PacerMode, RawWheelEvent, TrayEvent};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{self, AppPaths};
 use crate::engine_worker::{spawn_engine_worker, EngineMsg, WheelJob};
-use crate::shared::{RuntimeFile, Shared, UiEvent, UiRequest};
+use crate::shared::{RuntimeFile, Shared, UiEvent, UiRequest, UiRequestFile};
 
 #[derive(Clone, Debug, Default)]
 pub struct Args {
@@ -38,12 +38,18 @@ pub struct Args {
     pub scroll: f32,
     /// Internal: run as the on-demand UI child process for an existing runtime.
     pub ui_child: bool,
+    /// Internal: runtime PID passed to the UI child so it can exit if the
+    /// runtime is hard-killed instead of leaving an orphan settings window.
+    pub parent_pid: Option<u32>,
     pub cursor: (i32, i32),
     pub work: (i32, i32, i32, i32),
     pub dpi: u32,
 }
 
 const OWN_MARKER: usize = platform::WHEEL_MARKER;
+/// A stats-reset request older than this is ignored (e.g. left behind by an
+/// orphaned UI child from a previous runtime session).
+const STATS_RESET_REQUEST_MAX_AGE_MS: i64 = 15_000;
 
 pub fn run(args: Args) -> i32 {
     if args.ui_child {
@@ -82,28 +88,43 @@ pub fn run(args: Args) -> i32 {
     ));
 
     // Keep `start_with_os` and the HKCU Run value in sync on every runtime
-    // start. Migrated v1.41 configs often have start_with_os=true while the
-    // old app's Run entry was removed when the old install was deleted, which
-    // made the UI show "on" but nothing launched at login. Conversely, a
-    // stale Run value must not survive an explicit "off" preference.
-    let want_autostart = loaded.settings.start_with_os;
-    let targets_self = platform::autostart_enabled();
-    let has_entry = platform::autostart_entry().is_some();
-    if want_autostart && !targets_self {
-        match platform::set_autostart(true) {
-            Ok(()) => paths.log("autostart: enabled HKCU Run -> current exe"),
-            Err(err) => paths.log(&format!("autostart: enable failed: {err}")),
-        }
-    } else if !want_autostart && has_entry {
-        match platform::set_autostart(false) {
-            Ok(()) => paths.log("autostart: removed stale HKCU Run entry"),
-            Err(err) => paths.log(&format!("autostart: disable failed: {err}")),
+    // start — but only for the default config directory. A custom
+    // `--config-dir` (portable/scratch/e2e run) must never rewrite or delete
+    // the production Run entry, and the Run value (exe path only) cannot
+    // represent a custom config dir anyway, so skip reconciliation entirely.
+    if config::is_custom_config_dir(&paths.config_dir) {
+        paths.log(&format!(
+            "autostart: skipped HKCU Run reconciliation (custom --config-dir {})",
+            paths.config_dir.display()
+        ));
+    } else {
+        // Migrated v1.41 configs often have start_with_os=true while the old
+        // app's Run entry was removed when the old install was deleted, which
+        // made the UI show "on" but nothing launched at login. Conversely, a
+        // stale Run value must not survive an explicit "off" preference.
+        let want_autostart = loaded.settings.start_with_os;
+        let targets_self = platform::autostart_enabled();
+        let has_entry = platform::autostart_entry().is_some();
+        if want_autostart && !targets_self {
+            match platform::set_autostart(true) {
+                Ok(()) => paths.log("autostart: enabled HKCU Run -> current exe"),
+                Err(err) => paths.log(&format!("autostart: enable failed: {err}")),
+            }
+        } else if !want_autostart && has_entry {
+            match platform::set_autostart(false) {
+                Ok(()) => paths.log("autostart: removed stale HKCU Run entry"),
+                Err(err) => paths.log(&format!("autostart: disable failed: {err}")),
+            }
         }
     }
 
     let routing = Arc::new(RwLock::new(loaded.settings.clone()));
     let os_reduce = Arc::new(AtomicBool::new(platform::is_os_reduce_motion()));
     let active = Arc::new(AtomicBool::new(false));
+    // UI child PID shared with the mouse-hook callback and foreground polling:
+    // the on-demand UI is a separate process with the same exe name, so its PID
+    // must be treated as "own window" just like the runtime's own PID.
+    let ui_child_pid = Arc::new(AtomicU32::new(0));
     let settings_mtime = file_mtime_opt(&paths.settings);
 
     let mut runtime = Runtime {
@@ -124,7 +145,9 @@ pub fn run(args: Args) -> i32 {
         hotkey: None,
         hotkey_rx: None,
         ui_child: None,
+        ui_child_pid,
         dirty: false,
+        save_failures: 0,
         dirty_since: None,
         last_stats_saved: shared.stats(),
         last_stats_check: Instant::now(),
@@ -157,6 +180,11 @@ fn load_shared(paths: &AppPaths, args: &Args) -> (Arc<Shared>, config::LoadedSet
         inner.no_auto_close = args.no_auto_close;
         inner.os_reduce_motion = platform::is_os_reduce_motion();
         inner.initial_scroll = args.scroll;
+        // Preview (`--ui-only`) never persists settings, so it must not touch
+        // the registry either; the real runtime/UI child may reconcile only
+        // for the default config directory.
+        inner.autostart_allowed =
+            !args.ui_only && !config::is_custom_config_dir(&paths.config_dir);
         if let Some(tab) = &args.tab {
             inner.active_tab = crate::shared::Tab::parse(tab);
         }
@@ -258,10 +286,69 @@ fn run_ui_child(args: Args) -> i32 {
     };
     shared.request_ui(request);
     paths.log("ui child starting");
+    if let Some(parent_pid) = args.parent_pid {
+        spawn_parent_watchdog(parent_pid, shared.clone());
+    }
     let (tx, _rx) = mpsc::channel::<UiEvent>();
     crate::ui::run_client(shared, tx);
     paths.log("ui child exited");
     0
+}
+
+/// Exit the on-demand UI child if the tray runtime that spawned it disappears
+/// without running cleanup (crash/Task Manager/Stop-Process), so a settings
+/// window is never orphaned and left saving settings next to a new runtime.
+fn spawn_parent_watchdog(parent_pid: u32, shared: Arc<Shared>) {
+    let _ = std::thread::Builder::new()
+        .name("smoothscroll-ui-watchdog".to_owned())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(500));
+            if parent_process_alive(parent_pid) {
+                continue;
+            }
+            shared.log(&format!(
+                "ui child: parent runtime pid={parent_pid} is gone; closing"
+            ));
+            shared.request_ui_close();
+            // Give the normal close path (flush + exit) a moment; if the UI
+            // thread is stuck (e.g. GL/event-loop failure), exit hard.
+            std::thread::sleep(Duration::from_millis(1500));
+            std::process::exit(0);
+        });
+}
+
+#[cfg(windows)]
+fn parent_process_alive(pid: u32) -> bool {
+    // Raw kernel32 FFI keeps the watchdog app-only without requiring another
+    // windows-rs feature in Cargo.toml.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            desired_access: u32,
+            inherit_handle: i32,
+            process_id: u32,
+        ) -> *mut core::ffi::c_void;
+        fn WaitForSingleObject(handle: *mut core::ffi::c_void, milliseconds: u32) -> u32;
+        fn CloseHandle(object: *mut core::ffi::c_void) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    // SAFETY: access flag/PID are plain values; a non-null handle is closed on
+    // every path and only queried with a zero-timeout wait.
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let wait = WaitForSingleObject(handle, 0);
+        let _ = CloseHandle(handle);
+        wait == WAIT_TIMEOUT
+    }
+}
+
+#[cfg(not(windows))]
+fn parent_process_alive(_pid: u32) -> bool {
+    true
 }
 
 fn file_mtime_opt(path: &Path) -> Option<SystemTime> {
@@ -293,7 +380,11 @@ struct Runtime {
     hotkey: Option<platform::HotkeyService>,
     hotkey_rx: Option<Receiver<()>>,
     ui_child: Option<std::process::Child>,
+    /// PID of the live UI child (0 when none). Shared with the hook callback
+    /// and foreground poll so the child's windows count as own windows.
+    ui_child_pid: Arc<AtomicU32>,
     dirty: bool,
+    save_failures: u32,
     dirty_since: Option<Instant>,
     last_stats_saved: DailyStats,
     last_stats_check: Instant,
@@ -314,7 +405,9 @@ impl Runtime {
         // DwmFlush continuously from the background.
         let wake = platform::PacerWake::new();
         if wake.is_none() {
-            self.paths.log("pacer wake event unavailable; pacer runs continuously");
+            self.paths.log(
+                "pacer wake event unavailable; idle gate falls back to 25 ms active polling",
+            );
         }
         self.wake = wake.clone();
         self.engine_thread = Some(spawn_engine_worker(
@@ -333,6 +426,7 @@ impl Runtime {
         let own_pid = std::process::id();
         let hook_tx = wheel_tx;
         let diag = self.shared.clone();
+        let ui_pid = self.ui_child_pid.clone();
         let hook_result = platform::spawn_mouse_hook(move |event: RawWheelEvent| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 hook_callback(
@@ -341,6 +435,7 @@ impl Runtime {
                     &os_reduce,
                     allow_injected,
                     own_pid,
+                    &ui_pid,
                     &hook_tx,
                     &diag,
                 )
@@ -417,12 +512,16 @@ impl Runtime {
             if compositor { "compositor" } else { "timer" },
             refresh
         ));
-        self.pacer = Some(platform::spawn_pacer(mode, refresh, Some(active.clone()), wake, move || {
+        let pacer = platform::spawn_pacer(mode, refresh, Some(active.clone()), wake, move || {
             if active.load(Ordering::Relaxed) {
                 let now = platform::monotonic_ms() as f64;
                 let _ = wheel_tx.send(EngineMsg::Tick(now));
             }
-        }));
+        });
+        if !pacer.is_running() {
+            self.paths.log("pacer failed to start; smooth motion will not advance");
+        }
+        self.pacer = Some(pacer);
         self.pacer_compositor = compositor;
         self.shared.set_runtime(|r| {
             r.compositor_active = compositor;
@@ -537,6 +636,7 @@ impl Runtime {
             if self.last_file_poll.elapsed() >= Duration::from_millis(150) {
                 self.last_file_poll = Instant::now();
                 self.poll_settings_reload();
+                self.poll_stats_reset_request();
             }
 
             // --- publish runtime state for the UI child --------------------
@@ -548,10 +648,10 @@ impl Runtime {
             }
 
             // --- debounced own settings save -------------------------------
-            if self.dirty {
-                if self.dirty_since.is_none_or(|t| t.elapsed() >= Duration::from_millis(350)) {
-                    self.save_settings_now();
-                }
+            // `dirty_since` doubles as the next allowed retry time after a
+            // failed save (see `save_settings_now`).
+            if self.dirty && self.dirty_since.is_none_or(|t| Instant::now() >= t) {
+                self.save_settings_now();
             }
 
             // --- periodic stats save ---------------------------------------
@@ -572,11 +672,13 @@ impl Runtime {
                 Ok(Some(status)) => {
                     self.paths.log(&format!("ui child exited ({status})"));
                     self.ui_child = None;
+                    self.ui_child_pid.store(0, Ordering::Release);
                 }
                 Ok(None) => {}
                 Err(err) => {
                     self.paths.log(&format!("ui child wait failed: {err}"));
                     self.ui_child = None;
+                    self.ui_child_pid.store(0, Ordering::Release);
                 }
             }
         }
@@ -585,12 +687,21 @@ impl Runtime {
     /// Reload settings when the UI child (or a manual edit) rewrites
     /// `settings.json`: routing, hotkey, tooltip and pacer follow immediately.
     fn poll_settings_reload(&mut self) {
-        let m = file_mtime_opt(&self.paths.settings);
-        if m == self.settings_mtime {
+        let Some(m) = file_mtime_opt(&self.paths.settings) else {
+            // File temporarily missing (e.g. another process replacing it):
+            // keep current state and retry on the next poll instead of
+            // adopting fresh defaults.
+            return;
+        };
+        if Some(m) == self.settings_mtime {
             return;
         }
-        self.settings_mtime = m;
-        let loaded = config::load_settings(&self.paths.settings, &self.paths);
+        // Skip transient read errors without advancing `settings_mtime` so the
+        // next poll retries; a real parse error still yields the corrupt lock.
+        let Some(loaded) = config::load_settings_for_poll(&self.paths.settings, &self.paths) else {
+            return;
+        };
+        self.settings_mtime = Some(m);
         let settings = loaded.settings;
         let changed = {
             let mut inner = self.shared.lock();
@@ -638,10 +749,13 @@ impl Runtime {
             }
         };
         let json = serde_json::to_string(&rf).unwrap_or_default();
-        if json == self.last_runtime_json {
+        let path = self.paths.config_dir.join("ui-runtime.json");
+        // The cache is only valid while the file still exists: if it was
+        // deleted/tampered, rewrite even when the snapshot is unchanged.
+        if json == self.last_runtime_json && path.exists() {
             return;
         }
-        if rf.write(&self.paths.config_dir.join("ui-runtime.json")) {
+        if rf.write(&path) {
             self.last_runtime_json = json;
         }
     }
@@ -665,8 +779,10 @@ impl Runtime {
 
     fn poll_foreground(&self) {
         let own_pid = std::process::id();
+        let ui_pid = self.ui_child_pid.load(Ordering::Acquire);
         if let Some(app) = platform::foreground_app() {
-            if app.pid != own_pid && !is_shell_process(&app.process_name) {
+            let own_window = is_own_window_pid(app.pid, own_pid, ui_pid);
+            if !own_window && !is_shell_process(&app.process_name) {
                 let changed = {
                     let mut inner = self.shared.lock();
                     let changed = inner
@@ -719,19 +835,37 @@ impl Runtime {
         });
     }
 
-    /// Spawn the on-demand UI child process (or ignore if one is already open).
+    /// Spawn the on-demand UI child process, or forward the request to the
+    /// existing child so it can switch/focus instead of silently dropping it.
     fn open_ui(&mut self, request: UiRequest) {
         if let Some(child) = self.ui_child.as_mut() {
             match child.try_wait() {
                 Ok(None) => {
-                    // A UI window is already open; leave it focused as-is.
+                    // A UI window is already open: hand the request to it via
+                    // `ui-request.json` so second-instance activation and tray
+                    // clicks focus/switch the existing window.
+                    allow_ui_child_foreground();
+                    let forwarded =
+                        UiRequestFile::from_request(&request).write(&self.paths.ui_request);
+                    if forwarded {
+                        self.paths.log(&format!(
+                            "ui request forwarded to existing child pid={}",
+                            child.id()
+                        ));
+                    } else {
+                        self.paths.log("failed to forward ui request to existing child");
+                    }
                     return;
                 }
                 Ok(Some(status)) => {
                     self.paths.log(&format!("ui child exited ({status})"));
                     self.ui_child = None;
+                    self.ui_child_pid.store(0, Ordering::Release);
                 }
-                Err(_) => self.ui_child = None,
+                Err(_) => {
+                    self.ui_child = None;
+                    self.ui_child_pid.store(0, Ordering::Release);
+                }
             }
         }
         let Ok(exe) = std::env::current_exe() else {
@@ -740,16 +874,16 @@ impl Runtime {
         };
         // Let the freshly spawned UI child call SetForegroundWindow even
         // though this runtime process may not currently own the foreground.
-        #[cfg(windows)]
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
-                windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
-            );
-        }
+        allow_ui_child_foreground();
+        // Drop any stale request from a previous UI session before spawning;
+        // the child applies only requests written after this point.
+        let _ = std::fs::remove_file(&self.paths.ui_request);
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("--ui-child")
             .arg("--config-dir")
-            .arg(&self.paths.config_dir);
+            .arg(&self.paths.config_dir)
+            .arg("--parent-pid")
+            .arg(std::process::id().to_string());
         match request {
             UiRequest::ShowSettings => {
                 cmd.arg("--show-settings");
@@ -775,13 +909,15 @@ impl Runtime {
         }
         match cmd.spawn() {
             Ok(child) => {
-                self.paths
-                    .log(&format!("ui child spawned pid={}", child.id()));
+                let pid = child.id();
+                self.paths.log(&format!("ui child spawned pid={pid}"));
+                self.ui_child_pid.store(pid, Ordering::Release);
                 self.ui_child = Some(child);
                 self.write_runtime_snapshot();
             }
             Err(err) => {
                 self.paths.log(&format!("failed to spawn UI child: {err}"));
+                self.ui_child_pid.store(0, Ordering::Release);
             }
         }
     }
@@ -794,20 +930,29 @@ impl Runtime {
             (inner.settings.clone(), inner.write_lock.is_some())
         };
         if locked {
+            self.save_failures = 0;
             return;
         }
         if settings == self.last_settings_saved {
+            self.save_failures = 0;
             return;
         }
         match config::save_settings(&self.paths.settings, &settings) {
             Ok(()) => {
                 self.last_settings_saved = settings;
                 self.settings_mtime = file_mtime_opt(&self.paths.settings);
+                self.save_failures = 0;
             }
             Err(err) => {
-                self.paths.log(&format!("settings save failed: {err}"));
+                self.save_failures = self.save_failures.saturating_add(1);
+                let backoff = config::save_retry_backoff(self.save_failures);
+                self.paths.log(&format!(
+                    "settings save failed (attempt {}): {err}; retrying in {} ms",
+                    self.save_failures,
+                    backoff.as_millis()
+                ));
                 self.dirty = true;
-                self.dirty_since = Some(Instant::now() + Duration::from_secs(3600));
+                self.dirty_since = Some(Instant::now() + backoff);
             }
         }
     }
@@ -819,6 +964,36 @@ impl Runtime {
         }
         if write_stats(&self.paths.stats, &snapshot) {
             self.last_stats_saved = snapshot;
+        }
+    }
+
+    /// Apply a stats-reset request written by the UI child. The runtime is the
+    /// only `stats.json` writer, so the child resets its own view immediately
+    /// and drops this one-shot request; here the runtime clears its in-memory
+    /// stats and persists them so the reset is not overwritten by later saves.
+    fn poll_stats_reset_request(&mut self) {
+        let path = &self.paths.stats_reset_request;
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let _ = std::fs::remove_file(path);
+        let requested_ms = text.trim().parse::<i64>().unwrap_or(0);
+        let age_ms = now_unix_ms().saturating_sub(requested_ms);
+        if requested_ms > 0 && age_ms <= STATS_RESET_REQUEST_MAX_AGE_MS {
+            self.shared.reset_stats();
+            let snapshot = self.shared.stats();
+            if write_stats(&self.paths.stats, &snapshot) {
+                self.last_stats_saved = snapshot;
+                self.paths.log("stats reset requested by UI; cleared and saved");
+            } else {
+                self.paths
+                    .log("stats reset requested by UI, but saving stats.json failed");
+            }
+        } else {
+            self.paths.log(&format!(
+                "stats reset request ignored (stale/invalid, age {} ms)",
+                age_ms
+            ));
         }
     }
 
@@ -845,6 +1020,7 @@ impl Runtime {
         if let Some(mut child) = self.ui_child.take() {
             let _ = child.kill();
             let _ = child.wait();
+            self.ui_child_pid.store(0, Ordering::Release);
             self.paths.log("ui child terminated");
         }
         // Persist any unsaved changes unless the file is write-locked.
@@ -857,6 +1033,8 @@ impl Runtime {
                 }
             }
         }
+        // Apply a pending stats reset before persisting the final snapshot.
+        self.poll_stats_reset_request();
         self.save_stats();
         self.paths.log("shutdown complete");
     }
@@ -866,16 +1044,24 @@ fn write_stats(path: &Path, stats: &DailyStats) -> bool {
     let Ok(json) = serde_json::to_string_pretty(stats) else {
         return false;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("json.tmp");
-    match std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, path)) {
-        Ok(()) => true,
-        Err(_) => {
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp, path).is_ok()
-        }
+    config::write_file_atomic(path, json.as_bytes()).is_ok()
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Let the UI child (spawned or already running) bring itself to the
+/// foreground even though this runtime process may not own the foreground.
+fn allow_ui_child_foreground() {
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+            windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+        );
     }
 }
 
@@ -905,6 +1091,13 @@ fn is_shell_process(process_name: &str) -> bool {
     )
 }
 
+/// True when `target_pid` belongs to this runtime or to the on-demand UI child
+/// that runs the same executable in a separate process. A zero `ui_child_pid`
+/// means "no live UI child" and never matches anything.
+fn is_own_window_pid(target_pid: u32, own_pid: u32, ui_child_pid: u32) -> bool {
+    target_pid == own_pid || (ui_child_pid != 0 && target_pid == ui_child_pid)
+}
+
 /// Runs on the low-level hook thread. Must stay fast and never leak the raw
 /// physical event unless it is explicitly captured.
 fn hook_callback(
@@ -913,6 +1106,7 @@ fn hook_callback(
     os_reduce: &Arc<AtomicBool>,
     allow_injected: bool,
     own_pid: u32,
+    ui_child_pid: &Arc<AtomicU32>,
     wheel_tx: &Sender<EngineMsg>,
     diag: &Shared,
 ) -> bool {
@@ -934,7 +1128,11 @@ fn hook_callback(
         None => return false,
     };
     let source = classify_input_source(event.delta, event.touchpad_device);
-    let own_window = target.pid == own_pid;
+    // The on-demand UI is a child process with its own PID: treat both the
+    // runtime PID and the live UI-child PID as "own window" so wheels over
+    // settings/tray panel always pass through (routing also checks own_window).
+    let ui_pid = ui_child_pid.load(Ordering::Acquire);
+    let own_window = is_own_window_pid(target.pid, own_pid, ui_pid);
     let os_reduce_motion = os_reduce.load(Ordering::Relaxed);
     let decision: RouteDecision = {
         let settings = routing.read().unwrap_or_else(|p| p.into_inner());
@@ -977,4 +1175,34 @@ fn hook_callback(
             source,
         }))
         .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_window_pid_covers_runtime_and_ui_child() {
+        assert!(is_own_window_pid(10, 10, 0));
+        assert!(is_own_window_pid(20, 10, 20));
+        assert!(!is_own_window_pid(30, 10, 20));
+        // A zero UI-child PID must never make PID 0 / unknown match.
+        assert!(!is_own_window_pid(0, 10, 0));
+    }
+
+    #[test]
+    fn save_retry_backoff_is_sane() {
+        assert_eq!(
+            config::save_retry_backoff(1),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            config::save_retry_backoff(2),
+            Duration::from_millis(1000)
+        );
+        assert_eq!(
+            config::save_retry_backoff(99),
+            Duration::from_millis(8000)
+        );
+    }
 }

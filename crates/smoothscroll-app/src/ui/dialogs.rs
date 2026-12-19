@@ -1296,9 +1296,18 @@ impl SmoothApp {
         if export {
             let path = PathBuf::from(st.path_input.trim());
             let settings = self.settings();
+            let config_dir = self.shared.lock().config_dir.clone();
             let res = (|| -> Result<(), String> {
+                if crate::config::is_live_config_target(&path, &config_dir) {
+                    return Err(
+                        "refusing to overwrite a live config/state file; choose a backup path"
+                            .to_owned(),
+                    );
+                }
                 if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
                 }
                 crate::config::export_settings(&path, &settings).map_err(|e| e.to_string())
             })();
@@ -1329,8 +1338,8 @@ impl SmoothApp {
                         action: ConfirmAction::ImportBackup(path),
                     });
                 }
-                Err(_) => {
-                    let msg = self.t("backup.import_error");
+                Err(err) => {
+                    let msg = self.tf("native.import_fail", &[("error", &err)]);
                     st.status = Some((false, msg.clone()));
                     self.push_toast(msg, ToastKind::Error);
                 }
@@ -1406,8 +1415,9 @@ impl SmoothApp {
                 }
             }
             ConfirmAction::ResetStats => {
-                self.shared.reset_stats();
-                self.push_toast(self.t("native.stats_reset_done"), ToastKind::Ok);
+                if self.reset_stats_from_ui() {
+                    self.push_toast(self.t("native.stats_reset_done"), ToastKind::Ok);
+                }
             }
             ConfirmAction::ResetAllSettings => {
                 self.patch(|s| *s = AppSettings::default());

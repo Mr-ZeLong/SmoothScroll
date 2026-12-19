@@ -5,15 +5,26 @@
 use serde::{Deserialize, Serialize};
 use smoothscroll_core::settings::{AppSettings, CURRENT_SCHEMA_VERSION};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Rotate the runtime log once it reaches this size; keep the last
+/// [`LOG_ROTATIONS`] generations as `smoothscroll.log.1` … `.3`.
+pub(crate) const LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const LOG_ROTATIONS: u32 = 3;
 
 #[derive(Clone, Debug)]
 pub struct AppPaths {
     pub config_dir: PathBuf,
     pub settings: PathBuf,
     pub stats: PathBuf,
+    /// One-shot request written by the UI child and consumed by the runtime
+    /// (currently only "reset today's stats").
+    pub stats_reset_request: PathBuf,
+    /// Cross-process UI request written by the runtime when a UI child is
+    /// already open (second launch / tray activation).
+    pub ui_request: PathBuf,
     pub logs_dir: PathBuf,
     pub log_file: PathBuf,
 }
@@ -28,6 +39,8 @@ impl AppPaths {
         Self {
             settings: config_dir.join("settings.json"),
             stats: config_dir.join("stats.json"),
+            stats_reset_request: config_dir.join("stats-reset.request"),
+            ui_request: config_dir.join("ui-request.json"),
             log_file: logs_dir.join("smoothscroll.log"),
             logs_dir,
             config_dir,
@@ -47,13 +60,54 @@ impl AppPaths {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let line = format!("[{secs}] {message}\n");
-        let _ = fs::create_dir_all(&self.logs_dir);
-        let _ = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_file)
-            .and_then(|mut f| io::Write::write_all(&mut f, line.as_bytes()));
+        let _ = append_log_line(&self.log_file, &line);
     }
+}
+
+/// Append one already-formatted line to `path`, rotating by size first.
+///
+/// The runtime and the on-demand UI child both append to the same
+/// `smoothscroll.log`; rotation is best-effort (rename failures are ignored and
+/// the line is appended to the current file), so a concurrent rotation can at
+/// worst drop one older generation, never the live line.
+pub fn append_log_line(path: &Path, line: &str) -> io::Result<()> {
+    append_log_line_rotating(path, line, LOG_MAX_BYTES, LOG_ROTATIONS)
+}
+
+fn append_log_line_rotating(path: &Path, line: &str, max_bytes: u64, keep: u32) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    rotate_log_if_needed(path, max_bytes, keep);
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(line.as_bytes())
+}
+
+fn rotate_log_if_needed(path: &Path, max_bytes: u64, keep: u32) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if max_bytes == 0 || meta.len() < max_bytes {
+        return;
+    }
+    if keep == 0 {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let backup = |i: u32| path.with_file_name(format!("{file_name}.{i}"));
+    let _ = fs::remove_file(backup(keep));
+    for i in (1..keep).rev() {
+        let _ = fs::rename(backup(i), backup(i + 1));
+    }
+    let _ = fs::rename(path, backup(1));
 }
 
 pub fn default_config_dir() -> PathBuf {
@@ -97,37 +151,109 @@ pub struct LoadedSettings {
 /// locked; a file written by a newer schema is read (unknown fields preserved)
 /// but never overwritten until the user explicitly unlocks or resets.
 pub fn load_settings(path: &Path, log_paths: &AppPaths) -> LoadedSettings {
-    let now = SystemTime::now()
+    let now = unix_now();
+    match read_settings_text(path) {
+        Ok(Some(text)) => interpret_settings_text(path, &text, log_paths, now),
+        Ok(None) => LoadedSettings {
+            settings: initial_settings(),
+            write_lock: None,
+            loaded_from_disk: false,
+        },
+        Err(err) => corrupt_result(
+            path,
+            log_paths,
+            now,
+            "unreadable",
+            &format!("failed to read {} after retries: {err}", path.display()),
+        ),
+    }
+}
+
+/// Reload settings while the runtime/UI is polling the file. Returns `None`
+/// when the file is missing or still unreadable after retries (e.g. a
+/// concurrent replacement/AV lock): callers keep their current in-memory
+/// settings and retry on the next poll instead of adopting fresh defaults or
+/// latching a corrupt write-lock. A parse error is retried once after a short
+/// delay (an external editor may be rewriting the file in place), then still
+/// returns the backed-up corrupt-lock result so the UI can surface recovery.
+/// Non-UTF8 payloads are treated as corrupt immediately.
+pub fn load_settings_for_poll(path: &Path, log_paths: &AppPaths) -> Option<LoadedSettings> {
+    const PARTIAL_WRITE_RETRY_MS: u64 = 40;
+    let now = unix_now();
+    let mut last_parse_err = None;
+    for attempt in 0..2 {
+        match read_settings_text(path) {
+            Ok(Some(text)) => match serde_json::from_str::<AppSettings>(&text) {
+                Ok(settings) => return Some(interpret_parsed(path, Ok(settings), log_paths, now)),
+                Err(err) => {
+                    last_parse_err = Some(err);
+                    if attempt == 0 {
+                        std::thread::sleep(Duration::from_millis(PARTIAL_WRITE_RETRY_MS));
+                    }
+                }
+            },
+            Ok(None) => return None,
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                // Non-UTF8 bytes: not transient, treat as corrupt right away.
+                return Some(corrupt_result(
+                    path,
+                    log_paths,
+                    now,
+                    "corrupt",
+                    &format!("settings parse failed: {err}"),
+                ));
+            }
+            // Transient sharing/access race: keep current state, retry next poll.
+            Err(_) => return None,
+        }
+    }
+    let err = last_parse_err?;
+    Some(interpret_parsed(path, Err(err), log_paths, now))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let read = fs::read_to_string(path);
-    let text = match read {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return LoadedSettings {
-                settings: initial_settings(),
-                write_lock: None,
-                loaded_from_disk: false,
-            };
-        }
-        Err(err) => {
-            log_paths.log(&format!("failed to read {}: {err}", path.display()));
-            let backup = backup_path(path, "unreadable", now);
-            let _ = fs::copy(path, &backup);
-            return LoadedSettings {
-                settings: AppSettings::default(),
-                write_lock: Some(WriteLockInfo {
-                    kind: WriteLockKind::Corrupt,
-                    backup: Some(backup),
-                    disk_version: None,
-                }),
-                loaded_from_disk: false,
-            };
-        }
-    };
+        .unwrap_or(0)
+}
 
-    match serde_json::from_str::<AppSettings>(&text) {
+/// Read the settings file, retrying a few times on transient Windows sharing /
+/// antivirus / rename races. `Ok(None)` means the file does not exist.
+fn read_settings_text(path: &Path) -> io::Result<Option<String>> {
+    const RETRY_DELAYS_MS: [u64; 4] = [0, 5, 20, 50];
+    let mut last_err = None;
+    for delay_ms in RETRY_DELAYS_MS {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        match fs::read_to_string(path) {
+            Ok(text) => return Ok(Some(text)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            // A non-UTF8 payload is not transient; do not burn retries on it.
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => return Err(err),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "settings read failed")))
+}
+
+fn interpret_settings_text(
+    path: &Path,
+    text: &str,
+    log_paths: &AppPaths,
+    now: u64,
+) -> LoadedSettings {
+    interpret_parsed(path, serde_json::from_str::<AppSettings>(text), log_paths, now)
+}
+
+fn interpret_parsed(
+    path: &Path,
+    parsed: Result<AppSettings, serde_json::Error>,
+    log_paths: &AppPaths,
+    now: u64,
+) -> LoadedSettings {
+    match parsed {
         Ok(mut settings) => {
             let disk_version = settings.settings_schema_version;
             let newer = disk_version > CURRENT_SCHEMA_VERSION;
@@ -179,23 +305,36 @@ pub fn load_settings(path: &Path, log_paths: &AppPaths) -> LoadedSettings {
                 loaded_from_disk: true,
             }
         }
-        Err(err) => {
-            let backup = backup_path(path, "corrupt", now);
-            let copied = fs::copy(path, &backup).is_ok();
-            log_paths.log(&format!(
-                "settings parse failed: {err}; backed up to {}",
-                backup.display()
-            ));
-            LoadedSettings {
-                settings: AppSettings::default(),
-                write_lock: Some(WriteLockInfo {
-                    kind: WriteLockKind::Corrupt,
-                    backup: if copied { Some(backup) } else { None },
-                    disk_version: None,
-                }),
-                loaded_from_disk: false,
-            }
-        }
+        Err(err) => corrupt_result(
+            path,
+            log_paths,
+            now,
+            "corrupt",
+            &format!("settings parse failed: {err}"),
+        ),
+    }
+}
+
+/// Backup the unreadable/corrupt file (best effort) and return the
+/// defaults-plus-write-lock result shared by load and poll paths.
+fn corrupt_result(
+    path: &Path,
+    log_paths: &AppPaths,
+    now: u64,
+    tag: &str,
+    detail: &str,
+) -> LoadedSettings {
+    let backup = backup_path(path, tag, now);
+    let copied = fs::copy(path, &backup).is_ok();
+    log_paths.log(&format!("{detail}; backed up to {}", backup.display()));
+    LoadedSettings {
+        settings: AppSettings::default(),
+        write_lock: Some(WriteLockInfo {
+            kind: WriteLockKind::Corrupt,
+            backup: if copied { Some(backup) } else { None },
+            disk_version: None,
+        }),
+        loaded_from_disk: false,
     }
 }
 
@@ -220,28 +359,79 @@ fn backup_path(path: &Path, tag: &str, unix: u64) -> PathBuf {
     path.with_file_name(format!("{stem}.{tag}-{unix}.{ext}"))
 }
 
-/// Atomic-ish save. Refuses to write when the user's disk file is write-locked
-/// (the caller checks `write_lock` before calling, but this is a second guard
-/// for callers that forget).
-pub fn save_settings(path: &Path, settings: &AppSettings) -> io::Result<()> {
+/// Backoff before retrying a failed settings save: 0.5 s, 1 s, 2 s, 4 s, then
+/// capped at 8 s. Shared by the tray runtime and the UI child so transient
+/// antivirus/indexer locks recover quickly without hot-looping.
+pub fn save_retry_backoff(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(4);
+    let ms = 500u64.saturating_mul(1u64 << shift);
+    Duration::from_millis(ms.min(8_000))
+}
+
+const RENAME_RETRY_DELAYS_MS: [u64; 4] = [0, 10, 30, 80];
+
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    path.with_file_name(format!(".{base}.tmp-{pid}-{nanos:x}-{seq:x}"))
+}
+
+/// Atomically replace `path` with `bytes`: write a uniquely named sibling temp
+/// file, then rename it over the destination, retrying transient Windows
+/// sharing/antivirus failures. The live destination is **never removed**: if
+/// every rename attempt fails the previous file stays intact and the temp file
+/// is cleaned up. Readers therefore always see either the old or the new file.
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
     }
+    let tmp = unique_tmp_path(path);
+    let write_res = (|| -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.flush()
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let mut last_err = None;
+    for delay_ms in RENAME_RETRY_DELAYS_MS {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "atomic rename failed")))
+}
+
+/// Save settings atomically (see [`write_file_atomic`]). The caller checks
+/// `write_lock` before calling; the destination is never deleted on failure.
+pub fn save_settings(path: &Path, settings: &AppSettings) -> io::Result<()> {
     let mut to_save = settings.clone();
     to_save.settings_schema_version = CURRENT_SCHEMA_VERSION;
     let json = serde_json::to_string_pretty(&to_save)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json)?;
-    match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            // Windows rename-over-existing is normally atomic, but fall back
-            // if an over-eager antivirus/indexer locked the destination.
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp, path).map_err(|_| first)
-        }
-    }
+    write_file_atomic(path, json.as_bytes())
 }
 
 pub fn export_settings(path: &Path, settings: &AppSettings) -> io::Result<()> {
@@ -249,7 +439,7 @@ pub fn export_settings(path: &Path, settings: &AppSettings) -> io::Result<()> {
     to_save.settings_schema_version = CURRENT_SCHEMA_VERSION;
     let json = serde_json::to_string_pretty(&to_save)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    fs::write(path, json)
+    write_file_atomic(path, json.as_bytes())
 }
 
 /// Parse an imported backup file. Returns a settings value on success.
@@ -270,9 +460,83 @@ pub fn parse_imported_settings(path: &Path) -> Result<AppSettings, String> {
     };
     let mut settings: AppSettings =
         serde_json::from_value(candidate).map_err(|e| format!("unexpected settings shape: {e}"))?;
+    if settings.settings_schema_version > CURRENT_SCHEMA_VERSION {
+        return Err(format!(
+            "settings schema v{} is newer than supported v{}; refusing to import",
+            settings.settings_schema_version, CURRENT_SCHEMA_VERSION
+        ));
+    }
     settings.sanitize();
     let _ = settings.migrate_default_style();
     Ok(settings)
+}
+
+/// True when `config_dir` is not the default `%APPDATA%\SmoothScroll\...\config`
+/// directory. Used to keep portable/scratch runs (`--config-dir`) from touching
+/// the production `HKCU\...\Run` autostart entry.
+pub fn is_custom_config_dir(config_dir: &Path) -> bool {
+    !same_directory(config_dir, &default_config_dir())
+}
+
+/// True when `path` points at a live config/state file inside `config_dir`;
+/// backup export must refuse to overwrite these.
+pub fn is_live_config_target(path: &Path, config_dir: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lname = name.to_ascii_lowercase();
+    if !matches!(
+        lname.as_str(),
+        "settings.json"
+            | "stats.json"
+            | "ui-runtime.json"
+            | "stats-reset.request"
+            | "ui-request.json"
+    ) {
+        return false;
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    same_directory(parent, config_dir)
+}
+
+/// Compare two directories after canonicalization when possible, falling back
+/// to a lexical normalization (useful for paths that do not exist yet).
+pub fn same_directory(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    normalize_path(a) == normalize_path(b)
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(out.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        out
+    }
 }
 
 #[cfg(test)]
@@ -568,5 +832,163 @@ mod tests {
         assert_eq!(on_disk["style_default_version"], 4);
         assert_eq!(on_disk["app_profiles"], serde_json::json!({}));
         assert!(fs::read_to_string(&paths.log_file).unwrap().contains("removed WeChat pass-through"));
+    }
+
+    #[test]
+    fn import_rejects_newer_schema_and_accepts_current() {
+        let dir = tmp_dir("import-newer");
+        let newer = dir.join("newer.json");
+        fs::write(
+            &newer,
+            r#"{"settings_schema_version": 99, "step_size_px": 144}"#,
+        )
+        .unwrap();
+        let err = parse_imported_settings(&newer).unwrap_err();
+        assert!(err.contains("newer than supported"), "unexpected error: {err}");
+        let wrapped = dir.join("wrapped-newer.json");
+        fs::write(
+            &wrapped,
+            r#"{"settings": {"settings_schema_version": 99, "step_size_px": 144}}"#,
+        )
+        .unwrap();
+        assert!(parse_imported_settings(&wrapped).is_err());
+        let current = dir.join("current.json");
+        fs::write(
+            &current,
+            r#"{"settings_schema_version": 3, "step_size_px": 150}"#,
+        )
+        .unwrap();
+        assert_eq!(parse_imported_settings(&current).unwrap().step_size_px, 150.0);
+    }
+
+    #[test]
+    fn save_settings_is_atomic_and_leaves_no_tmp_files() {
+        let dir = tmp_dir("atomic-save");
+        let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+        let mut settings = AppSettings::default();
+        save_settings(&paths.settings, &settings).unwrap();
+        settings.step_size_px = 160.0;
+        save_settings(&paths.settings, &settings).unwrap();
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n == "settings.json"));
+        assert!(
+            !names.iter().any(|n| n.contains(".tmp-")),
+            "stale temp files: {names:?}"
+        );
+        let loaded = load_settings(&paths.settings, &paths);
+        assert_eq!(loaded.settings.step_size_px, 160.0);
+    }
+
+    #[test]
+    fn failed_atomic_write_never_deletes_destination() {
+        let dir = tmp_dir("atomic-fail");
+        let target = dir.join("settings.json");
+        // A non-empty directory at the destination makes the rename fail.
+        fs::create_dir_all(target.join("keep")).unwrap();
+        let marker = target.join("keep").join("marker");
+        fs::write(&marker, "keep").unwrap();
+        assert!(write_file_atomic(&target, b"{}").is_err());
+        assert!(marker.exists(), "destination contents were removed on failed save");
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.contains(".tmp-")),
+            "stale temp files: {names:?}"
+        );
+    }
+
+    #[test]
+    fn log_rotation_keeps_bounded_generations() {
+        let dir = tmp_dir("log-rotate");
+        let log = dir.join("smoothscroll.log");
+        let line = "0123456789\n";
+        let max_bytes = 25u64;
+        for _ in 0..4 {
+            append_log_line_rotating(&log, line, max_bytes, 3).unwrap();
+        }
+        assert!(dir.join("smoothscroll.log.1").exists());
+        assert_eq!(fs::read_to_string(&log).unwrap(), line);
+        for _ in 0..20 {
+            append_log_line_rotating(&log, line, max_bytes, 3).unwrap();
+        }
+        assert!(dir.join("smoothscroll.log.3").exists());
+        assert!(!dir.join("smoothscroll.log.4").exists());
+        for i in 1..=3 {
+            let len = fs::metadata(dir.join(format!("smoothscroll.log.{i}")))
+                .unwrap()
+                .len();
+            assert!(
+                len <= max_bytes + line.len() as u64,
+                "generation {i} too large: {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_export_guard_and_custom_dir_detection() {
+        let dir = tmp_dir("guards");
+        let other = tmp_dir("guards-other");
+        let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+        assert!(is_live_config_target(&paths.settings, &dir));
+        assert!(is_live_config_target(&paths.stats, &dir));
+        assert!(is_live_config_target(&dir.join("settings.json"), &dir));
+        assert!(is_live_config_target(
+            &dir.join("backups").join("..").join("settings.json"),
+            &dir
+        ));
+        assert!(!is_live_config_target(
+            &dir.join("backups").join("settings.json"),
+            &dir
+        ));
+        assert!(!is_live_config_target(&dir.join("backup.json"), &dir));
+        assert!(!is_live_config_target(
+            &other.join("settings.json"),
+            &dir
+        ));
+        assert!(is_custom_config_dir(&dir));
+        assert!(!is_custom_config_dir(&default_config_dir()));
+        assert!(same_directory(&dir, &dir.join(".")));
+        assert!(same_directory(
+            &dir,
+            &PathBuf::from(format!("{}/", dir.to_string_lossy()))
+        ));
+    }
+
+    #[test]
+    fn poll_load_skips_missing_and_transient_but_reports_corrupt() {
+        let dir = tmp_dir("poll-load");
+        let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+        assert!(load_settings_for_poll(&paths.settings, &paths).is_none());
+        save_settings(&paths.settings, &AppSettings::default()).unwrap();
+        let loaded = load_settings_for_poll(&paths.settings, &paths).expect("poll load");
+        assert!(loaded.loaded_from_disk);
+        assert!(loaded.write_lock.is_none());
+        fs::write(&paths.settings, "{ not valid json").unwrap();
+        let corrupt = load_settings_for_poll(&paths.settings, &paths).expect("corrupt poll");
+        assert_eq!(corrupt.write_lock.unwrap().kind, WriteLockKind::Corrupt);
+        // Non-UTF8 payloads are corrupt (backed up + locked), not skipped.
+        fs::write(&paths.settings, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        let binary = load_settings_for_poll(&paths.settings, &paths).expect("non-utf8 poll");
+        let lock = binary.write_lock.expect("non-utf8 corrupt lock");
+        assert_eq!(lock.kind, WriteLockKind::Corrupt);
+        assert!(lock.backup.as_ref().is_some_and(|p| p.exists()));
+    }
+
+    #[test]
+    fn save_retry_backoff_is_bounded() {
+        use std::time::Duration;
+        assert_eq!(save_retry_backoff(1), Duration::from_millis(500));
+        assert_eq!(save_retry_backoff(2), Duration::from_millis(1000));
+        assert_eq!(save_retry_backoff(3), Duration::from_millis(2000));
+        assert_eq!(save_retry_backoff(4), Duration::from_millis(4000));
+        assert_eq!(save_retry_backoff(5), Duration::from_millis(8000));
+        assert_eq!(save_retry_backoff(50), Duration::from_millis(8000));
     }
 }

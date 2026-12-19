@@ -9,6 +9,8 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::thread;
 
 use windows::core::PCWSTR;
@@ -20,19 +22,23 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostQuitMessage,
-    PostThreadMessageW, SendMessageW, TranslateMessage, MSG, WINDOW_EX_STYLE, WM_APP, WM_DESTROY,
-    WM_HOTKEY, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPED,
+    PostThreadMessageW, SendMessageTimeoutW, TranslateMessage, MSG, SMTO_ABORTIFHUNG,
+    WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_HOTKEY, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use smoothscroll_core::settings::{parse_hotkey, ParsedHotkey};
 
-use crate::util::{init_dpi_awareness, register_window_class, wide};
+use crate::util::{init_dpi_awareness, lock, register_window_class, wide};
 use crate::HotkeyService;
 
 const HOTKEY_WINDOW_CLASS: &str = "SmoothScrollHotkeyHostNative";
 const HOTKEY_ID: i32 = 0x5343;
-/// Internal message: `lParam` points to a `HotkeySetRequest` owned by the caller.
+/// Internal message: `wParam` carries a numeric request cookie; the request
+/// payload lives in `HOTKEY_REQUEST` (never in a window-message pointer, so a
+/// forged or stale message cannot make us dereference caller memory).
 const HOTKEY_SET_MESSAGE: u32 = WM_APP + 0x61;
+/// Timeout for the synchronous hotkey update round-trip.
+const HOTKEY_SET_TIMEOUT_MS: u32 = 2000;
 
 struct HotkeyState {
     hwnd: HWND,
@@ -46,13 +52,16 @@ thread_local! {
     static HOTKEY_STATE: RefCell<Option<HotkeyState>> = const { RefCell::new(None) };
 }
 
-/// Request payload passed by pointer through `SendMessageW` (the caller blocks
-/// until the hotkey thread's window proc has written `result`, so the pointer
-/// is valid for the whole call).
-struct HotkeySetRequest {
+/// In-flight `HotkeyService::set` request. `set_hotkey` stores it, sends only
+/// the cookie in `wParam`, and reads the result back after the message returns.
+struct PendingHotkeySet {
+    cookie: u64,
     accelerator: String,
-    result: Result<(), String>,
+    result: Option<Result<(), String>>,
 }
+
+static HOTKEY_REQUEST: Mutex<Option<PendingHotkeySet>> = Mutex::new(None);
+static NEXT_HOTKEY_COOKIE: AtomicU64 = AtomicU64::new(0x5343_0000_0000_0001);
 
 fn register_parsed(hwnd: HWND, parsed: &ParsedHotkey) -> windows::core::Result<()> {
     let mut mods = MOD_NOREPEAT;
@@ -136,12 +145,24 @@ fn register_on_thread(state: &mut HotkeyState, accelerator: &str) -> Result<(), 
     }
 }
 
+/// `catch_unwind` wrapper: a panic inside the hotkey window proc must never
+/// unwind across the FFI boundary (it would abort the process).
 unsafe extern "system" fn hotkey_wndproc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        hotkey_wndproc_inner(hwnd, msg, wparam, lparam)
+    })) {
+        Ok(result) => result,
+        // SAFETY: default handling for a message whose handler panicked.
+        Err(_) => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn hotkey_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY => {
             let id = wparam.0 as i32;
@@ -162,20 +183,32 @@ unsafe extern "system" fn hotkey_wndproc(
             return LRESULT(0);
         }
         HOTKEY_SET_MESSAGE => {
-            if lparam.0 == 0 {
+            let cookie = wparam.0 as u64;
+            let accelerator = {
+                let slot = lock(&HOTKEY_REQUEST);
+                match slot.as_ref() {
+                    Some(pending) if pending.cookie == cookie => Some(pending.accelerator.clone()),
+                    // Unknown/stale cookie (forged message or timed-out request):
+                    // ignore without touching any pointer or state.
+                    _ => None,
+                }
+            };
+            let Some(accelerator) = accelerator else {
                 return LRESULT(0);
-            }
-            // SAFETY: the caller (`set_hotkey`) keeps the boxed request alive
-            // until SendMessageW returns; this is the only accessor.
-            let req = unsafe { &mut *(lparam.0 as *mut HotkeySetRequest) };
+            };
             let outcome = HOTKEY_STATE.with(|cell| {
                 let mut guard = cell.borrow_mut();
                 match guard.as_mut() {
-                    Some(state) => register_on_thread(state, &req.accelerator),
+                    Some(state) => register_on_thread(state, &accelerator),
                     None => Err("hotkey thread is not ready".to_owned()),
                 }
             });
-            req.result = outcome;
+            let mut slot = lock(&HOTKEY_REQUEST);
+            if let Some(pending) = slot.as_mut() {
+                if pending.cookie == cookie {
+                    pending.result = Some(outcome);
+                }
+            }
             return LRESULT(0);
         }
         _ => {}
@@ -313,23 +346,37 @@ pub(crate) fn set_hotkey(service: &HotkeyService, accelerator: &str) -> Result<(
     if service.hwnd == 0 {
         return Err("hotkey service is not available (thread failed to start)".to_owned());
     }
-    let mut request = Box::new(HotkeySetRequest {
-        accelerator: accelerator.to_owned(),
-        result: Err("hotkey request was not processed".to_owned()),
-    });
-    let ptr = (&mut *request as *mut HotkeySetRequest) as isize;
-    // SAFETY: synchronous SendMessageW; `request` stays alive (boxed) until the
-    // call returns, and the window proc only touches it during the call.
-    unsafe {
-        SendMessageW(
+    let cookie = NEXT_HOTKEY_COOKIE.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut slot = lock(&HOTKEY_REQUEST);
+        if slot.is_some() {
+            return Err("another hotkey update is already in progress".to_owned());
+        }
+        *slot = Some(PendingHotkeySet {
+            cookie,
+            accelerator: accelerator.to_owned(),
+            result: None,
+        });
+    }
+    // SAFETY: synchronous window message carrying only a numeric cookie; the
+    // request payload lives in `HOTKEY_REQUEST`, never behind an lParam pointer.
+    // The timeout keeps a wedged hotkey thread from blocking the caller forever.
+    let _ = unsafe {
+        SendMessageTimeoutW(
             HWND(service.hwnd as *mut c_void),
             HOTKEY_SET_MESSAGE,
-            Some(WPARAM(0)),
-            Some(LPARAM(ptr)),
-        );
-    }
-    let HotkeySetRequest { result, .. } = *request;
-    result
+            WPARAM(cookie as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            HOTKEY_SET_TIMEOUT_MS,
+            None,
+        )
+    };
+    let mut slot = lock(&HOTKEY_REQUEST);
+    let result = slot
+        .take()
+        .and_then(|pending| (pending.cookie == cookie).then_some(pending.result).flatten());
+    result.unwrap_or_else(|| Err("hotkey request timed out or was not processed".to_owned()))
 }
 
 /// Post `WM_QUIT` to the hotkey thread and join it. The thread unregisters any

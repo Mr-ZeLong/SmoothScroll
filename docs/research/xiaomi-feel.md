@@ -197,9 +197,10 @@ less), `step_size_px` (distance per notch), and mode selection in Advanced
 - **Custom configs** are left untouched; only the version marker is bumped.
 - **v2 (Physics default)** and **v3 (Physics + default WeChat pass-through)**:
   the feel is already current. v4 removes the default
-  `weixin -> __disabled__` binding (under any key spelling); a custom WeChat
-  profile binding is kept, and any user can still assign "Disabled" to WeChat
-  manually in Apps if desired.
+  `weixin -> __disabled__` binding (under any key spelling) only when the
+  config still matches the stock v3 default feel; a custom-style v3 config or
+  any custom WeChat binding is kept, and any user can still assign "Disabled"
+  to WeChat manually in Apps if desired.
 - Migration also keeps user preferences that are not part of feel: Shift+wheel
   behaviour, profiles, app bindings, exclusions, hotkeys, language, theme,
   autostart, etc.
@@ -255,13 +256,22 @@ engine worker and pacer; on each captured wheel the engine sets `active=true`
 and signals the event; the pacer runs `DwmFlush`/timer frames only while
 `active` is true and otherwise blocks in `WaitForMultipleObjects([stop, wake])`.
 When the engine finishes the motion it clears `active`; the next pacer loop
-blocks again. Stop remains prompt (stop event is in the wait set). `DwmFlush`
-now happens only during scrolling.
+blocks again. Stop is bounded (2 s done event, then detach) because a locked /
+idle desktop makes `DwmFlush` take 205–267 ms per call (measured) instead of
+~5–17 ms; the idle gate means no such calls happen while nothing scrolls.
+`DwmFlush` now happens only during scrolling; if the wake event cannot be
+created, the gate falls back to 25 ms active polling rather than continuous
+`DwmFlush`.
 
 Verified with `platform_probe --pacer-only`: compositor idle 0 ticks/350 ms,
 56 ticks after wake (160 Hz), 0 late ticks after active=false, stop 0 ms;
 timer mode 0 idle / 20 active / 0 late. Runtime idle thread CPU dropped to 0
 and the process no longer wakes 160 times/s while idle.
+
+The follow-up full audit also fixed engine states that could keep `active`
+true forever (cold Physics target ≤ quantum, Adaptive segment end rounding,
+cap-drain races) — the same audit found these could have re-created the
+idle-gate defeat in edge cases. See `docs/research/audit-2026-12-19.md`.
 
 ## 8. Caveats
 

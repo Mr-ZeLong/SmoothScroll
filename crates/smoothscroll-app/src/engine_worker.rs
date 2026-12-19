@@ -57,24 +57,14 @@ fn run(
     let mut stats_day = platform::local_date_string();
     let mut out_frames = 0u32;
     let mut out_total = 0i64;
+    // Per-wheel tracing is opt-in (`SMOOTHSCROLL_TRACE=1`): it is high-volume
+    // (one line per wheel event) and does synchronous file I/O on this thread,
+    // which also emits SendInput. Lifecycle errors and `motion done` stay on.
+    let trace_wheel = std::env::var("SMOOTHSCROLL_TRACE").is_ok_and(|v| v == "1");
 
     while let Ok(msg) = rx.recv() {
         match msg {
             EngineMsg::Wheel(job) => {
-                shared.log(&format!(
-                    "wheel raw={} axis={:?} source={:?} capture={} pass={:?} target={} at={:.1} step={} q={} mode={:?} instant={}",
-                    job.raw_delta,
-                    job.decision.axis,
-                    job.source,
-                    job.decision.capture,
-                    job.decision.pass,
-                    job.decision.process_name,
-                    job.at_ms,
-                    job.decision.effective.step_size_px,
-                    job.decision.effective.quantum,
-                    job.decision.effective.motion_mode,
-                    job.decision.effective.instant,
-                ));
                 let idx = axis_idx(job.decision.axis);
                 last_process[idx] = job.decision.process_name.clone();
                 engine.on_wheel(
@@ -94,6 +84,24 @@ fn run(
                 // event is remembered if the pacer is between checks.
                 if let Some(wake) = &wake {
                     wake.signal();
+                }
+                // Trace only after publishing `active` + waking the pacer so a
+                // slow log write can never delay the first paced frame.
+                if trace_wheel {
+                    shared.log(&format!(
+                        "wheel raw={} axis={:?} source={:?} capture={} pass={:?} target={} at={:.1} step={} q={} mode={:?} instant={}",
+                        job.raw_delta,
+                        job.decision.axis,
+                        job.source,
+                        job.decision.capture,
+                        job.decision.pass,
+                        job.decision.process_name,
+                        job.at_ms,
+                        job.decision.effective.step_size_px,
+                        job.decision.effective.quantum,
+                        job.decision.effective.motion_mode,
+                        job.decision.effective.instant,
+                    ));
                 }
                 // Count physical notches for stats (high-res/touchpad deltas
                 // are fractional; accumulate).

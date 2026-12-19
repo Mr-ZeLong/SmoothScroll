@@ -5,7 +5,11 @@
 //! resolved window/process core for a short TTL and caches per-PID process
 //! metadata (image path, display name, elevation) so a wheel event does not
 //! re-run `QueryFullProcessImageNameW`/version queries or `EnumDisplaySettingsW`
-//! every time.
+//! every time. The hook path is deliberately lazy: version-resource display
+//! names, top-level UWP `EnumWindows` scans and full monitor queries are only
+//! performed by full-resolution callers (`foreground_app`, `app_from_hwnd`,
+//! `app_under_cursor`, `list_running_apps`, `list_monitors`) and cached for the
+//! hook path to reuse.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -14,7 +18,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use windows::core::{BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW, GetDC, GetDeviceCaps,
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, DEVMODEW, DISPLAY_DEVICE_ACTIVE,
@@ -29,7 +33,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    GetProcessTimes, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -52,16 +56,35 @@ use crate::{AppTarget, MonitorInfo, RunningApp};
 struct ProcessMeta {
     process_name: String,
     display_name: String,
+    /// True when `display_name` came from the executable's version resource (or
+    /// from a caller that explicitly asked for it). The hook path resolves
+    /// lazily and leaves the default name until a full-resolution caller runs.
+    display_resolved: bool,
     exe_path: Option<String>,
     elevated: bool,
     windows_app_path: bool,
+    /// Process creation time (FILETIME ticks) captured when the entry was
+    /// built; re-checked on lookups to detect PID reuse.
+    creation_time: Option<u64>,
+    /// monotonic_ms when the entry was built (fallback TTL when the creation
+    /// time cannot be read, e.g. protected/SYSTEM processes).
+    at_ms: u64,
 }
 
 const PROCESS_CACHE_LIMIT: usize = 512;
+/// Fallback max age for a cached process identity when creation-time
+/// validation is impossible (protected processes cannot be opened).
+const PROCESS_CACHE_TTL_MS: u64 = 30_000;
+/// Version-info blocks larger than this are ignored: version queries only run
+/// on full-resolution paths, and a malformed/huge resource must not turn into a
+/// multi-megabyte allocation.
+const MAX_VERSION_INFO_BYTES: u32 = 1 << 20;
 static PROCESS_CACHE: Mutex<Option<HashMap<u32, Arc<ProcessMeta>>>> = Mutex::new(None);
 
 /// Lifecycle: short TTL so a reused HWND or a changing window title converges
-/// quickly. The hook callback calls this before dispatching each physical event.
+/// quickly. The hook callback calls this before dispatching each physical event;
+/// its path resolves lazily (`display_name` stays the default, top-level UWP
+/// enumeration is skipped) and full-resolution callers upgrade the entry.
 const CORE_CACHE_TTL_MS: u64 = 800;
 
 #[derive(Clone)]
@@ -80,12 +103,38 @@ struct CachedCore {
     root: isize,
     at_ms: u64,
     core: AppCore,
+    display_resolved: bool,
+    /// True when UWP frame-host resolution was attempted/final for this entry.
+    /// The hook path leaves it false until a full-resolution caller runs.
+    uwp_resolved: bool,
 }
 
 static CORE_CACHE: Mutex<Option<CachedCore>> = Mutex::new(None);
 
 const MONITOR_CACHE_TTL_MS: u64 = 3000;
-static MONITOR_CACHE: Mutex<Option<(u64, HashMap<isize, MonitorInfo>)>> = Mutex::new(None);
+/// Cached monitor info plus whether it was built by a full-resolution caller
+/// (friendly device description, refresh rate and DPI filled in). The hook path
+/// only needs identity/geometry and accepts a core entry.
+static MONITOR_CACHE: Mutex<Option<(u64, HashMap<isize, (MonitorInfo, bool)>)>> =
+    Mutex::new(None);
+
+/// Frame-host -> hosted `CoreWindow` resolutions discovered by full-resolution
+/// callers (`foreground_app`, `app_from_hwnd`, `list_running_apps`). The hook
+/// path reuses a validated entry instead of running a top-level `EnumWindows`
+/// scan; entries are re-validated with `IsWindow`, PID and title checks.
+const UWP_CACHE_TTL_MS: u64 = 10_000;
+const UWP_CACHE_LIMIT: usize = 8;
+
+#[derive(Clone)]
+struct UwpTarget {
+    child_hwnd: isize,
+    child_pid: u32,
+    /// Frame-window title at the time the child was resolved ("" when empty).
+    title: String,
+    at_ms: u64,
+}
+
+static UWP_CACHE: Mutex<Option<HashMap<isize, UwpTarget>>> = Mutex::new(None);
 
 // ---------------------------------------------------------------------------
 // UTF-16 / window helpers
@@ -221,17 +270,24 @@ fn toolhelp_process_name(pid: u32) -> Option<String> {
     }
 }
 
+/// True when `pid` is elevated *or* its elevation could not be determined.
+///
+/// Failing open (unknown => elevated) is deliberate: `resolve_route` passes
+/// elevated targets through, so an unqueryable target gets native scrolling
+/// instead of being swallowed by the hook and then dropped by a UIPI-blocked
+/// `SendInput`. Reporting `false` on failure used to turn such targets into
+/// dead scrolls.
 fn is_process_elevated(pid: u32) -> bool {
     // SAFETY: all handles are closed; token buffer is exactly TOKEN_ELEVATION
     // and the returned length is ignored beyond success/failure.
     unsafe {
         let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
+            return true;
         };
         let mut token = HANDLE(ptr::null_mut());
         if OpenProcessToken(proc, TOKEN_QUERY, &mut token).is_err() {
             let _ = CloseHandle(proc);
-            return false;
+            return true;
         }
         let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
         let mut ret_len = 0u32;
@@ -245,7 +301,10 @@ fn is_process_elevated(pid: u32) -> bool {
         .is_ok();
         let _ = CloseHandle(token);
         let _ = CloseHandle(proc);
-        ok && elev.TokenIsElevated != 0
+        if !ok {
+            return true;
+        }
+        elev.TokenIsElevated != 0
     }
 }
 
@@ -284,7 +343,7 @@ fn file_description(path: &str) -> Option<String> {
     unsafe {
         let wpath = wide(path);
         let size = GetFileVersionInfoSizeW(PCWSTR(wpath.as_ptr()), None);
-        if size == 0 {
+        if size == 0 || size > MAX_VERSION_INFO_BYTES {
             return None;
         }
         let mut buf = vec![0u8; size as usize];
@@ -340,7 +399,9 @@ fn file_description(path: &str) -> Option<String> {
                 && val_len > 0
             {
                 let mut chars: Vec<u16> = Vec::new();
-                let max = (val_len as usize).max(1);
+                // `val_len` is in characters for string values; cap defensively
+                // so a malformed block cannot make this loop read endlessly.
+                let max = (val_len as usize).max(1).min(1024);
                 for i in 0..max {
                     let c = ptr::read_unaligned((val_ptr as *const u16).add(i));
                     if c == 0 {
@@ -359,16 +420,87 @@ fn file_description(path: &str) -> Option<String> {
     }
 }
 
-fn process_meta(pid: u32) -> Option<Arc<ProcessMeta>> {
+/// Process creation time (FILETIME ticks) for PID-reuse detection. `None` when
+/// the process cannot be opened (protected/SYSTEM) or has also exited; callers
+/// then fall back to the cache TTL.
+fn query_creation_time(pid: u32) -> Option<u64> {
     if pid == 0 {
         return None;
     }
-    if let Some(map) = lock(&PROCESS_CACHE).as_ref() {
-        if let Some(meta) = map.get(&pid) {
-            return Some(meta.clone());
+    // SAFETY: handle is closed on every path; FILETIME out-pointers are valid.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(handle);
+        if ok {
+            Some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+        } else {
+            None
         }
     }
+}
 
+/// Cached identity lookup with PID-reuse validation:
+/// * entry has a creation time -> it must still be readable and equal; if the
+///   process can no longer be opened (exited or permissions changed) the entry
+///   is rebuilt so a reused PID cannot inherit stale metadata;
+/// * entry has no creation time (protected/SYSTEM target that could never be
+///   opened) -> entry must be younger than `PROCESS_CACHE_TTL_MS`.
+///
+/// A lazily-resolved entry (hook path) is upgraded in place when a
+/// full-resolution caller asks for the version-resource display name.
+fn process_meta_cache_lookup(pid: u32, resolve_display: bool, now: u64) -> Option<Arc<ProcessMeta>> {
+    let cached = {
+        let guard = lock(&PROCESS_CACHE);
+        guard.as_ref()?.get(&pid)?.clone()
+    };
+    let identity_ok = match cached.creation_time {
+        Some(cached_ct) => query_creation_time(pid) == Some(cached_ct),
+        None => now.saturating_sub(cached.at_ms) < PROCESS_CACHE_TTL_MS,
+    };
+    if !identity_ok {
+        return None;
+    }
+    if !resolve_display || cached.display_resolved {
+        return Some(cached);
+    }
+    let display_name = cached
+        .exe_path
+        .as_deref()
+        .and_then(file_description)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cached.display_name.clone());
+    let upgraded = Arc::new(ProcessMeta {
+        display_name,
+        display_resolved: true,
+        at_ms: now,
+        ..(*cached).clone()
+    });
+    let mut guard = lock(&PROCESS_CACHE);
+    if let Some(map) = guard.as_mut() {
+        map.insert(pid, upgraded.clone());
+    }
+    Some(upgraded)
+}
+
+/// Resolve process metadata for `pid`. `resolve_display` controls whether the
+/// executable's version resource (`FileDescription`) is read: hook-path callers
+/// pass `false` and keep the cheap default display name, while
+/// foreground/UI callers pass `true`.
+fn process_meta(pid: u32, resolve_display: bool) -> Option<Arc<ProcessMeta>> {
+    if pid == 0 {
+        return None;
+    }
+    let now = crate::monotonic_ms();
+    if let Some(meta) = process_meta_cache_lookup(pid, resolve_display, now) {
+        return Some(meta);
+    }
+
+    let creation_time = query_creation_time(pid);
     let exe_path = query_image_path(pid);
     let mut process_name = exe_path
         .as_deref()
@@ -383,20 +515,27 @@ fn process_meta(pid: u32) -> Option<Arc<ProcessMeta>> {
         return None;
     }
 
-    let display_name = exe_path
-        .as_deref()
-        .and_then(file_description)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default_display_name(&process_name));
+    let display_name = if resolve_display {
+        exe_path
+            .as_deref()
+            .and_then(file_description)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_display_name(&process_name))
+    } else {
+        default_display_name(&process_name)
+    };
     let elevated = is_process_elevated(pid);
     let windows_app_path = exe_path.as_deref().map(path_is_windows_app).unwrap_or(false);
 
     let meta = Arc::new(ProcessMeta {
         process_name,
         display_name,
+        display_resolved: resolve_display,
         exe_path,
         elevated,
         windows_app_path,
+        creation_time,
+        at_ms: now,
     });
 
     let mut guard = lock(&PROCESS_CACHE);
@@ -544,15 +683,75 @@ fn find_uwp_core_window(root: HWND, root_pid: u32, title: &str) -> Option<(HWND,
     search.best.map(|(_, hwnd, pid)| (hwnd, pid))
 }
 
+fn record_uwp_target(root_key: isize, title: &str, child: HWND, child_pid: u32, now: u64) {
+    let mut guard = lock(&UWP_CACHE);
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= UWP_CACHE_LIMIT {
+        map.retain(|_, entry| now.saturating_sub(entry.at_ms) < UWP_CACHE_TTL_MS);
+        if map.len() >= UWP_CACHE_LIMIT {
+            map.clear();
+        }
+    }
+    map.insert(
+        root_key,
+        UwpTarget {
+            child_hwnd: child.0 as isize,
+            child_pid,
+            title: title.trim().to_owned(),
+            at_ms: now,
+        },
+    );
+}
+
+/// Reuse a previously resolved frame-host -> CoreWindow mapping without running
+/// `EnumWindows`/`EnumChildWindows` on the hook thread. The mapping is accepted
+/// only while the frame title still matches and the child window still belongs
+/// to the recorded PID.
+fn lookup_uwp_target(root_key: isize, title: &str, now: u64) -> Option<(HWND, u32)> {
+    let entry = {
+        let guard = lock(&UWP_CACHE);
+        guard.as_ref()?.get(&root_key)?.clone()
+    };
+    if now.saturating_sub(entry.at_ms) >= UWP_CACHE_TTL_MS {
+        return None;
+    }
+    let trimmed = title.trim();
+    if !entry.title.is_empty() && !trimmed.eq_ignore_ascii_case(&entry.title) {
+        return None;
+    }
+    let child = HWND(entry.child_hwnd as *mut c_void);
+    // SAFETY: harmless handle queries; a stale handle simply fails the checks.
+    if !unsafe { IsWindow(Some(child)) }.as_bool() {
+        return None;
+    }
+    if window_pid(child) != entry.child_pid {
+        return None;
+    }
+    Some((child, entry.child_pid))
+}
+
 // ---------------------------------------------------------------------------
 // Core target resolution + cache
 // ---------------------------------------------------------------------------
 
-fn resolve_core(root: HWND) -> Option<AppCore> {
+/// Resolve the core targeting metadata for `root`.
+///
+/// `need_display` and `allow_top_uwp` select the work performed on a cache miss:
+/// * hook path (`app_under_point`): `(false, false)` — no version-resource I/O,
+///   no top-level `EnumWindows` UWP scan; a cached UWP mapping or the cheap child
+///   scan is still used when available.
+/// * full path (`foreground_app`, `app_from_hwnd`, `list_running_apps`):
+///   `(true, true)` — reads the executable's `FileDescription` and resolves the
+///   hosted Win11 CoreWindow, upgrading the cached entry for later hook hits.
+fn resolve_core(root: HWND, need_display: bool, allow_top_uwp: bool) -> Option<AppCore> {
     let root_key = root.0 as isize;
     let now = crate::monotonic_ms();
     if let Some(cached) = lock(&CORE_CACHE).as_ref() {
-        if cached.root == root_key && now.saturating_sub(cached.at_ms) < CORE_CACHE_TTL_MS {
+        if cached.root == root_key
+            && now.saturating_sub(cached.at_ms) < CORE_CACHE_TTL_MS
+            && (cached.display_resolved || !need_display)
+            && (cached.uwp_resolved || !allow_top_uwp)
+        {
             return Some(cached.core.clone());
         }
     }
@@ -562,21 +761,49 @@ fn resolve_core(root: HWND) -> Option<AppCore> {
     if root_pid == 0 {
         return None;
     }
-    let mut meta = process_meta(root_pid)?;
+    let mut meta = process_meta(root_pid, need_display)?;
     let mut target_hwnd = root;
     let mut target_pid = root_pid;
     let mut title = window_title(root);
     let root_is_frame = root_class.eq_ignore_ascii_case("ApplicationFrameWindow");
+    let mut uwp_resolved = true;
 
     if root_is_frame || meta.process_name == "applicationframehost.exe" {
-        if let Some((child, child_pid)) = find_uwp_core_window(root, root_pid, &title) {
-            if let Some(child_meta) = process_meta(child_pid) {
-                target_hwnd = child;
-                target_pid = child_pid;
-                meta = child_meta;
-                if title.trim().is_empty() {
-                    title = window_title(child);
+        let found = if allow_top_uwp {
+            let found = find_uwp_core_window(root, root_pid, &title);
+            if let Some((child, child_pid)) = found {
+                record_uwp_target(root_key, &title, child, child_pid, now);
+            }
+            found
+        } else {
+            lookup_uwp_target(root_key, &title, now).or_else(|| {
+                let found = find_core_window_child(root);
+                if let Some((child, child_pid)) = found {
+                    record_uwp_target(root_key, &title, child, child_pid, now);
                 }
+                found
+            })
+        };
+        match found {
+            Some((child, child_pid)) => {
+                if let Some(child_meta) = process_meta(child_pid, need_display) {
+                    target_hwnd = child;
+                    target_pid = child_pid;
+                    meta = child_meta;
+                    if title.trim().is_empty() {
+                        title = window_title(child);
+                    }
+                } else {
+                    // Child resolved but metadata unreadable: let a full caller
+                    // retry; the hook path keeps the frame host (already flagged
+                    // as a Windows app) and does not loop on the scan.
+                    uwp_resolved = allow_top_uwp;
+                }
+            }
+            None => {
+                // Full callers attempted the top-level scan; the hook path used
+                // only the cache + child scan, so a later full caller retries.
+                uwp_resolved = allow_top_uwp;
             }
         }
     }
@@ -605,6 +832,8 @@ fn resolve_core(root: HWND) -> Option<AppCore> {
         root: root_key,
         at_ms: now,
         core: core.clone(),
+        display_resolved: meta.display_resolved,
+        uwp_resolved,
     });
     Some(core)
 }
@@ -653,10 +882,9 @@ fn display_device_string(device_name: &str) -> Option<String> {
     None
 }
 
-fn friendly_monitor_name(device_name: &str, index: usize) -> String {
-    if let Some(name) = display_device_string(device_name) {
-        return name;
-    }
+/// Cheap "Display N" fallback name derived from `\\.\DISPLAYn` without any
+/// display-driver query (used by the hook path when a full entry is not cached).
+fn fallback_monitor_name(device_name: &str, index: usize) -> String {
     // "Display N" fallback: prefer the trailing number of `\\.\DISPLAYn`.
     let digits: String = device_name
         .chars()
@@ -672,6 +900,13 @@ fn friendly_monitor_name(device_name: &str, index: usize) -> String {
         }
     }
     format!("Display {}", index + 1)
+}
+
+fn friendly_monitor_name(device_name: &str, index: usize) -> String {
+    if let Some(name) = display_device_string(device_name) {
+        return name;
+    }
+    fallback_monitor_name(device_name, index)
 }
 
 fn refresh_hz_for_device(device_name: &str) -> u32 {
@@ -718,7 +953,7 @@ fn dpi_for_hm(hmon: HMONITOR) -> u32 {
     }
 }
 
-fn monitor_info_from_hm(hmon: HMONITOR, index: usize) -> Option<MonitorInfo> {
+fn monitor_info_from_hm(hmon: HMONITOR, index: usize, full: bool) -> Option<MonitorInfo> {
     let mut mi = MONITORINFOEXW::default();
     mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     // SAFETY: `mi` is a correctly sized MONITORINFOEXW passed as MONITORINFO.
@@ -727,9 +962,21 @@ fn monitor_info_from_hm(hmon: HMONITOR, index: usize) -> Option<MonitorInfo> {
     }
     let info = mi.monitorInfo;
     let device_name = from_wide(&mi.szDevice);
-    let friendly_name = friendly_monitor_name(&device_name, index);
-    let refresh_hz = refresh_hz_for_device(&device_name);
-    let dpi = dpi_for_hm(hmon);
+    // The hook path only needs monitor identity/geometry (`AppTarget` carries
+    // device name, friendly name and height): `EnumDisplayDevicesW`,
+    // `EnumDisplaySettingsW` and `GetDpiForMonitor` are deferred to full
+    // callers (`list_monitors`, `foreground_app`, `cursor_refresh_hz`).
+    let friendly_name = if full {
+        friendly_monitor_name(&device_name, index)
+    } else {
+        fallback_monitor_name(&device_name, index)
+    };
+    let refresh_hz = if full {
+        refresh_hz_for_device(&device_name)
+    } else {
+        0
+    };
+    let dpi = if full { dpi_for_hm(hmon) } else { 0 };
     Some(MonitorInfo {
         friendly_name,
         refresh_hz,
@@ -747,7 +994,7 @@ fn monitor_info_from_hm(hmon: HMONITOR, index: usize) -> Option<MonitorInfo> {
     })
 }
 
-fn monitor_for_hm(hmon: HMONITOR) -> Option<MonitorInfo> {
+fn monitor_for_hm(hmon: HMONITOR, full: bool) -> Option<MonitorInfo> {
     if hmon.0.is_null() {
         return None;
     }
@@ -757,13 +1004,15 @@ fn monitor_for_hm(hmon: HMONITOR) -> Option<MonitorInfo> {
         let guard = lock(&MONITOR_CACHE);
         if let Some((at, map)) = guard.as_ref() {
             if now.saturating_sub(*at) < MONITOR_CACHE_TTL_MS {
-                if let Some(m) = map.get(&key) {
-                    return Some(m.clone());
+                if let Some((m, entry_full)) = map.get(&key) {
+                    if !full || *entry_full {
+                        return Some(m.clone());
+                    }
                 }
             }
         }
     }
-    let m = monitor_info_from_hm(hmon, 0)?;
+    let m = monitor_info_from_hm(hmon, 0, full)?;
     let mut guard = lock(&MONITOR_CACHE);
     let stale = match guard.as_ref() {
         Some((at, _)) => now.saturating_sub(*at) >= MONITOR_CACHE_TTL_MS,
@@ -773,21 +1022,21 @@ fn monitor_for_hm(hmon: HMONITOR) -> Option<MonitorInfo> {
         *guard = Some((now, HashMap::new()));
     }
     if let Some((_, map)) = guard.as_mut() {
-        map.insert(key, m.clone());
+        map.insert(key, (m.clone(), full));
     }
     Some(m)
 }
 
-fn monitor_for_point(x: i32, y: i32) -> Option<MonitorInfo> {
+fn monitor_for_point(x: i32, y: i32, full: bool) -> Option<MonitorInfo> {
     // SAFETY: plain coordinate query.
     let hmon = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
-    monitor_for_hm(hmon)
+    monitor_for_hm(hmon, full)
 }
 
-fn monitor_for_window(hwnd: HWND) -> Option<MonitorInfo> {
+fn monitor_for_window(hwnd: HWND, full: bool) -> Option<MonitorInfo> {
     // SAFETY: plain window-handle query.
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    monitor_for_hm(hmon)
+    monitor_for_hm(hmon, full)
 }
 
 struct MonitorEnumState {
@@ -874,12 +1123,13 @@ pub fn primary_refresh_hz() -> u32 {
 // Public app resolution
 // ---------------------------------------------------------------------------
 
-/// Resolve the app/window under the cursor (cached; safe to call from the hook
-/// callback).
+/// Resolve the app/window under the cursor with full metadata (version-resource
+/// display name, full monitor info, UWP frame-host resolution). For the
+/// hook-thread fast path see `app_under_point`.
 pub fn app_under_cursor() -> Option<AppTarget> {
     init_dpi_awareness();
     let (x, y) = cursor_position();
-    app_under_point(x, y)
+    app_under_point_impl(x, y, true)
 }
 
 /// Cursor position in physical screen pixels.
@@ -894,10 +1144,20 @@ pub fn cursor_position() -> (i32, i32) {
     }
 }
 
-/// Resolve the app/window at a screen point. Used by the hook callback with the
-/// event's own coordinates (which equal the cursor position for physical wheel
-/// events). Injected events skip this entirely.
+/// Resolve the app/window at a screen point on the hook-thread fast path.
+///
+/// Called by the hook callback for physical wheel events (and foreign injected
+/// events) with the event's own coordinates. Our own `WHEEL_MARKER` frames never
+/// reach this function (`hooks::mouse_hook_proc` skips target/device/modifier
+/// resolution for them). The hook path resolves lazily: `display_name` stays the
+/// cheap default, the top-level UWP `EnumWindows` scan is skipped (a cached
+/// mapping or the cheap child scan is used instead), and the monitor cache entry
+/// carries identity/geometry only. Full-resolution callers upgrade all three.
 pub(crate) fn app_under_point(x: i32, y: i32) -> Option<AppTarget> {
+    app_under_point_impl(x, y, false)
+}
+
+fn app_under_point_impl(x: i32, y: i32, full: bool) -> Option<AppTarget> {
     init_dpi_awareness();
     // SAFETY: plain point query; the returned window is only inspected.
     let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
@@ -905,8 +1165,8 @@ pub(crate) fn app_under_point(x: i32, y: i32) -> Option<AppTarget> {
         return None;
     }
     let root = root_of(hwnd);
-    let core = resolve_core(root)?;
-    let mon = monitor_for_point(x, y).or_else(|| monitor_for_window(root));
+    let core = resolve_core(root, full, full)?;
+    let mon = monitor_for_point(x, y, full).or_else(|| monitor_for_window(root, full));
     Some(attach_monitor(core, mon))
 }
 
@@ -925,9 +1185,9 @@ pub fn app_from_hwnd(hwnd: isize) -> Option<AppTarget> {
         return None;
     }
     let root = root_of(h);
-    let core = resolve_core(root)?;
+    let core = resolve_core(root, true, true)?;
     let target = HWND(core.hwnd as *mut c_void);
-    let mon = monitor_for_window(root).or_else(|| monitor_for_window(target));
+    let mon = monitor_for_window(root, true).or_else(|| monitor_for_window(target, true));
     Some(attach_monitor(core, mon))
 }
 
@@ -945,7 +1205,7 @@ pub fn foreground_app() -> Option<AppTarget> {
 /// Refresh rate of the monitor under the cursor (fallback: primary, then 60).
 pub fn cursor_refresh_hz() -> u32 {
     let (x, y) = cursor_position();
-    if let Some(m) = monitor_for_point(x, y) {
+    if let Some(m) = monitor_for_point(x, y, true) {
         if m.refresh_hz > 1 {
             return m.refresh_hz;
         }
@@ -1068,7 +1328,7 @@ pub fn list_running_apps() -> Vec<RunningApp> {
     let me = current_pid();
     let mut by_process: HashMap<String, RunningApp> = HashMap::new();
     for (hwnd, _pid, window_title_text) in state.items {
-        let Some(core) = resolve_core(hwnd) else {
+        let Some(core) = resolve_core(hwnd, true, true) else {
             continue;
         };
         if core.pid == me

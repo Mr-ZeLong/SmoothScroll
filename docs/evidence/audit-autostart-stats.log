@@ -1,0 +1,8 @@
+[1797676968] startup: schema=3 loaded_from_disk=true write_locked=false
+[1797676968] autostart: skipped HKCU Run reconciliation (custom --config-dir E:\SmoothScrollTest\app-audit\config-rt)
+[1797676968] mouse hook installed
+[1797676968] pacer start: mode=compositor refresh_hz=160
+[1797676972] stats reset requested by UI; cleared and saved
+[1797676973] tray quit requested
+[1797676973] shutdown: stopping runtime
+[1797676973] shutdown complete

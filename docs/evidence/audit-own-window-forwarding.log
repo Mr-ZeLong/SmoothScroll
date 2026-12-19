@@ -1,0 +1,14 @@
+[1797677241] startup: schema=3 loaded_from_disk=true write_locked=false
+[1797677241] autostart: skipped HKCU Run reconciliation (custom --config-dir E:\SmoothScrollTest\app-audit\config-own)
+[1797677241] mouse hook installed
+[1797677241] pacer start: mode=compositor refresh_hz=160
+[1797677241] ui child spawned pid=28248
+[1797677241] ui child starting
+[6487623] ui child start request="settings"
+[6489347] wheel raw=-120 not captured pass=Some(OwnWindow) target=smoothscroll-audit.exe enabled=false
+[1797677244] ui request forwarded to existing child pid=28248
+[6491484] wheel raw=120 not captured pass=Some(OwnWindow) target=smoothscroll-audit.exe enabled=false
+[1797677246] tray quit requested
+[1797677246] shutdown: stopping runtime
+[1797677246] ui child terminated
+[1797677246] shutdown complete

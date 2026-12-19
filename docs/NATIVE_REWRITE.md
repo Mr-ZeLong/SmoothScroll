@@ -169,10 +169,11 @@ All eight settings tabs from the v1.41 UI are implemented:
   `weixin -> Disabled (pass-through)` binding; because native WeChat scrolling
   did not fix the 公众号 list and made other WeChat pages feel worse than
   Physics, v4 removes that default binding again (`weixin` disabled only;
-  a custom WeChat profile binding is kept). All apps, including WeChat, use
-  the built-in Physics feel unless the user assigns a profile. Custom values
-  and non-feel preferences (Shift+wheel, profiles, bindings, exclusions,
-  hotkeys, autostart) are kept.
+  a custom WeChat profile binding is kept, and a custom v3 feel keeps its
+  binding: removal only applies when the config still matches the stock v3
+  default). All apps, including WeChat, use the built-in Physics feel unless
+  the user assigns a profile. Custom values and non-feel preferences
+  (Shift+wheel, profiles, bindings, exclusions, hotkeys, autostart) are kept.
   The migrated file is written back with a log line (`old preset 'mac_like' ->
   built-in default`, `v1 Legacy default -> Physics 144/260/20/4`, or
   `removed WeChat pass-through (reverted to Physics)`).
@@ -430,7 +431,8 @@ and `scripts/windows-env.sh`.
 ```bash
 source scripts/windows-env.sh
 cargo build --release                # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
-cargo test -p smoothscroll-core      # 55 tests + 174 vectors, native Linux
+cargo test -p smoothscroll-core      # 75 unit tests + 174 vectors, native Linux
+cargo test -p smoothscroll-app       # 23 app unit tests (Windows)
 cargo build --release -p smoothscroll-platform --bin platform_probe
 # deploy/run helper (copies to E:\SmoothScrollTest\<name>, screenshots, memory, stops exact PID):
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
@@ -453,27 +455,32 @@ On Windows with a Rust toolchain, `cargo build --release` also works directly
 | `--ui-only` | In-process UI preview: no hook, tray, hotkey, pacer or child process |
 | `--tab <scroll\|devices\|advanced\|apps\|gamemode\|behavior\|stats\|about>` | Jump to a tab (screenshots) |
 | `--scroll <px>` | Initial settings scroll offset (screenshots) |
-| `--ui-child` + `--cursor/--work/--dpi` | Internal: UI child spawned by the runtime |
+| `--ui-child` + `--cursor/--work/--dpi` + `--parent-pid` | Internal: UI child spawned by the runtime; watchdog closes it if the parent runtime dies |
 | `--version` | Print version (also writes `version.txt` next to config) |
 
 ---
 
 ## 8. Verification performed
 
-**Core tests — 55 unit tests + oracle vector suite pass:** settings
+**Core tests — 75 unit tests + oracle vector suite pass:** settings
 defaults/sanitize/hotkeys, profile resolution & assignments, input
 classification, V3 gating, easing curves vs frontend values, default-style
-migration (old presets, v1 default, v3 WeChat pass-through revert, custom), stats, Legacy/Pulse single & multi
+migration (old presets, v1 default, v3 WeChat pass-through revert custom/stock, custom), stats, Legacy/Pulse single & multi
 vectors, acceleration totals, reversal,
 coast brake, precision/whole-notch, instant mode, speed cap, Physics
-single/rolling/two-detent, Adaptive, reset; plus
+single/rolling/two-detent, Adaptive (incl. 101–104 ms gaps), cold-D≤q
+termination, factors < 1, MAX_STEP clamp, same-frame coalescing, reset; plus
 `tests/oracle_vectors.rs` replaying all 70 normal-input WASM vectors
 (**70/70 totals, 70/70 traces exact**) and `tests/oracle_highres_vectors.rs`
 replaying all 104 high-resolution-input vectors (**104/104 totals, 104/104
 traces exact**; see `docs/evidence/oracle-vector-report.md`).
 
-**Platform probe — 38/38 checks pass** (release, `docs/evidence/platform-probe.log`;
-pacer idle-gate checks added afterwards pass 4/4 via `--pacer-only`):
+**Platform probe — 38/38 checks pass** (release, `docs/evidence/platform-probe.log`);
+the post-audit `--pacer-only` run passes 4/4 (`docs/evidence/pacer-gate-probe.log`;
+including idle 0 ticks, 160 Hz wake, 0 late ticks, stop 0 ms). The full probe
+gained a slow-double-click check and now refuses to run while a
+`SmoothScrollTrayHostNative` window exists; it was not rerun after the final
+platform changes:
 monitors/DPI/work area/refresh (160 Hz, 168 dpi), cursor/foreground/
 under-cursor/running-apps/UWP resolution, 3 input devices, tray add/click
 timing/double-click/right-click/tooltip/OpenSettings/stop, single-instance
@@ -500,6 +507,7 @@ way; old install was never modified):
 | First-default migration (v1) | The live config still on style v1 (144/190/20/8, Fine, QuinticOut) — with Physics + flick/cadence/reversal toggled during manual testing — was upgraded on startup to Physics 144/260/20/4, those experimental toggles cleared, saved with `style_default_version=2`, and logged `v1 Legacy default -> Physics 144/260/20/4`; `enabled`, Shift and all other preferences were kept |
 | Idle pacer gate (`--pacer-only`) | Compositor: 0 ticks / 350 ms idle, 56 ticks after `active=true` + wake (160 Hz), 0 late ticks after `active=false`, stop 0 ms. Timer: 0 idle ticks, 20 ticks / 350 ms active (60 Hz), 0 late ticks, stop 0 ms. 4/4 PASS |
 | New default through the full pipeline (160 Hz compositor, Windows 11) | A scratch runtime loaded a copy of the migrated config with `--allow-injected`; one notch logged `wheel raw=-120 ... step=144 q=1 mode=Physics` and `motion done total=-144 frames=35`; two notches 61 ms apart logged `total=-326 frames=45` with no per-notch velocity reset; matches the oracle trace (35 frames, 7 px max step, 231 ms settle). The scratch runtime's autostart write was restored to `E:\SmoothScrollRust\smoothscroll-native.exe` afterwards |
+| Audit hardening live smoke (scratch runtime, custom config dir) | Own window: injected wheel over the scratch settings child logged `not captured pass=Some(OwnWindow) target=smoothscroll-audit.exe`; OpenSettings forwarded to live child; parent-death watchdog closed the child; custom-dir runtime skipped HKCU reconciliation and Run stayed on production; UI stats reset cleared runtime + `stats.json`. Logs: `docs/evidence/audit-*.log` |
 | Tray panel + Quit | Runtime 11.9 MB, tray child 78.4 MB; clicking Quit → log `tray quit requested`, clean `shutdown complete`, both processes gone |
 | Single-instance + lazy UI memory | Tray-only 11.8 MB WS / 2.3 MB private → second launch opens UI child 103.3 MB WS / 63.8 MB private (runtime stays 11.9 MB) → close child → runtime 11.9 MB, child gone → second launch opens a new child 103.4 MB → close → runtime 11.9 MB, child gone |
 | Profile editor dialog smoke | Apps → Create profile rendered the full editor (name, all sliders/V3 options, scrollable) without crash; child alive at ~106 MB |
@@ -533,14 +541,17 @@ through the tray panel), and DWM-unavailable fallbacks.
 * **Elevated windows** cannot be captured/injected from a non-elevated
   process (Windows UIPI). Run elevated if needed.
 * The UI window is a child process; when settings are open, tray icon
-  double-click/single-click still toggles smoothing, but requests to re-open
-  settings while the child is alive are ignored (the existing window stays).
-  Tray right-click while a UI child is already open is ignored too.
+  double-click/single-click still toggles smoothing. Re-open requests (second
+  launch, tray double-click) and tray-panel requests while the child is alive
+  are forwarded through `ui-request.json`; the child applies them and activates
+  its window. The child is tied to the runtime by a `--parent-pid` watchdog.
 * Tray icon click behavior mirrors v1.41: left click = toggle, double click =
   settings, right click = quick panel.
 * Settings writes from the UI are debounced 150 ms and flushed on close; the
   runtime picks them up within ~150 ms. Tray-panel actions take effect on the
-  same cadence.
+  same cadence. Settings writes are atomic (unique temp + retries), but the
+  runtime and UI child remain two separate whole-file writers; a hotkey/tray
+  toggle racing a dirty UI edit can still be last-writer-wins (see audit §3).
 * **WeChat 4.x 公众号 / official-account list can still feel stepped.** Engine
   traces for WeChat are clean (Physics, `q=1`, continuous retargeting), and a
   trial native pass-through (`weixin -> Disabled`) did not fix that list while
@@ -553,7 +564,15 @@ through the tray panel), and DWM-unavailable fallbacks.
   Real use showed system-wide micro-freezes (typing, cursor, clicking apps)
   that disappeared when the runtime was stopped; the pacer is now idle-gated
   on an auto-reset wake event signalled by the engine worker and performs zero
-  `DwmFlush`/timer wakeups outside active motion.
+  `DwmFlush`/timer wakeups outside active motion. Wake-create failure falls
+  back to 25 ms active polling (never continuous `DwmFlush`); stop is bounded
+  to 2 s and detaches a thread stuck in `DwmFlush` (locked/idle desktops make
+  `DwmFlush` take 205–267 ms per call).
+* **Full audit and remaining risks.** See
+  `docs/research/audit-2026-12-19.md` for all fixed findings and remaining
+  items (two-writer settings race, hook cold-path/watchdog, tray message ids,
+  display/session refresh changes, E:\ ACL, old Tauri leftovers, stats test
+  traffic, WeChat 公众号, etc.).
 * The A/B panel is a simulation in the UI process; it does not capture live
   input or persist anything.
 * **All 174 golden vectors are now row-for-row exact** (70 normal + 104

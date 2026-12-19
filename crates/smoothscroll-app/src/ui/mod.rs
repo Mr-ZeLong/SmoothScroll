@@ -98,10 +98,16 @@ pub struct SmoothApp {
     /// persisted directly to disk and synced with the tray runtime via files.
     pub direct_save: bool,
     pub client_dirty: bool,
+    /// Failure streak for the debounced direct save (drives retry backoff and
+    /// keeps error toasts from spamming on persistent disk errors).
+    pub client_save_failures: u32,
     pub client_dirty_since: Option<Instant>,
+    /// Earliest next save attempt after a failed direct save (backoff).
+    pub client_retry_at: Option<Instant>,
     pub last_file_poll: Instant,
     pub last_settings_mtime: Option<SystemTime>,
     pub last_runtime_mtime: Option<SystemTime>,
+    pub last_ui_request_mtime: Option<SystemTime>,
 }
 
 impl SmoothApp {
@@ -205,10 +211,13 @@ impl SmoothApp {
             pending_scroll,
             direct_save,
             client_dirty: false,
+            client_save_failures: 0,
             client_dirty_since: None,
+            client_retry_at: None,
             last_file_poll: Instant::now() - Duration::from_secs(10),
             last_settings_mtime: settings_mtime,
             last_runtime_mtime: runtime_mtime,
+            last_ui_request_mtime: None,
         }
     }
 
@@ -256,6 +265,9 @@ impl SmoothApp {
                 if !locked {
                     self.client_dirty = true;
                     self.client_dirty_since = Some(Instant::now());
+                    // A fresh edit gets a fresh debounce window even if the
+                    // previous save attempt is still in backoff.
+                    self.client_retry_at = None;
                 }
             } else {
                 let _ = self.tx.send(UiEvent::SettingsChanged);
@@ -280,7 +292,9 @@ impl SmoothApp {
         match crate::config::save_settings(&paths.settings, &settings) {
             Ok(()) => {
                 self.client_dirty = false;
+                self.client_save_failures = 0;
                 self.client_dirty_since = None;
+                self.client_retry_at = None;
                 self.last_settings_mtime = file_mtime(&paths.settings);
                 self.shared.log(&format!(
                     "ui child saved settings enabled={}",
@@ -288,10 +302,22 @@ impl SmoothApp {
                 ));
             }
             Err(err) => {
-                let msg = self.tf("native.save_failed", &[("error", &err.to_string())]);
-                self.push_toast(format!("{}: {err}", self.t("native.save_failed")), ToastKind::Error);
-                let _ = msg;
-                self.client_dirty_since = Some(Instant::now());
+                self.client_save_failures = self.client_save_failures.saturating_add(1);
+                let backoff = crate::config::save_retry_backoff(self.client_save_failures);
+                self.client_retry_at = Some(Instant::now() + backoff);
+                self.shared.log(&format!(
+                    "ui child save failed (attempt {}): {err}; retrying in {} ms",
+                    self.client_save_failures,
+                    backoff.as_millis()
+                ));
+                if self.client_save_failures == 1 {
+                    // One toast per failure streak: persistent errors (disk
+                    // full/read-only) must not flash a new toast every retry.
+                    self.push_toast(
+                        format!("{}: {err}", self.t("native.save_failed")),
+                        ToastKind::Error,
+                    );
+                }
             }
         }
     }
@@ -308,6 +334,27 @@ impl SmoothApp {
         self.last_file_poll = Instant::now();
         let dir = self.shared.lock().config_dir.clone();
         let paths = crate::config::AppPaths::resolve(Some(dir.to_string_lossy().as_ref()));
+
+        // Forwarded cross-process UI request (second launch / tray activation
+        // while this window is already open): switch/focus this window.
+        let req_mtime = file_mtime(&paths.ui_request);
+        if req_mtime.is_some() && req_mtime != self.last_ui_request_mtime {
+            if let Some(req) = crate::shared::UiRequestFile::read(&paths.ui_request) {
+                self.last_ui_request_mtime = req_mtime;
+                let req = req.into_request();
+                let label = match &req {
+                    UiRequest::ShowSettings => "settings",
+                    UiRequest::ShowTray { .. } => "tray",
+                };
+                self.shared
+                    .log(&format!("ui child applying forwarded request: {label}"));
+                self.shared.request_ui(req);
+                ctx.request_repaint();
+            } else {
+                self.shared
+                    .log("ui child: could not read forwarded ui request");
+            }
+        }
 
         // Runtime snapshot (current app, hook/hotkey/pacing status).
         let rt_path = paths.config_dir.join("ui-runtime.json");
@@ -338,22 +385,28 @@ impl SmoothApp {
         // Settings written by the runtime (tray left-click, hotkey toggle).
         let set_mtime = file_mtime(&paths.settings);
         if set_mtime != self.last_settings_mtime && !self.client_dirty {
-            self.last_settings_mtime = set_mtime;
-            let loaded = crate::config::load_settings(&paths.settings, &paths);
-            let changed = {
-                let mut inner = self.shared.lock();
-                let changed = inner.settings != loaded.settings || inner.write_lock != loaded.write_lock;
-                inner.settings = loaded.settings;
-                inner.write_lock = loaded.write_lock;
-                self.language = inner.settings.language.clone();
-                self.theme_pref = inner.settings.theme;
-                changed
-            };
-            if changed {
-                self.client_dirty = false;
-                self.client_dirty_since = None;
-                self.shared.log("ui child loaded settings from runtime");
-                ctx.request_repaint();
+            // Missing file or transient read error: keep our state and leave
+            // `last_settings_mtime` unchanged so the next poll retries.
+            if let Some(loaded) = crate::config::load_settings_for_poll(&paths.settings, &paths) {
+                self.last_settings_mtime = set_mtime;
+                let changed = {
+                    let mut inner = self.shared.lock();
+                    let changed = inner.settings != loaded.settings
+                        || inner.write_lock != loaded.write_lock;
+                    inner.settings = loaded.settings;
+                    inner.write_lock = loaded.write_lock;
+                    self.language = inner.settings.language.clone();
+                    self.theme_pref = inner.settings.theme;
+                    changed
+                };
+                if changed {
+                    self.client_dirty = false;
+                    self.client_save_failures = 0;
+                    self.client_dirty_since = None;
+                    self.client_retry_at = None;
+                    self.shared.log("ui child loaded settings from runtime");
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -390,6 +443,18 @@ impl SmoothApp {
     /// Toggle start-with-Windows, calling the platform and rolling back on
     /// failure so the UI and registry never drift apart.
     pub fn set_autostart(&mut self, enabled: bool) {
+        // HKCU Run autostart only makes sense for the default config dir: the
+        // Run value stores just the exe path, so a portable/scratch
+        // `--config-dir` run must never rewrite or delete the production entry.
+        if !self.shared.lock().autostart_allowed {
+            let msg = format!(
+                "{}: autostart is only managed for the default config directory",
+                self.t("errors.autostart_failed")
+            );
+            self.last_autostart_error = Some(msg.clone());
+            self.push_toast(msg, ToastKind::Error);
+            return;
+        }
         match platform::set_autostart(enabled) {
             Ok(()) => {
                 self.patch(|s| s.start_with_os = enabled);
@@ -399,6 +464,33 @@ impl SmoothApp {
                 let msg = format!("{}: {err}", self.t("errors.autostart_failed"));
                 self.last_autostart_error = Some(msg.clone());
                 self.push_toast(msg, ToastKind::Error);
+            }
+        }
+    }
+
+    /// Reset today's stats locally and, in the on-demand UI child, ask the
+    /// runtime (the only `stats.json` writer) to clear and persist them so the
+    /// reset is not overwritten by the runtime's next stats save.
+    pub fn reset_stats_from_ui(&mut self) -> bool {
+        self.shared.reset_stats();
+        if !self.direct_save {
+            return true;
+        }
+        let path = { self.shared.lock().config_dir.join("stats-reset.request") };
+        let now = SmoothApp::now_unix_ms();
+        match crate::config::write_file_atomic(&path, now.to_string().as_bytes()) {
+            Ok(()) => {
+                self.shared.log("ui child requested stats reset");
+                true
+            }
+            Err(err) => {
+                self.shared
+                    .log(&format!("ui child failed to request stats reset: {err}"));
+                self.push_toast(
+                    format!("{}: {err}", self.t("native.save_failed")),
+                    ToastKind::Error,
+                );
+                false
             }
         }
     }
@@ -524,6 +616,11 @@ impl SmoothApp {
                     } else {
                         self.activate_window(None, ctx);
                     }
+                    // `ViewportCommand::Focus` alone can be blocked by the
+                    // Windows foreground lock when a second launch or tray
+                    // event is forwarded to an already-open settings window.
+                    let topmost = self.shared.lock().topmost;
+                    activate_native(frame, topmost);
                 }
                 UiRequest::ShowTray {
                     cursor,
@@ -978,10 +1075,25 @@ impl eframe::App for SmoothApp {
             self.send_closed();
         }
         if self.direct_save && self.client_dirty {
-            if self.client_dirty_since.is_none_or(|t| t.elapsed() >= Duration::from_millis(150)) {
+            let debounce_ready = self
+                .client_dirty_since
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(150));
+            let retry_ready = self.client_retry_at.is_none_or(|t| Instant::now() >= t);
+            if debounce_ready && retry_ready {
                 self.flush_client_save();
             } else {
-                ctx.request_repaint_after(Duration::from_millis(80));
+                let retry_wait = self
+                    .client_retry_at
+                    .map(|t| t.saturating_duration_since(Instant::now()))
+                    .unwrap_or(Duration::from_millis(80));
+                let debounce_wait = self
+                    .client_dirty_since
+                    .map(|t| Duration::from_millis(150).saturating_sub(t.elapsed()))
+                    .unwrap_or(Duration::ZERO);
+                let wait = retry_wait
+                    .max(debounce_wait)
+                    .max(Duration::from_millis(40));
+                ctx.request_repaint_after(wait);
             }
         }
 

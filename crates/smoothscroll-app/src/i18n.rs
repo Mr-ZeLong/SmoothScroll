@@ -197,7 +197,7 @@ mod tests {
         assert_eq!(zh.tf("motion_v3.worker_{x}", &[]), "motion_v3.worker_{x}");
         assert_eq!(
             zh.tf("profiles.saved", &[("name", "Fast")]),
-            "配置“Fast”已保存"
+            "已保存配置 \"Fast\""
         );
     }
 

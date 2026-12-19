@@ -4,11 +4,12 @@
 //! window and pumps messages. The hidden window is also the Raw Input sink
 //! (`RIDEV_INPUTSINK`) used to track the last device (key + touchpad flag).
 //!
-//! The hook callback resolves the target window/process (cached) for physical
-//! events only, asks the user closure whether to swallow the event, and returns
-//! `1` to swallow or `CallNextHookEx` to pass it through. If the closure
-//! panics, the event is passed through (never let a panic cross the FFI
-//! boundary).
+//! The hook callback resolves the target window/process (cached, lazily) and
+//! modifiers/device for physical and foreign injected events; our own
+//! `WHEEL_MARKER` frames skip that work and carry only the cheap fields. It then
+//! asks the user closure whether to swallow the event, and returns `1` to
+//! swallow or `CallNextHookEx` to pass it through. If the closure panics, the
+//! event is passed through (never let a panic cross the FFI boundary).
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -68,7 +69,11 @@ unsafe extern "system" fn hook_host_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_INPUT {
-        crate::input::note_raw_input(lparam);
+        // A panic in raw-input classification must not unwind across the FFI
+        // boundary; drop the report and keep the message pump alive.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::input::note_raw_input(lparam);
+        }));
     }
     // SAFETY: DefWindowProcW is the documented default handler (and is required
     // for WM_INPUT cleanup).
@@ -115,21 +120,33 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     let injected = (info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0;
     let x = info.pt.x;
     let y = info.pt.y;
+    let time_ms = crate::monotonic_ms();
 
-    // Resolve the window/app under the event's screen coordinates. The target
-    // cache in `apps` makes repeat events (including our own injected output)
-    // cheap, and injected events get a target too so `--allow-injected`
-    // synthetic end-to-end tests have routing metadata.
-    let target = crate::apps::app_under_point(x, y);
-    let (device_key, touchpad_device) = crate::input::last_device();
+    // Our own injected frames (`WHEEL_MARKER`) are reported to the callback with
+    // only the cheap fields; the runtime uses `extra_info` to pass them through
+    // and never reads target/device/modifiers for them. Resolving those for
+    // every emitted frame at 160-240 Hz would be pure hook-thread overhead.
+    // Physical events and foreign injected events (e.g. `--allow-injected`
+    // synthetic tests) still get full routing metadata.
+    let own_marker = info.dwExtraInfo == WHEEL_MARKER;
+    let (target, device_key, touchpad_device, modifiers) = if own_marker {
+        (None, None, false, Modifiers::default())
+    } else {
+        // Resolve the window/app under the event's screen coordinates. The
+        // target cache in `apps` keeps repeat events cheap; the hook path is
+        // lazy (see `apps::app_under_point`).
+        let target = crate::apps::app_under_point(x, y);
+        let (device_key, touchpad_device) = crate::input::last_device();
+        (target, device_key, touchpad_device, read_modifiers())
+    };
 
     let event = RawWheelEvent {
         axis,
         delta,
         x,
         y,
-        time_ms: crate::monotonic_ms(),
-        modifiers: read_modifiers(),
+        time_ms,
+        modifiers,
         injected,
         extra_info: info.dwExtraInfo,
         target,

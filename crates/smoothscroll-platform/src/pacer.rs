@@ -3,7 +3,11 @@
 //!
 //! `stop()` signals a manual-reset event and joins, so it returns within one
 //! frame in compositor mode (DwmFlush latency, ~1-17 ms on a live desktop) and
-//! within a couple of milliseconds in timer mode. If `DwmFlush` fails (DWM
+//! within a couple of milliseconds in timer mode. The join is bounded: if the
+//! thread does not acknowledge within [`STOP_JOIN_TIMEOUT_MS`] (e.g. DWM stopped
+//! composing while the pacer was inside `DwmFlush`), the thread is detached and
+//! its event handles are intentionally leaked so a blocked call can never
+//! deadlock shutdown or a pacer restart. If `DwmFlush` fails (DWM
 //! composition disabled/unavailable, e.g. some VMs/RDP sessions), the
 //! compositor mode falls back to the high-resolution waitable timer
 //! automatically. If the high-resolution timer cannot be created (pre-Windows
@@ -14,7 +18,9 @@
 //! manual wake event otherwise. A resident tray runtime must not call
 //! `DwmFlush` 160 times a second all day: that keeps requesting DWM
 //! composition from a background process and was observed to make typing,
-//! cursor movement and app clicks hitch system-wide.
+//! cursor movement and app clicks hitch system-wide. If the wake event could
+//! not be created, the pacer degrades to a low-rate idle poll of the active flag
+//! ([`IDLE_POLL_MS`]) and still never calls `DwmFlush`/timer waits while idle.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +41,16 @@ use windows::Win32::System::Threading::{
 use crate::{Pacer, PacerMode};
 
 const FALLBACK_SLEEP_SLICE_MS: u32 = 2;
+/// Idle poll interval used when no wake event is available (degraded mode). The
+/// pacer checks `active` at this cadence instead of running `DwmFlush`/timer
+/// frames continuously; it is never used while a wake event exists.
+const IDLE_POLL_MS: u32 = 25;
+/// How long `stop()` waits for the pacer thread to acknowledge the stop event
+/// before detaching it. Normal stops (gate wait, timer wait, or a healthy
+/// `DwmFlush`) acknowledge within one frame; the timeout only triggers when
+/// `DwmFlush` itself is stuck because DWM stopped composing (locked session,
+/// display off, disconnected RDP, hung driver).
+const STOP_JOIN_TIMEOUT_MS: u32 = 2000;
 
 /// Auto-reset wake event shared between the engine worker (which signals it
 /// whenever a wheel starts/retargets motion) and the pacer (which blocks on it
@@ -67,8 +83,8 @@ impl Drop for WakeInner {
 
 impl PacerWake {
     /// Create an auto-reset, initially non-signalled wake event. Returns
-    /// `None` if the OS refuses to create it (callers then fall back to an
-    /// ungated pacer).
+    /// `None` if the OS refuses to create it (callers then get a low-rate
+    /// idle-polling pacer rather than an ungated continuous `DwmFlush` loop).
     pub fn new() -> Option<Self> {
         // SAFETY: unnamed auto-reset event, initially non-signalled; closed in
         // `WakeInner::drop`.
@@ -98,10 +114,12 @@ impl PacerWake {
 }
 
 /// Idle gate: while `active` is false the pacer blocks on `[stop, wake]`
-/// instead of calling `DwmFlush` or arming the frame timer.
+/// instead of calling `DwmFlush` or arming the frame timer. When `wake` is
+/// `None` (event creation failed) the gate polls `active` at [`IDLE_POLL_MS`]
+/// and still wakes immediately on stop.
 struct Gate {
     active: Arc<AtomicBool>,
-    wake: PacerWake,
+    wake: Option<PacerWake>,
 }
 
 impl Gate {
@@ -111,15 +129,21 @@ impl Gate {
 
     /// True when the pacer should stop (stop event signalled).
     fn wait(&self, stop_event: HANDLE) -> bool {
-        let handles = [stop_event, self.wake.handle()];
-        // SAFETY: both handles are valid for the wait; INFINITE is intentional
-        // (a wheel signal or stop event always wakes this wait).
-        let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-        match wait.0 {
-            0 => true,  // stop_event
-            1 => false, // wake_event
-            // Unexpected wait failure: avoid a busy spin, poll stop at ~5 ms.
-            _ => stop_wait(stop_event, 5),
+        if let Some(wake) = &self.wake {
+            let handles = [stop_event, wake.handle()];
+            // SAFETY: both handles are valid for the wait; INFINITE is
+            // intentional (a wheel signal or stop event always wakes this wait).
+            let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+            match wait.0 {
+                0 => true,  // stop_event
+                1 => false, // wake_event
+                // Unexpected wait failure: avoid a busy spin, poll stop at ~5 ms.
+                _ => stop_wait(stop_event, 5),
+            }
+        } else {
+            // Degraded mode (no wake event): poll the active flag at a low rate
+            // instead of falling back to continuous DwmFlush/timer wakeups.
+            stop_wait(stop_event, IDLE_POLL_MS)
         }
     }
 }
@@ -335,67 +359,131 @@ where
     F: FnMut() + Send + 'static,
 {
     let hz = clamp_hz(refresh_hz);
-    let gate = match (active, wake) {
-        (Some(active), Some(wake)) => Some(Gate { active, wake }),
-        _ => None,
+    // `Some(active)` without a wake event still yields a gate (low-rate poll),
+    // so a missing event never silently reverts to an ungated DwmFlush loop.
+    // `active: None` is the explicitly ungated form used by the platform probe.
+    let gate = match active {
+        Some(active) => Some(Gate { active, wake }),
+        None => None,
     };
     // SAFETY: unnamed manual-reset, initially non-signalled event; closed in
     // stop_pacer or on spawn failure.
-    let event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
+    let stop_event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
+        Ok(h) if !h.0.is_null() => h,
+        _ => return dead_pacer(),
+    };
+    // SAFETY: second unnamed manual-reset event; signalled by the pacer thread
+    // as its last action so `stop_pacer` can bound the join.
+    let done_event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
         Ok(h) if !h.0.is_null() => h,
         _ => {
-            return Pacer {
-                stop_event: 0,
-                join: None,
-            }
+            // SAFETY: stop_event was just created and the pacer was never spawned.
+            let _ = unsafe { CloseHandle(stop_event) };
+            return dead_pacer();
         }
     };
-    let raw_event = event.0 as isize;
+    let raw_event = stop_event.0 as isize;
+    let raw_done = done_event.0 as isize;
     let join = match thread::Builder::new()
         .name("smoothscroll-pacer".to_owned())
         .spawn(move || {
-            // SAFETY: `raw_event` is the handle created above; it stays open
-            // until the parent joins this thread and closes it afterwards.
+            // SAFETY: `raw_event`/`raw_done` are the handles created above; they
+            // stay open until `stop_pacer` has joined this thread (or are
+            // intentionally leaked if the thread is detached after a timeout).
             let stop_event = HANDLE(raw_event as *mut c_void);
+            struct DoneGuard(isize);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    // SAFETY: the done event stays valid for the thread's whole
+                    // lifetime (closed only after the thread has acknowledged).
+                    let _ = unsafe { SetEvent(HANDLE(self.0 as *mut c_void)) };
+                }
+            }
+            let _done = DoneGuard(raw_done);
             pacer_thread(mode, hz, stop_event, gate, on_tick);
         }) {
         Ok(join) => join,
         Err(_) => {
-            // SAFETY: event was created above and is no longer needed.
+            // SAFETY: both events were created above and are no longer needed.
             unsafe {
-                let _ = CloseHandle(event);
+                let _ = CloseHandle(stop_event);
+                let _ = CloseHandle(done_event);
             }
-            return Pacer {
-                stop_event: 0,
-                join: None,
-            };
+            return dead_pacer();
         }
     };
     Pacer {
         stop_event: raw_event,
+        done_event: raw_done,
         join: Some(join),
     }
 }
 
-/// Signal the event, join the thread and close the event. Idempotent.
+fn dead_pacer() -> Pacer {
+    Pacer {
+        stop_event: 0,
+        done_event: 0,
+        join: None,
+    }
+}
+
+/// Signal the event, wait (bounded) for the thread to exit, join it and close
+/// the events. Idempotent.
+///
+/// If the thread does not exit within [`STOP_JOIN_TIMEOUT_MS`] (blocked in
+/// `DwmFlush` because DWM stopped composing), the join handle is dropped (the
+/// thread is detached) and the stop/done event handles are deliberately leaked:
+/// the blocked thread may still touch them after waking, so closing them early
+/// could hand it a reused handle. Shutdown and pacer restarts therefore never
+/// hang on a stuck compositor call.
 pub(crate) fn stop_pacer(pacer: &mut Pacer) {
     if let Some(join) = pacer.join.take() {
         let raw = pacer.stop_event;
+        let raw_done = pacer.done_event;
         if raw != 0 {
             // SAFETY: handle was created in spawn_pacer and not yet closed.
             let _ = unsafe { SetEvent(HANDLE(raw as *mut c_void)) };
         }
-        let _ = join.join();
-        if raw != 0 {
-            // SAFETY: thread has exited; close the event handle exactly once.
-            let _ = unsafe { CloseHandle(HANDLE(raw as *mut c_void)) };
+        let exited = if raw_done != 0 {
+            // SAFETY: the done event is valid until this call closes it; the
+            // thread only signals it on exit (or while it is being detached).
+            unsafe {
+                WaitForSingleObject(HANDLE(raw_done as *mut c_void), STOP_JOIN_TIMEOUT_MS)
+                    == WAIT_OBJECT_0
+            }
+        } else {
+            true
+        };
+        if exited {
+            let _ = join.join();
+            if raw != 0 {
+                // SAFETY: thread has exited; close the event handle exactly once.
+                let _ = unsafe { CloseHandle(HANDLE(raw as *mut c_void)) };
+            }
+            if raw_done != 0 {
+                // SAFETY: thread has exited; close the done event exactly once.
+                let _ = unsafe { CloseHandle(HANDLE(raw_done as *mut c_void)) };
+            }
+        } else {
+            // Thread is stuck (e.g. DwmFlush waiting for a composition that DWM
+            // is no longer producing). Detach and leak the event handles so the
+            // blocked call cannot deadlock shutdown or a pacer restart; the
+            // thread exits on its own once the blocking call returns and sees
+            // the stop event.
+            drop(join);
         }
         pacer.stop_event = 0;
+        pacer.done_event = 0;
     } else if pacer.stop_event != 0 {
         // Defensive: no join handle but a live event (should not happen).
         // SAFETY: close the event handle exactly once.
         let _ = unsafe { CloseHandle(HANDLE(pacer.stop_event as *mut c_void)) };
         pacer.stop_event = 0;
+        if pacer.done_event != 0 {
+            // SAFETY: close the done event handle exactly once.
+            let _ = unsafe { CloseHandle(HANDLE(pacer.done_event as *mut c_void)) };
+            pacer.done_event = 0;
+        }
     }
 }
 

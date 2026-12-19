@@ -1,0 +1,7 @@
+[1797677404] ui child starting
+[6650004] ui child start request="settings"
+[6653625] ui child applying forwarded request: settings
+[6655508] ui child: parent runtime pid=6460 is gone; closing
+[6655509] ui: close_requested
+[6655529] ui: run_native returned Ok; exiting
+[1797677409] ui child exited

@@ -32,7 +32,7 @@ fn main() {
         return;
     }
 
-    install_panic_hook();
+    install_panic_hook(args.config_dir.as_deref());
 
     // winit/egui on Windows needs DPI awareness before any window/monitor
     // queries. eframe sets it for its window; setting it early keeps monitor
@@ -43,21 +43,17 @@ fn main() {
     std::process::exit(code);
 }
 
-fn install_panic_hook() {
+fn install_panic_hook(config_dir_override: Option<&str>) {
+    let log_dir = config::AppPaths::resolve(config_dir_override).logs_dir;
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let msg = format!("panic: {info}\n");
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            let dir = std::path::PathBuf::from(appdata)
-                .join("SmoothScroll")
-                .join("SmoothScroll")
-                .join("config")
-                .join("logs");
-            let _ = std::fs::create_dir_all(&dir);
+        if !log_dir.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(&log_dir);
             let _ = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(dir.join("panic.log"))
+                .open(log_dir.join("panic.log"))
                 .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
         }
         default_hook(info);
@@ -87,6 +83,12 @@ fn parse_args() -> Args {
             "--topmost" => args.topmost = true,
             "--no-auto-close" => args.no_auto_close = true,
             "--ui-child" => args.ui_child = true,
+            "--parent-pid" => {
+                if let Some(v) = raw.get(i + 1) {
+                    args.parent_pid = v.parse().ok();
+                    i += 1;
+                }
+            }
             "--cursor" => {
                 if let Some(v) = raw.get(i + 1) {
                     let a = parse_ints::<2>(v);

@@ -116,11 +116,15 @@ pub struct RawWheelEvent {
     pub modifiers: Modifiers,
     pub injected: bool,
     pub extra_info: usize,
-    /// Window/app under the cursor at event time.
+    /// Window/app under the cursor at event time. `None` for our own
+    /// `WHEEL_MARKER` injected frames (the hook fast path skips target
+    /// resolution for them).
     pub target: Option<AppTarget>,
     /// Raw Input device key for the device that last generated input.
+    /// `None` for our own `WHEEL_MARKER` injected frames.
     pub device_key: Option<String>,
-    /// True when that device is a precision touchpad / digitizer.
+    /// True when that device is a precision touchpad / digitizer. `false` for
+    /// our own `WHEEL_MARKER` injected frames.
     pub touchpad_device: bool,
 }
 
@@ -167,6 +171,9 @@ pub struct HotkeyService {
 
 pub struct Pacer {
     pub(crate) stop_event: isize,
+    /// Manual-reset event signalled by the pacer thread as its last action;
+    /// lets `stop()` bound the join (see `pacer::stop_pacer`).
+    pub(crate) done_event: isize,
     pub(crate) join: Option<JoinHandle<()>>,
 }
 
@@ -301,9 +308,14 @@ impl SingleInstance {
 /// unchanged. `SendInput` should not be called from inside the callback itself.
 ///
 /// Only WM_MOUSEWHEEL / WM_MOUSEHWHEEL are reported. Injected events are
-/// reported with `injected = true` so the callback can ignore our own marker
-/// (`extra_info == WHEEL_MARKER`); `target` is populated for injected events
-/// too (cached, so repeated synthetic output stays cheap).
+/// reported with `injected = true` so the callback can recognize our own marker
+/// (`extra_info == WHEEL_MARKER`). Our own marker frames carry only the cheap
+/// fields: `extra_info`/`injected`/position/delta/time are populated, while
+/// `target`, `device_key`, `touchpad_device` and `modifiers` are skipped
+/// (`None`/`false`/default) so emitted output never pays target-resolution cost
+/// on the hook thread. Physical events and foreign injected events (e.g.
+/// `--allow-injected` tests) are resolved lazily on the hook path (`target` is
+/// always populated for them when resolution succeeds).
 ///
 /// The hook thread also registers a Raw Input sink, so physical events carry
 /// `device_key` and `touchpad_device` from the last device that generated input.
@@ -397,8 +409,10 @@ impl HotkeyService {
 ///
 /// Pass `Some(active)` + `Some(wake)` to idle-gate the pacer: it only runs
 /// while motion is active and otherwise blocks on the wake event (no idle
-/// `DwmFlush`/timer wakeups). With `None` it runs continuously (used by the
-/// platform probe).
+/// `DwmFlush`/timer wakeups). If `active` is `Some` but `wake` is `None` (event
+/// creation failed), the pacer degrades to a low-rate idle poll of `active` and
+/// still never runs `DwmFlush`/timer frames while idle. With `active = None` it
+/// runs continuously (used by the platform probe).
 pub fn spawn_pacer<F>(
     mode: PacerMode,
     refresh_hz: u32,
@@ -414,8 +428,18 @@ where
 
 impl Pacer {
     /// Signal the pacer to stop and join the thread. Dropping has the same
-    /// effect. Returns within a frame (compositor mode) or a few ms (timer).
+    /// effect. Returns within a frame (compositor mode) or a few ms (timer); if
+    /// `DwmFlush` is stuck because DWM stopped composing, the wait is bounded
+    /// (the thread is detached instead of hanging the caller).
     pub fn stop(mut self) {
         pacer::stop_pacer(&mut self);
+    }
+
+    /// True while a live pacer thread is owned by this handle. `false` after
+    /// `stop()`, or when the pacer could not be started (event creation/thread
+    /// spawn failure) — callers can surface that as a runtime error instead of
+    /// assuming smoothing is active.
+    pub fn is_running(&self) -> bool {
+        self.join.is_some()
     }
 }

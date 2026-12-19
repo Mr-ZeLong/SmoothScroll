@@ -1,0 +1,15 @@
+platform_probe start: 2026-12-19 (pid 29976)
+
+== pacer ==
+pacer: DwmFlush sample avg=5.0ms compositor_throttled=false (an active desktop composes at 1 frame; a locked/idle desktop throttles DwmFlush to hundreds of ms)
+[PASS] pacer timer mode — hz=60 ticks=29 expected≈30 elapsed=500ms rate=58.0Hz ratio=0.97 stop=0ms
+[PASS] pacer compositor mode — hz=160 ticks=80 expected≈80 elapsed=500ms rate=159.9Hz ratio=1.00 stop=4ms
+
+== pacer idle gate ==
+pacer gate: DwmFlush sample avg=6.1ms compositor_throttled=false
+[PASS] pacer gate compositor: idle quiet, wake runs, stops quiet — hz=160 started=true throttled=false idle_ticks=0 active_ticks=56 (min 3, active_wait=350ms) after_stop=56 late=56 stop=0ms (limit 100ms)
+[PASS] pacer gate timer: idle quiet, wake runs, stops quiet — hz=60 started=true throttled=false idle_ticks=0 active_ticks=20 (min 3, active_wait=350ms) after_stop=21 late=21 stop=0ms (limit 100ms)
+
+== summary ==
+checks: 4 passed, 0 failed, 0 skipped
+RESULT: PASS

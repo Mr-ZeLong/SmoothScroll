@@ -463,8 +463,8 @@ and `scripts/windows-env.sh`.
 source scripts/windows-env.sh
 scripts/build-windows.sh             # release -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256)
 env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 101 unit tests + 174 vectors, Linux host
-cargo test -p smoothscroll-platform --lib   # 23 platform tests (Windows; 9 pure also run on Linux host)
-cargo test -p smoothscroll-app       # 117 app unit tests (Windows)
+cargo test -p smoothscroll-platform --lib   # 24 platform tests (Windows; 9 pure also run on Linux host)
+cargo test -p smoothscroll-app       # 118 app unit tests (Windows)
 cargo build --release -p smoothscroll-probe  # -> target/x86_64-pc-windows-gnu/release/platform_probe.exe
 # deploy/run helper (copies to E:\SmoothScrollTest\<name>, screenshots, memory, stops exact PID):
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
@@ -559,10 +559,10 @@ re-enable/real injected WM_HOTKEY, pacer timer (58 Hz) and compositor
 marker detection, hook activity count for non-wheel cursor moves, tray cookie
 accept/ignore paths, random icon-id callback validation, per-instance tray
 class isolation, display/power notification events, hook liveness probe
-(zero-delta then net-zero ±1 fallback) and slow-callback telemetry, and
+(diagnostic same-position marker move, no wheel emitted) and slow-callback telemetry, and
 slow-double-click suppression.
 
-**Platform unit tests — 23/23 pass on Windows** (`cargo test -p
+**Platform unit tests — 24/24 pass on Windows** (`cargo test -p
 smoothscroll-platform --lib`), **9/9 pure tests also on Linux host**
 (`env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-platform --lib`):
 named-mutex acquire/timeout/release, file-lock
@@ -570,12 +570,14 @@ contention/timeout, `process_alive` (self/0/absent), best-effort
 foreground/window helpers, and pure helpers for tray window-class
 sanitisation, random icon ids, ASCII case-insensitive path matching,
 autostart exe-path normalization, shell/builtin app classification, device
-key helpers (VID/PID/hardware prefix), and WakeEvent (unnamed/named,
+key helpers (VID/PID/hardware prefix), the same-position probe-move
+coordinate round-trip (truncating and rounding inverse mappings for
+single/multi-monitor layouts), and WakeEvent (unnamed/named,
 signal/wait/timeout, main-wake install/signal). Platform modules
 `text`/`classify`/`device_key` are always compiled; `apps.rs` split into
 `apps/{mod,window_process,monitor,uwp,running_apps}`; unused platform
 `serde`/`serde_json` deps removed.
-**App unit tests — 117/117 pass** on Windows: settings load/save/merge/lock
+**App unit tests — 118/118 pass** on Windows: settings load/save/merge/lock
 (including short-timeout WouldBlock), poll two-tick corrupt handling,
 write-lock/migration, i18n, runtime PID helpers, plus 35 UI logic tests
 (tray placement, theme, accelerator keys, formatting, sync state machine,
@@ -584,7 +586,10 @@ methods moved to `ui/sync.rs`. Batch-4 additions: 10 i18n flatten/equivalence
 tests, 10 runtime/config/wake tests (idle/UI wait deadlines, dirty retry,
 named separate wake channels, stats load/write, wake names), settings
 `Arc<AppSettings>` cache, flattened i18n maps, `--version` side-effect test,
-`ui/dialogs/` split into per-dialog modules. Event-wake live smoke: idle CPU
+`ui/dialogs/` split into per-dialog modules; one runtime test covers the
+Raw-Input-vs-hook liveness tracker (idle, coordinated input, ordering race,
+single missed physical event, raw-only ticks, hook-only injected activity).
+Event-wake live smoke: idle CPU
 0 s over 8 s; second launch → UI child spawned 165 ms; forwarded request
 applied 136 ms; close removed `ui-*.json`, runtime stayed alive.
 
@@ -657,6 +662,39 @@ hash `224b18c8…` (see audit §15). Deliberately retained: synchronous UI
 settings save (atomic merge/close correctness; failure-path only) and
 per-call-site font-size consolidation (measured <1 MB and not visually
 verifiable while locked).
+
+Idle-wheel fix (2026-12-20): the previous idle liveness probe injected a
+net-zero `+1`/`-1` marker wheel pair after 5 s of no hook events and every
+30 s thereafter (`SendInput` + `WHEEL_MARKER`). Full-screen video players
+that map the wheel to volume — e.g. Bilibili full screen — acted on each
+pair (repeated volume OSD/adjustments with the mouse stationary), and any
+`SendInput` probe resets the Windows idle timer (`GetLastInputInfo` went back
+to ~0), so an idle runtime could keep the desktop awake. The runtime no
+longer injects any input for hook health: `raw_mouse_activity_count()`
+(platform Raw Input, `RIM_TYPEMOUSE` with a real device handle; injected
+`SendInput` has a NULL `hDevice` and is ignored; touchpad HID contacts are
+`RIM_TYPEHID` and ignored) is compared with `hook_event_count()` by a
+two-tick `RawHookTracker` in `runtime/health.rs`. A physical Raw Input tick
+without hook callbacks is only `Suspect` (Raw Input and low-level hook
+delivery are independent and can straddle a health tick); the next tick
+reinstalls only if the hook count still has not advanced (covers a single
+wheel-only scroll with no cursor movement). Cursor-movement stall detection
+and the 5 s reinstall cooldown remain. The diagnostic
+`probe_mouse_hook_alive()` (probe/tests only) now sends one absolute
+same-position mouse move with `WHEEL_MARKER` — ceiling-normalized virtual
+desktop coordinates so the cursor stays on the same pixel on single- and
+multi-monitor layouts; `mouse_hook_proc` swallows the injected marker
+`WM_MOUSEMOVE` before any window sees it while still counting the callback.
+No wheel is emitted. Verification: platform **24 Windows tests** (+1
+coordinate round-trip) / 9 host-pure; app **118/118** both thread modes
+(+1 tracker test); full probe **54/54**, pacer **5/5**; idle listener saw
+**0 wheel events over 45 s** (old build: `+1`/`-1` at 5 s and every ~30 s);
+`GetLastInputInfo` idle time advanced monotonically ~5 s per 5 s sample over
+45 s instead of resetting at the probe; runtime stayed alive with no
+reinstall/slow-callback logs. Release **9,725,440 B**, SHA-256
+`efedfb77bafec5d74809ee1fe527546d694e22134092c8c3ea432f011b9d236c`,
+deployed to `E:\SmoothScrollRust\smoothscroll-native.exe`, PID **21052**;
+see audit §16.
 
 The app crate has no `windows` dependency or raw Win32 FFI: settings lock,
 `process_alive`, `allow_any_foreground` and window activation call the
@@ -752,10 +790,10 @@ through the tray panel), and DWM-unavailable fallbacks.
   (`E:\SmoothScrollRust`, folder ACL restricted to SYSTEM/Administrators/user), old-Tauri
   backup/removal, test-dir removal and stats reset. Remaining known
   limitations: merge falls back unlocked if the mutex cannot be created;
-  hook cold path still does lightweight lookups and silent-drop detection
-  now also has a liveness probe (zero-delta wheel is not delivered by
-  WH_MOUSE_LL on this Windows build, so it falls back to a net-zero ±1 marker
-  pair; repeated false is required before reinstall); tray callback messages
+  hook cold path still does lightweight lookups; silent-drop detection now
+  uses physical Raw Input activity vs hook callbacks (no synthetic input while
+  idle; see the idle-wheel fix below / audit §16 — the former ±1 wheel probe
+  was replaced because full-screen video players acted on it); tray callback messages
   are now icon-id validated and SHOW/QUIT cookie-gated, while tooltip/
   TaskbarCreated remain harmless fixed messages; display/session/power
   notifications are event-driven (WTS dynamic load best-effort) with polling
@@ -764,8 +802,9 @@ through the tray panel), and DWM-unavailable fallbacks.
   middle rows remain approximate (totals/first rows exact; WASM ramp/decay
   for in-frame micro-deltas not fully reverse-engineered); WeChat 公众号
   remains WeChat's own behaviour; `scripts/uninstall.ps1` and run scripts were
-  exercised in isolated E2E (not CI), and the ±1 liveness pair may be seen as
-  a tiny wheel tick by apps that treat any nonzero wheel as a notch.
+  exercised in isolated E2E (not CI); physical Raw Input cannot be synthesized
+  in the agent session, so the live Raw-only mismatch path is covered by unit
+  tests plus real-use confirmation rather than an automated end-to-end drive.
 * The A/B panel is a simulation in the UI process; it does not capture live
   input or persist anything.
 * **All 174 golden vectors are now row-for-row exact** (70 normal + 104

@@ -73,7 +73,7 @@ the Engine V3 motion engine is preserved.
   a user-profile install path with user-only ACL, old-Tauri cleanup, and an
   uninstaller (`scripts/uninstall.ps1`). A third pass closed the remaining
   edges: settings `LockFileEx` fallback + multi-thread contention stress,
-  zero-/±1-delta hook liveness probe + slow-callback telemetry, random tray
+  hook liveness detection + slow-callback telemetry, random tray
   icon id + per-config-dir tray window class, event-driven display/session/
   power notifications, whole-notch rolling notch-count preservation (no
   acceleration amplification), end-to-end tested run/uninstall scripts, and
@@ -128,7 +128,16 @@ the Engine V3 motion engine is preserved.
   Assign/Excluded running-app lists onto the background cache, batches log
   writes on a background logger thread with exit flushes, and closes the
   Hindi/Devanagari + `↻`/`🎮` glyph gaps with OFL subsets (font coverage
-  script: 1,471 unique non-ASCII codepoints, 0 missing). Remaining
+  script: 1,471 unique non-ASCII codepoints, 0 missing). Post-2.0.0 fix
+  (2026-12-20): the idle hook liveness probe used to inject a net-zero
+  `+1`/`-1` wheel pair every 30 s while the mouse was idle; full-screen video
+  players that map the wheel to volume (e.g. Bilibili full screen) reacted
+  with repeated volume OSD/adjustments, and any `SendInput` probe also reset
+  the Windows idle timer. It is replaced by a no-injection detector that
+  compares physical mouse Raw Input activity with `hook_event_count` (a
+  Raw-only tick is confirmed on the next tick before reinstalling), so nothing
+  is injected while idle; the diagnostic probe helper now uses a hook-swallowed
+  same-position marker move and emits no wheel. Remaining
   known risks are documented
   in
   [docs/research/audit-2026-12-19.md](docs/research/audit-2026-12-19.md).
@@ -203,8 +212,8 @@ source scripts/windows-env.sh
 scripts/build-windows.sh   # release build -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256 printed)
 # 101 unit tests + 174 golden vectors (Linux host):
 env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked
-cargo test -p smoothscroll-platform --lib --locked            # 23 platform tests (Windows; 9 pure also on Linux)
-cargo test -p smoothscroll-app --locked                       # 117 app unit tests (run on Windows)
+cargo test -p smoothscroll-platform --lib --locked            # 24 platform tests (Windows; 9 pure also on Linux)
+cargo test -p smoothscroll-app --locked                       # 118 app unit tests (run on Windows)
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
 ```
 
@@ -223,8 +232,8 @@ Cargo emits `smoothscroll-app.exe`; copy it to the install path as
 No GitHub CI/release workflow is used. Local verification:
 `cargo fmt --all -- --check`; `env -u CARGO_BUILD_TARGET cargo test -p
 smoothscroll-core --locked`; `cargo test -p smoothscroll-platform --lib
---locked` (16; `env -u CARGO_BUILD_TARGET` runs the 9 pure tests on the host);
-`cargo test -p smoothscroll-app --locked` (106); `cargo clippy -p
+--locked` (24; `env -u CARGO_BUILD_TARGET` runs the 9 pure tests on the host);
+`cargo test -p smoothscroll-app --locked` (118); `cargo clippy -p
 smoothscroll-core --all-targets --locked -- -D warnings`. The platform probe
 (`cargo run --release -p smoothscroll-probe --bin platform_probe`) and the
 scripts in `scripts/` are manual gates: they need an unlocked desktop / running
@@ -260,7 +269,8 @@ and can be overridden with `--config-dir <path>`. Useful flags: `--minimized`,
 - [docs/evidence/platform-probe.log](docs/evidence/platform-probe.log) — 54/54
   platform self-test checks (release build on Windows 11, desktop unlocked,
   runtime stopped; includes tray cookie, hook activity/reinstall, pacer
-  fallback retry, slow-double-click, hook liveness probe + slow-callback
+  fallback retry, slow-double-click, diagnostic same-position-move hook
+  liveness roundtrip (no wheel emitted) + slow-callback
   telemetry, random tray icon id, tray instance-class isolation and
   display/power notification checks).
 - [docs/research/audit-2026-12-19.md](docs/research/audit-2026-12-19.md) —

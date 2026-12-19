@@ -23,17 +23,20 @@ and how does that map onto SmoothScroll's wheel-motion parameters?
   felt "一段段" (stepped): the Legacy path starts each new notch as a fresh
   ease-out segment, so a second notch arriving at 50 ms snapped the per-frame
   step from 7 px back up to 29 px.
-- **Revision 2 (current)** uses the **Physics engine + Fine (1 px)**:
+- **Revision 2 (current default)** uses the **Physics engine + Fine (1 px)**:
   **`144 px / 260 ms / max_velocity 20 / acceleration_max 4`**, with horizontal
   smoothing and compositor pacing on. At 160 Hz one notch is spread over
   **~35 frames with a 7 px maximum step**; a new notch retargets the running
   physics state instead of restarting it, so scrolling through a burst ramps
   smoothly (e.g. 2 notches at 50 ms: 7 → 13 px/frame) with no per-notch reset.
   It reaches 50 % at ~69 ms and 90 % at ~163 ms, settling at ~231 ms.
-- Migration now runs for three style cases: old preset configs (v0), the first
-  Legacy-based default (v1: 144/190/20/8), and custom configs (kept as-is),
-  plus a v3 compatibility update that adds the default WeChat pass-through
-  binding. `style_default_version` is now 3.
+- **Revision 3 (WeChat pass-through, reverted)**: v3 added a default
+  `weixin -> Disabled (pass-through)` binding to work around WeChat's 公众号
+  list. Real use showed the list still stepped with native WeChat scrolling and
+  the other WeChat pages felt worse than Physics, so v4 removes the binding
+  again: WeChat uses the same Physics default as every other app.
+  `style_default_version` is now 4 (v0 old presets, v1 Legacy default, v2
+  Physics default, v3 pass-through experiment).
 
 ## 1. Evidence on Xiaomi vs iOS momentum
 
@@ -183,7 +186,7 @@ less), `step_size_px` (distance per notch), and mode selection in Advanced
 
 ## 5. Migration and compatibility
 
-- New settings field `style_default_version` (missing = 0). Current version 2.
+- New settings field `style_default_version` (missing = 0). Current version 4.
 - **v0 (old preset table)**: if `(step, time, max_velocity, acceleration_max)`
   exactly matches one of the nine removed presets, switch to the built-in
   default; custom four-slider values stay.
@@ -192,6 +195,11 @@ less), `step_size_px` (distance per notch), and mode selection in Advanced
   Engine flags are ignored here, so manually trying Physics/flick/cadence at
   T=190/am=8 still upgrades; other custom v1 tweaks (e.g. T=230) stay.
 - **Custom configs** are left untouched; only the version marker is bumped.
+- **v2 (Physics default)** and **v3 (Physics + default WeChat pass-through)**:
+  the feel is already current. v4 removes the default
+  `weixin -> __disabled__` binding (under any key spelling); a custom WeChat
+  profile binding is kept, and any user can still assign "Disabled" to WeChat
+  manually in Apps if desired.
 - Migration also keeps user preferences that are not part of feel: Shift+wheel
   behaviour, profiles, app bindings, exclusions, hotkeys, language, theme,
   autostart, etc.
@@ -199,7 +207,7 @@ less), `step_size_px` (distance per notch), and mode selection in Advanced
   those would override the default; it also enables horizontal smoothing and
   compositor pacing. `style_default_version` stays additive under schema 3.
 
-## 6. WeChat 公众号 pass-through (compatibility exception)
+## 6. WeChat 公众号 pass-through experiment (reverted in style v4)
 
 Real-use report: on WeChat 4.2 (`weixin.exe`), the 公众号 / official-account
 message list scrolled "一顿一顿" (stepwise) while other WeChat pages were fine.
@@ -210,17 +218,23 @@ with its own list scrolling), so the likely cause is **double motion**: the
 official-account list re-animates each incoming wheel message, and a 160 Hz
 stream of 1 px wheel deltas keeps restarting/perturbing its own animation.
 
-Fix: `weixin` is added to the default app bindings as **Disabled
-(pass-through)**. WeChat then receives ordinary whole-notch wheel input and
-runs its native scrolling; all other apps keep the Physics default. The binding
-is a regular per-app entry in Apps, so it can be removed or replaced with a
-WeChat-specific profile if the user prefers smoothing there. Migration v3 adds
-the binding only when no `weixin` binding exists.
+Experiment (v3): `weixin` was added to the default app bindings as **Disabled
+(pass-through)**, so WeChat received ordinary whole-notch wheel input and ran
+its native scrolling, while all other apps kept Physics.
 
-If 公众号 still stutters with native wheel input, the cause is WeChat's own
-rendering rather than smoothing; the next probes would be a slower WeChat
-profile (longer `animation_time_ms`, smaller `step_size_px`) or checking
-WeChat's GPU/rendering settings.
+Result: **reverted**. The 公众号 list still stepped with native WeChat
+scrolling, and the other WeChat pages felt worse than with Physics. This rules
+out "double smoothing with our 1 px stream" as the cause: the 公众号 list's
+stutter is in WeChat's own list rendering / scroll handling and persists when
+SmoothScroll is out of the loop. v4 removes the default binding; WeChat is back
+on Physics 144/260/20/4 with all other apps.
+
+If this is revisited, options are a WeChat-specific profile with different
+timing (e.g. a longer `animation_time_ms` to give the heavy list more frames,
+or a smaller `step_size_px`) or accepting native WeChat scroll for the whole
+app — but native did not fix 公众号, so per-app tuning toward Physics is the
+better direction. Per-page detection is not possible: 公众号 and the other
+WeChat pages share the same `weixin.exe` window/process.
 
 ## 7. Caveats
 

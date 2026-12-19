@@ -827,22 +827,28 @@ mod tests {
     }
 
     #[test]
-    fn default_wechat_binding_passes_through_natively() {
-        // WeChat's 公众号 list re-animates incoming wheel messages; the built-in
-        // binding leaves its wheel input native and lets WeChat scroll itself.
+    fn wechat_uses_the_builtin_physics_default() {
+        // The v3 native pass-through was reverted (it did not fix the 公众号
+        // list and felt worse than Physics elsewhere); WeChat is back on the
+        // built-in Physics feel like every other app.
         let s = AppSettings::default();
         let mut input = base_input();
         input.process_name = "weixin.exe";
         let d = resolve_route(&s, &input);
-        assert!(!d.capture);
-        assert_eq!(d.pass, Some(PassReason::AppProfileDisabled));
-
-        // A user binding for WeChat overrides the default pass-through.
-        let mut s = AppSettings::default();
-        s.set_app_profile("weixin", "smooth");
-        let d = resolve_route(&s, &input);
         assert!(d.capture);
         assert_eq!(d.pass, None);
+        assert!(d.effective.v3_active);
+        assert_eq!(d.effective.motion_mode, MotionMode::Physics);
+        assert_eq!(d.effective.quantum, 1);
+        assert_eq!(d.effective.animation_time_ms, 260.0);
+        assert_eq!(d.effective.acceleration_max, 4.0);
+
+        // A user can still opt WeChat out explicitly in Apps.
+        let mut s = AppSettings::default();
+        s.set_app_profile("weixin", PROFILE_DISABLED);
+        let d = resolve_route(&s, &input);
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::AppProfileDisabled));
     }
 
     #[test]

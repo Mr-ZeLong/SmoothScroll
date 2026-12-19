@@ -146,7 +146,7 @@ All eight settings tabs from the v1.41 UI are implemented:
   style cards were removed; there are no presets anywhere in the UI. When
   Physics/Adaptive is active a note under the curve preview explains that the
   easing curve only applies to Legacy/Pulse modes.
-* **Single built-in default feel (Xiaomi/HyperOS-like, style v3)** — the
+* **Single built-in default feel (Xiaomi/HyperOS-like, style v4)** — the
   **Physics engine at Fine (`q=1`) precision**: `step=144 px`, animation
   `260 ms`, `max_velocity=20`, `acceleration_max=4`, horizontal smoothing +
   compositor pacing on. At 160 Hz one notch is spread over ~35 frames with a
@@ -158,26 +158,23 @@ All eight settings tabs from the v1.41 UI are implemented:
   [docs/research/xiaomi-feel.md](research/xiaomi-feel.md) for the v1 Legacy
   experiment that still felt "一段段" (segmented), measurements and
   alternatives.
-* **WeChat native pass-through** — `weixin` ships in the default `app_profiles`
-  as **Disabled (pass-through)**. WeChat 4.x's 公众号 / official-account list
-  re-animates each incoming wheel message, so the 160 Hz / 1 px Physics stream
-  came out stepwise there while other WeChat pages were fine; native whole
-  notches let WeChat's own scrolling run. The binding is a normal per-app entry
-  (visible/removable under Apps → per-app bindings), so a user can replace it
-  with a custom profile or restore smoothing for WeChat; every other app keeps
-  the Physics default.
-* **Style migration** — `style_default_version` is now 3. Version-0 configs
+* **Style migration** — `style_default_version` is now 4. Version-0 configs
   whose four feel sliders exactly match one of the nine removed presets
   (Slow/Default/Fast/Snappy/Mac-like/Linear/Office/Design/Reading) are switched
   once to the built-in default on load/import; version-1 configs still matching
   the first preset-free default (Legacy 144/190/20/8, QuinticOut, Fine) are
-  upgraded to the Physics default; version-2 configs keep their feel and get
-  the WeChat pass-through binding unless they already bind `weixin` to a
-  profile. Custom values and non-feel preferences (Shift+wheel, profiles,
-  other bindings, exclusions, hotkeys, autostart) are kept.
+  upgraded to the Physics default. Version 2 (Physics) is already current feel.
+  Version 3 was a short-lived experiment that added a default
+  `weixin -> Disabled (pass-through)` binding; because native WeChat scrolling
+  did not fix the 公众号 list and made other WeChat pages feel worse than
+  Physics, v4 removes that default binding again (`weixin` disabled only;
+  a custom WeChat profile binding is kept). All apps, including WeChat, use
+  the built-in Physics feel unless the user assigns a profile. Custom values
+  and non-feel preferences (Shift+wheel, profiles, bindings, exclusions,
+  hotkeys, autostart) are kept.
   The migrated file is written back with a log line (`old preset 'mac_like' ->
   built-in default`, `v1 Legacy default -> Physics 144/260/20/4`, or
-  `added native pass-through for weixin`).
+  `removed WeChat pass-through (reverted to Physics)`).
 * **Devices** — detected input devices (platform Raw Input), touchpad
   smoothing toggle / pixel multiplier / acceleration factor, per-device
   profiles (default / force enabled / bypass, step size, speed multiplier,
@@ -432,7 +429,7 @@ and `scripts/windows-env.sh`.
 ```bash
 source scripts/windows-env.sh
 cargo build --release                # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
-cargo test -p smoothscroll-core      # 54 tests + 174 vectors, native Linux
+cargo test -p smoothscroll-core      # 55 tests + 174 vectors, native Linux
 cargo build --release -p smoothscroll-platform --bin platform_probe
 # deploy/run helper (copies to E:\SmoothScrollTest\<name>, screenshots, memory, stops exact PID):
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
@@ -462,10 +459,10 @@ On Windows with a Rust toolchain, `cargo build --release` also works directly
 
 ## 8. Verification performed
 
-**Core tests — 54 unit tests + oracle vector suite pass:** settings
+**Core tests — 55 unit tests + oracle vector suite pass:** settings
 defaults/sanitize/hotkeys, profile resolution & assignments, input
 classification, V3 gating, easing curves vs frontend values, default-style
-migration (old presets, v1 default, v2 WeChat pass-through, custom), stats, Legacy/Pulse single & multi
+migration (old presets, v1 default, v3 WeChat pass-through revert, custom), stats, Legacy/Pulse single & multi
 vectors, acceleration totals, reversal,
 coast brake, precision/whole-notch, instant mode, speed cap, Physics
 single/rolling/two-detent, Adaptive, reset; plus
@@ -541,6 +538,13 @@ through the tray panel), and DWM-unavailable fallbacks.
 * Settings writes from the UI are debounced 150 ms and flushed on close; the
   runtime picks them up within ~150 ms. Tray-panel actions take effect on the
   same cadence.
+* **WeChat 4.x 公众号 / official-account list can still feel stepped.** Engine
+  traces for WeChat are clean (Physics, `q=1`, continuous retargeting), and a
+  trial native pass-through (`weixin -> Disabled`) did not fix that list while
+  making other WeChat pages feel worse than Physics; it was reverted in style
+  v4. WeChat now uses the same built-in Physics feel as every other app. If
+  needed, a WeChat-specific profile can be assigned in Apps with a different
+  `animation_time_ms` / `step_size_px`; see `docs/research/xiaomi-feel.md` §6.
 * The A/B panel is a simulation in the UI process; it does not capture live
   input or persist anything.
 * **All 174 golden vectors are now row-for-row exact** (70 normal + 104

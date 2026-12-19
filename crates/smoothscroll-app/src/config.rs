@@ -145,18 +145,12 @@ pub fn load_settings(path: &Path, log_paths: &AppPaths) -> LoadedSettings {
                         None if migration.upgraded_previous_default => log_paths.log(
                             "default style migration: v1 Legacy default -> Physics 144/260/20/4",
                         ),
-                        None if migration.added_passthrough_apps => log_paths.log(
-                            "default migration: added native pass-through for weixin",
+                        None if migration.removed_passthrough_apps => log_paths.log(
+                            "default migration: removed WeChat pass-through (reverted to Physics)",
                         ),
                         None => log_paths.log(
                             "default style migration: custom style kept, marker updated",
                         ),
-                    }
-                    if migration.added_passthrough_apps
-                        && (migration.replaced_preset.is_some()
-                            || migration.upgraded_previous_default)
-                    {
-                        log_paths.log("default migration: added native pass-through for weixin");
                     }
                     if let Err(err) = save_settings(path, &settings) {
                         log_paths.log(&format!(
@@ -360,7 +354,7 @@ mod tests {
         let loaded = load_settings(&paths.settings, &paths);
         let s = &loaded.settings;
         assert!(!loaded.loaded_from_disk);
-        assert_eq!(s.style_default_version, 3);
+        assert_eq!(s.style_default_version, 4);
         assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 260.0, 20.0, 4.0));
         assert_eq!(s.easing_mode, smoothscroll_core::settings::EasingMode::QuinticOut);
         assert_eq!(s.motion_options.precision, smoothscroll_core::settings::Precision::Unit);
@@ -368,6 +362,7 @@ mod tests {
         assert_eq!(s.motion_mode(), smoothscroll_core::settings::MotionMode::Physics);
         assert!(s.horizontal_smoothness);
         assert!(s.compositor_pacing);
+        assert!(s.app_profiles.is_empty());
     }
 
     #[test]
@@ -395,7 +390,7 @@ mod tests {
 
         let loaded = load_settings(&paths.settings, &paths);
         let s = &loaded.settings;
-        assert_eq!(s.style_default_version, 3);
+        assert_eq!(s.style_default_version, 4);
         assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 260.0, 20.0, 4.0));
         assert_eq!(s.easing_mode, smoothscroll_core::settings::EasingMode::QuinticOut);
         assert_eq!(s.motion_options.precision, smoothscroll_core::settings::Precision::Unit);
@@ -407,12 +402,13 @@ mod tests {
         assert_eq!(s.shift_wheel_behavior, smoothscroll_core::settings::ShiftWheelBehavior::ConvertToHorizontal);
         assert_eq!(s.onboarding_completed_at, Some(123));
         assert_eq!(s.excluded_apps, vec!["foo.exe".to_owned()]);
+        assert!(s.app_profiles.is_empty());
 
         // The migrated config was written back (so runtime and UI agree even
         // if the user never opens settings).
         let on_disk: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
-        assert_eq!(on_disk["style_default_version"], 3);
+        assert_eq!(on_disk["style_default_version"], 4);
         assert_eq!(on_disk["animation_time_ms"], 260.0);
         assert_eq!(on_disk["step_size_px"], 144.0);
         assert_eq!(on_disk["motion_options"]["physics"], true);
@@ -444,14 +440,14 @@ mod tests {
 
         let loaded = load_settings(&paths.settings, &paths);
         let s = &loaded.settings;
-        assert_eq!(s.style_default_version, 3);
+        assert_eq!(s.style_default_version, 4);
         assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (111.0, 333.0, 7.0, 3.0));
         assert_eq!(s.easing_mode, smoothscroll_core::settings::EasingMode::ExponentialOut);
         assert!(!s.horizontal_smoothness);
         assert!(!s.compositor_pacing);
         let on_disk: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
-        assert_eq!(on_disk["style_default_version"], 3);
+        assert_eq!(on_disk["style_default_version"], 4);
         assert_eq!(on_disk["step_size_px"], 111.0);
         assert!(fs::read_to_string(&paths.log_file).unwrap().contains("custom style kept"));
     }
@@ -467,7 +463,7 @@ mod tests {
         )
         .unwrap();
         let imported = parse_imported_settings(&raw).unwrap();
-        assert_eq!(imported.style_default_version, 3);
+        assert_eq!(imported.style_default_version, 4);
         assert_eq!((imported.step_size_px, imported.animation_time_ms), (144.0, 260.0));
         assert_eq!(imported.easing_mode, smoothscroll_core::settings::EasingMode::QuinticOut);
         assert!(imported.motion_options.physics);
@@ -497,7 +493,7 @@ mod tests {
 
         let loaded = load_settings(&paths.settings, &paths);
         let s = &loaded.settings;
-        assert_eq!(s.style_default_version, 3);
+        assert_eq!(s.style_default_version, 4);
         assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 260.0, 20.0, 4.0));
         assert!(s.motion_options.physics);
         assert_eq!(s.motion_options.precision, smoothscroll_core::settings::Precision::Unit);
@@ -506,7 +502,7 @@ mod tests {
         assert_eq!(s.motion_mode(), smoothscroll_core::settings::MotionMode::Physics);
         let on_disk: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
-        assert_eq!(on_disk["style_default_version"], 3);
+        assert_eq!(on_disk["style_default_version"], 4);
         assert_eq!(on_disk["animation_time_ms"], 260.0);
         assert_eq!(on_disk["motion_options"]["physics"], true);
         assert!(fs::read_to_string(&paths.log_file).unwrap().contains("v1 Legacy default -> Physics"));
@@ -530,7 +526,7 @@ mod tests {
         fs::write(&paths.settings, v1).unwrap();
         let loaded = load_settings(&paths.settings, &paths);
         let s = &loaded.settings;
-        assert_eq!(s.style_default_version, 3);
+        assert_eq!(s.style_default_version, 4);
         assert_eq!(s.animation_time_ms, 230.0);
         assert_eq!(s.acceleration_max, 8.0);
         assert!(!s.motion_options.physics);
@@ -538,13 +534,15 @@ mod tests {
     }
 
     #[test]
-    fn v2_physics_config_adds_wechat_passthrough_without_changing_feel() {
+    fn v3_wechat_passthrough_is_removed_and_physics_is_kept() {
         let dir = tmp_dir("migrate-v2");
         let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
         paths.ensure_dirs().unwrap();
-        let v2 = r#"{
+        // Config written by the short-lived v3 default: Physics feel plus a
+        // default weixin -> Disabled pass-through binding.
+        let v3 = r#"{
           "settings_schema_version": 3,
-          "style_default_version": 2,
+          "style_default_version": 3,
           "step_size_px": 144,
           "animation_time_ms": 260,
           "max_velocity": 20,
@@ -553,21 +551,22 @@ mod tests {
           "motion_options": {"precision": "unit", "physics": true},
           "horizontal_smoothness": true,
           "compositor_pacing": true,
-          "app_profiles": {}
+          "app_profiles": {"weixin": "__disabled__"}
         }"#;
-        fs::write(&paths.settings, v2).unwrap();
+        fs::write(&paths.settings, v3).unwrap();
         let loaded = load_settings(&paths.settings, &paths);
         let s = &loaded.settings;
-        assert_eq!(s.style_default_version, 3);
-        // Feel is unchanged.
+        assert_eq!(s.style_default_version, 4);
+        // Feel stays Physics 144/260/20/4.
         assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 260.0, 20.0, 4.0));
         assert!(s.motion_options.physics);
-        // WeChat pass-through is added.
-        assert_eq!(s.app_profile_entry("weixin"), Some(smoothscroll_core::settings::PROFILE_DISABLED));
+        // The default pass-through binding is removed; WeChat is back on Physics.
+        assert!(s.app_profile_entry("weixin").is_none());
+        assert!(s.app_profiles.is_empty());
         let on_disk: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
-        assert_eq!(on_disk["style_default_version"], 3);
-        assert_eq!(on_disk["app_profiles"]["weixin"], smoothscroll_core::settings::PROFILE_DISABLED);
-        assert!(fs::read_to_string(&paths.log_file).unwrap().contains("added native pass-through for weixin"));
+        assert_eq!(on_disk["style_default_version"], 4);
+        assert_eq!(on_disk["app_profiles"], serde_json::json!({}));
+        assert!(fs::read_to_string(&paths.log_file).unwrap().contains("removed WeChat pass-through"));
     }
 }

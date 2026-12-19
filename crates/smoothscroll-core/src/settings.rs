@@ -11,9 +11,10 @@ use std::fmt;
 pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 /// Version of the built-in scroll defaults. Configs written before the presets
 /// were removed (version 0), the first Legacy-based default (version 1), and
-/// the Physics-only default before the WeChat pass-through entry (version 2)
-/// are migrated once; see [`AppSettings::migrate_default_style`].
-pub const CURRENT_STYLE_VERSION: u32 = 3;
+/// the first Physics-only default (version 2) are migrated once; version 3
+/// (the short-lived WeChat pass-through default) is reverted to Physics in
+/// version 4; see [`AppSettings::migrate_default_style`].
+pub const CURRENT_STYLE_VERSION: u32 = 4;
 pub const DEFAULT_PROFILE_ID: &str = "default";
 /// Value stored in `app_profiles` to disable smoothing for an app.
 pub const PROFILE_DISABLED: &str = "__disabled__";
@@ -33,17 +34,6 @@ pub const DEFAULT_STYLE_ACCELERATION_MAX: f64 = 4.0;
 pub const DEFAULT_STYLE_TAIL_RATIO: f64 = 5.0;
 pub const DEFAULT_STYLE_PHYSICS: bool = true;
 
-/// Apps that perform their own wheel smoothing/animation and stutter when fed
-/// a 160 Hz stream of 1 px wheel deltas. They bypass SmoothScroll by default
-/// (shown as a regular "Disabled (pass-through)" app binding in Apps, so the
-/// user can remove or replace it).
-///
-/// `weixin` (WeChat 4.x, `weixin.exe`): the 公众号 / official-account list
-/// re-animates each incoming wheel message; our whole-notch pass-through lets
-/// WeChat's own scrolling run. Other WeChat pages were already fine; native
-/// notches keep them consistent.
-pub const DEFAULT_PASSTHROUGH_APPS: &[&str] = &["weixin"];
-
 /// Outcome of the one-time preset-to-single-default style migration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StyleMigration {
@@ -54,8 +44,8 @@ pub struct StyleMigration {
     /// The config still matched the first (Legacy 144/190/20/8) built-in
     /// default and was upgraded to the current Physics-based default.
     pub upgraded_previous_default: bool,
-    /// A built-in native-pass-through app binding (e.g. `weixin`) was added.
-    pub added_passthrough_apps: bool,
+    /// The short-lived default WeChat pass-through binding (v3) was removed.
+    pub removed_passthrough_apps: bool,
 }
 
 /// Feel sliders of style version 1 (the first preset-free default).
@@ -541,13 +531,6 @@ pub struct AppSettings {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
-fn default_app_profiles() -> BTreeMap<String, String> {
-    DEFAULT_PASSTHROUGH_APPS
-        .iter()
-        .map(|app| ((*app).to_owned(), PROFILE_DISABLED.to_owned()))
-        .collect()
-}
-
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -586,7 +569,7 @@ impl Default for AppSettings {
             suspend_v3_motion: false,
             discrete_wheel_apps: Vec::new(),
             profiles: Vec::new(),
-            app_profiles: default_app_profiles(),
+            app_profiles: BTreeMap::new(),
             game_mode_enabled: true,
             game_mode_known_apps: default_known_games(),
             edge_scroll_enabled: false,
@@ -625,19 +608,24 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
-    /// Ensure apps with their own wheel animation are passed through natively.
-    /// Existing user bindings (including a custom profile for the same process
-    /// under any spelling) are never overwritten.
-    fn ensure_default_passthrough_apps(&mut self) -> bool {
-        let mut changed = false;
-        for app in DEFAULT_PASSTHROUGH_APPS {
-            if self.app_profile_entry(app).is_none() {
-                self.app_profiles
-                    .insert((*app).to_owned(), PROFILE_DISABLED.to_owned());
-                changed = true;
-            }
+    /// v3 added a default `weixin -> Disabled (pass-through)` binding. Native
+    /// WeChat scrolling did not fix the 公众号 stutter and made other WeChat
+    /// pages feel worse than Physics, so v4 removes that default binding again.
+    /// A custom WeChat binding (a real profile) is left untouched.
+    fn remove_default_wechat_passthrough(&mut self) -> bool {
+        let keys: Vec<String> = self
+            .app_profiles
+            .iter()
+            .filter(|(key, value)| {
+                canonical_process_key(key) == "weixin"
+                    && value.as_str() == PROFILE_DISABLED
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &keys {
+            self.app_profiles.remove(key);
         }
-        changed
+        !keys.is_empty()
     }
 
     /// Reset every feel-related field to the single built-in default style.
@@ -716,8 +704,9 @@ impl AppSettings {
     /// feel, and from the first (Legacy 144/190/20/8) default to the current
     /// Physics-based default. Configs whose four feel sliders exactly match one
     /// of the removed presets, or that still match the version-1 default, are
-    /// switched; custom hand-tuned values are left untouched. The style version
-    /// marker is bumped either way.
+    /// switched; custom hand-tuned values are left untouched. Version-3
+    /// configs lose the default WeChat pass-through binding (v4 revert). The
+    /// style version marker is bumped either way.
     pub fn migrate_default_style(&mut self) -> StyleMigration {
         if self.style_default_version >= CURRENT_STYLE_VERSION {
             return StyleMigration::default();
@@ -730,22 +719,20 @@ impl AppSettings {
         };
         let upgraded_previous_default =
             previous == 1 && replaced.is_none() && self.matches_v1_default_style();
-        let mut added_passthrough_apps = false;
         if replaced.is_some() || upgraded_previous_default {
             self.apply_default_style();
         } else {
             self.style_default_version = CURRENT_STYLE_VERSION;
         }
-        // Style v2 (Physics) is still the current feel; v3 only adds the
-        // built-in WeChat pass-through binding.
-        if previous < 3 {
-            added_passthrough_apps = self.ensure_default_passthrough_apps();
-        }
+        // v3's default WeChat pass-through was reverted: native WeChat scroll
+        // did not fix the 公众号 list and felt worse than Physics elsewhere.
+        let removed_passthrough_apps =
+            previous == 3 && self.remove_default_wechat_passthrough();
         StyleMigration {
             changed: true,
             replaced_preset: replaced,
             upgraded_previous_default,
-            added_passthrough_apps,
+            removed_passthrough_apps,
         }
     }
 
@@ -1250,9 +1237,6 @@ mod tests {
             "chrome"
         );
         let mut settings = AppSettings::default();
-        // The default also ships the WeChat pass-through binding; start from a
-        // clean map so this test counts only the entries it adds.
-        settings.app_profiles.clear();
         settings.set_app_profile("MSEDGE.EXE", "focus");
         assert_eq!(settings.app_profile_entry("msedge"), Some("focus"));
         assert_eq!(settings.app_profile_entry("MicrosoftEdge.exe"), None);
@@ -1308,10 +1292,8 @@ mod tests {
         // Physics + Fine output is the V3-native path.
         assert_eq!(s.motion_mode(), MotionMode::Physics);
         assert!(s.v3_native_active());
-        // WeChat's official-account list re-animates wheel input, so WeChat is
-        // passed through natively by default.
-        assert_eq!(s.app_profile_entry("weixin"), Some(PROFILE_DISABLED));
-        assert_eq!(s.app_profiles.len(), 1);
+        // No built-in per-app bindings: WeChat uses the Physics default too.
+        assert!(s.app_profiles.is_empty());
     }
 
     fn old_config_with_style(params: [f64; 4], easing: &str) -> AppSettings {
@@ -1343,7 +1325,7 @@ mod tests {
             assert!(migration.changed, "{preset}");
             assert_eq!(migration.replaced_preset, Some(*preset), "{preset}");
             assert!(!migration.upgraded_previous_default, "{preset}");
-            assert!(migration.added_passthrough_apps, "{preset}");
+            assert!(!migration.removed_passthrough_apps, "{preset}");
             assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
             assert_eq!(
                 (
@@ -1367,13 +1349,13 @@ mod tests {
             // Unrelated preferences survive the migration.
             assert_eq!(s.shift_wheel_behavior, ShiftWheelBehavior::ConvertToHorizontal);
             assert_eq!(s.excluded_apps, vec!["game.exe".to_owned()]);
-            assert_eq!(s.app_profile_entry("weixin"), Some(PROFILE_DISABLED), "{preset}");
+            assert!(s.app_profiles.is_empty(), "{preset}");
             // Idempotent.
             let again = s.migrate_default_style();
             assert!(!again.changed, "{preset}");
             assert_eq!(again.replaced_preset, None, "{preset}");
             assert!(!again.upgraded_previous_default, "{preset}");
-            assert!(!again.added_passthrough_apps, "{preset}");
+            assert!(!again.removed_passthrough_apps, "{preset}");
         }
     }
 
@@ -1404,7 +1386,7 @@ mod tests {
         assert!(migration.changed);
         assert_eq!(migration.replaced_preset, None);
         assert!(migration.upgraded_previous_default);
-        assert!(migration.added_passthrough_apps);
+        assert!(!migration.removed_passthrough_apps);
         assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
         assert_eq!(
             (
@@ -1420,7 +1402,7 @@ mod tests {
         assert_eq!(s.motion_options.precision, Precision::Unit);
         assert!(s.motion_options.physics);
         assert_eq!(s.motion_mode(), MotionMode::Physics);
-        assert_eq!(s.app_profile_entry("weixin"), Some(PROFILE_DISABLED));
+        assert!(s.app_profiles.is_empty());
         // Idempotent.
         assert!(!s.migrate_default_style().changed);
     }
@@ -1453,13 +1435,13 @@ mod tests {
         let migration = s.migrate_default_style();
         assert!(migration.changed);
         assert!(!migration.upgraded_previous_default);
-        assert!(migration.added_passthrough_apps);
+        assert!(!migration.removed_passthrough_apps);
         assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
         assert_eq!(s.animation_time_ms, 230.0);
         assert_eq!(s.acceleration_max, 8.0);
         assert!(!s.motion_options.physics);
         assert_eq!(s.motion_mode(), MotionMode::Legacy);
-        assert_eq!(s.app_profile_entry("weixin"), Some(PROFILE_DISABLED));
+        assert!(s.app_profiles.is_empty());
     }
 
     #[test]
@@ -1479,7 +1461,7 @@ mod tests {
         assert!(migration.changed);
         assert_eq!(migration.replaced_preset, None);
         assert!(!migration.upgraded_previous_default);
-        assert!(migration.added_passthrough_apps);
+        assert!(!migration.removed_passthrough_apps);
         assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
         assert_eq!(
             (
@@ -1494,44 +1476,57 @@ mod tests {
             ),
             before
         );
-        assert_eq!(s.app_profile_entry("weixin"), Some(PROFILE_DISABLED));
+        assert!(s.app_profiles.is_empty());
         assert!(!s.migrate_default_style().changed);
     }
 
     #[test]
-    fn v2_physics_config_gets_wechat_passthrough_once() {
-        // The v2 default already had the Physics feel; v3 only adds the
-        // native WeChat pass-through binding.
+    fn v3_wechat_passthrough_is_reverted_to_physics() {
+        // v3 (short-lived) added a default weixin -> Disabled binding. Native
+        // WeChat scroll did not fix the 公众号 list and felt worse than Physics
+        // elsewhere, so v4 removes that default binding again.
         let mut s = AppSettings::default();
-        s.style_default_version = 2;
-        s.app_profiles.clear();
+        s.style_default_version = 3;
+        s.app_profiles.insert("weixin".to_owned(), PROFILE_DISABLED.to_owned());
         let migration = s.migrate_default_style();
         assert!(migration.changed);
         assert_eq!(migration.replaced_preset, None);
         assert!(!migration.upgraded_previous_default);
-        assert!(migration.added_passthrough_apps);
+        assert!(migration.removed_passthrough_apps);
         assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
+        // Feel stays on Physics 144/260/20/4.
         assert_eq!(s.animation_time_ms, 260.0);
         assert_eq!(s.acceleration_max, 4.0);
         assert!(s.motion_options.physics);
-        assert_eq!(s.app_profile_entry("weixin"), Some(PROFILE_DISABLED));
+        // The default pass-through binding is gone; WeChat uses Physics again.
+        assert!(s.app_profile_entry("weixin").is_none());
+        assert!(s.app_profiles.is_empty());
         // Idempotent.
         let again = s.migrate_default_style();
         assert!(!again.changed);
-        assert!(!again.added_passthrough_apps);
+        assert!(!again.removed_passthrough_apps);
     }
 
     #[test]
-    fn v2_custom_wechat_binding_is_kept() {
+    fn v3_custom_wechat_profile_is_kept() {
         let mut s = AppSettings::default();
-        s.style_default_version = 2;
-        s.app_profiles.clear();
+        s.style_default_version = 3;
         s.app_profiles.insert("Weixin.exe".to_owned(), "game".to_owned());
         let migration = s.migrate_default_style();
         assert!(migration.changed);
-        assert!(!migration.added_passthrough_apps);
+        assert!(!migration.removed_passthrough_apps);
         assert_eq!(s.app_profile_entry("weixin"), Some("game"));
         assert_eq!(s.app_profiles.len(), 1);
+    }
+
+    #[test]
+    fn v3_disabled_binding_under_alias_key_is_also_removed() {
+        let mut s = AppSettings::default();
+        s.style_default_version = 3;
+        s.app_profiles.insert("Weixin.EXE".to_owned(), PROFILE_DISABLED.to_owned());
+        let migration = s.migrate_default_style();
+        assert!(migration.removed_passthrough_apps);
+        assert!(s.app_profiles.is_empty());
     }
 
     #[test]

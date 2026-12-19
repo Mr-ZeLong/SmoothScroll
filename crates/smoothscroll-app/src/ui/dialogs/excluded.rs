@@ -18,7 +18,7 @@ impl SmoothApp {
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.set_width(460.0);
-                w::muted(ui, &p, &self.t("excluded.dialog.desc"));
+                w::muted(ui, &p, self.t_ref("excluded.dialog.desc"));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.add(
@@ -26,7 +26,7 @@ impl SmoothApp {
                             .hint_text(self.t("excluded.dialog.filter"))
                             .desired_width(340.0),
                     );
-                    if w::link_button(ui, &p, &self.t("apppicker.refresh")) {
+                    if w::link_button(ui, &p, self.t_ref("apppicker.refresh")) {
                         refresh = true;
                     }
                 });
@@ -70,7 +70,7 @@ impl SmoothApp {
                     if w::primary_button(
                         ui,
                         &p,
-                        &self.t("excluded.dialog.manual_button"),
+                        self.t_ref("excluded.dialog.manual_button"),
                         !st.manual.trim().is_empty(),
                     ) {
                         add = Some(canonical_process_key(&st.manual));
@@ -78,7 +78,7 @@ impl SmoothApp {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if w::secondary_button(ui, &p, &self.t("excluded.dialog.cancel"), true) {
+                    if w::secondary_button(ui, &p, self.t_ref("excluded.dialog.cancel"), true) {
                         cancel = true;
                     }
                 });

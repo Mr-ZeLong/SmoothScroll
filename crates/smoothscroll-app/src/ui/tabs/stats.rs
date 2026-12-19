@@ -15,7 +15,7 @@ impl SmoothApp {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     w::pill(ui, &stats.date, p.muted, p.card_soft);
-                    w::tiny(ui, &p, &self.t("stats.description"));
+                    w::tiny(ui, &p, self.t_ref("stats.description"));
                 });
             });
             ui.add_space(8.0);
@@ -38,7 +38,7 @@ impl SmoothApp {
                 ),
                 (
                     self.t("stats.sessions"),
-                    format!("1 · {}", self.t("native.tray_memory")),
+                    format!("1 · {}", self.t_ref("native.tray_memory")),
                 ),
             ];
             let cols = 3usize;
@@ -81,11 +81,11 @@ impl SmoothApp {
                 });
         });
         ui.add_space(12.0);
-        w::section_label(ui, &p, &self.t("stats.top_apps"));
+        w::section_label(ui, &p, self.t_ref("stats.top_apps"));
         w::card(ui, &p, |ui| {
             let top = stats.top_apps(6);
             if top.is_empty() {
-                w::muted(ui, &p, &self.t("stats.description"));
+                w::muted(ui, &p, self.t_ref("stats.description"));
             } else {
                 let max = top.iter().map(|(_, v)| *v).fold(1.0f64, f64::max);
                 for (proc, dist) in &top {
@@ -119,7 +119,7 @@ impl SmoothApp {
             }
         });
         ui.add_space(10.0);
-        if w::danger_button(ui, &p, &self.t("native.stats_reset"), true) {
+        if w::danger_button(ui, &p, self.t_ref("native.stats_reset"), true) {
             self.confirm = Some(ConfirmState {
                 title: self.t("native.stats_reset"),
                 body: self.t("native.stats_reset_confirm"),
@@ -128,6 +128,6 @@ impl SmoothApp {
                 action: ConfirmAction::ResetStats,
             });
         }
-        w::tiny(ui, &p, &self.t("stats.description"));
+        w::tiny(ui, &p, self.t_ref("stats.description"));
     }
 }

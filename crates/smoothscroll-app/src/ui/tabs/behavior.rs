@@ -7,13 +7,13 @@ impl SmoothApp {
         let p = self.p;
         let settings = self.settings();
 
-        w::section_label(ui, &p, &self.t("tabs.behavior.title"));
+        w::section_label(ui, &p, self.t_ref("tabs.behavior.title"));
         w::card(ui, &p, |ui| {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("settings.auto_disable_windows_apps.title"),
-                Some(&self.t("settings.auto_disable_windows_apps.desc")),
+                self.t_ref("settings.auto_disable_windows_apps.title"),
+                Some(self.t_ref("settings.auto_disable_windows_apps.desc")),
                 settings.auto_disable_windows_apps,
                 true,
             ) {
@@ -22,8 +22,8 @@ impl SmoothApp {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("settings.force_enable_all.title"),
-                Some(&self.t("settings.force_enable_all.desc")),
+                self.t_ref("settings.force_enable_all.title"),
+                Some(self.t_ref("settings.force_enable_all.desc")),
                 settings.force_enable_all_apps,
                 true,
             ) {
@@ -78,7 +78,7 @@ impl SmoothApp {
             w::tiny(
                 ui,
                 &p,
-                &self.t(if os {
+                self.t_ref(if os {
                     "native.os_reduce_motion_on"
                 } else {
                     "native.os_reduce_motion_off"
@@ -87,13 +87,13 @@ impl SmoothApp {
         });
         ui.add_space(10.0);
 
-        w::section_label(ui, &p, &self.t("settings.global_hotkey.title"));
+        w::section_label(ui, &p, self.t_ref("settings.global_hotkey.title"));
         w::card(ui, &p, |ui| {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("settings.global_hotkey.title"),
-                Some(&self.t("settings.global_hotkey.desc")),
+                self.t_ref("settings.global_hotkey.title"),
+                Some(self.t_ref("settings.global_hotkey.desc")),
                 settings.enable_global_hotkey,
                 true,
             ) {
@@ -135,14 +135,14 @@ impl SmoothApp {
                     self.hotkey_note = None;
                 }
                 if recording {
-                    if w::secondary_button(ui, &p, &self.t("native.hotkey_clear"), true) {
+                    if w::secondary_button(ui, &p, self.t_ref("native.hotkey_clear"), true) {
                         self.hotkey_recording = false;
                         self.hotkey_note = None;
                     }
                 } else if settings.enable_global_hotkey
                     && !settings.hotkey_accelerator.trim().is_empty()
                 {
-                    if w::link_button(ui, &p, &self.t("native.hotkey_clear")) {
+                    if w::link_button(ui, &p, self.t_ref("native.hotkey_clear")) {
                         self.patch(|s| s.hotkey_accelerator.clear());
                     }
                 }
@@ -174,13 +174,13 @@ impl SmoothApp {
         });
         ui.add_space(10.0);
 
-        w::section_label(ui, &p, &self.t("section.behavior"));
+        w::section_label(ui, &p, self.t_ref("section.behavior"));
         w::card(ui, &p, |ui| {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("settings.start_with_os.title"),
-                Some(&self.t("settings.start_with_os.desc")),
+                self.t_ref("settings.start_with_os.title"),
+                Some(self.t_ref("settings.start_with_os.desc")),
                 settings.start_with_os,
                 true,
             ) {
@@ -189,8 +189,8 @@ impl SmoothApp {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("settings.start_minimized.title"),
-                Some(&self.t("settings.start_minimized.desc")),
+                self.t_ref("settings.start_minimized.title"),
+                Some(self.t_ref("settings.start_minimized.desc")),
                 settings.start_minimized,
                 true,
             ) {
@@ -199,8 +199,8 @@ impl SmoothApp {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("native.show_tray_state"),
-                Some(&self.t("tray.quick_access")),
+                self.t_ref("native.show_tray_state"),
+                Some(self.t_ref("tray.quick_access")),
                 settings.show_tray_icon_state,
                 true,
             ) {
@@ -209,14 +209,9 @@ impl SmoothApp {
         });
         ui.add_space(10.0);
 
-        w::section_label(ui, &p, &self.t("section.theme"));
+        w::section_label(ui, &p, self.t_ref("section.theme"));
         w::card(ui, &p, |ui| {
             let themes = [Theme::System, Theme::Light, Theme::Dark];
-            let opts = [
-                (Theme::System, self.t("settings.theme.System")),
-                (Theme::Light, self.t("settings.theme.Light")),
-                (Theme::Dark, self.t("settings.theme.Dark")),
-            ];
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
@@ -236,17 +231,15 @@ impl SmoothApp {
                         .position(|t| *t == settings.theme)
                         .unwrap_or(0);
                     let labels = [
-                        self.t("settings.theme.System"),
-                        self.t("settings.theme.Light"),
-                        self.t("settings.theme.Dark"),
+                        self.t_ref("settings.theme.System"),
+                        self.t_ref("settings.theme.Light"),
+                        self.t_ref("settings.theme.Dark"),
                     ];
-                    let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
-                    if let Some(i) = w::segmented(ui, &p, &refs, sel, true) {
+                    if let Some(i) = w::segmented(ui, &p, &labels, sel, true) {
                         self.patch(|s| s.theme = themes[i]);
                     }
                 });
             });
-            let _ = opts;
             ui.add_space(4.0);
             w::hsep(ui, &p);
             ui.add_space(4.0);
@@ -281,14 +274,14 @@ impl SmoothApp {
         });
         ui.add_space(10.0);
 
-        w::section_label(ui, &p, &self.t("native.modifier_passthrough"));
+        w::section_label(ui, &p, self.t_ref("native.modifier_passthrough"));
         w::card(ui, &p, |ui| {
-            w::muted(ui, &p, &self.t("native.modifier_passthrough_desc"));
+            w::muted(ui, &p, self.t_ref("native.modifier_passthrough_desc"));
             ui.add_space(4.0);
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("native.ctrl_passthrough"),
+                self.t_ref("native.ctrl_passthrough"),
                 None,
                 settings.modifier_passthrough.ctrl,
                 true,
@@ -298,7 +291,7 @@ impl SmoothApp {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("native.alt_passthrough"),
+                self.t_ref("native.alt_passthrough"),
                 None,
                 settings.modifier_passthrough.alt,
                 true,
@@ -308,7 +301,7 @@ impl SmoothApp {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("native.clear_inertia"),
+                self.t_ref("native.clear_inertia"),
                 None,
                 settings.modifier_passthrough.clear_inertia_on_press,
                 true,
@@ -331,20 +324,21 @@ impl SmoothApp {
                     QuickScrollModifier::Shift,
                     QuickScrollModifier::CtrlAlt,
                 ];
-                let labels = [
-                    self.t("settings.quick_scroll_modifier.none"),
-                    self.t("settings.quick_scroll_modifier.ctrl"),
-                    self.t("settings.quick_scroll_modifier.alt"),
-                    self.t("settings.quick_scroll_modifier.shift"),
-                    self.t("settings.quick_scroll_modifier.ctrl_alt"),
-                ];
-                let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
                 let sel = mods
                     .iter()
                     .position(|m| *m == settings.quick_scroll_modifier)
                     .unwrap_or(0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(i) = w::segmented(ui, &p, &refs, sel, true) {
+                    // Borrowed inside this closure: the labels borrow `self`
+                    // only for the `segmented` call, before `self.patch` below.
+                    let labels = [
+                        self.t_ref("settings.quick_scroll_modifier.none"),
+                        self.t_ref("settings.quick_scroll_modifier.ctrl"),
+                        self.t_ref("settings.quick_scroll_modifier.alt"),
+                        self.t_ref("settings.quick_scroll_modifier.shift"),
+                        self.t_ref("settings.quick_scroll_modifier.ctrl_alt"),
+                    ];
+                    if let Some(i) = w::segmented(ui, &p, &labels, sel, true) {
                         self.patch(|s| s.quick_scroll_modifier = mods[i]);
                     }
                 });
@@ -353,8 +347,8 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
-                &self.t("settings.quick_scroll_mult.title"),
-                &self.t("settings.quick_scroll_mult.desc"),
+                self.t_ref("settings.quick_scroll_mult.title"),
+                self.t_ref("settings.quick_scroll_mult.desc"),
                 &mut qm,
                 1.0..=5.0,
                 0.1,
@@ -369,8 +363,8 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
-                &self.t("settings.precise_scroll_mult.title"),
-                &self.t("settings.precise_scroll_mult.desc"),
+                self.t_ref("settings.precise_scroll_mult.title"),
+                self.t_ref("settings.precise_scroll_mult.desc"),
                 &mut pm,
                 0.1..=1.0,
                 0.05,
@@ -381,18 +375,18 @@ impl SmoothApp {
             ) {
                 self.patch(|s| s.precise_scroll_multiplier = pm);
             }
-            w::tiny(ui, &p, &self.t("native.precision_alt_hint"));
+            w::tiny(ui, &p, self.t_ref("native.precision_alt_hint"));
         });
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            if w::secondary_button(ui, &p, &self.t("backup.title"), true) {
+            if w::secondary_button(ui, &p, self.t_ref("backup.title"), true) {
                 self.open_backup();
             }
-            if w::secondary_button(ui, &p, &self.t("native.replay_onboarding"), true) {
+            if w::secondary_button(ui, &p, self.t_ref("native.replay_onboarding"), true) {
                 self.onboarding = Some(super::super::dialogs::OnboardingState::new());
                 self.onboarding_dismissed = false;
             }
-            if w::danger_button(ui, &p, &self.t("settings.reset_to_default"), true) {
+            if w::danger_button(ui, &p, self.t_ref("settings.reset_to_default"), true) {
                 self.confirm = Some(ConfirmState {
                     title: self.t("settings.reset_to_default"),
                     body: self.t("backup.reset_confirm_prompt"),

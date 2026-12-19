@@ -1,18 +1,19 @@
 //! Apps tab for the settings window.
 
 use super::*;
+use crate::ui::logic::cached_monitors;
 
 impl SmoothApp {
     pub(crate) fn tab_apps(&mut self, ui: &mut Ui) {
         let p = self.p;
         let settings = self.settings();
 
-        w::section_label(ui, &p, &self.t("section.profiles"));
-        w::muted(ui, &p, &self.t("profiles.description"));
+        w::section_label(ui, &p, self.t_ref("section.profiles"));
+        w::muted(ui, &p, self.t_ref("profiles.description"));
         ui.add_space(6.0);
         if settings.profiles.is_empty() {
             w::card(ui, &p, |ui| {
-                w::muted(ui, &p, &self.t("profiles.empty"));
+                w::muted(ui, &p, self.t_ref("profiles.empty"));
             });
         } else {
             for profile in settings.profiles.clone() {
@@ -66,11 +67,11 @@ impl SmoothApp {
                                     p.accent_soft,
                                 );
                             } else {
-                                w::tiny(ui, &p, &self.t("profiles.unassigned"));
+                                w::tiny(ui, &p, self.t_ref("profiles.unassigned"));
                             }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if w::danger_button(ui, &p, &self.t("native.remove"), true) {
+                            if w::danger_button(ui, &p, self.t_ref("native.remove"), true) {
                                 let in_use =
                                     settings.app_profiles.values().any(|v| v == &profile.id)
                                         || settings
@@ -83,13 +84,13 @@ impl SmoothApp {
                                             .any(|m| m.profile_id == profile.id);
                                 if in_use {
                                     let msg = self
-                                        .t("errors.profile_in_use")
+                                        .t_ref("errors.profile_in_use")
                                         .replace("{{count}}", &assigned_apps.to_string());
                                     self.push_toast(msg, ToastKind::Error);
                                 } else {
                                     self.confirm = Some(ConfirmState {
                                         title: self
-                                            .t("profiles.delete_confirm")
+                                            .t_ref("profiles.delete_confirm")
                                             .replace("{{name}}", &profile.name),
                                         body: self.t("profiles.delete_confirm_desc"),
                                         confirm_label: self.t("profiles.delete"),
@@ -98,7 +99,7 @@ impl SmoothApp {
                                     });
                                 }
                             }
-                            if w::secondary_button(ui, &p, &self.t("native.edit"), true) {
+                            if w::secondary_button(ui, &p, self.t_ref("native.edit"), true) {
                                 self.profile_editor = Some(ProfileEditorState::new(
                                     &settings,
                                     profile.id.clone(),
@@ -112,7 +113,12 @@ impl SmoothApp {
             }
         }
         ui.add_space(2.0);
-        if w::primary_button(ui, &p, &format!("+ {}", self.t("profiles.create")), true) {
+        if w::primary_button(
+            ui,
+            &p,
+            &format!("+ {}", self.t_ref("profiles.create")),
+            true,
+        ) {
             self.new_profile_seq = self.new_profile_seq.wrapping_add(1);
             let id = format!(
                 "profile-{}-{}",
@@ -124,10 +130,12 @@ impl SmoothApp {
         ui.add_space(14.0);
 
         // Monitor profiles.
-        w::section_label(ui, &p, &self.t("section.monitor_profiles"));
-        w::muted(ui, &p, &self.t("monitor_profiles.description"));
+        w::section_label(ui, &p, self.t_ref("section.monitor_profiles"));
+        w::muted(ui, &p, self.t_ref("monitor_profiles.description"));
         ui.add_space(6.0);
-        let monitors = platform::list_monitors();
+        // Shared 5 s cache (also used by the Assign dialog): no display
+        // enumeration on every frame.
+        let monitors = cached_monitors(Instant::now());
         let mon_list: Vec<(String, String)> = monitors
             .iter()
             .map(|m| {
@@ -143,7 +151,7 @@ impl SmoothApp {
             .collect();
         if mon_list.is_empty() {
             w::card(ui, &p, |ui| {
-                w::muted(ui, &p, &self.t("native.no_devices"));
+                w::muted(ui, &p, self.t_ref("native.no_devices"));
             });
         }
         for (device, friendly) in &mon_list {
@@ -196,8 +204,8 @@ impl SmoothApp {
         ui.add_space(10.0);
 
         // Per-app assignments.
-        w::section_label(ui, &p, &self.t("section.app_profiles"));
-        w::muted(ui, &p, &self.t("app_profiles.description"));
+        w::section_label(ui, &p, self.t_ref("section.app_profiles"));
+        w::muted(ui, &p, self.t_ref("app_profiles.description"));
         ui.add_space(6.0);
         let mut bindings: Vec<(String, String, String)> = Vec::new();
         for (proc, pid) in &settings.app_profiles {
@@ -212,7 +220,7 @@ impl SmoothApp {
         }
         if bindings.is_empty() {
             w::card(ui, &p, |ui| {
-                w::muted(ui, &p, &self.t("app_profiles.empty"));
+                w::muted(ui, &p, self.t_ref("app_profiles.empty"));
             });
         }
         for (proc, monitor, pid) in bindings {
@@ -251,7 +259,7 @@ impl SmoothApp {
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if w::danger_button(ui, &p, &self.t("native.remove"), true) {
+                        if w::danger_button(ui, &p, self.t_ref("native.remove"), true) {
                             self.patch(|s| {
                                 if monitor.is_empty() {
                                     s.remove_app_profile(&proc);
@@ -260,7 +268,7 @@ impl SmoothApp {
                                 }
                             });
                         }
-                        if w::secondary_button(ui, &p, &self.t("native.edit"), true) {
+                        if w::secondary_button(ui, &p, self.t_ref("native.edit"), true) {
                             self.assign = Some(AssignState::new(
                                 &settings,
                                 None,
@@ -283,7 +291,7 @@ impl SmoothApp {
         if w::primary_button(
             ui,
             &p,
-            &format!("+ {}", self.t("app_profiles.assign")),
+            &format!("+ {}", self.t_ref("app_profiles.assign")),
             true,
         ) {
             let current = self
@@ -297,9 +305,9 @@ impl SmoothApp {
         ui.add_space(14.0);
 
         // Vertical-to-horizontal app list.
-        w::section_label(ui, &p, &self.t("native.vertical_to_horizontal"));
+        w::section_label(ui, &p, self.t_ref("native.vertical_to_horizontal"));
         w::card(ui, &p, |ui| {
-            w::muted(ui, &p, &self.t("native.vertical_to_horizontal_desc"));
+            w::muted(ui, &p, self.t_ref("native.vertical_to_horizontal_desc"));
             ui.add_space(4.0);
             let mut remove: Option<String> = None;
             for app in &settings.vertical_to_horizontal_apps {
@@ -324,7 +332,7 @@ impl SmoothApp {
                 if w::secondary_button(
                     ui,
                     &p,
-                    &self.t("common.add"),
+                    self.t_ref("common.add"),
                     !self.vertical_query.trim().is_empty(),
                 ) {
                     let key = format!("{}.exe", canonical_process_key(&self.vertical_query));
@@ -346,10 +354,10 @@ impl SmoothApp {
         ui.add_space(14.0);
 
         // Legacy excluded apps.
-        w::section_label(ui, &p, &self.t("native.apps_excluded"));
+        w::section_label(ui, &p, self.t_ref("native.apps_excluded"));
         w::card(ui, &p, |ui| {
             if settings.excluded_apps.is_empty() {
-                w::muted(ui, &p, &self.t("excluded.empty"));
+                w::muted(ui, &p, self.t_ref("excluded.empty"));
             } else {
                 for app in &settings.excluded_apps {
                     ui.horizontal(|ui| {
@@ -366,7 +374,7 @@ impl SmoothApp {
                 }
             }
             ui.add_space(4.0);
-            if w::secondary_button(ui, &p, &format!("+ {}", self.t("excluded.add")), true) {
+            if w::secondary_button(ui, &p, &format!("+ {}", self.t_ref("excluded.add")), true) {
                 self.excluded_add = Some(ExcludedState::new());
             }
         });

@@ -1,6 +1,8 @@
 //! Assign dialog for per-app / per-monitor profile overrides.
 
 use super::*;
+use crate::ui::logic::cached_monitors;
+use std::time::Instant;
 
 impl SmoothApp {
     pub(crate) fn dialog_assign(&mut self, ctx: &egui::Context) {
@@ -20,10 +22,10 @@ impl SmoothApp {
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.set_width(520.0);
-                w::muted(ui, &p, &self.t("native.assign_app_desc"));
+                w::muted(ui, &p, self.t_ref("native.assign_app_desc"));
                 ui.add_space(8.0);
 
-                w::section_label(ui, &p, &self.t("native.profile"));
+                w::section_label(ui, &p, self.t_ref("native.profile"));
                 let mut opts: Vec<(String, String)> =
                     vec![(PROFILE_DISABLED.to_owned(), self.t("tray.profile_disabled"))];
                 for profile in &settings.profiles {
@@ -36,13 +38,13 @@ impl SmoothApp {
                 }
                 if settings.profiles.is_empty() {
                     ui.add_space(2.0);
-                    if w::link_button(ui, &p, &format!("+ {}", self.t("profiles.create"))) {
+                    if w::link_button(ui, &p, &format!("+ {}", self.t_ref("profiles.create"))) {
                         new_profile = true;
                     }
                 }
                 ui.add_space(8.0);
 
-                w::section_label(ui, &p, &self.t("native.monitor"));
+                w::section_label(ui, &p, self.t_ref("native.monitor"));
                 let mut mon_opts: Vec<(String, String)> =
                     vec![(String::new(), self.t("native.all_monitors"))];
                 for m in &settings.monitor_profiles {
@@ -53,7 +55,7 @@ impl SmoothApp {
                     };
                     mon_opts.push((m.device_name.clone(), label));
                 }
-                for m in platform::list_monitors() {
+                for m in cached_monitors(Instant::now()).iter() {
                     if !mon_opts
                         .iter()
                         .any(|(k, _)| k.eq_ignore_ascii_case(&m.device_name))
@@ -81,14 +83,14 @@ impl SmoothApp {
                 }
                 ui.add_space(8.0);
 
-                w::section_label(ui, &p, &self.t("native.pick_running"));
+                w::section_label(ui, &p, self.t_ref("native.pick_running"));
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut st.query)
                             .hint_text(self.t("native.search"))
                             .desired_width(360.0),
                     );
-                    if w::link_button(ui, &p, &self.t("apppicker.refresh")) {
+                    if w::link_button(ui, &p, self.t_ref("apppicker.refresh")) {
                         refresh = true;
                     }
                 });
@@ -129,7 +131,7 @@ impl SmoothApp {
                             }
                         }
                         if st.running.is_empty() {
-                            w::muted(ui, &p, &self.t("common.loading_settings"));
+                            w::muted(ui, &p, self.t_ref("common.loading_settings"));
                         }
                     });
                 let _ = shown;
@@ -144,7 +146,7 @@ impl SmoothApp {
                             .hint_text(self.t("native.manual_name"))
                             .desired_width(260.0),
                     );
-                    w::muted(ui, &p, &self.t("native.process_name"));
+                    w::muted(ui, &p, self.t_ref("native.process_name"));
                 });
                 if !st.manual.trim().is_empty() {
                     st.process_name = display_process_name(&st.manual);
@@ -153,7 +155,7 @@ impl SmoothApp {
                     ui.label(
                         RichText::new(format!(
                             "{}: {}",
-                            self.t("native.process_name"),
+                            self.t_ref("native.process_name"),
                             display_process_name(&st.process_name)
                         ))
                         .font(bold_font(12.0))
@@ -166,14 +168,14 @@ impl SmoothApp {
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if w::secondary_button(ui, &p, &self.t("common.cancel"), true) {
+                    if w::secondary_button(ui, &p, self.t_ref("common.cancel"), true) {
                         cancel = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let enabled = !st.process_name.trim().is_empty()
                             && (st.profile_id == PROFILE_DISABLED
                                 || settings.profiles.iter().any(|p| p.id == st.profile_id));
-                        if w::primary_button(ui, &p, &self.t("native.apply"), enabled) {
+                        if w::primary_button(ui, &p, self.t_ref("native.apply"), enabled) {
                             apply = true;
                         }
                     });

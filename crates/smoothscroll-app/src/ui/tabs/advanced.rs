@@ -8,14 +8,14 @@ impl SmoothApp {
         let p = self.p;
         let settings = self.settings();
 
-        w::section_label(ui, &p, &self.t("section.advanced_scroll"));
+        w::section_label(ui, &p, self.t_ref("section.advanced_scroll"));
         w::card(ui, &p, |ui| {
             let mut step = settings.step_size_px;
             if w::slider_row(
                 ui,
                 &p,
-                &self.t("settings.step_size.title"),
-                &self.t("settings.step_size.desc"),
+                self.t_ref("settings.step_size.title"),
+                self.t_ref("settings.step_size.desc"),
                 &mut step,
                 10.0..=500.0,
                 1.0,
@@ -30,8 +30,8 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
-                &self.t("settings.anim_time.title"),
-                &self.t("settings.anim_time.desc"),
+                self.t_ref("settings.anim_time.title"),
+                self.t_ref("settings.anim_time.desc"),
                 &mut anim,
                 10.0..=2000.0,
                 10.0,
@@ -46,8 +46,8 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
-                &self.t("settings.max_velocity.title"),
-                &self.t("settings.max_velocity.desc"),
+                self.t_ref("settings.max_velocity.title"),
+                self.t_ref("settings.max_velocity.desc"),
                 &mut vel,
                 5.0..=50.0,
                 1.0,
@@ -62,8 +62,8 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
-                &self.t("settings.accel_max.title"),
-                &self.t("settings.accel_max.desc"),
+                self.t_ref("settings.accel_max.title"),
+                self.t_ref("settings.accel_max.desc"),
                 &mut accel,
                 1.0..=20.0,
                 0.5,
@@ -78,8 +78,8 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
-                &self.t("settings.tail_ratio.title"),
-                &self.t("settings.tail_ratio.desc"),
+                self.t_ref("settings.tail_ratio.title"),
+                self.t_ref("settings.tail_ratio.desc"),
                 &mut tail,
                 1.0..=8.0,
                 0.1,
@@ -93,13 +93,13 @@ impl SmoothApp {
         });
         ui.add_space(10.0);
 
-        w::section_label(ui, &p, &self.t("section.direction"));
+        w::section_label(ui, &p, self.t_ref("section.direction"));
         w::card(ui, &p, |ui| {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("settings.reverse_wheel.title"),
-                Some(&self.t("settings.reverse_wheel.desc")),
+                self.t_ref("settings.reverse_wheel.title"),
+                Some(self.t_ref("settings.reverse_wheel.desc")),
                 settings.reverse_wheel_direction,
                 true,
             ) {
@@ -108,8 +108,8 @@ impl SmoothApp {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("settings.horizontal_smoothness.title"),
-                Some(&self.t("settings.horizontal_smoothness.desc")),
+                self.t_ref("settings.horizontal_smoothness.title"),
+                Some(self.t_ref("settings.horizontal_smoothness.desc")),
                 settings.horizontal_smoothness,
                 true,
             ) {
@@ -118,8 +118,8 @@ impl SmoothApp {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("settings.horizontal_invert.title"),
-                Some(&self.t("settings.horizontal_invert.desc")),
+                self.t_ref("settings.horizontal_invert.title"),
+                Some(self.t_ref("settings.horizontal_invert.desc")),
                 settings.horizontal_invert,
                 true,
             ) {
@@ -169,8 +169,8 @@ impl SmoothApp {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("settings.smooth_zoom.title"),
-                Some(&self.t("settings.smooth_zoom.desc")),
+                self.t_ref("settings.smooth_zoom.title"),
+                Some(self.t_ref("settings.smooth_zoom.desc")),
                 settings.smooth_zoom,
                 true,
             ) {
@@ -179,8 +179,8 @@ impl SmoothApp {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("settings.zoom_invert.title"),
-                Some(&self.t("settings.zoom_invert.desc")),
+                self.t_ref("settings.zoom_invert.title"),
+                Some(self.t_ref("settings.zoom_invert.desc")),
                 settings.zoom_invert,
                 true,
             ) {
@@ -190,8 +190,8 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
-                &self.t("settings.zoom_sensitivity.title"),
-                &self.t("settings.zoom_sensitivity.desc"),
+                self.t_ref("settings.zoom_sensitivity.title"),
+                self.t_ref("settings.zoom_sensitivity.desc"),
                 &mut zs,
                 0.25..=3.0,
                 0.05,
@@ -205,7 +205,7 @@ impl SmoothApp {
         });
         ui.add_space(10.0);
 
-        w::section_label(ui, &p, &self.t("settings.wheel_output_mode.title"));
+        w::section_label(ui, &p, self.t_ref("settings.wheel_output_mode.title"));
         w::card(ui, &p, |ui| {
             let out_opts = [
                 (
@@ -254,8 +254,8 @@ impl SmoothApp {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("settings.screen_span_scale.title"),
-                Some(&self.t("settings.screen_span_scale.desc")),
+                self.t_ref("settings.screen_span_scale.title"),
+                Some(self.t_ref("settings.screen_span_scale.desc")),
                 settings.screen_span_scale,
                 true,
             ) {
@@ -265,8 +265,8 @@ impl SmoothApp {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("settings.max_speed_cap.title"),
-                Some(&self.t("settings.max_speed_cap.desc")),
+                self.t_ref("settings.max_speed_cap.title"),
+                Some(self.t_ref("settings.max_speed_cap.desc")),
                 cap_on,
                 true,
             ) {
@@ -276,8 +276,8 @@ impl SmoothApp {
                 if w::slider_row(
                     ui,
                     &p,
-                    &self.t("settings.max_speed_cap.title"),
-                    &self.t("settings.max_speed_cap.unlimited"),
+                    self.t_ref("settings.max_speed_cap.title"),
+                    self.t_ref("settings.max_speed_cap.unlimited"),
                     &mut cap,
                     600.0..=20000.0,
                     100.0,
@@ -293,8 +293,8 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
-                &self.t("settings.high_res_soft_knee.title"),
-                &self.t("settings.high_res_soft_knee.desc"),
+                self.t_ref("settings.high_res_soft_knee.title"),
+                self.t_ref("settings.high_res_soft_knee.desc"),
                 &mut knee,
                 0.0..=4.0,
                 0.1,
@@ -309,8 +309,8 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
-                &self.t("settings.high_res_grab_grace.title"),
-                &self.t("settings.high_res_grab_grace.desc"),
+                self.t_ref("settings.high_res_grab_grace.title"),
+                self.t_ref("settings.high_res_grab_grace.desc"),
                 &mut grace,
                 0.0..=1000.0,
                 25.0,
@@ -348,10 +348,10 @@ impl SmoothApp {
             ui.add_space(4.0);
             w::pill(
                 ui,
-                &if settings.suspend_v3_motion {
-                    self.t("native.suspend")
+                if settings.suspend_v3_motion {
+                    self.t_ref("native.suspend")
                 } else {
-                    self.t("native.v3_on")
+                    self.t_ref("native.v3_on")
                 },
                 if settings.suspend_v3_motion {
                     p.amber
@@ -368,15 +368,15 @@ impl SmoothApp {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("motion_v3.suspend"),
-                Some(&self.t("motion_v3.suspend_desc")),
+                self.t_ref("motion_v3.suspend"),
+                Some(self.t_ref("motion_v3.suspend_desc")),
                 settings.suspend_v3_motion,
                 true,
             ) {
                 self.patch(|s| s.suspend_v3_motion = v);
             }
             if settings.suspend_v3_motion {
-                w::tiny(ui, &p, &self.t("motion_v3.suspend_active"));
+                w::tiny(ui, &p, self.t_ref("motion_v3.suspend_active"));
             }
             ui.add_space(6.0);
             w::hsep(ui, &p);
@@ -522,16 +522,15 @@ impl SmoothApp {
             {
                 let precs = [Precision::Legacy, Precision::Unit, Precision::Twelve];
                 let labels = [
-                    self.t("motion_v3.precision_legacy"),
-                    self.t("motion_v3.precision_fine"),
-                    self.t("motion_v3.precision_explicit"),
+                    self.t_ref("motion_v3.precision_legacy"),
+                    self.t_ref("motion_v3.precision_fine"),
+                    self.t_ref("motion_v3.precision_explicit"),
                 ];
                 let sel = precs
                     .iter()
                     .position(|x| *x == settings.motion_options.precision)
                     .unwrap_or(0);
-                let label_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
-                if let Some(i) = w::segmented(ui, &p, &label_refs, sel, true) {
+                if let Some(i) = w::segmented(ui, &p, &labels, sel, true) {
                     self.patch(|s| s.motion_options.precision = precs[i]);
                 }
             }
@@ -539,8 +538,8 @@ impl SmoothApp {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("motion_v3.reversal"),
-                Some(&self.t("motion_v3.reversal_desc")),
+                self.t_ref("motion_v3.reversal"),
+                Some(self.t_ref("motion_v3.reversal_desc")),
                 settings.motion_options.cancel_on_reversal,
                 true,
             ) {
@@ -549,8 +548,8 @@ impl SmoothApp {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("motion_v3.cadence"),
-                Some(&self.t("motion_v3.cadence_desc")),
+                self.t_ref("motion_v3.cadence"),
+                Some(self.t_ref("motion_v3.cadence_desc")),
                 settings.motion_options.detent_cadence,
                 true,
             ) {
@@ -559,8 +558,8 @@ impl SmoothApp {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("settings.easing_curve.Flick"),
-                Some(&self.t("settings.easing_curve.FlickDescription")),
+                self.t_ref("settings.easing_curve.Flick"),
+                Some(self.t_ref("settings.easing_curve.FlickDescription")),
                 settings.motion_options.flick_momentum,
                 true,
             ) {
@@ -572,23 +571,27 @@ impl SmoothApp {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("motion_v3.pacing"),
-                Some(&self.t("motion_v3.pacing_desc")),
+                self.t_ref("motion_v3.pacing"),
+                Some(self.t_ref("motion_v3.pacing_desc")),
                 settings.compositor_pacing,
                 true,
             ) {
                 self.patch(|s| s.compositor_pacing = v);
             }
             ui.horizontal(|ui| {
-                w::muted(ui, &p, &format!("{}:", self.t("motion_v3.pacing_worker")));
+                w::muted(
+                    ui,
+                    &p,
+                    &format!("{}:", self.t_ref("motion_v3.pacing_worker")),
+                );
                 w::pill(
                     ui,
                     &format!(
                         "{} · {}",
                         if runtime.compositor_active {
-                            self.t("native.pacing_compositor")
+                            self.t_ref("native.pacing_compositor")
                         } else {
-                            self.t("native.pacing_timer")
+                            self.t_ref("native.pacing_timer")
                         },
                         runtime.pacer_label
                     ),
@@ -606,7 +609,7 @@ impl SmoothApp {
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if w::secondary_button(ui, &p, &self.t("native.reset_v3"), true) {
+                if w::secondary_button(ui, &p, self.t_ref("native.reset_v3"), true) {
                     self.patch(|s| {
                         // Match the built-in default feel: Fine output, no
                         // Adaptive/flick/cadence, Physics on, compositor pacing on.
@@ -670,7 +673,7 @@ impl SmoothApp {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("motion_v3.include_advanced"),
+                self.t_ref("motion_v3.include_advanced"),
                 None,
                 self.ab.include_advanced,
                 true,
@@ -707,8 +710,8 @@ impl SmoothApp {
             let max_abs = a.total.abs().max(b.total.abs()).max(1.0);
             let bar_w = (ui.available_width() - 150.0).max(120.0);
             for (label, sim, color_soft, color) in [
-                (self.t("motion_v3.side_a"), a, p.card_soft, p.muted),
-                (self.t("motion_v3.side_b"), b, p.accent_soft, p.accent),
+                (self.t_ref("motion_v3.side_a"), a, p.card_soft, p.muted),
+                (self.t_ref("motion_v3.side_b"), b, p.accent_soft, p.accent),
             ] {
                 let value = AbState::value_at(sim, playhead);
                 let frac = (value.abs() / max_abs).clamp(0.0, 1.0) as f32;
@@ -718,7 +721,7 @@ impl SmoothApp {
                 painter.text(
                     egui::pos2(rect.left(), rect.top() + 10.0),
                     Align2::LEFT_CENTER,
-                    label.clone(),
+                    label,
                     bold_font(11.5),
                     p.muted,
                 );
@@ -780,7 +783,7 @@ impl SmoothApp {
                     };
                     w::pill(
                         ui,
-                        &self.t(if side == "B" {
+                        self.t_ref(if side == "B" {
                             "motion_v3.side_b"
                         } else {
                             "motion_v3.side_a"
@@ -823,7 +826,7 @@ impl SmoothApp {
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if w::primary_button(ui, &p, &self.t("motion_v3.play"), true) {
+                if w::primary_button(ui, &p, self.t_ref("motion_v3.play"), true) {
                     // Flush a coalesced slider edit first so playback starts
                     // from the values currently shown instead of being reset
                     // by the immediate resimulation on the next frame.
@@ -837,7 +840,7 @@ impl SmoothApp {
                     // full repaint interval.
                     ui.ctx().request_repaint();
                 }
-                if w::secondary_button(ui, &p, &self.t("motion_v3.reset_preview"), true) {
+                if w::secondary_button(ui, &p, self.t_ref("motion_v3.reset_preview"), true) {
                     self.ab.reset();
                 }
             });

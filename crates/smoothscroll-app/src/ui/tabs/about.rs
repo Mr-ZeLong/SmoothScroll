@@ -29,32 +29,32 @@ impl SmoothApp {
                             .font(regular_font(12.5))
                             .color(p.muted),
                     );
-                    w::pill(ui, &self.t("native.badge"), p.green, p.green_soft);
+                    w::pill(ui, self.t_ref("native.badge"), p.green, p.green_soft);
                 });
             });
             ui.add_space(8.0);
-            w::body(ui, &p, &self.t("native.about_native_body"));
+            w::body(ui, &p, self.t_ref("native.about_native_body"));
             ui.add_space(4.0);
-            w::muted(ui, &p, &self.t("native.no_webview_note"));
+            w::muted(ui, &p, self.t_ref("native.no_webview_note"));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if w::secondary_button(ui, &p, &self.t("native.release_page"), true) {
+                if w::secondary_button(ui, &p, self.t_ref("native.release_page"), true) {
                     let _ = platform::open_url(
                         "https://github.com/quangtruong2003/SmoothScroll/releases",
                     );
                 }
-                if w::secondary_button(ui, &p, &self.t("native.logs"), true) {
+                if w::secondary_button(ui, &p, self.t_ref("native.logs"), true) {
                     let dir = self.shared.lock().config_dir.join("logs");
                     let _ = platform::open_folder(&dir);
                 }
-                if w::secondary_button(ui, &p, &self.t("backup.title"), true) {
+                if w::secondary_button(ui, &p, self.t_ref("backup.title"), true) {
                     self.open_backup();
                 }
             });
         });
         ui.add_space(12.0);
 
-        w::section_label(ui, &p, &self.t("native.welcome_highlights"));
+        w::section_label(ui, &p, self.t_ref("native.welcome_highlights"));
         w::card(ui, &p, |ui| {
             let items = [
                 (
@@ -78,7 +78,7 @@ impl SmoothApp {
         });
         ui.add_space(12.0);
 
-        w::section_label(ui, &p, &self.t("native.runtime"));
+        w::section_label(ui, &p, self.t_ref("native.runtime"));
         w::card(ui, &p, |ui| {
             let rt = self.shared.lock().runtime.clone();
             let settings = self.settings();
@@ -140,7 +140,7 @@ impl SmoothApp {
         });
         ui.add_space(12.0);
 
-        w::section_label(ui, &p, &self.t("section.about"));
+        w::section_label(ui, &p, self.t_ref("section.about"));
         w::card(ui, &p, |ui| {
             ui.label(
                 RichText::new(self.t("native.credits"))
@@ -155,11 +155,11 @@ impl SmoothApp {
             );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if w::secondary_button(ui, &p, &self.t("native.replay_onboarding"), true) {
+                if w::secondary_button(ui, &p, self.t_ref("native.replay_onboarding"), true) {
                     self.onboarding = Some(super::super::dialogs::OnboardingState::new());
                     self.onboarding_dismissed = false;
                 }
-                if w::danger_button(ui, &p, &self.t("settings.reset_to_default"), true) {
+                if w::danger_button(ui, &p, self.t_ref("settings.reset_to_default"), true) {
                     self.confirm = Some(ConfirmState {
                         title: self.t("settings.reset_to_default"),
                         body: self.t("backup.reset_confirm_prompt"),

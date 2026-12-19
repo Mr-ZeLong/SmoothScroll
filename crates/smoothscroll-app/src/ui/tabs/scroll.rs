@@ -27,7 +27,7 @@ impl SmoothApp {
                         ui.label(
                             RichText::new(format!(
                                 "{}: {}",
-                                self.t("tray.current_app.heading"),
+                                self.t_ref("tray.current_app.heading"),
                                 if app.display_name.trim().is_empty()
                                     || app.display_name.eq_ignore_ascii_case(&app.process_name)
                                 {
@@ -54,13 +54,13 @@ impl SmoothApp {
         ui.add_space(14.0);
 
         // Animation.
-        w::section_label(ui, &p, &self.t("section.animation"));
+        w::section_label(ui, &p, self.t_ref("section.animation"));
         w::card(ui, &p, |ui| {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("settings.easing_toggle.title"),
-                Some(&self.t("settings.easing_toggle.desc")),
+                self.t_ref("settings.easing_toggle.title"),
+                Some(self.t_ref("settings.easing_toggle.desc")),
                 settings.animation_easing,
                 true,
             ) {
@@ -125,16 +125,16 @@ impl SmoothApp {
                 settings.animation_easing,
                 92.0,
             );
-            w::tiny(ui, &p, &self.t("settings.easing_curve.preview"));
+            w::tiny(ui, &p, self.t_ref("settings.easing_curve.preview"));
             if matches!(
                 settings.motion_mode(),
                 MotionMode::Physics | MotionMode::Adaptive
             ) {
-                w::tiny(ui, &p, &self.t("settings.easing_curve.physics_note"));
+                w::tiny(ui, &p, self.t_ref("settings.easing_curve.physics_note"));
             }
         });
         ui.add_space(14.0);
-        w::section_label(ui, &p, &self.t("native.runtime"));
+        w::section_label(ui, &p, self.t_ref("native.runtime"));
         w::card(ui, &p, |ui| {
             let runtime = self.shared.lock().runtime.clone();
             let v3 = settings.motion_mode() != MotionMode::Legacy && !settings.suspend_v3_motion;
@@ -144,15 +144,15 @@ impl SmoothApp {
                     format!(
                         "{} · {}",
                         match settings.motion_mode() {
-                            MotionMode::Legacy => self.t("motion_v3.mode_legacy"),
-                            MotionMode::Pulse => self.t("motion_v3.mode_pulse"),
-                            MotionMode::Physics => self.t("motion_v3.mode_physics"),
-                            MotionMode::Adaptive => self.t("motion_v3.mode_adaptive"),
+                            MotionMode::Legacy => self.t_ref("motion_v3.mode_legacy"),
+                            MotionMode::Pulse => self.t_ref("motion_v3.mode_pulse"),
+                            MotionMode::Physics => self.t_ref("motion_v3.mode_physics"),
+                            MotionMode::Adaptive => self.t_ref("motion_v3.mode_adaptive"),
                         },
                         if v3 {
-                            self.t("native.v3_on")
+                            self.t_ref("native.v3_on")
                         } else {
-                            self.t("native.v3_off")
+                            self.t_ref("native.v3_off")
                         }
                     ),
                 ),

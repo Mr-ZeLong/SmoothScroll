@@ -13,7 +13,6 @@ pub mod widgets;
 use eframe::egui::{self, Color32, Frame, Key, Margin, RichText, Sense, Vec2};
 use smoothscroll_core::settings::{AppSettings, Theme};
 use smoothscroll_platform as platform;
-use smoothscroll_platform::RunningApp;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -86,18 +85,12 @@ pub struct SmoothApp {
     pub first_frame: bool,
     pub quit_requested: bool,
     pub spawned_at: Instant,
-    pub running_apps: Vec<RunningApp>,
-    pub running_loaded_at: Option<Instant>,
     pub game_query: String,
-    pub game_loaded_at: Option<Instant>,
-    pub loading_apps: bool,
     pub last_hotkey_error: Option<String>,
     pub last_autostart_error: Option<String>,
     pub new_profile_seq: u32,
     pub list_version: u32,
     pub vertical_query: String,
-    pub devices: Vec<smoothscroll_platform::InputDevice>,
-    pub devices_loaded_at: Option<Instant>,
     pub logo: Option<egui::TextureHandle>,
     pub pending_scroll: Option<f32>,
     /// True when running as the on-demand UI child process: settings are
@@ -208,18 +201,12 @@ impl SmoothApp {
             first_frame: true,
             quit_requested: false,
             spawned_at: Instant::now(),
-            running_apps: Vec::new(),
-            running_loaded_at: None,
             game_query: String::new(),
-            game_loaded_at: None,
-            loading_apps: false,
             last_hotkey_error: None,
             last_autostart_error: None,
             new_profile_seq: 0,
             list_version: 0,
             vertical_query: String::new(),
-            devices: Vec::new(),
-            devices_loaded_at: None,
             logo,
             pending_scroll,
             direct_save,
@@ -605,20 +592,6 @@ impl SmoothApp {
                 });
             });
         ctx.request_repaint_after(Duration::from_millis(120));
-    }
-
-    pub fn load_running_apps(&mut self, force: bool) {
-        let fresh = self
-            .running_loaded_at
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(800));
-        if fresh && !force {
-            return;
-        }
-        self.loading_apps = true;
-        self.running_apps = platform::list_running_apps();
-        self.running_loaded_at = Some(Instant::now());
-        self.loading_apps = false;
-        self.list_version = self.list_version.wrapping_add(1);
     }
 }
 

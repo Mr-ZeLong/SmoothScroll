@@ -58,7 +58,7 @@ impl SmoothApp {
                             ui,
                             &p,
                             settings.enabled,
-                            &self.t(if settings.enabled {
+                            self.t_ref(if settings.enabled {
                                 "tray.status_on"
                             } else {
                                 "tray.status_off"
@@ -115,9 +115,9 @@ impl SmoothApp {
                                     "{} · {}",
                                     display_process_name(proc),
                                     if app_disabled {
-                                        self.t("tray.current_app.smoothing_off")
+                                        self.t_ref("tray.current_app.smoothing_off")
                                     } else {
-                                        self.t("tray.current_app.smoothing_on")
+                                        self.t_ref("tray.current_app.smoothing_on")
                                     }
                                 ),
                                 None => self.t("native.unknown"),
@@ -179,7 +179,7 @@ impl SmoothApp {
                     if let Some(v) = w::toggle_row(
                         ui,
                         &p,
-                        &self.t("tray.smooth_scrolling"),
+                        self.t_ref("tray.smooth_scrolling"),
                         None,
                         settings.enabled,
                         true,
@@ -192,7 +192,7 @@ impl SmoothApp {
                     if let Some(v) = w::toggle_row(
                         ui,
                         &p,
-                        &self.t("native.start_with_windows"),
+                        self.t_ref("native.start_with_windows"),
                         None,
                         settings.start_with_os,
                         true,
@@ -231,9 +231,9 @@ impl SmoothApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let rt = self.shared.lock().runtime.clone();
                         if rt.hook_ok {
-                            w::pill(ui, &self.t("native.hook_ok"), p.green, p.green_soft);
+                            w::pill(ui, self.t_ref("native.hook_ok"), p.green, p.green_soft);
                         } else {
-                            w::pill(ui, &self.t("native.hook_error"), p.red, p.red_soft);
+                            w::pill(ui, self.t_ref("native.hook_error"), p.red, p.red_soft);
                         }
                     });
                 });

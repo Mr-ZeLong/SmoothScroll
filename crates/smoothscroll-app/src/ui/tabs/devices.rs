@@ -1,25 +1,27 @@
 //! Devices tab for the settings window.
 
 use super::*;
+use crate::ui::logic::{
+    cached_input_devices, input_devices_refreshing, refresh_input_devices, BG_REFRESH_REPAINT,
+};
 
 impl SmoothApp {
     pub(crate) fn tab_devices(&mut self, ui: &mut Ui) {
         let p = self.p;
         let settings = self.settings();
-        if self
-            .devices_loaded_at
-            .is_none_or(|t| t.elapsed() > Duration::from_secs(10))
-        {
-            self.devices = platform::list_input_devices();
-            self.devices_loaded_at = Some(Instant::now());
+        // Input devices are enumerated off the frame thread (TTL ~10 s); keep
+        // asking for a short repaint until the first snapshot lands.
+        let devices = cached_input_devices(Instant::now());
+        if input_devices_refreshing() {
+            ui.ctx().request_repaint_after(BG_REFRESH_REPAINT);
         }
-        w::section_label(ui, &p, &self.t("section.touchpad"));
+        w::section_label(ui, &p, self.t_ref("section.touchpad"));
         w::card(ui, &p, |ui| {
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
-                &self.t("settings.touchpad.enable.title"),
-                Some(&self.t("settings.touchpad.enable.desc")),
+                self.t_ref("settings.touchpad.enable.title"),
+                Some(self.t_ref("settings.touchpad.enable.desc")),
                 settings.touchpad_smoothing_enabled,
                 true,
             ) {
@@ -29,8 +31,8 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
-                &self.t("settings.touchpad.pixel_multiplier.title"),
-                &self.t("settings.touchpad.pixel_multiplier.desc"),
+                self.t_ref("settings.touchpad.pixel_multiplier.title"),
+                self.t_ref("settings.touchpad.pixel_multiplier.desc"),
                 &mut mult,
                 0.25..=3.0,
                 0.05,
@@ -43,33 +45,38 @@ impl SmoothApp {
             }
         });
         ui.add_space(10.0);
-        w::section_label(ui, &p, &self.t("section.device_profiles"));
-        w::muted(ui, &p, &self.t("device_profiles.description"));
+        w::section_label(ui, &p, self.t_ref("section.device_profiles"));
+        w::muted(ui, &p, self.t_ref("device_profiles.description"));
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if w::link_button(ui, &p, &format!("↻ {}", self.t("device_profiles.refresh"))) {
-                self.devices = platform::list_input_devices();
-                self.devices_loaded_at = Some(Instant::now());
+            if w::link_button(
+                ui,
+                &p,
+                &format!("↻ {}", self.t_ref("device_profiles.refresh")),
+            ) {
+                // Force a background re-enumeration; the current list stays
+                // visible until the worker publishes the new snapshot.
+                refresh_input_devices(Instant::now());
+                ui.ctx().request_repaint_after(BG_REFRESH_REPAINT);
             }
             ui.label(
                 RichText::new(format!(
                     "{}: {}",
-                    self.t("native.detected_source"),
-                    self.devices.len()
+                    self.t_ref("native.detected_source"),
+                    devices.len()
                 ))
                 .font(regular_font(11.5))
                 .color(p.muted),
             );
         });
         ui.add_space(6.0);
-        if self.devices.is_empty() {
+        if devices.is_empty() {
             w::card(ui, &p, |ui| {
-                w::muted(ui, &p, &self.t("device_profiles.empty"));
+                w::muted(ui, &p, self.t_ref("device_profiles.empty"));
             });
             return;
         }
-        let devices = self.devices.clone();
-        for dev in &devices {
+        for dev in devices.iter() {
             let lookup_key = dev.id.clone();
             let existing = settings
                 .device_profiles
@@ -85,14 +92,14 @@ impl SmoothApp {
                     if is_touchpad {
                         w::pill(
                             ui,
-                            &self.t("settings.touchpad.source.Touchpad"),
+                            self.t_ref("settings.touchpad.source.Touchpad"),
                             p.accent,
                             p.accent_soft,
                         );
                     } else {
                         w::pill(
                             ui,
-                            &self.t("settings.touchpad.source.Wheel"),
+                            self.t_ref("settings.touchpad.source.Wheel"),
                             p.muted,
                             p.card_soft,
                         );
@@ -123,12 +130,11 @@ impl SmoothApp {
                     Some(false) => 2,
                 };
                 let mode_labels = [
-                    self.t("device_profiles.mode_default"),
-                    self.t("device_profiles.mode_enabled"),
-                    self.t("device_profiles.mode_disabled"),
+                    self.t_ref("device_profiles.mode_default"),
+                    self.t_ref("device_profiles.mode_enabled"),
+                    self.t_ref("device_profiles.mode_disabled"),
                 ];
-                let refs: Vec<&str> = mode_labels.iter().map(|s| s.as_str()).collect();
-                if let Some(i) = w::segmented(ui, &p, &refs, cur_mode, true) {
+                if let Some(i) = w::segmented(ui, &p, &mode_labels, cur_mode, true) {
                     let enabled = match i {
                         0 => None,
                         1 => Some(true),
@@ -151,8 +157,8 @@ impl SmoothApp {
                     if w::slider_row(
                         ui,
                         &p,
-                        &self.t("device_profiles.step_size"),
-                        &self.t("device_profiles.inherit"),
+                        self.t_ref("device_profiles.step_size"),
+                        self.t_ref("device_profiles.inherit"),
                         &mut step,
                         10.0..=500.0,
                         1.0,
@@ -174,8 +180,8 @@ impl SmoothApp {
                     if w::slider_row(
                         ui,
                         &p,
-                        &self.t("device_profiles.speed_mult"),
-                        &self.t("device_profiles.inherit"),
+                        self.t_ref("device_profiles.speed_mult"),
+                        self.t_ref("device_profiles.inherit"),
                         &mut speed,
                         0.25..=3.0,
                         0.05,
@@ -197,7 +203,7 @@ impl SmoothApp {
                     if let Some(v) = w::toggle_row(
                         ui,
                         &p,
-                        &self.t("device_profiles.reverse_dir"),
+                        self.t_ref("device_profiles.reverse_dir"),
                         None,
                         rev,
                         ov_enabled,

@@ -30,24 +30,25 @@ impl SmoothApp {
                                 .color(p.text),
                         );
                         ui.add_space(2.0);
-                        w::muted(ui, &p, &self.t("onboarding_intro.body"));
+                        w::muted(ui, &p, self.t_ref("onboarding_intro.body"));
                         ui.add_space(12.0);
-                        if w::primary_button(ui, &p, &self.t("onboarding_intro.start"), true) {
+                        if w::primary_button(ui, &p, self.t_ref("onboarding_intro.start"), true) {
                             start = true;
                         }
                     }
                     _ => {
-                        w::subheading(ui, &p, &self.t("onboarding.step3.title"));
-                        w::muted(ui, &p, &self.t("onboarding.step3.subtitle"));
+                        w::subheading(ui, &p, self.t_ref("onboarding.step3.title"));
+                        w::muted(ui, &p, self.t_ref("onboarding.step3.subtitle"));
                         ui.add_space(8.0);
                         self.onboarding_try_card(ui);
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            if w::secondary_button(ui, &p, &self.t("onboarding.back"), true) {
+                            if w::secondary_button(ui, &p, self.t_ref("onboarding.back"), true) {
                                 back = true;
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if w::primary_button(ui, &p, &self.t("onboarding.finish"), true) {
+                                if w::primary_button(ui, &p, self.t_ref("onboarding.finish"), true)
+                                {
                                     finish = true;
                                 }
                             });
@@ -59,7 +60,7 @@ impl SmoothApp {
                     let step_num = if step == 0 { 1 } else { 2 };
                     w::tiny(ui, &p, &format!("{step_num} / 2"));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if w::link_button(ui, &p, &self.t("onboarding_intro.skip")) {
+                        if w::link_button(ui, &p, self.t_ref("onboarding_intro.skip")) {
                             skip = true;
                         }
                     });

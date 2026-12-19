@@ -26,7 +26,7 @@ impl SmoothApp {
                 ui.label(RichText::new(body).font(regular_font(13.0)).color(p.text));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if w::secondary_button(ui, &p, &self.t("common.cancel"), true) {
+                    if w::secondary_button(ui, &p, self.t_ref("common.cancel"), true) {
                         cancelled = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

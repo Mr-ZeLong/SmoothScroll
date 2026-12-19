@@ -22,7 +22,7 @@ impl SmoothApp {
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.set_width(560.0);
-                w::muted(ui, &p, &self.t("backup.description"));
+                w::muted(ui, &p, self.t_ref("backup.description"));
                 ui.add_space(8.0);
                 if let Some(lock) = &write_lock {
                     Frame::new()
@@ -59,7 +59,7 @@ impl SmoothApp {
                                 if w::secondary_button(
                                     ui,
                                     &p,
-                                    &self.t("backup.unlock_keep_current"),
+                                    self.t_ref("backup.unlock_keep_current"),
                                     true,
                                 ) {
                                     unlock_keep = true;
@@ -67,7 +67,7 @@ impl SmoothApp {
                                 if w::danger_button(
                                     ui,
                                     &p,
-                                    &self.t("backup.reset_and_unlock"),
+                                    self.t_ref("backup.reset_and_unlock"),
                                     true,
                                 ) {
                                     unlock_reset = true;
@@ -76,7 +76,7 @@ impl SmoothApp {
                         });
                     ui.add_space(8.0);
                 }
-                w::section_label(ui, &p, &self.t("backup.export"));
+                w::section_label(ui, &p, self.t_ref("backup.export"));
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut st.path_input)
@@ -86,14 +86,14 @@ impl SmoothApp {
                     if w::primary_button(
                         ui,
                         &p,
-                        &self.t("backup.export"),
+                        self.t_ref("backup.export"),
                         !st.path_input.trim().is_empty(),
                     ) {
                         export = true;
                     }
                 });
                 ui.add_space(8.0);
-                w::section_label(ui, &p, &self.t("backup.import"));
+                w::section_label(ui, &p, self.t_ref("backup.import"));
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut st.import_path)
@@ -109,12 +109,12 @@ impl SmoothApp {
                             .font(regular_font(12.0)),
                     );
                     let can_import = !st.import_path.trim().is_empty() && write_lock.is_none();
-                    if w::secondary_button(ui, &p, &self.t("backup.import"), can_import) {
+                    if w::secondary_button(ui, &p, self.t_ref("backup.import"), can_import) {
                         import = true;
                     }
                 });
                 if write_lock.is_some() {
-                    w::tiny(ui, &p, &self.t("backup.import_disabled_write_locked"));
+                    w::tiny(ui, &p, self.t_ref("backup.import_disabled_write_locked"));
                 }
                 if let Some((ok, msg)) = &st.status {
                     ui.add_space(6.0);
@@ -126,11 +126,11 @@ impl SmoothApp {
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if w::link_button(ui, &p, &self.t("native.logs")) {
+                    if w::link_button(ui, &p, self.t_ref("native.logs")) {
                         open_folder = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if w::secondary_button(ui, &p, &self.t("common.close"), true) {
+                        if w::secondary_button(ui, &p, self.t_ref("common.close"), true) {
                             close = true;
                         }
                     });

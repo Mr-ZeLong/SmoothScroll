@@ -145,9 +145,18 @@ pub fn load_settings(path: &Path, log_paths: &AppPaths) -> LoadedSettings {
                         None if migration.upgraded_previous_default => log_paths.log(
                             "default style migration: v1 Legacy default -> Physics 144/260/20/4",
                         ),
+                        None if migration.added_passthrough_apps => log_paths.log(
+                            "default migration: added native pass-through for weixin",
+                        ),
                         None => log_paths.log(
                             "default style migration: custom style kept, marker updated",
                         ),
+                    }
+                    if migration.added_passthrough_apps
+                        && (migration.replaced_preset.is_some()
+                            || migration.upgraded_previous_default)
+                    {
+                        log_paths.log("default migration: added native pass-through for weixin");
                     }
                     if let Err(err) = save_settings(path, &settings) {
                         log_paths.log(&format!(
@@ -351,7 +360,7 @@ mod tests {
         let loaded = load_settings(&paths.settings, &paths);
         let s = &loaded.settings;
         assert!(!loaded.loaded_from_disk);
-        assert_eq!(s.style_default_version, 2);
+        assert_eq!(s.style_default_version, 3);
         assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 260.0, 20.0, 4.0));
         assert_eq!(s.easing_mode, smoothscroll_core::settings::EasingMode::QuinticOut);
         assert_eq!(s.motion_options.precision, smoothscroll_core::settings::Precision::Unit);
@@ -386,7 +395,7 @@ mod tests {
 
         let loaded = load_settings(&paths.settings, &paths);
         let s = &loaded.settings;
-        assert_eq!(s.style_default_version, 2);
+        assert_eq!(s.style_default_version, 3);
         assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 260.0, 20.0, 4.0));
         assert_eq!(s.easing_mode, smoothscroll_core::settings::EasingMode::QuinticOut);
         assert_eq!(s.motion_options.precision, smoothscroll_core::settings::Precision::Unit);
@@ -403,7 +412,7 @@ mod tests {
         // if the user never opens settings).
         let on_disk: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
-        assert_eq!(on_disk["style_default_version"], 2);
+        assert_eq!(on_disk["style_default_version"], 3);
         assert_eq!(on_disk["animation_time_ms"], 260.0);
         assert_eq!(on_disk["step_size_px"], 144.0);
         assert_eq!(on_disk["motion_options"]["physics"], true);
@@ -435,14 +444,14 @@ mod tests {
 
         let loaded = load_settings(&paths.settings, &paths);
         let s = &loaded.settings;
-        assert_eq!(s.style_default_version, 2);
+        assert_eq!(s.style_default_version, 3);
         assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (111.0, 333.0, 7.0, 3.0));
         assert_eq!(s.easing_mode, smoothscroll_core::settings::EasingMode::ExponentialOut);
         assert!(!s.horizontal_smoothness);
         assert!(!s.compositor_pacing);
         let on_disk: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
-        assert_eq!(on_disk["style_default_version"], 2);
+        assert_eq!(on_disk["style_default_version"], 3);
         assert_eq!(on_disk["step_size_px"], 111.0);
         assert!(fs::read_to_string(&paths.log_file).unwrap().contains("custom style kept"));
     }
@@ -458,7 +467,7 @@ mod tests {
         )
         .unwrap();
         let imported = parse_imported_settings(&raw).unwrap();
-        assert_eq!(imported.style_default_version, 2);
+        assert_eq!(imported.style_default_version, 3);
         assert_eq!((imported.step_size_px, imported.animation_time_ms), (144.0, 260.0));
         assert_eq!(imported.easing_mode, smoothscroll_core::settings::EasingMode::QuinticOut);
         assert!(imported.motion_options.physics);
@@ -488,7 +497,7 @@ mod tests {
 
         let loaded = load_settings(&paths.settings, &paths);
         let s = &loaded.settings;
-        assert_eq!(s.style_default_version, 2);
+        assert_eq!(s.style_default_version, 3);
         assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 260.0, 20.0, 4.0));
         assert!(s.motion_options.physics);
         assert_eq!(s.motion_options.precision, smoothscroll_core::settings::Precision::Unit);
@@ -497,7 +506,7 @@ mod tests {
         assert_eq!(s.motion_mode(), smoothscroll_core::settings::MotionMode::Physics);
         let on_disk: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
-        assert_eq!(on_disk["style_default_version"], 2);
+        assert_eq!(on_disk["style_default_version"], 3);
         assert_eq!(on_disk["animation_time_ms"], 260.0);
         assert_eq!(on_disk["motion_options"]["physics"], true);
         assert!(fs::read_to_string(&paths.log_file).unwrap().contains("v1 Legacy default -> Physics"));
@@ -521,10 +530,44 @@ mod tests {
         fs::write(&paths.settings, v1).unwrap();
         let loaded = load_settings(&paths.settings, &paths);
         let s = &loaded.settings;
-        assert_eq!(s.style_default_version, 2);
+        assert_eq!(s.style_default_version, 3);
         assert_eq!(s.animation_time_ms, 230.0);
         assert_eq!(s.acceleration_max, 8.0);
         assert!(!s.motion_options.physics);
         assert!(fs::read_to_string(&paths.log_file).unwrap().contains("custom style kept"));
+    }
+
+    #[test]
+    fn v2_physics_config_adds_wechat_passthrough_without_changing_feel() {
+        let dir = tmp_dir("migrate-v2");
+        let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+        paths.ensure_dirs().unwrap();
+        let v2 = r#"{
+          "settings_schema_version": 3,
+          "style_default_version": 2,
+          "step_size_px": 144,
+          "animation_time_ms": 260,
+          "max_velocity": 20,
+          "acceleration_max": 4,
+          "easing_mode": "QuinticOut",
+          "motion_options": {"precision": "unit", "physics": true},
+          "horizontal_smoothness": true,
+          "compositor_pacing": true,
+          "app_profiles": {}
+        }"#;
+        fs::write(&paths.settings, v2).unwrap();
+        let loaded = load_settings(&paths.settings, &paths);
+        let s = &loaded.settings;
+        assert_eq!(s.style_default_version, 3);
+        // Feel is unchanged.
+        assert_eq!((s.step_size_px, s.animation_time_ms, s.max_velocity, s.acceleration_max), (144.0, 260.0, 20.0, 4.0));
+        assert!(s.motion_options.physics);
+        // WeChat pass-through is added.
+        assert_eq!(s.app_profile_entry("weixin"), Some(smoothscroll_core::settings::PROFILE_DISABLED));
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
+        assert_eq!(on_disk["style_default_version"], 3);
+        assert_eq!(on_disk["app_profiles"]["weixin"], smoothscroll_core::settings::PROFILE_DISABLED);
+        assert!(fs::read_to_string(&paths.log_file).unwrap().contains("added native pass-through for weixin"));
     }
 }

@@ -30,9 +30,10 @@ and how does that map onto SmoothScroll's wheel-motion parameters?
   physics state instead of restarting it, so scrolling through a burst ramps
   smoothly (e.g. 2 notches at 50 ms: 7 → 13 px/frame) with no per-notch reset.
   It reaches 50 % at ~69 ms and 90 % at ~163 ms, settling at ~231 ms.
-- Migration now runs for three cases: old preset configs (v0), the first
-  Legacy-based default (v1: 144/190/20/8), and custom configs (kept as-is).
-  `style_default_version` is now 2.
+- Migration now runs for three style cases: old preset configs (v0), the first
+  Legacy-based default (v1: 144/190/20/8), and custom configs (kept as-is),
+  plus a v3 compatibility update that adds the default WeChat pass-through
+  binding. `style_default_version` is now 3.
 
 ## 1. Evidence on Xiaomi vs iOS momentum
 
@@ -198,7 +199,30 @@ less), `step_size_px` (distance per notch), and mode selection in Advanced
   those would override the default; it also enables horizontal smoothing and
   compositor pacing. `style_default_version` stays additive under schema 3.
 
-## 6. Caveats
+## 6. WeChat 公众号 pass-through (compatibility exception)
+
+Real-use report: on WeChat 4.2 (`weixin.exe`), the 公众号 / official-account
+message list scrolled "一顿一顿" (stepwise) while other WeChat pages were fine.
+Server logs ruled out the engine: two notches 20–27 ms apart produced a clean
+Physics trace (44–48 frames, max per-frame step 12–13 px, no discontinuity).
+The list is inside WeChat's own `MMUIRenderSubWindowHW` (WeChat 4.x is Qt/C++
+with its own list scrolling), so the likely cause is **double motion**: the
+official-account list re-animates each incoming wheel message, and a 160 Hz
+stream of 1 px wheel deltas keeps restarting/perturbing its own animation.
+
+Fix: `weixin` is added to the default app bindings as **Disabled
+(pass-through)**. WeChat then receives ordinary whole-notch wheel input and
+runs its native scrolling; all other apps keep the Physics default. The binding
+is a regular per-app entry in Apps, so it can be removed or replaced with a
+WeChat-specific profile if the user prefers smoothing there. Migration v3 adds
+the binding only when no `weixin` binding exists.
+
+If 公众号 still stutters with native wheel input, the cause is WeChat's own
+rendering rather than smoothing; the next probes would be a slower WeChat
+profile (longer `animation_time_ms`, smaller `step_size_px`) or checking
+WeChat's GPU/rendering settings.
+
+## 7. Caveats
 
 - No Xiaomi-published scroll curve, duration or deceleration number was found.
   T=260 / am=4 are reasoned mappings from Android's shorter momentum, Xiaomi's

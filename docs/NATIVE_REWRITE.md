@@ -146,7 +146,7 @@ All eight settings tabs from the v1.41 UI are implemented:
   style cards were removed; there are no presets anywhere in the UI. When
   Physics/Adaptive is active a note under the curve preview explains that the
   easing curve only applies to Legacy/Pulse modes.
-* **Single built-in default feel (Xiaomi/HyperOS-like, style v2)** — the
+* **Single built-in default feel (Xiaomi/HyperOS-like, style v3)** — the
   **Physics engine at Fine (`q=1`) precision**: `step=144 px`, animation
   `260 ms`, `max_velocity=20`, `acceleration_max=4`, horizontal smoothing +
   compositor pacing on. At 160 Hz one notch is spread over ~35 frames with a
@@ -158,15 +158,26 @@ All eight settings tabs from the v1.41 UI are implemented:
   [docs/research/xiaomi-feel.md](research/xiaomi-feel.md) for the v1 Legacy
   experiment that still felt "一段段" (segmented), measurements and
   alternatives.
-* **Style migration** — `style_default_version` is now 2. Version-0 configs
+* **WeChat native pass-through** — `weixin` ships in the default `app_profiles`
+  as **Disabled (pass-through)**. WeChat 4.x's 公众号 / official-account list
+  re-animates each incoming wheel message, so the 160 Hz / 1 px Physics stream
+  came out stepwise there while other WeChat pages were fine; native whole
+  notches let WeChat's own scrolling run. The binding is a normal per-app entry
+  (visible/removable under Apps → per-app bindings), so a user can replace it
+  with a custom profile or restore smoothing for WeChat; every other app keeps
+  the Physics default.
+* **Style migration** — `style_default_version` is now 3. Version-0 configs
   whose four feel sliders exactly match one of the nine removed presets
   (Slow/Default/Fast/Snappy/Mac-like/Linear/Office/Design/Reading) are switched
   once to the built-in default on load/import; version-1 configs still matching
   the first preset-free default (Legacy 144/190/20/8, QuinticOut, Fine) are
-  upgraded to the Physics default. Custom values and non-feel preferences
-  (Shift+wheel, profiles, bindings, exclusions, hotkeys, autostart) are kept.
+  upgraded to the Physics default; version-2 configs keep their feel and get
+  the WeChat pass-through binding unless they already bind `weixin` to a
+  profile. Custom values and non-feel preferences (Shift+wheel, profiles,
+  other bindings, exclusions, hotkeys, autostart) are kept.
   The migrated file is written back with a log line (`old preset 'mac_like' ->
-  built-in default` or `v1 Legacy default -> Physics 144/260/20/4`).
+  built-in default`, `v1 Legacy default -> Physics 144/260/20/4`, or
+  `added native pass-through for weixin`).
 * **Devices** — detected input devices (platform Raw Input), touchpad
   smoothing toggle / pixel multiplier / acceleration factor, per-device
   profiles (default / force enabled / bypass, step size, speed multiplier,
@@ -421,7 +432,7 @@ and `scripts/windows-env.sh`.
 ```bash
 source scripts/windows-env.sh
 cargo build --release                # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
-cargo test -p smoothscroll-core      # 51 tests + 174 vectors, native Linux
+cargo test -p smoothscroll-core      # 54 tests + 174 vectors, native Linux
 cargo build --release -p smoothscroll-platform --bin platform_probe
 # deploy/run helper (copies to E:\SmoothScrollTest\<name>, screenshots, memory, stops exact PID):
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
@@ -451,10 +462,10 @@ On Windows with a Rust toolchain, `cargo build --release` also works directly
 
 ## 8. Verification performed
 
-**Core tests — 51 unit tests + oracle vector suite pass:** settings
+**Core tests — 54 unit tests + oracle vector suite pass:** settings
 defaults/sanitize/hotkeys, profile resolution & assignments, input
 classification, V3 gating, easing curves vs frontend values, default-style
-migration (old presets, v1 default, custom), stats, Legacy/Pulse single & multi
+migration (old presets, v1 default, v2 WeChat pass-through, custom), stats, Legacy/Pulse single & multi
 vectors, acceleration totals, reversal,
 coast brake, precision/whole-notch, instant mode, speed cap, Physics
 single/rolling/two-detent, Adaptive, reset; plus

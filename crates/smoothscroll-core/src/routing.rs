@@ -827,6 +827,25 @@ mod tests {
     }
 
     #[test]
+    fn default_wechat_binding_passes_through_natively() {
+        // WeChat's 公众号 list re-animates incoming wheel messages; the built-in
+        // binding leaves its wheel input native and lets WeChat scroll itself.
+        let s = AppSettings::default();
+        let mut input = base_input();
+        input.process_name = "weixin.exe";
+        let d = resolve_route(&s, &input);
+        assert!(!d.capture);
+        assert_eq!(d.pass, Some(PassReason::AppProfileDisabled));
+
+        // A user binding for WeChat overrides the default pass-through.
+        let mut s = AppSettings::default();
+        s.set_app_profile("weixin", "smooth");
+        let d = resolve_route(&s, &input);
+        assert!(d.capture);
+        assert_eq!(d.pass, None);
+    }
+
+    #[test]
     fn kill_switch_and_game_mode_pass_through() {
         let mut s = settings_with_v3();
         s.enabled = false;

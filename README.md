@@ -14,6 +14,8 @@ the Engine V3 motion engine is preserved.
 > 档位节奏、甩动惯性、合成器节拍、安全模式以及 A/B 对比都保留在「高级」页。
 > 快速开始里的预设风格已移除，只保留一套调好的默认手感（Physics 物理引擎 /
 > 144 px / 260 ms / 1 px 细粒度，跟手且连续丝滑），旧预设与旧默认配置会自动迁移一次。
+> 微信（`weixin.exe`）内置“原生直通”应用绑定：公众号列表会对细碎滚轮事件二次动画，
+> 直通后由微信自己滚动；可在「应用」页移除或替换。
 > 详见 [docs/NATIVE_REWRITE.md](docs/NATIVE_REWRITE.md)。
 
 | | Resident memory |
@@ -50,6 +52,12 @@ the Engine V3 motion engine is preserved.
   Existing presets and the first (Legacy 190 ms) default migrate once; custom
   settings are preserved. See
   [docs/research/xiaomi-feel.md](docs/research/xiaomi-feel.md).
+- **WeChat native pass-through** — `weixin` ships in the default app bindings as
+  **Disabled (pass-through)**. WeChat 4.x's 公众号/official-account list
+  re-animates each incoming wheel message, so a 160 Hz stream of 1 px deltas
+  came out stepwise while other WeChat pages were fine; native whole notches let
+  WeChat's own scrolling run. The binding is visible/removable under Apps, and
+  all other apps keep the Physics default.
 - **v1.41 config compatibility** — same `%APPDATA%\SmoothScroll\SmoothScroll\config`
   layout, schema v3, unknown fields preserved, corrupt-file backup + write
   lock, newer-schema read-only lock, atomic saves, daily stats, logs.
@@ -95,7 +103,7 @@ Cross-build from WSL2 (Ubuntu) with the bundled toolchain (see
 source scripts/windows-env.sh
 cargo build --release
 # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
-cargo test -p smoothscroll-core          # 51 unit tests + 174 golden vectors (native Linux)
+cargo test -p smoothscroll-core          # 54 unit tests + 174 golden vectors (native Linux)
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
 ```
 

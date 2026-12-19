@@ -57,6 +57,20 @@ as compatibility shims (probe exercises them), landing remains upstream
 legacy and is not retargeted for the local-only build, signing/auto-update
 remain absent by design. See `audit-2026-12-19.md` §10.
 
+**Batch-5 legacy sweep (implemented same day):** removed the upstream Tauri
+`landing/` site (+ its icon fetch), all `.github/` automation/templates and
+root Node/commitlint tooling (oracle keeps `research/engine/package.json`);
+pruned legacy cookie-0 tray wrappers/fallbacks (probe 54 checks, wrong-cookie
+vs matching-cookie); removed dead `touchpad_acceleration_factor` (settings +
+14 locale blocks) and `profile_switches` (stats/Stats tab) with a one-shot
+startup file migration (`config::drop_legacy_persisted_keys`, skipped for
+`--ui-only`/UI child/write-locked settings). Kept on purpose: research
+provenance (`docs/research`, `research/engine`), functional Legacy/Pulse
+engine modes and v1.41 config migrations, `AppSettings.extra`, local scripts;
+signing/auto-update remain absent. Tests: core 95 + 174/174, platform 16/9,
+app 85, probe 54/54 + pacer 5/5, node oracle 70/70. See
+`audit-2026-12-19.md` §11.
+
 ## Verdict
 
 The architecture is right for the product. No rewrite, framework change or

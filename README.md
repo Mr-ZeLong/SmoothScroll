@@ -91,7 +91,14 @@ the Engine V3 motion engine is preserved.
   matching + `on_wheel` flags removed, pure platform modules that also test
   on Linux, `apps.rs` split, dialog/tab/config/runtime module splits,
   side-effect-free `--version`, reproducible PE timestamps, and
-  `scripts/build-windows.sh` copying `dist/smoothscroll-native.exe` + SHA-256. Remaining
+  `scripts/build-windows.sh` copying `dist/smoothscroll-native.exe` + SHA-256.
+  A final legacy sweep removed the upstream Tauri `landing/` site, all
+  `.github/` automation/templates and the root Node/commitlint tooling
+  (`research/engine/` keeps its own ESM manifest), pruned the cookie-0 tray
+  wrappers (the probe now only tests the cookie+instance API, 54 checks),
+  deleted the dead `touchpad_acceleration_factor` / `profile_switches`
+  fields (old configs are migrated once at startup), and dropped the unused
+  touchpad-acceleration locale strings. Remaining
   known risks are documented
   in
   [docs/research/audit-2026-12-19.md](docs/research/audit-2026-12-19.md).
@@ -162,10 +169,10 @@ Cross-build from WSL2 (Ubuntu) with the bundled toolchain (see
 ```bash
 source scripts/windows-env.sh
 scripts/build-windows.sh   # release build -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256 printed)
-# 94 unit tests + 174 golden vectors (Linux host):
+# 95 unit tests + 174 golden vectors (Linux host):
 env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked
 cargo test -p smoothscroll-platform --lib --locked            # 16 platform tests (Windows; 9 pure also on Linux)
-cargo test -p smoothscroll-app --locked                       # 84 app unit tests (run on Windows)
+cargo test -p smoothscroll-app --locked                       # 85 app unit tests (run on Windows)
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
 ```
 
@@ -185,7 +192,7 @@ No GitHub CI/release workflow is used. Local verification:
 `cargo fmt --all -- --check`; `env -u CARGO_BUILD_TARGET cargo test -p
 smoothscroll-core --locked`; `cargo test -p smoothscroll-platform --lib
 --locked` (16; `env -u CARGO_BUILD_TARGET` runs the 9 pure tests on the host);
-`cargo test -p smoothscroll-app --locked` (84); `cargo clippy -p
+`cargo test -p smoothscroll-app --locked` (85); `cargo clippy -p
 smoothscroll-core --all-targets --locked -- -D warnings`. The platform probe
 (`cargo run --release -p smoothscroll-probe --bin platform_probe`) and the
 scripts in `scripts/` are manual gates: they need an unlocked desktop / running
@@ -218,7 +225,7 @@ and can be overridden with `--config-dir <path>`. Useful flags: `--minimized`,
 - [docs/research/xiaomi-feel.md](docs/research/xiaomi-feel.md) — Xiaomi/HyperOS
   scroll-feel research, Android-vs-iOS momentum evidence, and why the single
   default is `144 px / 260 ms / Physics / Fine / accel 4`.
-- [docs/evidence/platform-probe.log](docs/evidence/platform-probe.log) — 55/55
+- [docs/evidence/platform-probe.log](docs/evidence/platform-probe.log) — 54/54
   platform self-test checks (release build on Windows 11, desktop unlocked,
   runtime stopped; includes tray cookie, hook activity/reinstall, pacer
   fallback retry, slow-double-click, hook liveness probe + slow-callback
@@ -240,7 +247,9 @@ SmoothScroll was originally created by Nguyễn Quang Trường as a Tauri deskt
 app: [quangtruong2003/SmoothScroll](https://github.com/quangtruong2003/SmoothScroll)
 · [smoothscroll.top](https://smoothscroll.top/) · [releases](https://github.com/quangtruong2003/SmoothScroll/releases).
 This repository is a personal native Rust rewrite; it is not affiliated with
-the upstream releases. The original web landing page (`landing/`), changelog
-(`CHANGELOG.md`) and research notes are kept for reference. License:
+the upstream releases. The upstream Tauri web landing page and its GitHub
+automation were removed from this fork (not maintained or deployed); the
+native changelog (`CHANGELOG.md`) and research notes are kept for reference.
+License:
 FSL-1.1-Apache-2.0 (see [LICENSE](LICENSE)); bundled Noto Sans SC subsets are
 SIL OFL 1.1 (`assets/fonts/LICENSE-NotoSansCJK.txt`).

@@ -17,7 +17,7 @@ Tauri history.
 - Tray runtime + on-demand egui/glow settings UI child process (same exe,
   `--ui-child`), single-instance activation, tray panel, 14 embedded locales
   and bundled Noto Sans SC fonts.
-- Pure `smoothscroll-core` engine/routing/settings/stats crate, pinned to 90
+- Pure `smoothscroll-core` engine/routing/settings/stats crate, pinned to 95
   unit tests + 174 row-exact oracle vectors from the v1.41 WASM; Physics
   default feel `144 px / 260 ms / accel 4`, whole-notch compatibility output,
   per-app/device/monitor profiles and game/zoom/quick/precise routing.
@@ -25,7 +25,7 @@ Tauri history.
   retry, cookie-gated tray messages with random icon id and per-config-dir
   tray class, low-level mouse hook watchdog/liveness probe/slow-callback
   telemetry, event-driven display/session/power refresh, global hotkey,
-  UWP/foreground target resolution, `platform_probe` (55 checks).
+  UWP/foreground target resolution, `platform_probe` (54 checks).
 - Cross-process settings safety: Win32 mutex + `LockFileEx` fallback, JSON
   diff/merge of UI edits onto runtime toggles, write-lock/newer-schema
   protection, corrupt-file backups, atomic saves; daily stats with UI live
@@ -35,9 +35,9 @@ Tauri history.
   `Authenticated Users: Modify`), HKCU Run autostart, path-scoped
   `scripts/uninstall.ps1` (backup-first, `-WhatIf`), `scripts/run-on-windows.sh`
   scratch deploy/report harness, `scripts/win-capture.ps1`.
-- Local verification baseline (`cargo fmt --check`, core 94 tests + 174
-  vectors + clippy, platform 16 tests (9 pure also on Linux), app 84 tests,
-  55-check platform probe)
+- Local verification baseline (`cargo fmt --check`, core 95 tests + 174
+  vectors + clippy, platform 16 tests (9 pure also on Linux), app 85 tests,
+  54-check platform probe)
   and a local `v2.0.0` tag. No GitHub CI / release automation is used.
 - Windows PE resources via `crates/smoothscroll-app/build.rs` (windres for
   GNU, auto-detected `rc.exe` for MSVC): multi-size app icon (`app.ico`,
@@ -72,9 +72,9 @@ Tauri history.
   `WakeEvent` primitives; dialogs split into per-dialog modules; reproducible
   PE (`--no-insert-timestamp`/`/Brepro`; identical rebuild hashes);
   `scripts/build-windows.sh` copies `dist/smoothscroll-native.exe` + prints
-  SHA-256; `--version` side-effect-free; landing icon fetch skips cached SVGs
-  (hermetic, offline-safe); `config.rs`/`runtime.rs`/`ui/tabs.rs` split into
-  submodules.
+  SHA-256; `--version` side-effect-free; `config.rs`/`runtime.rs`/`ui/tabs.rs`
+  split into submodules. (The landing icon fetch was made hermetic here too,
+  then `landing/` itself was removed in the legacy sweep below.)
 
 ### Changed
 - Default feel is the single Xiaomi-tuned Physics profile; WeChat uses the
@@ -115,8 +115,25 @@ Tauri history.
   `config\backups\old-tauri-20261219\` and `stats-before-reset-20261219.json`).
 - Broken scheduled `update-supporters` workflow/scripts/fixtures (README
   markers were removed; the job always failed); the landing `release` trigger
-  was dropped while `landing/` still points at the upstream Tauri installer
-  (no GitHub release workflow is configured).
+  was dropped.
+- Legacy sweep: the upstream Tauri web landing page (`landing/`, 2.7 MB
+  Next.js site still downloading the old Tauri installer), all `.github/`
+  automation/templates/funding, and the root Node/commitlint tooling
+  (`package.json`, `pnpm-lock.yaml`, `commitlint.config.js`; `research/engine/`
+  now carries its own `package.json` for ESM). No GitHub CI/release/landing
+  automation remains.
+- Legacy tray cookie-0 API: `spawn_tray`, `spawn_tray_with_cookie`,
+  `signal_existing_instance`, `signal_runtime_quit` and their app fallbacks
+  removed; tray messages always use the per-launch cookie + per-config
+  instance class. Probe drops the cookie-0 host check (55→54) and checks
+  wrong-cookie vs matching-cookie posts.
+- Dead persisted fields removed: `touchpad_acceleration_factor` (no consumer
+  since the slider was removed; old value dropped from `extra` on load) and
+  `profile_switches` (never incremented; Stats tab row removed, old
+  `stats.json` still loads). `config::drop_legacy_persisted_keys` rewrites
+  old files once at runtime startup (skipped for `--ui-only`/UI child and
+  write-locked settings); the 14 locale files lose the unused touchpad
+  acceleration strings.
 
 ### Known limitations
 - WeChat 公众号 list rendering is WeChat's own behaviour.

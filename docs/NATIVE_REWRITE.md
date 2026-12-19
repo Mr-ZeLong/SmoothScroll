@@ -127,7 +127,7 @@ crates/smoothscroll-platform/  all Win32: hooks, SendInput, tray, hotkey, pacer,
                                queries, single instance, autostart, reduce-motion, open URL/folder;
                                pure text/classify/device_key modules + WakeEvent (text/classify/device_key also test on Linux);
                                apps/ split into window_process/monitor/uwp/running_apps
-crates/smoothscroll-probe/     binary `platform_probe` (55-check on-Windows self-test; separate
+crates/smoothscroll-probe/     binary `platform_probe` (54-check on-Windows self-test; separate
                                crate so the platform layer stays a library and builds alone)
 crates/smoothscroll-app/       binary `smoothscroll-app` (rename/copy to smoothscroll-native.exe if desired)
   src/main.rs                  CLI, panic logging, dispatch (runtime / ui-only / ui-child)
@@ -447,9 +447,9 @@ and `scripts/windows-env.sh`.
 ```bash
 source scripts/windows-env.sh
 scripts/build-windows.sh             # release -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256)
-env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 94 unit tests + 174 vectors, Linux host
+env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 95 unit tests + 174 vectors, Linux host
 cargo test -p smoothscroll-platform --lib   # 16 platform tests (Windows; 9 pure also run on Linux host)
-cargo test -p smoothscroll-app       # 84 app unit tests (Windows)
+cargo test -p smoothscroll-app       # 85 app unit tests (Windows)
 cargo build --release -p smoothscroll-probe  # -> target/x86_64-pc-windows-gnu/release/platform_probe.exe
 # deploy/run helper (copies to E:\SmoothScrollTest\<name>, screenshots, memory, stops exact PID):
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
@@ -497,7 +497,7 @@ the same SHA-256). `scripts/build-windows.sh` copies the app to
 
 ## 8. Verification performed
 
-**Core tests — 94 unit tests + oracle vector suite pass:** settings
+**Core tests — 95 unit tests + oracle vector suite pass:** settings
 defaults/sanitize/hotkeys, profile resolution & assignments, input
 classification, V3 gating, easing curves vs frontend values, default-style
 migration (old presets, v1 default, v3 WeChat pass-through revert custom/stock, custom), stats, Legacy/Pulse single & multi
@@ -529,7 +529,7 @@ list matching (`is_game`/`is_excluded`/`is_discrete_wheel_app`/
 test matrix; `StatsTracker` removed (core stats pure; app `config` owns
 `load_stats`/`write_stats`); engine test `run`/`run_eff` share one loop.
 
-**Platform probe — 55/55 checks pass** (release, `docs/evidence/platform-probe.log`,
+**Platform probe — 54/54 checks pass** (release, `docs/evidence/platform-probe.log`,
 desktop unlocked, production runtime stopped); `--pacer-only` passes 5/5
 (`docs/evidence/pacer-gate-probe.log`; idle 0 ticks, 160 Hz wake, 0 late ticks,
 stop 0 ms, forced compositor failure → timer → compositor retry). The full probe
@@ -560,7 +560,7 @@ signal/wait/timeout, main-wake install/signal). Platform modules
 `text`/`classify`/`device_key` are always compiled; `apps.rs` split into
 `apps/{mod,window_process,monitor,uwp,running_apps}`; unused platform
 `serde`/`serde_json` deps removed.
-**App unit tests — 84/84 pass** on Windows: settings load/save/merge/lock
+**App unit tests — 85/85 pass** on Windows: settings load/save/merge/lock
 (including short-timeout WouldBlock), poll two-tick corrupt handling,
 write-lock/migration, i18n, runtime PID helpers, plus 35 UI logic tests
 (tray placement, theme, accelerator keys, formatting, sync state machine,
@@ -572,6 +572,18 @@ named separate wake channels, stats load/write, wake names), settings
 `ui/dialogs/` split into per-dialog modules. Event-wake live smoke: idle CPU
 0 s over 8 s; second launch → UI child spawned 165 ms; forwarded request
 applied 136 ms; close removed `ui-*.json`, runtime stayed alive.
+
+Batch-5 legacy sweep: `landing/` (upstream Tauri site), `.github/`
+(workflows/issue templates/funding), root `package.json`/`pnpm-lock.yaml`/
+`commitlint.config.js` removed (`research/engine/package.json` keeps the
+oracle ESM); cookie-0 tray wrappers and app fallbacks removed (probe checks
+wrong-cookie vs matching cookie; 54/54); `touchpad_acceleration_factor`
+dropped from `AppSettings` + all 14 locale files and `profile_switches`
+dropped from `DailyStats`/Stats tab; `config::drop_legacy_persisted_keys`
+rewrites old `settings.json`/`stats.json` once at runtime startup (no-op for
+`--ui-only`/UI child/write-locked settings; live-verified log line and
+cleaned files). Core adds one sanitize/migration test (95); app adds one
+migration test (85). Final deployed hash `f1e5d6fc…` (see audit §11).
 
 The app crate has no `windows` dependency or raw Win32 FFI: settings lock,
 `process_alive`, `allow_any_foreground` and window activation call the

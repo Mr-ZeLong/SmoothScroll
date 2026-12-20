@@ -7,6 +7,30 @@ Versioning: [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-20
+
+Version-stamped release for the native Rust app. The 2.0.0 tag was re-issued
+in place after the native-Rust copy cleanup, UIPI hook-liveness fix and
+scroll-statistics removal; 2.1.0 is the first release whose binary, About page,
+`--version` output and Windows VERSIONINFO all report `2.1.0`.
+
+### Changed
+- Workspace/app version bumped `2.0.0` → `2.1.0` (Cargo workspace, About page,
+  `--version`, Windows VERSIONINFO, README release link).
+- Includes everything in the re-issued `v2.0.0` build: native-Rust UI copy and
+  `Mr-ZeLong/SmoothScroll` links, UIPI-aware hook liveness, and removal of the
+  scroll-statistics feature (Stats tab, `stats.json`/reset IPC, `DailyStats`,
+  locale strings and legacy-file cleanup).
+
+### Verification
+- `cargo fmt --all -- --check` and `cargo check --workspace --all-targets
+  --offline --locked` clean; core **98** tests + 174/174 oracle vectors;
+  platform **24** Windows / 9 host-pure; app **111/111** both thread modes.
+- Two reproducible release builds, **9,649,152 B**, SHA-256
+  `fea5885a184e5c12aaf2232907498949494f54b3c6dacf8b9ae3b17669fe7d95`;
+  deployed to `E:\SmoothScrollRust\smoothscroll-native.exe`, PID **12364**;
+  `--version` → `SmoothScroll 2.1.0 (native Rust)`; release tag `v2.1.0`.
+
 ## [2.0.0] - 2026-12-20
 
 Native Rust implementation of the Windows app: a native tray runtime and an

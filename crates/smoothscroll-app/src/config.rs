@@ -1,5 +1,5 @@
 //! Configuration paths, settings loading/saving, write-lock detection and a
-//! small local logger. Preserves the Tauri app's on-disk layout:
+//! small local logger. Preserves the v1.41 on-disk layout:
 //! `%APPDATA%\SmoothScroll\SmoothScroll\config\{settings,stats}.json`.
 //!
 //! Split by concern: [`paths`] (config-directory layout and per-config-dir

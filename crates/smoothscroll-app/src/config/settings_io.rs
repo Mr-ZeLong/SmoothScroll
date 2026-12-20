@@ -32,7 +32,7 @@ pub struct LoadedSettings {
     pub loaded_from_disk: bool,
 }
 
-/// Load settings with the same safety behavior as the Tauri app: a corrupt
+/// Load settings with the same safety behavior as the v1.41 app: a corrupt
 /// file is backed up and the app starts from defaults with automatic saving
 /// locked; a file written by a newer schema is read (unknown fields preserved)
 /// but never overwritten until the user explicitly unlocks or resets.

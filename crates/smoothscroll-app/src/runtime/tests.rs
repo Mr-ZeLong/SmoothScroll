@@ -1,6 +1,8 @@
 //! Unit tests for the runtime module (moved from the former inline test module).
 
-use super::health::{foreground_cache_fresh, is_own_window_pid, RawHookStatus, RawHookTracker};
+use super::health::{
+    foreground_cache_fresh, hook_liveness_paused, is_own_window_pid, RawHookStatus, RawHookTracker,
+};
 use super::settings::{persist_stats_if_changed, publish_routing_snapshot};
 use super::snapshot::snapshot_unchanged;
 use super::wake::{next_loop_wait_ms, LoopWaitInputs};
@@ -46,6 +48,18 @@ fn raw_hook_tracker_reinstalls_only_after_confirmed_raw_only_activity() {
     // Multiple raw-only ticks in a row: suspect, then reinstall.
     assert_eq!(tracker.observe(31, 44), RawHookStatus::Suspect);
     assert_eq!(tracker.observe(32, 44), RawHookStatus::Reinstall);
+}
+
+#[test]
+fn hook_liveness_pauses_for_elevated_or_unknown_foreground() {
+    // UIPI: a medium-integrity WH_MOUSE_LL hook gets no callbacks for input
+    // aimed at an elevated window, while Raw Input and the cursor still move.
+    assert!(hook_liveness_paused(true, true));
+    // Unresolved foreground (secure desktop / transition): unknown integrity.
+    assert!(hook_liveness_paused(false, false));
+    assert!(hook_liveness_paused(true, false));
+    // Normal foreground: liveness detection runs.
+    assert!(!hook_liveness_paused(false, true));
 }
 
 #[test]

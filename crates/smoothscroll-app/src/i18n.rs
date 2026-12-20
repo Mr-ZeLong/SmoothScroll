@@ -343,12 +343,12 @@ mod tests {
         let en = I18n::new("en");
         assert_eq!(en.t("settings.step_size.title"), "Step size");
         assert_eq!(en.t("motion_v3.mode_physics"), "Physics");
-        assert_eq!(en.t("native.badge"), "Native Rust · No WebView2");
+        assert_eq!(en.t("native.badge"), "Native Rust · Single exe");
         let zh = I18n::new("zh-CN");
         assert_eq!(zh.locale(), "zh");
         assert_eq!(zh.t("settings.step_size.title"), "步长");
         assert_eq!(zh.t("motion_v3.title"), "引擎 V3");
-        assert_eq!(zh.t("native.badge"), "原生 Rust · 无 WebView2");
+        assert_eq!(zh.t("native.badge"), "原生 Rust · 单文件");
         assert_eq!(zh.tf("motion_v3.worker_{x}", &[]), "motion_v3.worker_{x}");
         assert_eq!(
             zh.tf("profiles.saved", &[("name", "Fast")]),
@@ -517,9 +517,9 @@ mod tests {
         // Native-only strings live in the extra supplements: `zh` uses
         // `extra-zh.json`, every other locale falls back through `extra-en.json`.
         let zh = I18n::new("zh");
-        assert_eq!(zh.t("native.badge"), "原生 Rust · 无 WebView2");
+        assert_eq!(zh.t("native.badge"), "原生 Rust · 单文件");
         assert_eq!(zh.t("native.open_settings"), "打开设置");
-        assert_eq!(de.t("native.badge"), "Native Rust · No WebView2");
+        assert_eq!(de.t("native.badge"), "Native Rust · Single exe");
         assert_eq!(de.t("native.open_settings"), "Open Settings");
         // Non-leaf paths are objects, not strings: no match anywhere.
         assert_eq!(de.t("settings.step_size"), "settings.step_size");
@@ -551,11 +551,11 @@ mod tests {
         i18n.set_locale("zh-CN");
         assert_eq!(i18n.locale(), "zh");
         assert_eq!(i18n.t("settings.step_size.title"), "步长");
-        assert_eq!(i18n.t("native.badge"), "原生 Rust · 无 WebView2");
+        assert_eq!(i18n.t("native.badge"), "原生 Rust · 单文件");
         i18n.set_locale("de");
         assert_eq!(i18n.locale(), "de");
         assert_eq!(i18n.t("settings.step_size.title"), "Schrittgröße");
-        assert_eq!(i18n.t("native.badge"), "Native Rust · No WebView2");
+        assert_eq!(i18n.t("native.badge"), "Native Rust · Single exe");
         i18n.set_locale("nonsense");
         assert_eq!(i18n.locale(), "en");
         assert_eq!(i18n.t("settings.step_size.title"), "Step size");

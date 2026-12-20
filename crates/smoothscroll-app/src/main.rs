@@ -1,7 +1,7 @@
-//! SmoothScroll — native Rust rewrite for Windows.
+//! SmoothScroll — native Rust smooth-scrolling for Windows.
 //!
-//! No WebView2, no Tauri: the tray runtime is a small Win32/hook/engine process
-//! and the settings/tray-panel UI is an eframe/egui window loaded on demand.
+//! A small native tray runtime (Win32 hook + engine worker + pacer) with an
+//! eframe/egui settings and tray-panel window loaded on demand.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -23,7 +23,7 @@ fn main() {
         // Pure version query: print to stdout and exit without touching the
         // config dir (no directory, log, cookie or version.txt side effects).
         // stdout is visible when launched from a console / with redirection.
-        println!("SmoothScroll {VERSION} (native Rust, no WebView2)");
+        println!("SmoothScroll {VERSION} (native Rust)");
         return;
     }
 

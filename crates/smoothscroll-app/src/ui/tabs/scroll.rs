@@ -170,7 +170,7 @@ impl SmoothApp {
                 ),
                 (
                     self.t("native.tray_memory"),
-                    self.t("native.no_webview_note"),
+                    self.t("native.lightweight_note"),
                 ),
             ];
             for (i, (k, v)) in rows.iter().enumerate() {

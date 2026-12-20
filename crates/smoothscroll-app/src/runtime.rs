@@ -251,6 +251,7 @@ pub fn run(args: Args) -> i32 {
         last_foreground_hwnd: 0,
         last_foreground_resolve: Instant::now() - FOREGROUND_CACHE_TTL,
         foreground_locked: false,
+        foreground_elevated: false,
         foreground_app: None,
         settings_mtime,
         last_file_poll: Instant::now(),
@@ -367,6 +368,10 @@ struct Runtime {
     last_foreground_hwnd: isize,
     last_foreground_resolve: Instant,
     foreground_locked: bool,
+    /// Foreground window belongs to an elevated (higher-integrity) process.
+    /// UIPI keeps `WH_MOUSE_LL` from receiving input aimed at it while Raw
+    /// Input and the cursor still move, so hook-health checks pause.
+    foreground_elevated: bool,
     foreground_app: Option<AppTarget>,
     settings_mtime: Option<SystemTime>,
     last_file_poll: Instant,

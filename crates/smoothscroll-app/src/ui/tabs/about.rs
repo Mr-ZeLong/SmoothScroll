@@ -35,13 +35,12 @@ impl SmoothApp {
             ui.add_space(8.0);
             w::body(ui, &p, self.t_ref("native.about_native_body"));
             ui.add_space(4.0);
-            w::muted(ui, &p, self.t_ref("native.no_webview_note"));
+            w::muted(ui, &p, self.t_ref("native.lightweight_note"));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if w::secondary_button(ui, &p, self.t_ref("native.release_page"), true) {
-                    let _ = platform::open_url(
-                        "https://github.com/quangtruong2003/SmoothScroll/releases",
-                    );
+                    let _ =
+                        platform::open_url("https://github.com/Mr-ZeLong/SmoothScroll/releases");
                 }
                 if w::secondary_button(ui, &p, self.t_ref("native.logs"), true) {
                     let dir = self.shared.lock().config_dir.join("logs");
@@ -65,7 +64,7 @@ impl SmoothApp {
                     self.t("native.about_native_title"),
                     self.t("native.about_native_body"),
                 ),
-                (self.t("native.badge"), self.t("native.no_webview_note")),
+                (self.t("native.badge"), self.t("native.lightweight_note")),
             ];
             for (i, (title, body)) in items.iter().enumerate() {
                 if i > 0 {

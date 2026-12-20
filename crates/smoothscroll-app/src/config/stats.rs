@@ -12,7 +12,7 @@ use super::settings_io::write_file_atomic;
 ///
 /// The runtime is the only `stats.json` writer (via [`write_stats`]); this
 /// loader preserves the old `StatsTracker::load` semantics used by the
-/// Tauri app: missing, unreadable or corrupt files fall back to an empty day,
+/// v1.41 app: missing, unreadable or corrupt files fall back to an empty day,
 /// and a stored day other than `today` rolls over to a fresh empty day instead
 /// of carrying yesterday's totals into today. Parsing never mutates the file.
 pub fn load_stats(path: &Path, today: &str) -> DailyStats {

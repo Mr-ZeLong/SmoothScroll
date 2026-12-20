@@ -3,14 +3,13 @@
 use super::health::{
     foreground_cache_fresh, hook_liveness_paused, is_own_window_pid, RawHookStatus, RawHookTracker,
 };
-use super::settings::{persist_stats_if_changed, publish_routing_snapshot};
+use super::settings::publish_routing_snapshot;
 use super::snapshot::snapshot_unchanged;
 use super::wake::{next_loop_wait_ms, LoopWaitInputs};
 use super::*;
 use crate::config;
-use crate::shared::{RuntimeFile, Shared};
+use crate::shared::RuntimeFile;
 use smoothscroll_core::settings::AppSettings;
-use smoothscroll_core::stats::DailyStats;
 
 #[test]
 fn own_window_pid_covers_runtime_and_ui_child() {
@@ -76,7 +75,6 @@ fn wait_inputs(now: Instant, ui_child: bool) -> LoopWaitInputs {
         ui_child,
         health_due: far,
         display_due: far,
-        stats_due: far,
         foreground_due: far,
         file_due: far,
         ui_due: far,
@@ -125,7 +123,7 @@ fn ui_child_wait_stays_in_250_to_400_ms_window() {
     let mut fg = wait_inputs(now, true);
     fg.foreground_due = now + Duration::from_millis(120);
     assert_eq!(next_loop_wait_ms(&fg), 120);
-    // Longer health/stats deadlines cannot extend the wait past the cap.
+    // Longer health/display deadlines cannot extend the wait past the cap.
     let mut health = wait_inputs(now, true);
     health.health_due = now + Duration::from_millis(500);
     assert_eq!(next_loop_wait_ms(&health), 300);
@@ -171,19 +169,17 @@ fn ui_open_cadence_constants_are_300ms_and_idle_stays_1s() {
         REDUCE_MOTION_POLL_INTERVAL_IDLE,
         Duration::from_millis(1000)
     );
-    assert_eq!(STATS_SAVE_INTERVAL, Duration::from_millis(1000));
 }
 
 #[test]
-fn wait_is_never_zero_and_tracks_stats_deadline() {
+fn wait_is_never_zero_and_tracks_due_deadlines() {
     let now = Instant::now();
     let mut input = wait_inputs(now, false);
     input.health_due = now + Duration::from_millis(1000);
-    input.stats_due = now + Duration::from_millis(900);
+    input.display_due = now + Duration::from_millis(900);
     assert_eq!(next_loop_wait_ms(&input), 900);
     // Everything overdue clamps to 1 ms, not 0.
     input.health_due = now;
-    input.stats_due = now;
     input.display_due = now;
     input.foreground_due = now;
     assert_eq!(next_loop_wait_ms(&input), 1);
@@ -281,50 +277,6 @@ fn routing_snapshot_publish_swaps_arc_without_mutating_old_readers() {
 }
 
 #[test]
-fn stats_save_runs_only_on_revision_change_and_writes_exact_json() {
-    let dir = std::env::temp_dir().join(format!("smoothscroll-stats-rev-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let path = dir.join("stats.json");
-    let shared = Shared::new(
-        AppSettings::default(),
-        DailyStats::new("2026-12-19"),
-        None,
-        dir.clone(),
-        dir.join("runtime.log"),
-    );
-    let mut last_rev = shared.stats_rev();
-
-    // Unchanged revision: no write, even if a foreign file sits at the path.
-    std::fs::write(&path, b"sentinel").unwrap();
-    assert_eq!(persist_stats_if_changed(&shared, &path, last_rev), None);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "sentinel");
-
-    // A mutation bumps the revision and persists exact pretty JSON.
-    shared.record_output_key("chrome", 120, 500.0, 8.0);
-    let rev = persist_stats_if_changed(&shared, &path, last_rev).expect("changed rev writes");
-    assert_eq!(rev, last_rev + 1);
-    last_rev = rev;
-    let expected = serde_json::to_string_pretty(&shared.stats()).unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
-
-    // Same revision again: early return, file untouched.
-    std::fs::write(&path, b"sentinel-2").unwrap();
-    assert_eq!(persist_stats_if_changed(&shared, &path, last_rev), None);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "sentinel-2");
-
-    // Further mutations write again with the new exact content.
-    shared.record_notch(2);
-    let rev2 = persist_stats_if_changed(&shared, &path, last_rev).expect("second change writes");
-    assert_eq!(rev2, last_rev + 1);
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
-        serde_json::to_string_pretty(&shared.stats()).unwrap()
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn named_wake_events_are_separate_cross_process_channels() {
     // Mirrors the runtime/UI-child wiring: both processes open handles to
     // the same two named events. Signaling the UI event wakes the child
@@ -340,7 +292,7 @@ fn named_wake_events_are_separate_cross_process_channels() {
     let child_ui = platform::WakeEvent::open_or_create(&ui_name).expect("child ui event");
     assert!(!runtime_main.wait(0));
     assert!(!child_ui.wait(0));
-    // UI child -> runtime (settings save / stats reset / quit): wakes the
+    // UI child -> runtime (settings save / quit): wakes the
     // runtime wait, never the UI child's own waiter.
     child_main.signal();
     assert!(

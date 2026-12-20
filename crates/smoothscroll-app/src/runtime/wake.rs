@@ -14,8 +14,6 @@ pub(super) struct LoopWaitInputs {
     pub(super) health_due: Instant,
     /// Next due time of the 2 s display-refresh poll.
     pub(super) display_due: Instant,
-    /// Next due time of the 1 s stats save.
-    pub(super) stats_due: Instant,
     /// Next due time of the foreground / reduce-motion poll.
     pub(super) foreground_due: Instant,
     /// Next due time of the runtime file fallback poll (300 ms); only drives
@@ -59,7 +57,6 @@ pub(super) fn next_loop_wait_ms(input: &LoopWaitInputs) -> u32 {
     };
     consider(input.health_due);
     consider(input.display_due);
-    consider(input.stats_due);
     consider(input.foreground_due);
     if input.ui_child {
         consider(input.file_due);
@@ -79,7 +76,6 @@ impl Runtime {
             ui_child: self.ui_child.is_some(),
             health_due: self.last_health_check + HOOK_HEALTH_INTERVAL,
             display_due: self.last_display_check + DISPLAY_REFRESH_INTERVAL,
-            stats_due: self.last_stats_check + STATS_SAVE_INTERVAL,
             foreground_due: self.last_foreground_poll + self.foreground_poll_interval(),
             file_due: self.last_file_poll + FILE_POLL_INTERVAL_UI,
             ui_due: self.last_runtime_write + RUNTIME_SNAPSHOT_INTERVAL,

@@ -82,7 +82,7 @@ pub(super) fn run_ui_child(args: Args) -> i32 {
     }
     // Open the runtime's main wake event under the same process-wide slot so
     // `platform::signal_main_wake()` calls from this child (settings save,
-    // stats reset, quit) signal the runtime's named event across processes.
+    // quit) signal the runtime's named event across processes.
     let main_wake =
         platform::WakeEvent::open_or_create(&config::main_wake_event_name(&paths.config_dir));
     if main_wake.is_none() {

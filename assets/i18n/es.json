@@ -204,22 +204,6 @@
   "start": "Empezar",
   "skip": "Omitir — configuraré más tarde"
  },
- "stats": {
-  "title": "Tus estadísticas (solo locales)",
-  "description": "Estos números permanecen en tu dispositivo. Nada se sube.",
-  "sessions": "Sesiones",
-  "using_for": "Usando desde",
-  "reset": "Restablecer estadísticas",
-  "confirm_reset": "Esto borrará todas las estadísticas locales. ¿Continuar?",
-  "today": "Estadísticas de desplazamiento de hoy",
-  "distance": "Distancia",
-  "active_time": "Activo",
-  "notches": "Muescas",
-  "top_apps": "Aplicaciones principales",
-  "peak_velocity": "Velocidad máxima",
-  "profile_switches": "Cambios de perfil",
-  "notches_sec": "muescas/seg"
- },
  "battery": {
   "low_hint": "Batería baja. El desplazamiento suave consume algo de CPU — considera desactivarlo temporalmente."
  },
@@ -258,11 +242,6 @@
    "label": "Modo juego",
    "title": "Modo juego",
    "description": "Desactivar el desplazamiento suave automáticamente para juegos conocidos."
-  },
-  "stats": {
-   "label": "Estadísticas",
-   "title": "Estadísticas de desplazamiento",
-   "description": "Análisis diarios de desplazamiento y desglose por aplicación."
   }
  },
  "settings": {

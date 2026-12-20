@@ -48,12 +48,12 @@ pub const SETTINGS_H: f32 = 720.0;
 
 /// Idle fallback repaint cadences for the frame loop tail in `logic()`.
 ///
-/// Runtime-originated writes (settings save/reload, stats save/reset,
-/// `ui-runtime.json` snapshot, forwarded request) wake the UI child
-/// immediately through the named UI wake event and `Shared::wake_ui`; these
-/// timers only bound missed-signal latency. Toasts/onboarding keep the
-/// clock/animation cadence, data-backed tabs (Stats/About) and the tray panel
-/// fall back at ~1.25 fps, and the remaining settings screens idle at ~1 fps.
+/// Runtime-originated writes (settings save/reload, `ui-runtime.json`
+/// snapshot, forwarded request) wake the UI child immediately through the
+/// named UI wake event and `Shared::wake_ui`; these timers only bound
+/// missed-signal latency. Toasts/onboarding keep the clock/animation cadence,
+/// the data-backed About tab and the tray panel fall back at ~1.25 fps, and
+/// the remaining settings screens idle at ~1 fps.
 const UI_REPAINT_CLOCK_INTERVAL: Duration = Duration::from_millis(250);
 const UI_REPAINT_DATA_INTERVAL: Duration = Duration::from_millis(800);
 const UI_REPAINT_SETTINGS_INTERVAL: Duration = Duration::from_millis(1000);
@@ -115,7 +115,6 @@ pub struct SmoothApp {
     pub last_file_poll: Instant,
     pub last_settings_mtime: Option<SystemTime>,
     pub last_runtime_mtime: Option<SystemTime>,
-    pub last_stats_mtime: Option<SystemTime>,
     pub last_ui_request_mtime: Option<SystemTime>,
 }
 
@@ -167,12 +166,11 @@ impl SmoothApp {
             }
         };
         let settings_cache = Arc::new(settings.clone());
-        let (settings_mtime, runtime_mtime, stats_mtime) = {
+        let (settings_mtime, runtime_mtime) = {
             let dir = shared.lock().config_dir.clone();
             (
                 file_mtime(&dir.join("settings.json")),
                 file_mtime(&dir.join("ui-runtime.json")),
-                file_mtime(&dir.join("stats.json")),
             )
         };
         Self {
@@ -219,7 +217,6 @@ impl SmoothApp {
             last_file_poll: Instant::now() - Duration::from_secs(10),
             last_settings_mtime: settings_mtime,
             last_runtime_mtime: runtime_mtime,
-            last_stats_mtime: stats_mtime,
             last_ui_request_mtime: None,
         }
     }
@@ -770,15 +767,15 @@ impl eframe::App for SmoothApp {
         }
 
         // Idle fallback repaint schedule. Runtime writes (settings save/reload,
-        // stats save/reset, runtime snapshot, forwarded request) wake the UI
-        // immediately and event paths refresh their own data; these timers keep
+        // runtime snapshot, forwarded request) wake the UI immediately and
+        // event paths refresh their own data; these timers keep
         // clock/animation overlays smooth while letting idle screens rest at
         // ~1–1.25 fps. egui input, toggle animations, A/B playback and pending
         // saves still request their own repaints.
         if !self.toasts.is_empty() || self.onboarding.is_some() {
             ctx.request_repaint_after(UI_REPAINT_CLOCK_INTERVAL);
         } else if self.mode == UiMode::Settings {
-            if matches!(self.tab, Tab::Stats | Tab::About) {
+            if matches!(self.tab, Tab::About) {
                 ctx.request_repaint_after(UI_REPAINT_DATA_INTERVAL);
             } else {
                 ctx.request_repaint_after(UI_REPAINT_SETTINGS_INTERVAL);

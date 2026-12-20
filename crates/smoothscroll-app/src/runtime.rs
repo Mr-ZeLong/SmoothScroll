@@ -7,7 +7,7 @@
 //! (event intake and periodic checks), [`health`] (hook/session health,
 //! display, foreground), [`hook`] (hook install + callback), [`pacer`] (pacer
 //! lifecycle), [`snapshot`] (`ui-runtime.json` publish/apply), [`settings`]
-//! (settings reload, toggle save/retry, hotkey/tooltip, stats) and
+//! (settings reload, toggle save/retry, hotkey/tooltip) and
 //! [`ui_child`] (on-demand UI child spawn/forward/watchdog and preview).
 
 use smoothscroll_platform as platform;
@@ -64,9 +64,6 @@ pub struct Args {
 }
 
 const OWN_MARKER: usize = platform::WHEEL_MARKER;
-/// A stats-reset request older than this is ignored (e.g. left behind by an
-/// orphaned UI child from a previous runtime session).
-const STATS_RESET_REQUEST_MAX_AGE_MS: i64 = 15_000;
 /// Hook health checks run about once per second; display refresh is polled every
 /// two seconds. Stall reinstall needs 2 consecutive "cursor moved, no hook
 /// events" checks and is rate-limited to one reinstall per 5 s.
@@ -82,8 +79,8 @@ const TOGGLE_SAVE_LOCK_TIMEOUT: Duration = Duration::from_millis(300);
 /// event and computes its timeout from the next due deadline
 /// ([`wake::next_loop_wait_ms`]); these gates still run whenever the loop wakes or a
 /// deadline is due, so a missed event degrades to the old polling latency.
-/// The 300 ms file poll is the fallback for a UI child save / stats-reset
-/// request when the event is unavailable; while a UI child is alive the loop
+/// The 300 ms file poll is the fallback for a UI child save when the event is
+/// unavailable; while a UI child is alive the loop
 /// wakes at least every 300 ms so it stays effective. Tray-only the loop wakes
 /// at most every 1 s (event wake covers tray/hotkey; the 300 ms file gate only
 /// runs on those wakeups, so an external settings edit converges within ~1 s).
@@ -103,8 +100,6 @@ const REDUCE_MOTION_POLL_INTERVAL_IDLE: Duration = Duration::from_millis(1000);
 /// 300 ms UI loop wake so a changed snapshot is written (and the UI woken) on
 /// the same wakeup that observed the change.
 const RUNTIME_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(300);
-/// Stats save cadence.
-const STATS_SAVE_INTERVAL: Duration = Duration::from_millis(1000);
 /// Main-loop wait bounds (see [`wake::next_loop_wait_ms`]): max 300 ms while a UI
 /// child is alive (file poll / snapshot / child reap fallbacks), max 1000 ms
 /// tray-only, always at least 1 ms so an overdue deadline never busy-spins.
@@ -245,8 +240,6 @@ pub fn run(args: Args) -> i32 {
         hook_last_install: Instant::now() - HOOK_MISSING_RETRY,
         session_locked: false,
         last_display_check: Instant::now(),
-        last_stats_rev: shared.stats_rev(),
-        last_stats_check: Instant::now(),
         last_foreground_poll: Instant::now() - Duration::from_secs(10),
         last_foreground_hwnd: 0,
         last_foreground_resolve: Instant::now() - FOREGROUND_CACHE_TTL,
@@ -265,15 +258,11 @@ pub fn run(args: Args) -> i32 {
 
 fn load_shared(paths: &AppPaths, args: &Args) -> (Arc<Shared>, config::LoadedSettings) {
     let loaded = config::load_settings(&paths.settings, paths);
-    let today = platform::local_date_string();
-    let stats = config::load_stats(&paths.stats, &today);
-    if !args.ui_only && !args.ui_child && config::drop_legacy_persisted_keys(paths, &loaded, &stats)
-    {
-        paths.log("config: dropped legacy touchpad_acceleration_factor/profile_switches keys");
+    if !args.ui_only && !args.ui_child && config::drop_legacy_persisted_keys(paths, &loaded) {
+        paths.log("config: dropped legacy touchpad_acceleration_factor key and stats files");
     }
     let shared = Shared::new(
         loaded.settings.clone(),
-        stats,
         loaded.write_lock.clone(),
         paths.config_dir.clone(),
         paths.log_file.clone(),
@@ -358,9 +347,6 @@ struct Runtime {
     hook_last_install: Instant,
     session_locked: bool,
     last_display_check: Instant,
-    /// Stats revision last persisted to `stats.json` (or observed at startup).
-    last_stats_rev: u64,
-    last_stats_check: Instant,
     last_foreground_poll: Instant,
     /// Foreground-window cache: full `foreground_app()` resolution only runs
     /// when the HWND changed, is unknown (0), or the cached result is older
@@ -512,14 +498,11 @@ impl Runtime {
                     .log(&format!("shutdown: final toggle save failed: {err}")),
             }
         }
-        // Apply a pending stats reset before persisting the final snapshot.
-        self.poll_stats_reset_request();
-        self.save_stats();
         config::remove_runtime_cookie(&self.paths);
         self.paths.log("shutdown complete");
         // Persist the shutdown lines ("shutdown: stopping runtime", "shutdown
-        // complete", pending toggle/stats messages) through the async batch
-        // logger before the runtime process exits.
+        // complete", pending toggle messages) through the async batch logger
+        // before the runtime process exits.
         config::flush_log();
     }
 }

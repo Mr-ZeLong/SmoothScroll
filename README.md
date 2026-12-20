@@ -19,8 +19,8 @@ portable `.exe` with zero telemetry.
   compositor/timer pacing, tray-only working set ~12 MB (private ~2.3 MB).
   Settings and the tray panel run in an on-demand `egui` child process that
   exits when closed.
-- **Complete UI** — eight settings tabs, onboarding, tray panel, 14 languages
-  (bundled CJK/Devanagari/symbol fonts), daily stats, backup/restore.
+- **Complete UI** — seven settings tabs, onboarding, tray panel, 14 languages
+  (bundled CJK/Devanagari/symbol fonts), backup/restore.
 - **Portable & compatible** — one exe using only stock Windows DLLs; config in
   `%APPDATA%\SmoothScroll\SmoothScroll\config` (auto-migrates old settings);
   autostart via `HKCU\...\Run`; optional `scripts/uninstall.ps1`.
@@ -43,7 +43,7 @@ Windows 10/11 x64 only; download and run it with standard user rights.
 
 1. Run the exe — it starts in the tray. Open settings/tray panel from the tray
    icon or the default hotkey `Ctrl+Alt+S`.
-2. Settings/stats live in `%APPDATA%\SmoothScroll\SmoothScroll\config`;
+2. Settings and logs live in `%APPDATA%\SmoothScroll\SmoothScroll\config`;
    `--config-dir <dir>` runs with a scratch config and never touches autostart.
    With the default config, `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SmoothScroll`
    is reconciled to the current exe path.
@@ -66,9 +66,9 @@ Cross-built from WSL2 (Ubuntu) with the bundled toolchain — see
 source scripts/windows-env.sh
 scripts/build-windows.sh   # -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (SHA-256 printed)
 
-env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked   # 101 tests + 174 oracle vectors
+env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked   # 98 tests + 174 oracle vectors
 cargo test -p smoothscroll-platform --lib --locked                  # 24 tests
-cargo test -p smoothscroll-app --locked                             # 119 tests
+cargo test -p smoothscroll-app --locked                             # 111 tests
 cargo build --release -p smoothscroll-probe                         # platform_probe: 54 self-checks
 ```
 

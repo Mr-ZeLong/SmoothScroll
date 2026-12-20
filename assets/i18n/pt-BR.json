@@ -204,22 +204,6 @@
   "start": "Começar",
   "skip": "Pular — configurarei depois"
  },
- "stats": {
-  "title": "Suas estatísticas (apenas locais)",
-  "description": "Estes números permanecem no seu dispositivo. Nada é enviado.",
-  "sessions": "Sessões",
-  "using_for": "Em uso há",
-  "reset": "Redefinir estatísticas",
-  "confirm_reset": "Isso apagará todas as estatísticas armazenadas localmente. Continuar?",
-  "today": "Estatísticas de rolagem de hoje",
-  "distance": "Distância",
-  "active_time": "Ativo",
-  "notches": "Entalhes",
-  "top_apps": "Principais aplicativos",
-  "peak_velocity": "Velocidade de pico",
-  "profile_switches": "Trocas de perfil",
-  "notches_sec": "entalhes/s"
- },
  "battery": {
   "low_hint": "Bateria fraca. A rolagem suave usa um pouco de CPU — considere desativá-la temporariamente."
  },
@@ -258,11 +242,6 @@
    "label": "Modo jogo",
    "title": "Modo jogo",
    "description": "Desativar a rolagem suave automaticamente para jogos conhecidos."
-  },
-  "stats": {
-   "label": "Estatísticas",
-   "title": "Estatísticas de rolagem",
-   "description": "Análises diárias de rolagem e detalhamento por aplicativo."
   }
  },
  "settings": {

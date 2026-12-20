@@ -7,8 +7,8 @@
 #      Run entry); the script never stops processes by name.
 #   2. Removes the HKCU\...\Run\SmoothScroll autostart value (unless
 #      -KeepAutostart, which is useful for isolated testing).
-#   3. Backs up the config directory (settings.json, stats.json, logs/,
-#      backups/) to a sibling `uninstall-backup-<timestamp>` directory, then
+#   3. Backs up the config directory (settings.json, logs/, backups/) to a
+#      sibling `uninstall-backup-<timestamp>` directory, then
 #      removes the config directory. Use -KeepConfig to skip both.
 #   4. Optionally removes the executable (-RemoveBinary).
 #
@@ -140,7 +140,7 @@ if ($KeepAutostart) {
     "autostart  : nothing to remove ($RunValue)"
 }
 
-# --- 3. backup + remove config dir (settings, stats, logs, backups) -------------------
+# --- 3. backup + remove config dir (settings, logs, backups) --------------------------
 $resolvedCfg = [System.IO.Path]::GetFullPath($ConfigDir)
 $driveRoot = [System.IO.Path]::GetPathRoot($resolvedCfg)
 if ([string]::IsNullOrWhiteSpace($resolvedCfg) -or $resolvedCfg.Length -lt 8 -or $resolvedCfg.TrimEnd('\') -ieq $driveRoot.TrimEnd('\')) {

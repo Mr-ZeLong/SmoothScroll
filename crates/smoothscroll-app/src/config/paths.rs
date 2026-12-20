@@ -12,10 +12,6 @@ use super::logging::log_async;
 pub struct AppPaths {
     pub config_dir: PathBuf,
     pub settings: PathBuf,
-    pub stats: PathBuf,
-    /// One-shot request written by the UI child and consumed by the runtime
-    /// (currently only "reset today's stats").
-    pub stats_reset_request: PathBuf,
     /// Cross-process UI request written by the runtime when a UI child is
     /// already open (second launch / tray activation).
     pub ui_request: PathBuf,
@@ -35,8 +31,6 @@ impl AppPaths {
         let logs_dir = config_dir.join("logs");
         Self {
             settings: config_dir.join("settings.json"),
-            stats: config_dir.join("stats.json"),
-            stats_reset_request: config_dir.join("stats-reset.request"),
             ui_request: config_dir.join("ui-request.json"),
             runtime_cookie: config_dir.join("runtime-cookie"),
             log_file: logs_dir.join("smoothscroll.log"),
@@ -96,9 +90,7 @@ pub fn is_live_config_target(path: &Path, config_dir: &Path) -> bool {
     if !matches!(
         lname.as_str(),
         "settings.json"
-            | "stats.json"
             | "ui-runtime.json"
-            | "stats-reset.request"
             | "ui-request.json"
             | "runtime-cookie"
             | "settings.lock"
@@ -121,10 +113,10 @@ pub fn tray_instance_key(config_dir: &Path) -> String {
 /// Session-local name of the runtime's auto-reset main wake event.
 ///
 /// Signaled by the tray/hotkey threads ([`smoothscroll_platform::signal_main_wake`]) and by
-/// the on-demand UI child after a settings save, stats-reset request or quit
-/// message; the runtime's main loop blocks on it instead of polling on a fixed
-/// sleep. Keyed by the normalized config dir so a scratch/portable run never
-/// wakes the production runtime (and vice versa).
+/// the on-demand UI child after a settings save or quit message; the runtime's
+/// main loop blocks on it instead of polling on a fixed sleep. Keyed by the
+/// normalized config dir so a scratch/portable run never wakes the production
+/// runtime (and vice versa).
 pub fn main_wake_event_name(config_dir: &Path) -> String {
     format!(
         "Local\\SmoothScrollMainWake_{}",

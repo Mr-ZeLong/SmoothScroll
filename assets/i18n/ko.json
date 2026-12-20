@@ -204,22 +204,6 @@
   "start": "시작하기",
   "skip": "건너뛰기 — 나중에 설정"
  },
- "stats": {
-  "title": "내 통계 (로컬 전용)",
-  "description": "이 숫자들은 기기에만 남아 있습니다. 아무것도 업로드되지 않습니다.",
-  "sessions": "세션",
-  "using_for": "사용 기간",
-  "reset": "통계 재설정",
-  "confirm_reset": "로컬에 저장된 모든 통계가 삭제됩니다. 계속하시겠습니까?",
-  "today": "오늘의 스크롤 통계",
-  "distance": "거리",
-  "active_time": "활성",
-  "notches": "노치",
-  "top_apps": "상위 앱",
-  "peak_velocity": "최고 속도",
-  "profile_switches": "프로필 전환",
-  "notches_sec": "노치/초"
- },
  "battery": {
   "low_hint": "배터리가 부족합니다. 부드러운 스크롤은 약간의 CPU를 사용하므로 일시적으로 끄는 것을 고려하세요."
  },
@@ -258,11 +242,6 @@
    "label": "게임 모드",
    "title": "게임 모드",
    "description": "알려진 게임에서 부드러운 스크롤을 자동으로 비활성화합니다."
-  },
-  "stats": {
-   "label": "통계",
-   "title": "스크롤 통계",
-   "description": "일일 스크롤 분석 및 앱별 세부 내역입니다."
   }
  },
  "settings": {

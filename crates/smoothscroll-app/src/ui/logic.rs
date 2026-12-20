@@ -1,6 +1,6 @@
 //! Pure UI logic extracted from the immediate-mode views: tray placement,
-//! theme resolution, hotkey key names, statistics formatting, the on-demand
-//! UI-child sync state machine, and the in-UI A/B motion demo simulation.
+//! theme resolution, hotkey key names, the on-demand UI-child sync state
+//! machine, and the in-UI A/B motion demo simulation.
 //!
 //! Nothing here owns a window handle or `SmoothApp` state, so the behavior is
 //! unit-tested deterministically on the cross-built Windows test binary.
@@ -9,7 +9,6 @@ use eframe::egui::{self, Key, Pos2, Vec2};
 use smoothscroll_core::engine::ScrollEngine;
 use smoothscroll_core::routing::{resolve_route, Axis, EffectiveConfig, InputSource, RouteInput};
 use smoothscroll_core::settings::{AppSettings, MotionOptions, Precision, Theme};
-use smoothscroll_core::stats::DailyStats;
 use smoothscroll_platform as platform;
 use smoothscroll_platform::{InputDevice, MonitorInfo, RunningApp};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -117,50 +116,6 @@ pub fn accelerator_key_name(key: Key) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Statistics formatting
-// ---------------------------------------------------------------------------
-
-pub fn format_int(v: f64) -> String {
-    let n = v.round() as i64;
-    let s = n.abs().to_string();
-    let mut out = String::new();
-    let bytes = s.as_bytes();
-    for (i, b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(*b as char);
-    }
-    if n < 0 {
-        format!("-{out}")
-    } else {
-        out
-    }
-}
-
-pub fn format_distance(px: f64) -> String {
-    if px >= 1_000_000.0 {
-        format!("{:.2} M px", px / 1_000_000.0)
-    } else {
-        format!("{} px", format_int(px))
-    }
-}
-
-pub fn format_duration(ms: u64) -> String {
-    let secs = ms / 1000;
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    if h > 0 {
-        format!("{h}h {m:02}m")
-    } else if m > 0 {
-        format!("{m}m {s:02}s")
-    } else {
-        format!("{s}s")
-    }
-}
-
-// ---------------------------------------------------------------------------
 // On-demand UI-child file sync helpers
 // ---------------------------------------------------------------------------
 
@@ -213,16 +168,6 @@ pub fn client_save_action(
 /// True when the 220 ms UI-child file poll is due.
 pub fn client_poll_due(last_poll: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last_poll) >= CLIENT_POLL_INTERVAL
-}
-
-/// Reset live stats to the new local day when `stats.json` is stale. The
-/// runtime's next save overwrites the file with the same zeroed day.
-pub fn normalize_daily_stats(stats: DailyStats, today: &str) -> DailyStats {
-    if stats.date != today {
-        DailyStats::new(today.to_owned())
-    } else {
-        stats
-    }
 }
 
 /// Short label used in logs when a forwarded cross-process UI request is
@@ -963,14 +908,13 @@ mod tests {
     use crate::shared::UiRequestFile;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const ALL_TABS: [Tab; 8] = [
+    const ALL_TABS: [Tab; 7] = [
         Tab::Scroll,
         Tab::Advanced,
         Tab::Apps,
         Tab::Devices,
         Tab::GameMode,
         Tab::Behavior,
-        Tab::Stats,
         Tab::About,
     ];
 
@@ -1195,42 +1139,9 @@ mod tests {
         assert_eq!(Tab::parse("game_mode"), Tab::GameMode);
         assert_eq!(Tab::parse("gamemode"), Tab::GameMode);
         assert_eq!(Tab::parse("unknown"), Tab::Scroll);
+        assert_eq!(Tab::parse("stats"), Tab::Scroll);
         assert_eq!(Tab::parse(""), Tab::Scroll);
         assert_eq!(Tab::parse("SCROLL"), Tab::Scroll);
-    }
-
-    // -- format_* helpers --------------------------------------------------
-
-    #[test]
-    fn format_int_groups_thousands_and_rounds() {
-        assert_eq!(format_int(0.0), "0");
-        assert_eq!(format_int(999.0), "999");
-        assert_eq!(format_int(1000.0), "1,000");
-        assert_eq!(format_int(1234567.0), "1,234,567");
-        assert_eq!(format_int(-1234.0), "-1,234");
-        assert_eq!(format_int(999.6), "1,000");
-        assert_eq!(format_int(-0.4), "0");
-    }
-
-    #[test]
-    fn format_distance_switches_to_megapixels() {
-        assert_eq!(format_distance(0.0), "0 px");
-        assert_eq!(format_distance(999_999.0), "999,999 px");
-        assert_eq!(format_distance(1_000_000.0), "1.00 M px");
-        assert_eq!(format_distance(1_234_567.0), "1.23 M px");
-        assert_eq!(format_distance(2_000_000.0), "2.00 M px");
-    }
-
-    #[test]
-    fn format_duration_picks_seconds_minutes_or_hours() {
-        assert_eq!(format_duration(0), "0s");
-        assert_eq!(format_duration(999), "0s");
-        assert_eq!(format_duration(59_999), "59s");
-        assert_eq!(format_duration(60_000), "1m 00s");
-        assert_eq!(format_duration(125_000), "2m 05s");
-        assert_eq!(format_duration(3_600_000), "1h 00m");
-        assert_eq!(format_duration(3_725_000), "1h 02m");
-        assert_eq!(format_duration(86_400_000), "24h 00m");
     }
 
     // -- sync state machine helpers ---------------------------------------
@@ -1316,23 +1227,6 @@ mod tests {
         assert_eq!(CLIENT_SAVE_LOCK_TIMEOUT, Duration::from_millis(250));
         assert_eq!(CLIENT_SAVE_DEBOUNCE, Duration::from_millis(150));
         assert_eq!(CLIENT_SAVE_MIN_WAIT, Duration::from_millis(40));
-    }
-
-    #[test]
-    fn normalize_daily_stats_keeps_same_day_and_resets_stale_day() {
-        let mut stats = DailyStats::new("2026-12-18");
-        stats.total_notches = 7;
-        stats.total_scroll_distance_px = 123.0;
-        stats.record_distance("notepad.exe", 50.0);
-
-        let same = normalize_daily_stats(stats.clone(), "2026-12-18");
-        assert_eq!(same, stats);
-
-        let rolled = normalize_daily_stats(stats, "2026-12-19");
-        assert_eq!(rolled.date, "2026-12-19");
-        assert_eq!(rolled.total_notches, 0);
-        assert_eq!(rolled.total_scroll_distance_px, 0.0);
-        assert!(rolled.app_distances.is_empty());
     }
 
     #[test]

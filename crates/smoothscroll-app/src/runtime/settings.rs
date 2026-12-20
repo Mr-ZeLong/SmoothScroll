@@ -1,5 +1,5 @@
-//! Settings reload, runtime-owned `enabled` toggle save/retry, hotkey/tray
-//! tooltip application and stats persistence/reset.
+//! Settings reload, runtime-owned `enabled` toggle save/retry and hotkey/tray
+//! tooltip application.
 
 use super::*;
 
@@ -219,54 +219,6 @@ impl Runtime {
     pub(super) fn publish_routing(&self, settings: smoothscroll_core::settings::AppSettings) {
         publish_routing_snapshot(&self.routing, settings);
     }
-
-    /// Persist `stats.json` when the in-memory stats revision changed since
-    /// the last successful write (or startup). Unchanged ticks do no clone, no
-    /// serialization and no file I/O.
-    pub(super) fn save_stats(&mut self) {
-        if let Some(rev) =
-            persist_stats_if_changed(&self.shared, &self.paths.stats, self.last_stats_rev)
-        {
-            self.last_stats_rev = rev;
-            // Persisted stats are visible in the UI child's Stats tab: wake it
-            // so the new totals render immediately instead of on its idle poll.
-            self.signal_ui_wake();
-        }
-    }
-
-    /// Apply a stats-reset request written by the UI child. The runtime is the
-    /// only `stats.json` writer, so the child resets its own view immediately
-    /// and drops this one-shot request; here the runtime clears its in-memory
-    /// stats and persists them so the reset is not overwritten by later saves.
-    pub(super) fn poll_stats_reset_request(&mut self) {
-        let path = &self.paths.stats_reset_request;
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return;
-        };
-        let _ = std::fs::remove_file(path);
-        let requested_ms = text.trim().parse::<i64>().unwrap_or(0);
-        let age_ms = now_unix_ms().saturating_sub(requested_ms);
-        if requested_ms > 0 && age_ms <= STATS_RESET_REQUEST_MAX_AGE_MS {
-            self.shared.reset_stats();
-            let (rev, snapshot) = self.shared.stats_with_rev();
-            if config::write_stats(&self.paths.stats, &snapshot).is_ok() {
-                self.last_stats_rev = rev;
-                self.paths
-                    .log("stats reset requested by UI; cleared and saved");
-                // The persisted zero is the canonical reset state: wake the UI
-                // child so it re-reads stats.json and drops stale totals.
-                self.signal_ui_wake();
-            } else {
-                self.paths
-                    .log("stats reset requested by UI, but saving stats.json failed");
-            }
-        } else {
-            self.paths.log(&format!(
-                "stats reset request ignored (stale/invalid, age {} ms)",
-                age_ms
-            ));
-        }
-    }
 }
 
 /// Replace the hot-path routing snapshot: build the new `Arc` before taking
@@ -281,26 +233,4 @@ pub(super) fn publish_routing_snapshot(
     let settings = Arc::new(settings);
     let mut guard = routing.write().unwrap_or_else(|p| p.into_inner());
     *guard = settings;
-}
-
-/// Persist stats when the shared revision differs from `last_rev`, returning
-/// the written revision (`Some`) on success. An unchanged revision returns
-/// `None` before cloning `DailyStats`, serializing JSON or touching the file;
-/// a failed write also returns `None`, leaving `last_rev` unchanged so the next
-/// tick retries.
-pub(super) fn persist_stats_if_changed(shared: &Shared, path: &Path, last_rev: u64) -> Option<u64> {
-    // Cheap revision check first: an unchanged tick returns without cloning
-    // `DailyStats`, serializing or touching the filesystem.
-    if shared.stats_rev() == last_rev {
-        return None;
-    }
-    let (rev, snapshot) = shared.stats_with_rev();
-    config::write_stats(path, &snapshot).ok().map(|()| rev)
-}
-
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }

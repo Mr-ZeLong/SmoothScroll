@@ -18,7 +18,7 @@ telemetry. Earlier entries (1.36.0 and below) are the upstream Tauri history.
   `--ui-child`), single-instance activation, tray panel, 14 embedded locales
   and bundled Noto Sans SC + Noto Sans Devanagari + tiny Noto Sans Math /
   Noto Emoji symbol subsets.
-- Pure `smoothscroll-core` engine/routing/settings/stats crate, pinned to 98
+- Pure `smoothscroll-core` engine/routing/settings crate, pinned to 98
   unit tests + 174 row-exact oracle vectors from the v1.41 WASM; Physics
   default feel `144 px / 260 ms / accel 4`, whole-notch compatibility output,
   per-app/device/monitor profiles and game/zoom/quick/precise routing.
@@ -29,18 +29,18 @@ telemetry. Earlier entries (1.36.0 and below) are the upstream Tauri history.
   UWP/foreground target resolution, `platform_probe` (54 checks).
 - Cross-process settings safety: Win32 mutex + `LockFileEx` fallback, JSON
   diff/merge of UI edits onto runtime toggles, write-lock/newer-schema
-  protection, corrupt-file backups, atomic saves; daily stats with UI live
-  refresh and reset; 4 MiB × 3 log rotation; opt-in `SMOOTHSCROLL_TRACE=1`.
+  protection, corrupt-file backups, atomic saves; 4 MiB × 3 log rotation;
+  opt-in `SMOOTHSCROLL_TRACE=1`.
 - Install at `E:\SmoothScrollRust\smoothscroll-native.exe` with an explicit
   folder ACL (`SYSTEM` / `Administrators` / user only; `E:\` root itself grants
   `Authenticated Users: Modify`), HKCU Run autostart, path-scoped
   `scripts/uninstall.ps1` (backup-first, `-WhatIf`), `scripts/run-on-windows.sh`
   scratch deploy/report harness, `scripts/win-capture.ps1`.
-- Local verification baseline (`cargo fmt --check`, core 101 tests + 174
-  vectors + clippy, platform 24 tests (9 pure also on Linux), app 119 tests,
+- Local verification baseline (`cargo fmt --check`, core 98 tests + 174
+  vectors + clippy, platform 24 tests (9 pure also on Linux), app 111 tests,
   54-check platform probe)
   and a `v2.0.0` tag (pushed to origin) plus a GitHub Release carrying only
-  the portable `smoothscroll-native.exe` (SHA-256 `57a4f2a8…b6599d7e`). Builds
+  the portable `smoothscroll-native.exe` (SHA-256 `3dd2230d…08160013`). Builds
   and releases are produced locally.
 - Windows PE resources via `crates/smoothscroll-app/build.rs` (windres for
   GNU, auto-detected `rc.exe` for MSVC): multi-size app icon (`app.ico`,
@@ -57,8 +57,8 @@ telemetry. Earlier entries (1.36.0 and below) are the upstream Tauri history.
   single `EffectiveConfig::resolve` (routing/engine/tests no longer re-derive
   motion mode/V3/whole-notch/quantum/instant per event); dead
   physics-as-segment model, write-only fields and duplicate resets removed;
-  profile overlays/canonical lookups consolidated; stats loader-only owner;
-  frozen `tests/fixtures/v1_41_baseline_settings.json` oracle baseline +
+  profile overlays/canonical lookups consolidated; frozen
+  `tests/fixtures/v1_41_baseline_settings.json` oracle baseline +
   deterministic seeded pending/drain fuzz test. UI pure logic moved to
   `ui/logic.rs` (35 new tests, app total 67) and sync to `ui/sync.rs`.
   No-op touchpad-acceleration slider removed from Devices (persisted
@@ -67,8 +67,7 @@ telemetry. Earlier entries (1.36.0 and below) are the upstream Tauri history.
 - Batch-4 P2 completion: event-driven runtime main loop + UI wake events
   (`Local\SmoothScrollMainWake_*` / `...UiWake_*`; idle ~1 wake/s, tray/
   hotkey/UI-save immediate, 150/220 ms polls as fallback); flattened i18n
-  maps + cached `Arc<AppSettings>`; stats file load/write owned by app
-  `config` (core stats pure); core tests extracted to sibling files,
+  maps + cached `Arc<AppSettings>`; core tests extracted to sibling files,
   allocation-free process-list matching, 5-arg `on_wheel` (unused flags arg
   removed), simulator-loop consolidation; platform pure modules
   (`text`/`classify`/`device_key`) host-testable, `apps.rs` split,
@@ -114,7 +113,7 @@ telemetry. Earlier entries (1.36.0 and below) are the upstream Tauri history.
 - Settings lost-update race, stale `ui-runtime.json` / one-shot
   `ui-request.json` cleanup (no replay on reopen), hook silent-drop recovery,
   elevation/UIPI false positives, tray message spoofing, display/session
-  refresh changes, stats reset from the UI child.
+  refresh changes.
 - Idle hook-liveness probe auto-triggered wheel events: while the mouse was
   idle (≥5 s), the runtime injected a net-zero `+1`/`-1` marker wheel pair
   every 30 s. Full-screen video players that map the wheel to volume (e.g.
@@ -131,11 +130,17 @@ telemetry. Earlier entries (1.36.0 and below) are the upstream Tauri history.
   window while Raw Input and the cursor still move) or its integrity is
   unknown (secure desktop/transition), eliminating false reinstall logs while
   Task Manager / elevated windows have focus. `RawHookTracker` re-baselines
-  while paused; +1 test (app 119).
+  while paused; +1 test.
 ### Removed
+- Scroll statistics feature removed: the Stats tab, daily `stats.json`
+  tracking/reload/reset, its UI strings (all 14 locales), `stats-reset.request`
+  IPC, and the core `DailyStats` module. Runtime startup deletes any legacy
+  `stats.json`/`stats-reset.request` (also with write-locked settings); core
+  tests 101→98, app tests 119→111, `--tab stats` falls back to Scroll.
 - Legacy Tauri app/WebView2 data, registry keys, old `softscroll.*` logs and
   `E:\SmoothScrollTest` scratch dirs (backups under
-  `config\backups\old-tauri-20261219\` and `stats-before-reset-20261219.json`).
+  `config\backups\old-tauri-20261219\`; the old stats backup was also deleted
+  with the stats removal).
 - Broken scheduled `update-supporters` workflow/scripts/fixtures (README
   markers were removed; the job always failed); the landing `release` trigger
   was dropped.
@@ -152,24 +157,23 @@ telemetry. Earlier entries (1.36.0 and below) are the upstream Tauri history.
   wrong-cookie vs matching-cookie posts.
 - Dead persisted fields removed: `touchpad_acceleration_factor` (no consumer
   since the slider was removed; old value dropped from `extra` on load) and
-  `profile_switches` (never incremented; Stats tab row removed, old
-  `stats.json` still loads). `config::drop_legacy_persisted_keys` rewrites
-  old files once at runtime startup (skipped for `--ui-only`/UI child and
-  write-locked settings); the 14 locale files lose the unused touchpad
-  acceleration strings.
+  `profile_switches` (stats-only field, removed with the stats feature).
+  `config::drop_legacy_persisted_keys` rewrites old settings once at runtime
+  startup and deletes legacy stats files (skipped for `--ui-only`/UI child;
+  write-locked settings are left untouched); the 14 locale files lose the
+  unused touchpad acceleration strings.
 - Batch-A performance pass: Advanced-tab A/B comparison uses cached-input
   equality instead of serializing all settings to JSON every frame, clones
   `SimResult` no longer per frame, coalesces rapid slider edits (~80 ms),
-  flushes pending edits/repaints immediately on Play; runtime settings save,
-  settings reload, stats save and stats reset now wake the open UI child via
-  its named event, and the idle fallback moved from 220 ms to 1 s (idle UI
+  flushes pending edits/repaints immediately on Play; runtime settings save
+  and settings reload now wake the open UI child via its named event, and the
+  idle fallback moved from 220 ms to 1 s (idle UI
   measured 0.047 s/6 s → 0.031 s/10 s CPU; hotkey toggle → UI reload ~245 ms
   incl. the 60 ms chord); hook hot path moves `AppTarget` instead of
   cloning it, queries 3 modifier keys instead of 5, reads only the Raw Input
-  header (`RID_HEADER`) with a 4 KiB fallback, throttles the local-day check
-  to 1 s, caches the canonical stats key per axis (`record_distance_key`),
-  and moves `motion done` under `SMOOTHSCROLL_TRACE=1` (no engine-thread
-  file I/O at burst end in normal mode).
+  header (`RID_HEADER`) with a 4 KiB fallback, and moves `motion done` under
+  `SMOOTHSCROLL_TRACE=1` (no engine-thread file I/O at burst end in normal
+  mode).
 - Batch-B performance pass: hook target lookup uses an 800 ms `Arc<AppTarget>`
   cache keyed by root HWND + monitor with root-PID validation
   (`app_under_point_arc`; no per-event String clones), `RouteDecision` no
@@ -178,9 +182,8 @@ telemetry. Earlier entries (1.36.0 and below) are the upstream Tauri history.
   hook-thread-local with `Arc<str>` keys (`foreground_window_hwnd()` helper
   added). Runtime routing is `RwLock<Arc<AppSettings>>` (Arc built before the
   write lock; hook drops the read lock before routing), UI-open loop cadence
-  is 300 ms, `ui-runtime.json` skips serialization when unchanged, stats use
-  a revision counter (no clone/write when unchanged), and foreground
-  resolution is reused for 5 s per unchanged HWND. UI converts 261 call sites
+  is 300 ms, `ui-runtime.json` skips serialization when unchanged, and
+  foreground resolution is reused for 5 s per unchanged HWND. UI converts 261 call sites
   to `t_ref`, caches monitors (5 s) for Apps/Assign, and refreshes Game Mode
   running-apps / Devices input-devices on background threads (10 s TTL,
   180 ms repaint until populated; dialogs stay synchronous on open).

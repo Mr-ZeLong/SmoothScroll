@@ -1,4 +1,4 @@
-//! Runtime main loop: tray/hotkey/WakeEvent intake, periodic checks, stats and
+//! Runtime main loop: tray/hotkey/WakeEvent intake, periodic checks and
 //! runtime snapshot publishing.
 
 use super::*;
@@ -107,15 +107,14 @@ impl Runtime {
             }
 
             // --- pick up settings written by the UI child -------------------
-            // A `woken` event (UI save / stats reset request / quit / tray or
-            // hotkey signal) forces an immediate mtime check; the 300 ms gate
+            // A `woken` event (UI save / quit / tray or hotkey signal) forces
+            // an immediate mtime check; the 300 ms gate
             // stays as the fallback when the event is unavailable. Tray-only
             // idle wakes at most every 1 s, so an external settings edit
             // converges within ~1 s there.
             if woken || self.last_file_poll.elapsed() >= FILE_POLL_INTERVAL_UI {
                 self.last_file_poll = Instant::now();
                 self.poll_settings_reload();
-                self.poll_stats_reset_request();
             }
 
             // --- publish runtime state for the UI child --------------------
@@ -132,16 +131,10 @@ impl Runtime {
                 self.retry_pending_toggle();
             }
 
-            // --- periodic stats save ---------------------------------------
-            if self.last_stats_check.elapsed() >= STATS_SAVE_INTERVAL {
-                self.last_stats_check = Instant::now();
-                self.save_stats();
-            }
-
             // Block on the named main wake event until the next due deadline:
             // at most 300 ms with a live UI child (file poll / snapshot / child
             // reap fallback), at most 1000 ms tray-only, or sooner when a
-            // dirty retry or health/stats/display deadline is due. Tray and
+            // dirty retry or health/display deadline is due. Tray and
             // hotkey threads and the UI child signal the event after queueing
             // their payload, so those wake the loop immediately; the timeout
             // is only the fallback when no event arrives.

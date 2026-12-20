@@ -51,8 +51,7 @@ smoothscroll-app.exe  (tray runtime, ~12 MB)
 ├─ hook thread            WH_MOUSE_LL + Raw Input device tracking
 │                         (platform::spawn_mouse_hook) — captures physical and,
 │                         with --allow-injected, synthetic wheel events
-├─ engine worker thread   routing decisions -> ScrollEngine::step -> SendInput,
-│                         notch/distance/active-time/peak-speed stats
+├─ engine worker thread   routing decisions -> ScrollEngine::step -> SendInput
 ├─ pacer thread           high-resolution waitable timer or DwmFlush; idle-
 │                         gated on a wake event, so it blocks (no DwmFlush /
 │                         timer wakeups) unless a wheel is scrolling
@@ -80,14 +79,14 @@ smoothscroll-app.exe --ui-child …  (on-demand UI, ~78–103 MB WS, exits on cl
   process/display name, hook/hotkey status, pacer mode, OS reduce-motion) when
   it changes (checked at most every 300 ms while a child is alive). Tray
   left-click / global-hotkey toggles are saved to `settings.json` by the
-  runtime; batch A also signals the UI child on settings save, settings
-  reload, stats save and stats reset, so the child updates immediately via its
-  wake event while its idle fallback poll is 1 s (checks still gated at
-  220 ms on frames that run for other reasons). Both directions are verified
+  runtime; batch A also signals the UI child on settings save and settings
+  reload, so the child updates immediately via its wake event while its idle
+  fallback poll is 1 s (checks still gated at 220 ms on frames that run for
+  other reasons). Both directions are verified
   end-to-end (§8).
 * **Event wake (batch 4):** two named auto-reset events per config dir —
   `Local\SmoothScrollMainWake_<instance>` (runtime blocks on it; tray/hotkey
-  threads and the UI child's save/stats-reset/quit signal it) and
+  threads and the UI child's save/quit signal it) and
   `Local\SmoothScrollUiWake_<instance>` (UI child waiter thread repaints; the
   runtime signals it after writing `ui-runtime.json`/`ui-request.json`). The
   main loop waits on the main event with a deadline computed from the next
@@ -138,7 +137,6 @@ crates/smoothscroll-core/      platform-independent, heavily tested
   src/engine.rs                Legacy/Pulse + Engine V3 Physics/Adaptive, precision, reversal,
                                coast brake, flick momentum, high-res shaping, speed cap, quantisation; tests in engine/tests.rs
   src/routing.rs               input classification, per-app/monitor/profile resolution, V3 gating; tests in routing/tests.rs
-  src/stats.rs                 pure daily stats (app config owns stats.json load/write)
 crates/smoothscroll-platform/  all Win32: hooks, SendInput, tray, hotkey, pacer, app/monitor/device
                                queries, single instance, autostart, reduce-motion, open URL/folder;
                                pure text/classify/device_key modules + WakeEvent (text/classify/device_key also test on Linux);
@@ -148,8 +146,8 @@ crates/smoothscroll-probe/     binary `platform_probe` (54-check on-Windows self
 crates/smoothscroll-app/       binary `smoothscroll-app` (rename/copy to smoothscroll-native.exe if desired)
   src/main.rs                  CLI, panic logging, dispatch (runtime / ui-only / ui-child)
   src/runtime.rs + runtime/    tray runtime, event-wake loop, hook callback, settings reload, UI child spawn, snapshots
-  src/engine_worker.rs         engine thread + stats + diagnostics log
-  src/config.rs + config/      paths, atomic load/save, corrupt backup + write lock, backup import/export, log, stats I/O, wake names
+  src/engine_worker.rs         engine thread + diagnostics log
+  src/config.rs + config/      paths, atomic load/save, corrupt backup + write lock, backup import/export, log, wake names
   src/shared.rs                runtime shared state + RuntimeFile snapshot
   src/i18n.rs                  embedded 14-locale flattened maps + native-only complements
   src/ui/{mod,theme,widgets,tray,logic,sync}.rs + ui/tabs/* + ui/dialogs/*  egui UI (pure logic/sync modules, per-tab and per-dialog files)
@@ -243,8 +241,6 @@ All eight settings tabs from the v1.41 UI are implemented:
   picker (14 locales), modifier passthrough (Ctrl/Alt/clear inertia), quick
   scroll modifier + multiplier, precise scroll multiplier, backup/restore,
   re-run onboarding, reset all settings.
-* **Stats** — today's distance, active time, notches, peak velocity, profile
-  switches, session/runtime note, top apps with bars, reset with confirmation.
 * **About** — app identity, native badges, version 2.0.0, description, releases
   page, logs folder, backup/restore, "what's new", runtime status (hotkey, hook,
   pacer, profile, OS reduce motion), credits, re-run onboarding, reset.
@@ -267,8 +263,8 @@ All eight settings tabs from the v1.41 UI are implemented:
 * **Safety semantics** — atomic `settings.json` writes (tmp + rename), corrupt
   file backed up as `settings.corrupt-<ts>.json` with saves locked until the
   user unlocks/resets, newer-schema files loaded read-only with writes locked,
-  unknown fields preserved (`extra`), stats persisted to `stats.json`,
-  append-only log at `<config>/logs/smoothscroll.log`, panic log (`panic.log`).
+  unknown fields preserved (`extra`), append-only log at
+  `<config>/logs/smoothscroll.log`, panic log (`panic.log`).
   `--version` prints only and is side-effect-free (no config dir, logs or
   marker file).
 
@@ -449,8 +445,9 @@ loops.
 * Newer schema on disk: loaded and shown, automatic saves paused, banner with
   unlock/reset; corrupt file: backed up, defaults loaded, saves paused.
 * Backup export/import accepts either a raw settings object or `{ "settings": … }`.
-* Stats: `stats.json` in the same `DailyStats` shape; date rollover resets the
-  day's counters.
+* Scroll statistics: removed in 2.0.0 (Stats tab, `stats.json`, reset IPC and
+  `DailyStats`); runtime startup deletes legacy `stats.json` /
+  `stats-reset.request` files.
 
 ---
 
@@ -463,7 +460,7 @@ and `scripts/windows-env.sh`.
 ```bash
 source scripts/windows-env.sh
 scripts/build-windows.sh             # release -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256)
-env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 101 unit tests + 174 vectors, Linux host
+env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 98 unit tests + 174 vectors, Linux host
 cargo test -p smoothscroll-platform --lib   # 24 platform tests (Windows; 9 pure also run on Linux host)
 cargo test -p smoothscroll-app       # 119 app unit tests (Windows)
 cargo build --release -p smoothscroll-probe  # -> target/x86_64-pc-windows-gnu/release/platform_probe.exe
@@ -504,7 +501,7 @@ the same SHA-256). `scripts/build-windows.sh` copies the app to
 | `--allow-injected` | Accept synthetic wheel input (test/CI; marker events still ignored) |
 | `--topmost` / `--no-auto-close` | Keep test windows visible / disable tray focus-loss close |
 | `--ui-only` | In-process UI preview: no hook, tray, hotkey, pacer or child process |
-| `--tab <scroll\|devices\|advanced\|apps\|gamemode\|behavior\|stats\|about>` | Jump to a tab (screenshots) |
+| `--tab <scroll\|devices\|advanced\|apps\|gamemode\|behavior\|about>` | Jump to a tab (screenshots) |
 | `--scroll <px>` | Initial settings scroll offset (screenshots) |
 | `--ui-child` + `--cursor/--work/--dpi` + `--parent-pid` | Internal: UI child spawned by the runtime; watchdog closes it if the parent runtime dies |
 | `--version` | Print version to stdout; side-effect-free (no config dir/logs/version file) |
@@ -513,10 +510,10 @@ the same SHA-256). `scripts/build-windows.sh` copies the app to
 
 ## 8. Verification performed
 
-**Core tests — 101 unit tests + oracle vector suite pass:** settings
+**Core tests — 98 unit tests + oracle vector suite pass:** settings
 defaults/sanitize/hotkeys, profile resolution & assignments, input
 classification, V3 gating, easing curves vs frontend values, default-style
-migration (old presets, v1 default, v3 WeChat pass-through revert custom/stock, custom), stats, Legacy/Pulse single & multi
+migration (old presets, v1 default, v3 WeChat pass-through revert custom/stock, custom), Legacy/Pulse single & multi
 vectors, acceleration totals, reversal,
 coast brake, precision/whole-notch, instant mode, speed cap, Physics
 single/rolling/two-detent, Adaptive (incl. 101–104 ms gaps), cold-D≤q
@@ -530,8 +527,8 @@ Core cleanup/extra tests (batch 3): single resolved mode/policy in
 `crates/smoothscroll-core/src/mode.rs` (`EngineMode`, `OutputPolicy`,
 `EffectiveConfig::resolve`; routing/engine/tests no longer re-derive or
 per-event clone the effective config), dead physics-as-segment model and
-write-only state removed, profile overlay/canonical lookup cleanup, stats
-loader-only, frozen v1.41 baseline fixture
+write-only state removed, profile overlay/canonical lookup cleanup, frozen
+v1.41 baseline fixture
 (`tests/fixtures/v1_41_baseline_settings.json`), and a deterministic seeded
 pending/drain fuzz test (60 random scenarios across Legacy/Pulse/Physics/
 Adaptive/WholeNotch/Twelve/cadence; drains within 5000 steps, idle
@@ -542,8 +539,7 @@ Batch-4 structure: engine/routing/settings inline tests moved to
 lines); `ScrollEngine::on_wheel` is 5 args (no unused `RouteFlags`); process
 list matching (`is_game`/`is_excluded`/`is_discrete_wheel_app`/
 `converts_vertical_to_horizontal`) is allocation-free with an equivalence
-test matrix; `StatsTracker` removed (core stats pure; app `config` owns
-`load_stats`/`write_stats`); engine test `run`/`run_eff` share one loop.
+test matrix; engine test `run`/`run_eff` share one loop.
 
 **Platform probe — 54/54 checks pass** (release, `docs/evidence/platform-probe.log`,
 desktop unlocked, production runtime stopped); `--pacer-only` passes 5/5
@@ -578,14 +574,14 @@ signal/wait/timeout, main-wake install/signal). Platform modules
 `text`/`classify`/`device_key` are always compiled; `apps.rs` split into
 `apps/{mod,window_process,monitor,uwp,running_apps}`; unused platform
 `serde`/`serde_json` deps removed.
-**App unit tests — 119/119 pass** on Windows: settings load/save/merge/lock
+**App unit tests — 111/111 pass** on Windows: settings load/save/merge/lock
 (including short-timeout WouldBlock), poll two-tick corrupt handling,
-write-lock/migration, i18n, runtime PID helpers, plus 35 UI logic tests
-(tray placement, theme, accelerator keys, formatting, sync state machine,
-stats/request helpers, A/B simulation) extracted into `ui/logic.rs`; UI sync
+write-lock/migration, i18n, runtime PID helpers, plus 31 UI logic tests
+(tray placement, theme, accelerator keys, sync state machine, request
+helpers, A/B simulation) extracted into `ui/logic.rs`; UI sync
 methods moved to `ui/sync.rs`. Batch-4 additions: 10 i18n flatten/equivalence
-tests, 10 runtime/config/wake tests (idle/UI wait deadlines, dirty retry,
-named separate wake channels, stats load/write, wake names), settings
+tests, 9 runtime/config/wake tests (idle/UI wait deadlines, dirty retry,
+named separate wake channels, wake names), settings
 `Arc<AppSettings>` cache, flattened i18n maps, `--version` side-effect test,
 `ui/dialogs/` split into per-dialog modules; tests cover the
 Raw-Input-vs-hook liveness tracker (idle, coordinated input, ordering race,
@@ -600,27 +596,23 @@ Batch-5 legacy sweep: `landing/` (upstream Tauri site), `.github/`
 `commitlint.config.js` removed (`research/engine/package.json` keeps the
 oracle ESM); cookie-0 tray wrappers and app fallbacks removed (probe checks
 wrong-cookie vs matching cookie; 54/54); `touchpad_acceleration_factor`
-dropped from `AppSettings` + all 14 locale files and `profile_switches`
-dropped from `DailyStats`/Stats tab; `config::drop_legacy_persisted_keys`
-rewrites old `settings.json`/`stats.json` once at runtime startup (no-op for
-`--ui-only`/UI child/write-locked settings; live-verified log line and
-cleaned files). Core adds one sanitize/migration test (95); app adds one
-migration test (85). Final deployed hash `f1e5d6fc…` (see audit §11).
+dropped from `AppSettings` + all 14 locale files; the retired scroll
+statistics data (`stats.json`, `profile_switches`) was later deleted by
+`config::drop_legacy_persisted_keys` (see the stats-removal note below).
+Final deployed hash `f1e5d6fc…` (see audit §11).
 
 Batch-A performance pass: (a) Advanced A/B uses cached-input equality, an
 80 ms slider coalesce, borrowed `SimResult`s and immediate Play repaint
-(+5 `ab_state_*` tests); (b) runtime settings save/reload, stats save/reset
-signal the UI wake event, idle fallback poll 220 ms → 1 s with relaxed
-Stats/About/Settings/tray schedules (toasts/onboarding stay 250 ms, A/B
+(+5 `ab_state_*` tests); (b) runtime settings save/reload signal the UI wake
+event, idle fallback poll 220 ms → 1 s with relaxed About/Settings/tray
+schedules (toasts/onboarding stay 250 ms, A/B
 playback 16 ms); measured idle UI CPU 0.047 s/6 s → 0.031 s/10 s, hotkey
 toggle → UI reload ~245 ms incl. 60 ms chord, UI visible 54 ms, forward
 136 ms; (c) hook path moves `AppTarget` instead of cloning, `read_modifiers`
 queries 3 keys, `note_raw_input` tries `RID_HEADER` then falls back to the
-4 KiB `RID_INPUT` buffer, `day_check` runs ≤1/s, `last_process`/stats keys
-are reused (`record_distance_key` + `Shared::record_output_key`), and
-`motion done` is trace-only (normal mode has no engine-thread file I/O at
-burst end). Core adds one stats-key test (96); app adds 5 A/B + 2 wake-gate +
-1 stats-key tests (93). Probe 54/54 + pacer 5/5; final deployed hash
+4 KiB `RID_INPUT` buffer, and `motion done` is trace-only (normal mode has no
+engine-thread file I/O at burst end). App adds 5 A/B + 2 wake-gate tests.
+Probe 54/54 + pacer 5/5; final deployed hash
 `36828179…` (see audit §12).
 
 Batch-B performance pass: (a) hook path — `TARGET_CACHE` returns
@@ -634,8 +626,7 @@ with `Arc<str>` keys; `foreground_window_hwnd()` added; (b) runtime —
 `RwLock<Arc<AppSettings>>` with writers swapping a freshly built Arc outside
 the lock, UI-open cadence 150→300 ms (tray-only 1000 ms unchanged),
 `RuntimeFile` equality skip (no JSON when unchanged; one serialization on
-write), `stats_rev` counter (no `DailyStats` clone/write when unchanged),
-foreground resolution cached per HWND for 5 s; (c) UI — 261 `t_ref` call
+write), foreground resolution cached per HWND for 5 s; (c) UI — 261 `t_ref` call
 sites (plus dead unused theme array removed), 5 s cached monitor list for
 Apps/Assign, background worker caches (10 s TTL, 180 ms repaint until
 populated) for Game Mode running-apps and Devices input-devices; dialogs keep
@@ -689,8 +680,9 @@ desktop coordinates so the cursor stays on the same pixel on single- and
 multi-monitor layouts; `mouse_hook_proc` swallows the injected marker
 `WM_MOUSEMOVE` before any window sees it while still counting the callback.
 No wheel is emitted. Verification: platform **24 Windows tests** (+1
-coordinate round-trip) / 9 host-pure; app **119/119** both thread modes
-(+1 tracker test); full probe **54/54**, pacer **5/5**; idle listener saw
+coordinate round-trip) / 9 host-pure; app **119/119** both thread modes at
+that revision (+1 tracker test; 111/111 after the stats removal below); full
+probe **54/54**, pacer **5/5**; idle listener saw
 **0 wheel events over 45 s** (old build: `+1`/`-1` at 5 s and every ~30 s);
 `GetLastInputInfo` idle time advanced monotonically ~5 s per 5 s sample over
 45 s instead of resetting at the probe; runtime stayed alive with no
@@ -710,9 +702,31 @@ also pauses for an elevated or unresolved foreground window: UIPI keeps
 Raw Input and the cursor still move, which had produced false
 "physical mouse input observed but hook_event_count stayed ..." reinstalls
 around elevated windows. `hook_liveness_paused` + re-baselining; +1 test
-(app 119). Release **9,725,440 B**, SHA-256
+(app 119 at that revision; 111 after the stats removal below). Release
+**9,725,440 B**, SHA-256
 `57a4f2a84d6f3e4192f729ae13911f24f75dd0e69752ec0b4683ffb8b6599d7e`,
 PID **31860**.
+
+Scroll-statistics removal (2026-12-20, same tag): the entire scroll-statistics
+feature was removed — the Stats tab and its sidebar entry, `stats.json`
+load/save/rollover/reset, `stats-reset.request` IPC, `Shared` stats state and
+`record_output*`/`record_notch` hooks, engine-worker stats recording and
+day-check, `ui/logic.rs` stats formatting, the core `DailyStats` module, and
+the `stats`/`tabs.stats`/`native.stats_reset*` strings in all 14 locales
+(`--tab stats` now falls back to Scroll). Runtime startup's
+`drop_legacy_persisted_keys` also deletes legacy `stats.json` /
+`stats-reset.request` files. On Windows the old live `stats.json` and the
+`config\backups\stats-before-reset-20261219.json` backup were removed;
+production config now holds only `settings.json`, logs, `runtime-cookie` and
+`backups\old-tauri-20261219\`, and a `--ui-only` scratch run wrote only
+`logs/`. Verification: `cargo fmt --check` + workspace check clean; core
+**98** (+174/174 vectors); platform **24** Windows / 9 host-pure; app
+**111/111** both thread modes (119→111: removed 2 shared stats tests, 2 config
+stats tests, 1 runtime stats test, 4 UI logic tests, 1 legacy test replaced by
+2 cleanup tests); two reproducible fat-LTO builds **9,649,152 B**, SHA-256
+`3dd2230d5e46d2152c1502a3f51d6ff225f51bc29595a4afd598070f08160013`;
+deployed to `E:\SmoothScrollRust\smoothscroll-native.exe`, PID **31724**;
+live `--tab stats` opened the Scroll tab and the sidebar showed no Stats entry.
 
 The app crate has no `windows` dependency or raw Win32 FFI: settings lock,
 `process_alive`, `allow_any_foreground` and window activation call the
@@ -736,7 +750,7 @@ way; old install was never modified):
 | First-default migration (v1) | The live config still on style v1 (144/190/20/8, Fine, QuinticOut) — with Physics + flick/cadence/reversal toggled during manual testing — was upgraded on startup to Physics 144/260/20/4, those experimental toggles cleared, saved with `style_default_version=2`, and logged `v1 Legacy default -> Physics 144/260/20/4`; `enabled`, Shift and all other preferences were kept |
 | Idle pacer gate (`--pacer-only`) | Compositor: 0 ticks / 350 ms idle, 56 ticks after `active=true` + wake (160 Hz), 0 late ticks after `active=false`, stop 0 ms. Timer: 0 idle ticks, 20 ticks / 350 ms active (60 Hz), 0 late ticks, stop 0 ms. 4/4 PASS |
 | New default through the full pipeline (160 Hz compositor, Windows 11) | A scratch runtime loaded a copy of the migrated config with `--allow-injected`; one notch logged `wheel raw=-120 ... step=144 q=1 mode=Physics` and `motion done total=-144 frames=35`; two notches 61 ms apart logged `total=-326 frames=45` with no per-notch velocity reset; matches the oracle trace (35 frames, 7 px max step, 231 ms settle). Install location is `E:\SmoothScrollRust\smoothscroll-native.exe` (as in this run). |
-| Audit hardening live smoke (scratch runtime, custom config dir) | Own window: injected wheel over the scratch settings child logged `not captured pass=Some(OwnWindow) target=smoothscroll-audit.exe`; OpenSettings forwarded to live child; parent-death watchdog closed the child; custom-dir runtime skipped HKCU reconciliation and Run stayed on production; UI stats reset cleared runtime + `stats.json`. Logs: `docs/evidence/audit-*.log` |
+| Audit hardening live smoke (scratch runtime, custom config dir) | Own window: injected wheel over the scratch settings child logged `not captured pass=Some(OwnWindow) target=smoothscroll-audit.exe`; OpenSettings forwarded to live child; parent-death watchdog closed the child; custom-dir runtime skipped HKCU reconciliation and Run stayed on production. Logs: `docs/evidence/audit-*.log` |
 | Tray panel + Quit | Runtime 11.9 MB, tray child 78.4 MB; clicking Quit → log `tray quit requested`, clean `shutdown complete`, both processes gone |
 | Single-instance + lazy UI memory | Tray-only 11.8 MB WS / 2.3 MB private → second launch opens UI child 103.3 MB WS / 63.8 MB private (runtime stays 11.9 MB) → close child → runtime 11.9 MB, child gone → second launch opens a new child 103.4 MB → close → runtime 11.9 MB, child gone |
 | Profile editor dialog smoke | Apps → Create profile rendered the full editor (name, all sliders/V3 options, scrollable) without crash; child alive at ~106 MB |
@@ -803,10 +817,10 @@ through the tray panel), and DWM-unavailable fallbacks.
   cross-process settings lock + diff/merge (runtime toggle vs UI save),
   cookie-gated tray SHOW_SETTINGS/QUIT messages, hook activity counter +
   silent-drop reinstall + lock/unlock refresh, display-refresh polling and
-  pacer restart, timer→compositor retry, stats live refresh, hotkey-change-only
+  pacer restart, timer→compositor retry, hotkey-change-only
   re-registration, uninstaller, user-profile install
   (`E:\SmoothScrollRust`, folder ACL restricted to SYSTEM/Administrators/user), old-Tauri
-  backup/removal, test-dir removal and stats reset. Remaining known
+  backup/removal and test-dir removal. Remaining known
   limitations: merge falls back unlocked if the mutex cannot be created;
   hook cold path still does lightweight lookups; silent-drop detection now
   uses physical Raw Input activity vs hook callbacks (no synthetic input while

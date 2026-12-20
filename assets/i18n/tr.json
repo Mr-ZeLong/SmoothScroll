@@ -204,22 +204,6 @@
   "start": "Başlayın",
   "skip": "Atla — daha sonra ayarlayacağım"
  },
- "stats": {
-  "title": "İstatistikleriniz (yalnızca yerel)",
-  "description": "Bu sayılar cihazınızda kalır. Hiçbir şey yüklenmez.",
-  "sessions": "Oturumlar",
-  "using_for": "Kullanım süresi",
-  "reset": "İstatistikleri sıfırla",
-  "confirm_reset": "Bu, yerel olarak depolanmış tüm istatistikleri silecek. Devam edilsin mi?",
-  "today": "Bugünün Kaydırma İstatistikleri",
-  "distance": "Mesafe",
-  "active_time": "Aktif",
-  "notches": "Tık",
-  "top_apps": "Popüler uygulamalar",
-  "peak_velocity": "Tepe hız",
-  "profile_switches": "Profil geçişleri",
-  "notches_sec": "tık/sn"
- },
  "battery": {
   "low_hint": "Pil zayıf. Yumuşak kaydırma az miktarda CPU kullanır — geçici olarak kapatmayı düşünebilirsiniz."
  },
@@ -258,11 +242,6 @@
    "label": "Oyun modu",
    "title": "Oyun modu",
    "description": "Bilinen oyunlar için yumuşak kaydırmayı otomatik devre dışı bırak."
-  },
-  "stats": {
-   "label": "İstatistikler",
-   "title": "Kaydırma İstatistikleri",
-   "description": "Günlük kaydırma analizi ve uygulama bazında döküm."
   }
  },
  "settings": {

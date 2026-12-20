@@ -7,7 +7,6 @@ use super::logging::{
     AsyncLogger, LOG_BATCH_MAX_BYTES, LOG_FLUSH_INTERVAL, LOG_FLUSH_TIMEOUT, LOG_QUEUE_MAX_LINES,
 };
 use smoothscroll_core::settings::AppSettings;
-use smoothscroll_core::stats::DailyStats;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -514,7 +513,6 @@ fn live_export_guard_and_custom_dir_detection() {
     let other = tmp_dir("guards-other");
     let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
     assert!(is_live_config_target(&paths.settings, &dir));
-    assert!(is_live_config_target(&paths.stats, &dir));
     assert!(is_live_config_target(&dir.join("settings.lock"), &dir));
     assert!(is_live_config_target(&dir.join("settings.json"), &dir));
     assert!(is_live_config_target(
@@ -770,63 +768,6 @@ fn wake_event_names_are_stable_distinct_and_config_keyed() {
     assert_ne!(main, main_wake_event_name(&other));
     assert_ne!(ui, ui_wake_event_name(&other));
     assert_ne!(main, settings_lock_name(&dir));
-}
-
-#[test]
-fn stats_load_reads_today_and_rolls_over_stale_missing_corrupt() {
-    let dir = tmp_dir("stats-load");
-    let path = dir.join("stats.json");
-    // Missing file: empty current day.
-    let missing = load_stats(&path, "2026-12-19");
-    assert_eq!(missing, DailyStats::new("2026-12-19"));
-    // Corrupt file: empty current day (never carries garbage).
-    fs::write(&path, "not json").unwrap();
-    let corrupt = load_stats(&path, "2026-12-19");
-    assert_eq!(corrupt, DailyStats::new("2026-12-19"));
-    // Current-day file: loaded verbatim.
-    let mut saved = DailyStats::new("2026-12-19");
-    saved.record_notch(4);
-    saved.record_distance("Chrome.exe", 480.0);
-    saved.record_active(500);
-    saved.record_velocity(900.0);
-    write_stats(&path, &saved).unwrap();
-    let loaded = load_stats(&path, "2026-12-19");
-    assert_eq!(loaded, saved);
-    assert_eq!(loaded.total_notches, 4);
-    assert_eq!(loaded.app_distances.get("chrome"), Some(&480.0));
-    // A stale on-disk day rolls over to an empty current day instead of
-    // carrying yesterday's totals into today.
-    let rolled = load_stats(&path, "2026-12-20");
-    assert_eq!(rolled, DailyStats::new("2026-12-20"));
-    assert_eq!(rolled.total_notches, 0);
-    assert_eq!(rolled.total_scroll_distance_px, 0.0);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn stats_write_is_atomic_pretty_and_roundtrips_legacy_fields() {
-    let dir = tmp_dir("stats-write");
-    let path = dir.join("stats.json");
-    let mut stats = DailyStats::new("2026-12-19");
-    stats.record_notch(7);
-    stats.record_distance("Code.exe", 300.0);
-    stats.peak_velocity = 1234.5;
-    write_stats(&path, &stats).unwrap();
-    let text = fs::read_to_string(&path).unwrap();
-    // Pretty-printed JSON; the never-incremented legacy profile_switches field
-    // is no longer emitted, while real stats round-trip.
-    assert!(text.contains('\n'), "stats.json should be pretty-printed");
-    assert!(!text.contains("profile_switches"), "{text}");
-    assert!(text.contains("\"peak_velocity\": 1234.5"), "{text}");
-    // No stray temp files left behind; destination stays readable.
-    let leftovers: Vec<_> = fs::read_dir(&dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
-        .collect();
-    assert!(leftovers.is_empty(), "atomic write left temp files");
-    assert_eq!(load_stats(&path, "2026-12-19"), stats);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

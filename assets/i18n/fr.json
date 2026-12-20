@@ -204,22 +204,6 @@
   "start": "Commencer",
   "skip": "Ignorer — je configurerai plus tard"
  },
- "stats": {
-  "title": "Vos statistiques (locales uniquement)",
-  "description": "Ces chiffres restent sur votre appareil. Rien n'est téléversé.",
-  "sessions": "Sessions",
-  "using_for": "Utilisé depuis",
-  "reset": "Réinitialiser les statistiques",
-  "confirm_reset": "Cela effacera toutes les statistiques stockées localement. Continuer ?",
-  "today": "Statistiques de défilement du jour",
-  "distance": "Distance",
-  "active_time": "Actif",
-  "notches": "Crans",
-  "top_apps": "Applications principales",
-  "peak_velocity": "Vitesse maximale",
-  "profile_switches": "Changements de profil",
-  "notches_sec": "crans/s"
- },
  "battery": {
   "low_hint": "La batterie est faible. Le défilement fluide ajoute un léger coût CPU — vous pouvez le désactiver temporairement."
  },
@@ -258,11 +242,6 @@
    "label": "Mode jeu",
    "title": "Mode jeu",
    "description": "Désactiver automatiquement le défilement fluide pour les jeux connus."
-  },
-  "stats": {
-   "label": "Statistiques",
-   "title": "Statistiques de défilement",
-   "description": "Analyses quotidiennes de défilement et répartition par application."
   }
  },
  "settings": {

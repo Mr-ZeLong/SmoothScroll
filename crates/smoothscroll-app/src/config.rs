@@ -1,13 +1,13 @@
 //! Configuration paths, settings loading/saving, write-lock detection and a
 //! small local logger. Preserves the v1.41 on-disk layout:
-//! `%APPDATA%\SmoothScroll\SmoothScroll\config\{settings,stats}.json`.
+//! `%APPDATA%\SmoothScroll\SmoothScroll\config\settings.json`.
 //!
 //! Split by concern: [`paths`] (config-directory layout and per-config-dir
 //! instance keys), [`logging`] (rotating append-only log), [`lock`]
 //! (cross-process settings lock), [`settings_io`] (load/save/backup/atomic
 //! writes), [`merge`] (read-modify-write updates), [`cookie`] (runtime
-//! instance cookie) and [`stats`] (daily stats file I/O). Every public name is
-//! re-exported here so callers keep using `crate::config::*`.
+//! instance cookie). Every public name is re-exported here so callers keep
+//! using `crate::config::*`.
 
 mod cookie;
 mod legacy;
@@ -16,7 +16,6 @@ mod logging;
 mod merge;
 mod paths;
 mod settings_io;
-mod stats;
 #[cfg(test)]
 mod tests;
 
@@ -47,4 +46,3 @@ pub use settings_io::{
     load_settings, load_settings_for_poll, parse_imported_settings, save_retry_backoff,
     save_settings, write_file_atomic, LoadedSettings, WriteLockInfo, WriteLockKind,
 };
-pub use stats::{load_stats, write_stats};

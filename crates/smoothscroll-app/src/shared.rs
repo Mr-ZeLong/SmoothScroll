@@ -7,7 +7,6 @@
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use smoothscroll_core::settings::AppSettings;
-use smoothscroll_core::stats::DailyStats;
 use smoothscroll_platform::AppTarget;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +22,6 @@ pub enum Tab {
     Devices,
     GameMode,
     Behavior,
-    Stats,
     About,
 }
 
@@ -36,7 +34,6 @@ impl Tab {
             Tab::Devices => "devices",
             Tab::GameMode => "gamemode",
             Tab::Behavior => "behavior",
-            Tab::Stats => "stats",
             Tab::About => "about",
         }
     }
@@ -48,7 +45,6 @@ impl Tab {
             "devices" => Tab::Devices,
             "game_mode" | "gamemode" => Tab::GameMode,
             "behavior" => Tab::Behavior,
-            "stats" => Tab::Stats,
             "about" => Tab::About,
             _ => Tab::Scroll,
         }
@@ -169,10 +165,6 @@ pub enum UiRequest {
 
 pub struct SharedInner {
     pub settings: AppSettings,
-    pub stats: DailyStats,
-    /// Monotonic revision of `stats`, bumped on every mutation so the runtime
-    /// can skip cloning/serializing/writing `stats.json` when nothing changed.
-    pub stats_rev: u64,
     pub write_lock: Option<WriteLockInfo>,
     pub current_app: Option<AppTarget>,
     pub runtime: RuntimeStatus,
@@ -206,7 +198,6 @@ pub struct Shared {
 impl Shared {
     pub fn new(
         settings: AppSettings,
-        stats: DailyStats,
         write_lock: Option<WriteLockInfo>,
         config_dir: PathBuf,
         log_file: PathBuf,
@@ -214,8 +205,6 @@ impl Shared {
         Arc::new(Self {
             inner: Mutex::new(SharedInner {
                 settings,
-                stats,
-                stats_rev: 0,
                 write_lock,
                 current_app: None,
                 runtime: RuntimeStatus::default(),
@@ -240,24 +229,6 @@ impl Shared {
 
     pub fn settings(&self) -> AppSettings {
         self.lock().settings.clone()
-    }
-
-    pub fn stats(&self) -> DailyStats {
-        self.lock().stats.clone()
-    }
-
-    /// Current stats revision together with a consistent snapshot, taken
-    /// under one lock. Callers that poll for changes check [`Self::stats_rev`]
-    /// first and only clone here once the revision moved, so an unchanged
-    /// periodic save never clones `DailyStats`.
-    pub fn stats_with_rev(&self) -> (u64, DailyStats) {
-        let inner = self.lock();
-        (inner.stats_rev, inner.stats.clone())
-    }
-
-    /// Revision of the current stats snapshot; see [`Self::stats_with_rev`].
-    pub fn stats_rev(&self) -> u64 {
-        self.lock().stats_rev
     }
 
     pub fn set_ui_ctx(&self, ctx: egui::Context) {
@@ -318,79 +289,6 @@ impl Shared {
         inner.current_app = app;
     }
 
-    /// Record an emitted wheel output for stats. `units` are output units
-    /// (≈ pixels); `process` is the routed app; `velocity_px_s`/`dt_ms` feed
-    /// peak velocity and active time. Canonicalises `process` first; hot-path
-    /// callers that already cache the canonical key use [`Self::record_output_key`].
-    ///
-    /// Retained as the convenience entry point for non-hot-path callers and
-    /// tests; the engine worker now calls `record_output_key` directly.
-    #[allow(dead_code)]
-    pub fn record_output(&self, process: &str, units: i32, velocity_px_s: f64, dt_ms: f64) {
-        if units == 0 {
-            return;
-        }
-        let key = smoothscroll_core::settings::canonical_process_key(process);
-        self.record_output_key(&key, units, velocity_px_s, dt_ms);
-    }
-
-    /// Like [`Self::record_output`], but `canonical_key` is already the
-    /// [`canonical_process_key`](smoothscroll_core::settings::canonical_process_key)
-    /// result, so the engine worker can cache it per axis instead of
-    /// canonicalising the process name on every emitted frame. An empty key is
-    /// recorded as `"unknown"` by [`DailyStats::record_distance_key`].
-    pub fn record_output_key(
-        &self,
-        canonical_key: &str,
-        units: i32,
-        velocity_px_s: f64,
-        dt_ms: f64,
-    ) {
-        if units == 0 {
-            return;
-        }
-        let mut inner = self.lock();
-        let mag = units.unsigned_abs() as f64;
-        inner.stats.record_distance_key(canonical_key, mag);
-        inner.stats.record_active(dt_ms.round().max(0.0) as u64);
-        inner.stats.record_velocity(velocity_px_s.max(0.0));
-        inner.stats_rev = inner.stats_rev.wrapping_add(1);
-    }
-
-    pub fn record_notch(&self, notches_in_120ths: u64) {
-        let mut inner = self.lock();
-        if notches_in_120ths == 0 {
-            return;
-        }
-        // Accumulate fractions in active_time_ms? Use a dedicated local in the
-        // engine; here the caller passes whole notches.
-        inner.stats.record_notch(notches_in_120ths);
-        inner.stats_rev = inner.stats_rev.wrapping_add(1);
-    }
-
-    pub fn reset_stats(&self) {
-        let mut inner = self.lock();
-        inner.stats = DailyStats::new(smoothscroll_platform::local_date_string());
-        inner.stats_rev = inner.stats_rev.wrapping_add(1);
-    }
-
-    pub fn ensure_stats_date(&self, today: &str) -> bool {
-        let mut inner = self.lock();
-        let changed = inner.stats.ensure_date(today);
-        if changed {
-            inner.stats_rev = inner.stats_rev.wrapping_add(1);
-        }
-        changed
-    }
-
-    /// Replace the stats snapshot outright (UI child stats reload from
-    /// `stats.json`). Bumps the revision so the runtime notices the change.
-    pub fn replace_stats(&self, stats: DailyStats) {
-        let mut inner = self.lock();
-        inner.stats = stats;
-        inner.stats_rev = inner.stats_rev.wrapping_add(1);
-    }
-
     /// Enqueue a line for the runtime log file (used for wheel/engine traces,
     /// runtime/UI events and `ui:` lifecycle messages).
     ///
@@ -413,7 +311,6 @@ mod tests {
     fn test_shared() -> Arc<Shared> {
         Shared::new(
             AppSettings::default(),
-            DailyStats::new("2026-12-19"),
             None,
             PathBuf::from("."),
             PathBuf::from("."),
@@ -452,86 +349,6 @@ mod tests {
             shared.take_ui_request(),
             Some(UiRequest::ShowSettings)
         ));
-    }
-
-    #[test]
-    fn record_output_key_matches_record_output() {
-        let by_name = test_shared();
-        let by_key = test_shared();
-        let inputs: &[(&str, i32, f64, f64)] = &[
-            ("Chrome.exe", 120, 500.0, 8.4),
-            ("chrome", 60, 300.0, 7.6),
-            ("", 24, 100.0, 4.0),
-            // Zero-unit batches are ignored before stats are touched.
-            ("Feishu", 0, 999.0, 10.0),
-            ("Feishu", -48, 200.0, 16.0),
-        ];
-        for (process, units, velocity, dt) in inputs {
-            let key = smoothscroll_core::settings::canonical_process_key(process);
-            by_name.record_output(process, *units, *velocity, *dt);
-            by_key.record_output_key(&key, *units, *velocity, *dt);
-        }
-        let expected = by_name.stats();
-        let actual = by_key.stats();
-        assert_eq!(actual, expected);
-        assert_eq!(actual.total_scroll_distance_px, 252.0);
-        assert_eq!(actual.app_distances.len(), 3);
-        assert_eq!(actual.app_distances.get("chrome"), Some(&180.0));
-        assert_eq!(actual.app_distances.get("unknown"), Some(&24.0));
-        assert_eq!(actual.app_distances.get("feishu"), Some(&48.0));
-        // round(8.4) + round(7.6) + 4 + 16; the zero-unit batch is skipped.
-        assert_eq!(actual.active_time_ms, 36);
-        assert_eq!(actual.peak_velocity, 500.0);
-    }
-
-    #[test]
-    fn stats_revision_bumps_on_every_mutation() {
-        let shared = test_shared();
-        assert_eq!(shared.stats_rev(), 0);
-        let (rev, stats) = shared.stats_with_rev();
-        assert_eq!(rev, 0);
-        assert_eq!(stats, DailyStats::new("2026-12-19"));
-
-        // Zero-unit batches and zero notches are ignored before stats are
-        // touched, so they must not bump the revision either.
-        shared.record_output_key("chrome", 0, 10.0, 1.0);
-        shared.record_notch(0);
-        assert_eq!(shared.stats_rev(), 0);
-
-        shared.record_output_key("chrome", 120, 500.0, 8.0);
-        assert_eq!(shared.stats_rev(), 1);
-        let (rev, stats) = shared.stats_with_rev();
-        assert_eq!(rev, 1);
-        assert_eq!(stats.total_scroll_distance_px, 120.0);
-
-        shared.record_output("Feishu", -48, 200.0, 16.0);
-        assert_eq!(shared.stats_rev(), 2);
-        shared.record_notch(2);
-        assert_eq!(shared.stats_rev(), 3);
-        assert_eq!(shared.stats().total_notches, 2);
-
-        // Same-day ensure_date is a no-op; a rollover resets and bumps.
-        assert!(!shared.ensure_stats_date("2026-12-19"));
-        assert_eq!(shared.stats_rev(), 3);
-        assert!(shared.ensure_stats_date("2026-12-20"));
-        assert_eq!(shared.stats_rev(), 4);
-        let (rev, stats) = shared.stats_with_rev();
-        assert_eq!(rev, 4);
-        assert_eq!(stats.date, "2026-12-20");
-        assert_eq!(stats.total_scroll_distance_px, 0.0);
-
-        // Direct replacement (UI stats reload) bumps too.
-        let mut replacement = DailyStats::new("2026-12-20");
-        replacement.record_notch(7);
-        shared.replace_stats(replacement.clone());
-        assert_eq!(shared.stats_rev(), 5);
-        let (rev, stats) = shared.stats_with_rev();
-        assert_eq!(rev, 5);
-        assert_eq!(stats, replacement);
-
-        shared.reset_stats();
-        assert_eq!(shared.stats_rev(), 6);
-        assert_eq!(shared.stats().total_notches, 0);
     }
 
     #[test]

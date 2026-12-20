@@ -24,8 +24,6 @@ use super::widgets as w;
 use super::{SmoothApp, ToastKind};
 use crate::shared::Tab;
 
-pub use super::logic::{format_distance, format_duration, format_int};
-
 // Per-tab rendering lives in child modules; the sidebar, shared tab shell and
 // helpers stay here so `ui::tabs::*` paths are unchanged.
 mod about;
@@ -35,7 +33,6 @@ mod behavior;
 mod devices;
 mod game_mode;
 mod scroll;
-mod stats;
 
 impl SmoothApp {
     pub(crate) fn sidebar_ui(&mut self, ui: &mut Ui) {
@@ -100,13 +97,7 @@ impl SmoothApp {
                 .color(p.faint),
         );
         ui.add_space(4.0);
-        for tab in [
-            Tab::Apps,
-            Tab::GameMode,
-            Tab::Behavior,
-            Tab::Stats,
-            Tab::About,
-        ] {
+        for tab in [Tab::Apps, Tab::GameMode, Tab::Behavior, Tab::About] {
             if self.nav_item(ui, tab) {
                 self.tab = tab;
             }
@@ -268,7 +259,6 @@ impl SmoothApp {
                 Tab::Apps => self.tab_apps(ui),
                 Tab::GameMode => self.tab_game_mode(ui),
                 Tab::Behavior => self.tab_behavior(ui),
-                Tab::Stats => self.tab_stats(ui),
                 Tab::About => self.tab_about(ui),
             }
             ui.add_space(28.0);

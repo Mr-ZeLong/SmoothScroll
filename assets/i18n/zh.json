@@ -208,22 +208,6 @@
     "start": "开始使用",
     "skip": "跳过 — 稍后设置"
   },
-  "stats": {
-    "title": "您的统计(仅本地)",
-    "description": "这些数据保留在您的设备上,不会上传任何内容。",
-    "sessions": "会话数",
-    "using_for": "使用时长",
-    "reset": "重置统计",
-    "confirm_reset": "这将清除所有本地存储的统计数据。是否继续?",
-    "today": "今日滚动统计",
-    "distance": "距离",
-    "active_time": "活跃",
-    "notches": "刻度",
-    "top_apps": "常用应用",
-    "peak_velocity": "峰值速度",
-    "profile_switches": "配置切换",
-    "notches_sec": "刻度/秒"
-  },
   "battery": {
     "low_hint": "电量较低。平滑滚动会增加少量 CPU 开销 — 可以考虑暂时关闭。"
   },
@@ -262,11 +246,6 @@
       "label": "游戏模式",
       "title": "游戏模式",
       "description": "为已知游戏自动禁用平滑滚动。"
-    },
-    "stats": {
-      "label": "统计",
-      "title": "滚动统计",
-      "description": "每日滚动分析和按应用细分。"
     }
   },
   "settings": {

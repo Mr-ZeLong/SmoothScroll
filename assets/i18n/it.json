@@ -204,22 +204,6 @@
   "start": "Inizia",
   "skip": "Salta — configurerò più tardi"
  },
- "stats": {
-  "title": "Le tue statistiche (solo locali)",
-  "description": "Questi numeri rimangono sul tuo dispositivo. Nulla viene caricato.",
-  "sessions": "Sessioni",
-  "using_for": "In uso da",
-  "reset": "Reimposta statistiche",
-  "confirm_reset": "Questo cancellerà tutte le statistiche memorizzate localmente. Continuare?",
-  "today": "Statistiche di scorrimento di oggi",
-  "distance": "Distanza",
-  "active_time": "Attivo",
-  "notches": "Scatti",
-  "top_apps": "App principali",
-  "peak_velocity": "Velocità di picco",
-  "profile_switches": "Cambi di profilo",
-  "notches_sec": "scatti/sec"
- },
  "battery": {
   "low_hint": "Batteria scarica. Lo scorrimento fluido aggiunge un piccolo costo CPU — puoi disattivarlo temporaneamente."
  },
@@ -258,11 +242,6 @@
    "label": "Modalità gioco",
    "title": "Modalità gioco",
    "description": "Disattiva automaticamente lo scorrimento fluido per i giochi conosciuti."
-  },
-  "stats": {
-   "label": "Statistiche",
-   "title": "Statistiche di scorrimento",
-   "description": "Analisi giornaliere dello scorrimento e ripartizione per app."
   }
  },
  "settings": {

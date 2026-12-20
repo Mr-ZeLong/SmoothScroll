@@ -65,11 +65,6 @@ impl SmoothApp {
                     self.push_toast(self.t("profiles.deleted"), ToastKind::Ok);
                 }
             }
-            ConfirmAction::ResetStats => {
-                if self.reset_stats_from_ui() {
-                    self.push_toast(self.t("native.stats_reset_done"), ToastKind::Ok);
-                }
-            }
             ConfirmAction::ResetAllSettings => {
                 self.patch(|s| *s = AppSettings::default());
                 self.push_toast(self.t("native.saved"), ToastKind::Ok);

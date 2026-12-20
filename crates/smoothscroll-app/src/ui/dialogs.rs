@@ -250,7 +250,6 @@ impl ExcludedState {
 #[derive(Clone, Debug)]
 pub enum ConfirmAction {
     DeleteProfile(String),
-    ResetStats,
     ResetAllSettings,
     UnlockReset,
     ImportBackup(PathBuf),

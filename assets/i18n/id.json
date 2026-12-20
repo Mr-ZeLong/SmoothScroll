@@ -204,22 +204,6 @@
   "start": "Mulai sekarang",
   "skip": "Lewati — atur nanti"
  },
- "stats": {
-  "title": "Statistik Anda (lokal saja)",
-  "description": "Angka-angka ini tetap di perangkat Anda. Tidak ada yang diunggah.",
-  "sessions": "Sesi",
-  "using_for": "Digunakan selama",
-  "reset": "Reset statistik",
-  "confirm_reset": "Ini akan menghapus semua statistik tersimpan secara lokal. Lanjutkan?",
-  "today": "Statistik Gulir Hari Ini",
-  "distance": "Jarak",
-  "active_time": "Aktif",
-  "notches": "Notch",
-  "top_apps": "Aplikasi Teratas",
-  "peak_velocity": "Kecepatan puncak",
-  "profile_switches": "Pergantian profil",
-  "notches_sec": "notch/detik"
- },
  "battery": {
   "low_hint": "Baterai lemah. Smooth scrolling menambah sedikit beban CPU — pertimbangkan untuk menonaktifkan sementara."
  },
@@ -258,11 +242,6 @@
    "label": "Mode game",
    "title": "Mode game",
    "description": "Nonaktifkan scroll halus secara otomatis untuk game yang dikenal."
-  },
-  "stats": {
-   "label": "Statistik",
-   "title": "Statistik Gulir",
-   "description": "Analitik gulir harian dan rincian per aplikasi."
   }
  },
  "settings": {

@@ -204,22 +204,6 @@
   "start": "Bắt đầu ngay",
   "skip": "Bỏ qua — tôi sẽ thiết lập sau"
  },
- "stats": {
-  "title": "Thống kê của bạn (chỉ trên máy)",
-  "description": "Các số liệu này nằm trên máy của bạn. Không có gì được tải lên.",
-  "sessions": "Số phiên",
-  "using_for": "Đã dùng",
-  "reset": "Đặt lại thống kê",
-  "confirm_reset": "Việc này sẽ xoá toàn bộ thống kê lưu trên máy. Tiếp tục?",
-  "today": "Thống kê cuộn hôm nay",
-  "distance": "Quãng đường",
-  "active_time": "Hoạt động",
-  "notches": "Nấc",
-  "top_apps": "Ứng dụng hàng đầu",
-  "peak_velocity": "Vận tốc đỉnh",
-  "profile_switches": "Lượt đổi hồ sơ",
-  "notches_sec": "nấc/giây"
- },
  "battery": {
   "low_hint": "Pin yếu. Cuộn mượt tiêu tốn một chút CPU — bạn có thể tạm tắt nếu cần."
  },
@@ -258,11 +242,6 @@
    "label": "Chế độ game",
    "title": "Chế độ game",
    "description": "Tự động tắt cuộn mượt cho các game đã biết."
-  },
-  "stats": {
-   "label": "Thống kê",
-   "title": "Thống kê cuộn",
-   "description": "Phân tích cuộn hàng ngày và chi tiết theo ứng dụng."
   }
  },
  "settings": {

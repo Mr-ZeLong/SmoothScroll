@@ -1,29 +1,21 @@
-//! One-shot cleanup of persisted keys that were removed from the schema.
+//! One-shot cleanup of persisted data that is no longer part of the app.
 //!
-//! `touchpad_acceleration_factor` (settings) and `profile_switches` (stats)
-//! have no consumer since 2.0.0. Deserialization tolerates them (settings keeps
-//! unknown fields in `extra`; stats ignores unknown fields), but the files only
-//! lose them on their next normal save. The runtime calls this once at startup
-//! (never from `--ui-only` or a UI child) so old configs are rewritten once,
-//! while genuinely unknown/future fields in `extra` are preserved.
+//! `touchpad_acceleration_factor` has no consumer since 2.0.0 (settings keeps
+//! unknown fields in `extra`, so it would otherwise linger until the next
+//! normal save), and the scroll-statistics feature was removed entirely, so
+//! the retired `stats.json` and `stats-reset.request` files are deleted. The
+//! runtime calls this once at startup (never from `--ui-only` or a UI child);
+//! genuinely unknown/future settings fields in `extra` are preserved.
 
 use std::fs;
 
-use smoothscroll_core::stats::DailyStats;
-
 use super::paths::AppPaths;
 use super::settings_io::{write_file_atomic, LoadedSettings};
-use super::stats::write_stats;
 
-/// Rewrite `settings.json`/`stats.json` if they still contain removed legacy
-/// keys. Returns true when at least one file was rewritten. Skips settings
-/// writes while the file is write-locked (corrupt/newer schema) and is a no-op
-/// when the keys are already gone.
-pub fn drop_legacy_persisted_keys(
-    paths: &AppPaths,
-    loaded: &LoadedSettings,
-    stats: &DailyStats,
-) -> bool {
+/// Remove retired on-disk data. Returns true when anything was rewritten or
+/// deleted. Skips settings writes while the file is write-locked (corrupt/newer
+/// schema); the stats files are removed regardless.
+pub fn drop_legacy_persisted_keys(paths: &AppPaths, loaded: &LoadedSettings) -> bool {
     let mut changed = false;
     if loaded.write_lock.is_none() {
         if let Ok(raw) = fs::read_to_string(&paths.settings) {
@@ -36,8 +28,9 @@ pub fn drop_legacy_persisted_keys(
             }
         }
     }
-    if let Ok(raw) = fs::read_to_string(&paths.stats) {
-        if raw.contains("profile_switches") && write_stats(&paths.stats, stats).is_ok() {
+    for name in ["stats.json", "stats-reset.request"] {
+        let path = paths.config_dir.join(name);
+        if path.is_file() && fs::remove_file(&path).is_ok() {
             changed = true;
         }
     }
@@ -47,7 +40,7 @@ pub fn drop_legacy_persisted_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{load_settings, load_stats};
+    use crate::config::load_settings;
     use std::path::PathBuf;
 
     fn tmp_dir(tag: &str) -> PathBuf {
@@ -59,7 +52,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_persisted_keys_are_dropped_on_migration() {
+    fn legacy_keys_and_stats_files_are_removed_on_migration() {
         let dir = tmp_dir("legacy-migrate");
         let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
         fs::write(
@@ -67,14 +60,12 @@ mod tests {
             r#"{"touchpad_acceleration_factor": 2.0, "some_future_field": 7}"#,
         )
         .unwrap();
-        fs::write(
-            &paths.stats,
-            r#"{"date": "2026-12-19", "total_notches": 3, "profile_switches": 9}"#,
-        )
-        .unwrap();
+        let stats_path = paths.config_dir.join("stats.json");
+        let reset_path = paths.config_dir.join("stats-reset.request");
+        fs::write(&stats_path, r#"{"date": "2026-12-19", "total_notches": 3}"#).unwrap();
+        fs::write(&reset_path, "1797775000000").unwrap();
         let loaded = load_settings(&paths.settings, &paths);
-        let stats = load_stats(&paths.stats, "2026-12-19");
-        assert!(drop_legacy_persisted_keys(&paths, &loaded, &stats));
+        assert!(drop_legacy_persisted_keys(&paths, &loaded));
         let settings_text = fs::read_to_string(&paths.settings).unwrap();
         assert!(
             !settings_text.contains("touchpad_acceleration_factor"),
@@ -84,11 +75,32 @@ mod tests {
             settings_text.contains("some_future_field"),
             "{settings_text}"
         );
-        let stats_text = fs::read_to_string(&paths.stats).unwrap();
-        assert!(!stats_text.contains("profile_switches"), "{stats_text}");
-        assert!(stats_text.contains("\"total_notches\": 3"), "{stats_text}");
+        assert!(!stats_path.exists(), "legacy stats.json should be removed");
+        assert!(
+            !reset_path.exists(),
+            "legacy stats-reset.request should be removed"
+        );
         // Second call is a no-op.
-        assert!(!drop_legacy_persisted_keys(&paths, &loaded, &stats));
+        assert!(!drop_legacy_persisted_keys(&paths, &loaded));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_stats_files_are_removed_even_when_settings_are_write_locked() {
+        let dir = tmp_dir("legacy-locked");
+        let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+        fs::write(&paths.settings, "{not json").unwrap();
+        let started = fs::metadata(&paths.settings).unwrap().modified().unwrap();
+        fs::write(paths.config_dir.join("stats.json"), "{}").unwrap();
+        let loaded = load_settings(&paths.settings, &paths);
+        assert!(loaded.write_lock.is_some());
+        assert!(drop_legacy_persisted_keys(&paths, &loaded));
+        assert!(!paths.config_dir.join("stats.json").exists());
+        assert_eq!(
+            fs::metadata(&paths.settings).unwrap().modified().unwrap(),
+            started,
+            "write-locked settings must not be rewritten"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

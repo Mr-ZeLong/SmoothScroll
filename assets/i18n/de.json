@@ -204,22 +204,6 @@
   "start": "Loslegen",
   "skip": "Überspringen — später konfigurieren"
  },
- "stats": {
-  "title": "Ihre Statistiken (nur lokal)",
-  "description": "Diese Werte bleiben auf Ihrem Gerät. Es wird nichts hochgeladen.",
-  "sessions": "Sitzungen",
-  "using_for": "In Verwendung seit",
-  "reset": "Statistiken zurücksetzen",
-  "confirm_reset": "Dadurch werden alle lokal gespeicherten Statistiken gelöscht. Fortfahren?",
-  "today": "Heutige Scroll-Statistiken",
-  "distance": "Distanz",
-  "active_time": "Aktiv",
-  "notches": "Rastungen",
-  "top_apps": "Top-Apps",
-  "peak_velocity": "Spitzengeschwindigkeit",
-  "profile_switches": "Profilwechsel",
-  "notches_sec": "Rastungen/Sek."
- },
  "battery": {
   "low_hint": "Akku schwach. Sanftes Scrollen kostet etwas CPU — Sie können es vorübergehend deaktivieren."
  },
@@ -258,11 +242,6 @@
    "label": "Spielmodus",
    "title": "Spielmodus",
    "description": "Glattes Scrollen für bekannte Spiele automatisch deaktivieren."
-  },
-  "stats": {
-   "label": "Statistiken",
-   "title": "Scroll-Statistiken",
-   "description": "Tägliche Scroll-Analysen und Aufschlüsselung pro App."
   }
  },
  "settings": {

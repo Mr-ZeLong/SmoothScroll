@@ -1,5 +1,5 @@
-//! UI-child sync: debounced direct saves, runtime→UI file polling, live stats
-//! refresh and the cross-process request/quit paths. Extracted from
+//! UI-child sync: debounced direct saves, runtime→UI file polling and the
+//! cross-process request/quit paths. Extracted from
 //! `ui/mod.rs`; the pure state-machine helpers live in `ui/logic.rs` and are
 //! unit-tested there.
 
@@ -7,15 +7,13 @@ use eframe::egui;
 use smoothscroll_platform as platform;
 use std::time::{Duration, Instant, SystemTime};
 
-use super::logic::{
-    self, normalize_daily_stats, ui_request_label, ClientSaveAction, CLIENT_SAVE_LOCK_TIMEOUT,
-};
+use super::logic::{self, ui_request_label, ClientSaveAction, CLIENT_SAVE_LOCK_TIMEOUT};
 use super::{SmoothApp, ToastKind};
 
 /// Idle fallback repaint interval for the UI child's runtime→UI file poll.
 ///
-/// Runtime-originated changes (settings save/reload, stats save/reset,
-/// `ui-runtime.json` snapshot, forwarded request) signal the named UI wake
+/// Runtime-originated changes (settings save/reload, `ui-runtime.json`
+/// snapshot, forwarded request) signal the named UI wake
 /// event and refresh immediately; this timer only bounds how long a missed
 /// signal can go unnoticed. The 220 ms [`logic::CLIENT_POLL_INTERVAL`] still
 /// gates the actual file checks when frames run for other reasons.
@@ -173,15 +171,15 @@ impl SmoothApp {
         }
         // Idle fallback only: runtime-originated changes arrive through the
         // named UI wake event and request an immediate repaint (`wake_ui`),
-        // including settings/stats save/reload writes. This ~1 s timer bounds
+        // including settings save/reload writes. This ~1 s timer bounds
         // missed-signal latency without waking the idle UI 4–5x/s; the 220 ms
         // check gate below still paces file checks on frames run for any other
         // reason (egui keeps the smallest requested delay).
         ctx.request_repaint_after(CLIENT_IDLE_POLL_INTERVAL);
         let now = Instant::now();
         // The runtime signals the named UI wake event when `ui-runtime.json`
-        // changes, a UI request is forwarded, or runtime-generated settings /
-        // stats writes land; consume that wake here so this frame refreshes the
+        // changes, a UI request is forwarded, or a runtime-generated settings
+        // write lands; consume that wake here so this frame refreshes the
         // files immediately instead of waiting for the 220 ms gate (which
         // remains the fallback when no event arrives).
         let woken = self.shared.take_wake_pending();
@@ -250,54 +248,6 @@ impl SmoothApp {
                     self.shared.log("ui child loaded settings from runtime");
                     ctx.request_repaint();
                 }
-            }
-        }
-
-        // Live stats refresh while the UI is open (runtime saves stats.json
-        // atomically; local reset still shows zero immediately and gets the
-        // runtime's persisted zero on the next poll).
-        let stats_mtime = file_mtime(&paths.stats);
-        if stats_mtime.is_some() && stats_mtime != self.last_stats_mtime {
-            if let Ok(text) = std::fs::read_to_string(&paths.stats) {
-                if let Ok(stats) =
-                    serde_json::from_str::<smoothscroll_core::stats::DailyStats>(&text)
-                {
-                    let today = platform::local_date_string();
-                    let stats = normalize_daily_stats(stats, &today);
-                    self.last_stats_mtime = stats_mtime;
-                    self.shared.replace_stats(stats);
-                    ctx.request_repaint();
-                }
-            }
-        }
-    }
-
-    /// Reset today's stats locally and, in the on-demand UI child, ask the
-    /// runtime (the only `stats.json` writer) to clear and persist them so the
-    /// reset is not overwritten by the runtime's next stats save.
-    pub fn reset_stats_from_ui(&mut self) -> bool {
-        self.shared.reset_stats();
-        if !self.direct_save {
-            return true;
-        }
-        let path = { self.shared.lock().config_dir.join("stats-reset.request") };
-        let now = SmoothApp::now_unix_ms();
-        match crate::config::write_file_atomic(&path, now.to_string().as_bytes()) {
-            Ok(()) => {
-                // Ask the runtime to consume the request right away (it owns
-                // stats.json); the 300 ms file poll is the fallback.
-                platform::signal_main_wake();
-                self.shared.log("ui child requested stats reset");
-                true
-            }
-            Err(err) => {
-                self.shared
-                    .log(&format!("ui child failed to request stats reset: {err}"));
-                self.push_toast(
-                    format!("{}: {err}", self.t("native.save_failed")),
-                    ToastKind::Error,
-                );
-                false
             }
         }
     }

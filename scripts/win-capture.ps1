@@ -41,6 +41,7 @@ using System.Runtime.InteropServices;
 public static class SsCaptureWin {
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder s, int n);
     public static string ForegroundTitle() {
@@ -51,6 +52,10 @@ public static class SsCaptureWin {
 }
 "@
 }
+
+# Match the physical-pixel desktop (the app is PerMonitorV2): without this the
+# crop rect and full-screen bitmap use different DPI spaces at 175% scaling.
+[void][SsCaptureWin]::SetProcessDpiAwarenessContext([IntPtr]::new(-4))
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds

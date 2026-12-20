@@ -771,7 +771,10 @@ way; old install was never modified):
 **UI screenshots** (`docs/screenshots/`, captured at 175 % scaling with the
 real migrated v1.41 config in Chinese, plus fresh-install onboarding in
 English): Scroll (no quick-start presets), Engine V3 card, A/B comparison, Apps,
-tray panel, 2-step onboarding.
+tray panel, 2-step onboarding. Refreshed from the 2.1.0 build (seven-tab
+sidebar without Stats, `Native Rust · Single exe` / `原生 Rust · 单文件`
+badge, v2.1.0 footer); `scripts/win-capture.ps1` now sets PerMonitorV2 DPI
+awareness so the crop rect matches the physical desktop.
 
 **Not exercised live (code reviewed/unit-tested only):** write-lock banner
 unlock/reset clicks, backup export/import via UI clicks, profile save/delete

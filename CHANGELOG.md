@@ -21,6 +21,12 @@ scroll-statistics removal; 2.1.0 is the first release whose binary, About page,
   `Mr-ZeLong/SmoothScroll` links, UIPI-aware hook liveness, and removal of the
   scroll-statistics feature (Stats tab, `stats.json`/reset IPC, `DailyStats`,
   locale strings and legacy-file cleanup).
+- README screenshots refreshed from the 2.1.0 build (seven-tab sidebar without
+  Stats, new badge/subtitle/footer, v2.1.0 version), replacing the old
+  `No WebView2`/2.0.0 images.
+- `scripts/win-capture.ps1` sets PerMonitorV2 DPI awareness before capturing,
+  so the window crop rect and full-screen bitmap share the physical-pixel
+  space at 175% scaling.
 
 ### Verification
 - `cargo fmt --all -- --check` and `cargo check --workspace --all-targets

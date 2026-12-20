@@ -37,10 +37,10 @@ telemetry. Earlier entries (1.36.0 and below) are the upstream Tauri history.
   `scripts/uninstall.ps1` (backup-first, `-WhatIf`), `scripts/run-on-windows.sh`
   scratch deploy/report harness, `scripts/win-capture.ps1`.
 - Local verification baseline (`cargo fmt --check`, core 101 tests + 174
-  vectors + clippy, platform 24 tests (9 pure also on Linux), app 118 tests,
+  vectors + clippy, platform 24 tests (9 pure also on Linux), app 119 tests,
   54-check platform probe)
   and a `v2.0.0` tag (pushed to origin) plus a GitHub Release carrying only
-  the portable `smoothscroll-native.exe` (SHA-256 `efedfb77…b9d236c`). Builds
+  the portable `smoothscroll-native.exe` (SHA-256 `57a4f2a8…b6599d7e`). Builds
   and releases are produced locally.
 - Windows PE resources via `crates/smoothscroll-app/build.rs` (windres for
   GNU, auto-detected `rc.exe` for MSVC): multi-size app icon (`app.ico`,
@@ -82,6 +82,10 @@ telemetry. Earlier entries (1.36.0 and below) are the upstream Tauri history.
 ### Changed
 - Default feel is the single Xiaomi-tuned Physics profile; WeChat uses the
   default Physics feel (the native pass-through experiment was reverted).
+- User-facing copy describes the native Rust build directly: the About / tray
+  badge reads `Native Rust · Single exe` / `原生 Rust · 单文件`, the About body
+  describes the native runtime, the Releases button opens this repository, and
+  `--version` prints `SmoothScroll 2.0.0 (native Rust)`.
 - Effective MSRV is 1.95 (eframe/egui 0.38.1); release profile is fat LTO +
   unwind so `catch_unwind` FFI guards remain effective.
 - Runtime main loop blocks on a wake event with computed deadlines: idle
@@ -122,7 +126,12 @@ telemetry. Earlier entries (1.36.0 and below) are the upstream Tauri history.
   reinstalling, and nothing is injected while idle. The diagnostic
   `probe_mouse_hook_alive` (probe/test only; no longer called by the runtime)
   now injects a hook-swallowed same-position marker move and emits no wheel.
-
+- Hook-liveness detection now pauses when the foreground window is elevated
+  (UIPI keeps `WH_MOUSE_LL` from receiving input aimed at a higher-integrity
+  window while Raw Input and the cursor still move) or its integrity is
+  unknown (secure desktop/transition), eliminating false reinstall logs while
+  Task Manager / elevated windows have focus. `RawHookTracker` re-baselines
+  while paused; +1 test (app 119).
 ### Removed
 - Legacy Tauri app/WebView2 data, registry keys, old `softscroll.*` logs and
   `E:\SmoothScrollTest` scratch dirs (backups under

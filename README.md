@@ -68,7 +68,7 @@ scripts/build-windows.sh   # -> target/.../smoothscroll-app.exe + dist/smoothscr
 
 env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked   # 101 tests + 174 oracle vectors
 cargo test -p smoothscroll-platform --lib --locked                  # 24 tests
-cargo test -p smoothscroll-app --locked                             # 118 tests
+cargo test -p smoothscroll-app --locked                             # 119 tests
 cargo build --release -p smoothscroll-probe                         # platform_probe: 54 self-checks
 ```
 

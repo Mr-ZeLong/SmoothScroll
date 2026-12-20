@@ -465,7 +465,7 @@ source scripts/windows-env.sh
 scripts/build-windows.sh             # release -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256)
 env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 101 unit tests + 174 vectors, Linux host
 cargo test -p smoothscroll-platform --lib   # 24 platform tests (Windows; 9 pure also run on Linux host)
-cargo test -p smoothscroll-app       # 118 app unit tests (Windows)
+cargo test -p smoothscroll-app       # 119 app unit tests (Windows)
 cargo build --release -p smoothscroll-probe  # -> target/x86_64-pc-windows-gnu/release/platform_probe.exe
 # deploy/run helper (copies to E:\SmoothScrollTest\<name>, screenshots, memory, stops exact PID):
 scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe --keep
@@ -578,7 +578,7 @@ signal/wait/timeout, main-wake install/signal). Platform modules
 `text`/`classify`/`device_key` are always compiled; `apps.rs` split into
 `apps/{mod,window_process,monitor,uwp,running_apps}`; unused platform
 `serde`/`serde_json` deps removed.
-**App unit tests — 118/118 pass** on Windows: settings load/save/merge/lock
+**App unit tests — 119/119 pass** on Windows: settings load/save/merge/lock
 (including short-timeout WouldBlock), poll two-tick corrupt handling,
 write-lock/migration, i18n, runtime PID helpers, plus 35 UI logic tests
 (tray placement, theme, accelerator keys, formatting, sync state machine,
@@ -587,9 +587,10 @@ methods moved to `ui/sync.rs`. Batch-4 additions: 10 i18n flatten/equivalence
 tests, 10 runtime/config/wake tests (idle/UI wait deadlines, dirty retry,
 named separate wake channels, stats load/write, wake names), settings
 `Arc<AppSettings>` cache, flattened i18n maps, `--version` side-effect test,
-`ui/dialogs/` split into per-dialog modules; one runtime test covers the
+`ui/dialogs/` split into per-dialog modules; tests cover the
 Raw-Input-vs-hook liveness tracker (idle, coordinated input, ordering race,
-single missed physical event, raw-only ticks, hook-only injected activity).
+single missed physical event, raw-only ticks, hook-only injected activity) and
+the UIPI/unknown-foreground pause (`hook_liveness_paused`).
 Event-wake live smoke: idle CPU
 0 s over 8 s; second launch → UI child spawned 165 ms; forwarded request
 applied 136 ms; close removed `ui-*.json`, runtime stayed alive.
@@ -688,15 +689,30 @@ desktop coordinates so the cursor stays on the same pixel on single- and
 multi-monitor layouts; `mouse_hook_proc` swallows the injected marker
 `WM_MOUSEMOVE` before any window sees it while still counting the callback.
 No wheel is emitted. Verification: platform **24 Windows tests** (+1
-coordinate round-trip) / 9 host-pure; app **118/118** both thread modes
+coordinate round-trip) / 9 host-pure; app **119/119** both thread modes
 (+1 tracker test); full probe **54/54**, pacer **5/5**; idle listener saw
 **0 wheel events over 45 s** (old build: `+1`/`-1` at 5 s and every ~30 s);
 `GetLastInputInfo` idle time advanced monotonically ~5 s per 5 s sample over
 45 s instead of resetting at the probe; runtime stayed alive with no
 reinstall/slow-callback logs. Release **9,725,440 B**, SHA-256
-`efedfb77bafec5d74809ee1fe527546d694e22134092c8c3ea432f011b9d236c`,
-deployed to `E:\SmoothScrollRust\smoothscroll-native.exe`, PID **21052**;
+`57a4f2a84d6f3e4192f729ae13911f24f75dd0e69752ec0b4683ffb8b6599d7e`,
+deployed to `E:\SmoothScrollRust\smoothscroll-native.exe`, PID **31860**;
 see audit §16.
+
+2.0.0 re-release (2026-12-20, same tag): user-facing copy now names the native
+Rust build directly — About/tray badge `Native Rust · Single exe` /
+`原生 Rust · 单文件`, About body describes the native runtime, `--version`
+prints `SmoothScroll 2.0.0 (native Rust)`, the Releases button and locale
+`homepage_url` values point to `Mr-ZeLong/SmoothScroll`, and the credits line
+no longer uses "rewrite / not affiliated" wording. Hook-liveness detection
+also pauses for an elevated or unresolved foreground window: UIPI keeps
+`WH_MOUSE_LL` from receiving input aimed at a higher-integrity window while
+Raw Input and the cursor still move, which had produced false
+"physical mouse input observed but hook_event_count stayed ..." reinstalls
+around elevated windows. `hook_liveness_paused` + re-baselining; +1 test
+(app 119). Release **9,725,440 B**, SHA-256
+`57a4f2a84d6f3e4192f729ae13911f24f75dd0e69752ec0b4683ffb8b6599d7e`,
+PID **31860**.
 
 The app crate has no `windows` dependency or raw Win32 FFI: settings lock,
 `process_alive`, `allow_any_foreground` and window activation call the

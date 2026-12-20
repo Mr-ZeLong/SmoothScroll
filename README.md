@@ -1,10 +1,10 @@
 # SmoothScroll
 
-Native Rust smooth-scrolling for Windows 10/11 (x64). A single portable `.exe`:
-no WebView2/Tauri, no installer, no telemetry.
+Native Rust smooth-scrolling for Windows 10/11 (x64), packaged as a single
+portable `.exe` with zero telemetry.
 
-> 中文简介：纯 Rust 重写的 Windows 平滑滚动工具（Windows 10/11 x64），单文件 exe，
-> 无 WebView2/Tauri、无遥测。托盘常驻约 12 MB，设置窗口按需启动、关闭即退出；
+> 中文简介：纯 Rust 实现的 Windows 平滑滚动工具（Windows 10/11 x64），单文件 exe、
+> 零遥测。托盘常驻约 12 MB，设置窗口按需启动、关闭即退出；
 > 兼容已有配置并自动迁移。
 
 ## Features
@@ -39,7 +39,7 @@ no WebView2/Tauri, no installer, no telemetry.
 
 Download the single portable `smoothscroll-native.exe` from
 [GitHub Releases](https://github.com/Mr-ZeLong/SmoothScroll/releases/tag/v2.0.0).
-Windows 10/11 x64 only; no installer, UAC prompt or admin rights are needed.
+Windows 10/11 x64 only; download and run it with standard user rights.
 
 1. Run the exe — it starts in the tray. Open settings/tray panel from the tray
    icon or the default hotkey `Ctrl+Alt+S`.
@@ -47,7 +47,7 @@ Windows 10/11 x64 only; no installer, UAC prompt or admin rights are needed.
    `--config-dir <dir>` runs with a scratch config and never touches autostart.
    With the default config, `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SmoothScroll`
    is reconciled to the current exe path.
-3. Upgrade: exit from the tray and replace the exe (no auto-updater).
+3. Upgrade: exit from the tray and replace the exe.
    Uninstall: `pwsh -NoProfile -File scripts\uninstall.ps1 -WhatIf`, then run
    without `-WhatIf` (optional `-RemoveBinary`, `-KeepConfig`, `-KeepAutostart`).
 
@@ -72,9 +72,10 @@ cargo test -p smoothscroll-app --locked                             # 118 tests
 cargo build --release -p smoothscroll-probe                         # platform_probe: 54 self-checks
 ```
 
-No GitHub CI is used. The tree is `cargo fmt`-clean and `smoothscroll-core`
-passes `clippy -D warnings`. MSRV is 1.95 (eframe/egui 0.38.1); the bundled
-toolchain is pinned to 1.100.1. Rebuilds are reproducible (identical hashes).
+Builds and releases are produced locally. The tree is `cargo fmt`-clean and
+`smoothscroll-core` passes `clippy -D warnings`. MSRV is 1.95 (eframe/egui
+0.38.1); the bundled toolchain is pinned to 1.100.1. Rebuilds are reproducible
+(identical hashes).
 
 ## Documentation
 

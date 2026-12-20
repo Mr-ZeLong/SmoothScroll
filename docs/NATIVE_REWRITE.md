@@ -1,10 +1,10 @@
-# SmoothScroll Native — Rust rewrite (v2.0.0)
+# SmoothScroll Native — Rust implementation (v2.0.0)
 
-A Windows-only, WebView2-free rewrite of SmoothScroll. The Tauri/WebView2
-shell and its JS frontend are replaced by a native Rust runtime (Win32 mouse
-hook, `SendInput` wheel emission, tray icon, global hotkey, high-resolution /
-compositor pacer) and an `egui`/`eframe` desktop UI, while keeping the v1.41
-configuration format and the Engine V3 motion engine.
+A native Rust implementation of SmoothScroll for Windows: a tray runtime built
+on a Win32 low-level mouse hook, `SendInput` wheel emission, tray icon, global
+hotkey and a high-resolution / compositor pacer, plus an on-demand
+`egui`/`eframe` settings UI. It keeps the v1.41 configuration format and the
+Engine V3 motion engine.
 
 This document covers architecture, feature coverage, motion-engine fidelity,
 configuration compatibility, measured memory, end-to-end verification and
@@ -14,16 +14,17 @@ known limitations.
 
 ## 1. Why the architecture looks like this
 
-The stated motivation was memory: the installed v1.41 Tauri build keeps a
-WebView2 family alive permanently.
+The design targets a small resident footprint: the tray runtime stays around
+12 MB working set / 2.3 MB private, and the UI runs in a child process only
+while a window is open.
 
-| | Main process | WebView2 family | Total resident |
-|---|---:|---:|---:|
-| Installed v1.41 (Tauri + WebView2) | 38.7 MB WS | ~77 MB WS | **~116 MB WS always** |
-| Native runtime, tray-only (no window ever created) | 11.7–12.1 MB WS / 2.3 MB private | none | **~12 MB WS** |
-| Native runtime while settings window is open | 11.9 MB WS | UI child ~103 MB WS / 64 MB private | ~115 MB only while open |
-| Native runtime while tray panel is open | 11.9 MB WS | UI child ~78 MB WS | ~90 MB only while open |
-| After closing settings / tray panel | 11.9 MB WS / 2.3 MB private | child process exited | **~12 MB WS** |
+| Configuration | Resident memory |
+|---|---:|
+| Previous v1.41 build (Tauri + WebView2) | **~116 MB WS always** (38.7 MB main + ~77 MB WebView2 family) |
+| Native runtime, tray-only | 11.7–12.1 MB WS / 2.3 MB private |
+| Native runtime while settings window is open | 11.9 MB WS + UI child ~103 MB WS / 64 MB private |
+| Native runtime while tray panel is open | 11.9 MB WS + UI child ~78 MB WS |
+| After closing settings / tray panel | 11.9 MB WS / 2.3 MB private; UI child exited |
 
 Measured on Windows 11, 3840×2160 @ 175 % scaling, `Get-Process`
 `WorkingSet64` / `PrivateMemorySize64` (see §8 for the exact test runs).

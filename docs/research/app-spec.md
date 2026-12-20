@@ -3,15 +3,14 @@
 Status: research draft for the rewrite team · scope: Windows 10/11 personal use · app version **1.41.0** (bundled changelog; schema version **3**).
 Author: `spec-analyst2` (builds on the crashed agent's `.research/` artifacts; no re-extraction of WASM engine math — see the engine research for formulas).
 
-> **Native rewrite note (2026-12-19):** this document remains the historical
+> **Native build note (2026-12-19):** this document remains the historical
 > v1.41 reference. The native build has since removed the preset grid, the
 > profile preset picker, and the preset-based onboarding branches in favour of
 > one built-in default feel (`144 px / 260 ms / Physics / Fine / accel 4`);
 > old preset configs and the first Legacy-based default are migrated once. The
-> upstream Tauri web landing page (`landing/`) was also removed from this fork
-> — this project is only the desktop tool; `landing/...` paths cited below are
-> historical research sources from the original author's site, not files or a
-> deploy target in this repository. See
+> old Tauri web landing page (`landing/`) is gone; this repository contains the
+> desktop app only, and `landing/...` paths cited below are historical research
+> sources, not files or deploy targets here. See
 > [xiaomi-feel.md](xiaomi-feel.md) for the new default and its rationale.
 
 This document specifies **what the product does and what the UI must offer**, with exact labels (en + zh), settings schema, routing precedence, backend command surface, and an acceptance checklist. Engine math (easing/physics/pacing formulas) is out of scope; where the UI implies an engine contract it is marked as such.

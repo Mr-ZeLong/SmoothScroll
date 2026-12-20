@@ -9,9 +9,9 @@ Versioning: [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 
 ## [2.0.0] - 2026-12-20
 
-Native Rust rewrite of the Windows app: no WebView2/Tauri, no permanent
-background browser family. Earlier entries (1.36.0 and below) are the upstream
-Tauri history.
+Native Rust implementation of the Windows app: a native tray runtime and an
+on-demand egui settings UI, packaged as a single portable executable with zero
+telemetry. Earlier entries (1.36.0 and below) are the upstream Tauri history.
 
 ### Added
 - Tray runtime + on-demand egui/glow settings UI child process (same exe,
@@ -40,8 +40,8 @@ Tauri history.
   vectors + clippy, platform 24 tests (9 pure also on Linux), app 118 tests,
   54-check platform probe)
   and a `v2.0.0` tag (pushed to origin) plus a GitHub Release carrying only
-  the portable `smoothscroll-native.exe` (SHA-256 `efedfb77…b9d236c`). No
-  GitHub CI / release automation is used.
+  the portable `smoothscroll-native.exe` (SHA-256 `efedfb77…b9d236c`). Builds
+  and releases are produced locally.
 - Windows PE resources via `crates/smoothscroll-app/build.rs` (windres for
   GNU, auto-detected `rc.exe` for MSVC): multi-size app icon (`app.ico`,
   generated from the RGBA assets by `scripts/gen-app-ico.py`), VERSIONINFO

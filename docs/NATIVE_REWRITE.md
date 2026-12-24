@@ -1,4 +1,4 @@
-# SmoothScroll Native — Rust implementation (v2.1.0)
+# SmoothScroll Native — Rust implementation (v2.1.1)
 
 A native Rust implementation of SmoothScroll for Windows: a tray runtime built
 on a Win32 low-level mouse hook, `SendInput` wheel emission, tray icon, global
@@ -251,7 +251,7 @@ All eight settings tabs from the v1.41 UI are implemented:
   picker (14 locales), modifier passthrough (Ctrl/Alt/clear inertia), quick
   scroll modifier + multiplier, precise scroll multiplier, backup/restore,
   re-run onboarding, reset all settings.
-* **About** — app identity, native badges, version 2.1.0, description, releases
+* **About** — app identity, native badges, version 2.1.1, description, releases
   page, logs folder, backup/restore, "what's new", runtime status (hotkey, hook,
   pacer, profile, OS reduce motion), credits, re-run onboarding, reset.
 * **Tray panel** — current app name + app profile selector + smoothing status,
@@ -486,7 +486,7 @@ pinned to 1.100.1 and the effective MSRV is 1.95 (eframe/egui 0.38.1).
 
 `crates/smoothscroll-app/build.rs` embeds the PE resources: `app.ico`
 (32/64/128 px, generated from the RGBA assets by `scripts/gen-app-ico.py`),
-VERSIONINFO (2.1.0) and the manifest (`asInvoker`, PerMonitorV2,
+VERSIONINFO (2.1.1) and the manifest (`asInvoker`, PerMonitorV2,
 `longPathAware`, supportedOS 7–11). It uses `windres` for the GNU cross build
 (wrapping the available `gcc-posix` with `-E -x c` as its preprocessor) and
 auto-detects `rc.exe` from the Windows SDK for MSVC; if neither is available
@@ -759,6 +759,15 @@ refreshed for the cleaned toolchain. Release build **9,649,664 B**, SHA-256
 redeployed to `E:\SmoothScrollRust\smoothscroll-native.exe`, PID **7464**;
 `--version` → `SmoothScroll 2.1.0 (native Rust)`; the GitHub `v2.1.0` release
 asset was replaced and its tag moved to include this fix.
+
+Version-stamped release 2.1.1 (2026-12-24): same fixes as the re-issued
+`v2.1.0` tag, now with the workspace/app version bumped to **2.1.1** (Cargo
+workspace, `Cargo.lock`, About page, `--version`, Windows VERSIONINFO, README
+release link). Release build **9,649,664 B**, SHA-256
+`39a2fc45ede16aa9a46d4b85961c07ca2affe0bd05f30dfca7a4b0db4133891c`;
+deployed to `E:\SmoothScrollRust\smoothscroll-native.exe`, PID **33104**;
+`--version` → `SmoothScroll 2.1.1 (native Rust)`; `v2.1.0` remains the previous
+release.
 
 The app crate has no `windows` dependency or raw Win32 FFI: settings lock,
 `process_alive`, `allow_any_foreground` and window activation call the

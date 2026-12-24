@@ -7,6 +7,35 @@ Versioning: [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-24
+
+Version-stamped release of the 2026-12-24 fixes: the binary, About page,
+`--version` output and Windows VERSIONINFO now report `2.1.1`. The re-issued
+`v2.1.0` tag already carried the same font/tooling fixes under version `2.1.0`;
+`v2.1.0` remains the previous release.
+
+### Changed
+- Workspace/app version bumped `2.1.0` → `2.1.1` (Cargo workspace, `Cargo.lock`,
+  About page, `--version`, Windows VERSIONINFO, README release link).
+- Includes the re-issued `v2.1.0` content: Noto Sans SC Regular/Bold subsets
+  cover `占` (U+5360) / `闲` (U+95F2) (`check-font-coverage.py` 0 missing;
+  1,458 unique non-ASCII codepoints; 2,965 glyphs / 1,599 cmap codepoints per
+  subset), bundled toolchain `rustfmt`/`clippy` with fixed component detection,
+  and refreshed toolchain/deploy docs.
+
+### Verification
+- Release build **9,649,664 B**, SHA-256
+  `39a2fc45ede16aa9a46d4b85961c07ca2affe0bd05f30dfca7a4b0db4133891c`,
+  deployed to `E:\SmoothScrollRust\smoothscroll-native.exe` (PID **33104**);
+  `--version` → `SmoothScroll 2.1.1 (native Rust)`; Windows `FileVersion` /
+  `ProductVersion` `2.1.1`; live startup log shows schema=3 loaded, mouse hook
+  installed, pacer start and hotkey `Ctrl+Alt+S`; no panic log; deployed exe
+  embeds the updated Noto Sans SC Regular/Bold subsets.
+  `cargo fmt --all -- --check` and core clippy (`-D warnings`) are clean; font
+  coverage passes; `cargo check -p smoothscroll-app --offline --locked` is clean.
+  The previous 2.1.0 re-issue build (SHA-256 `ab661c0a…0585c8`) was backed up at
+  `E:\SmoothScrollTest\smoothscroll-native-v2.1.0-reissue-before-2.1.1.exe`.
+
 ## [2.1.0] - 2026-12-20
 
 **Re-issued 2026-12-24 (same tag `v2.1.0`):** the bundled Noto Sans SC

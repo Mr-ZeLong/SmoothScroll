@@ -8,7 +8,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use smoothscroll_core::settings::AppSettings;
 use smoothscroll_platform::AppTarget;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -93,37 +93,141 @@ impl RuntimeFile {
     }
 }
 
+/// Atomically claim a one-shot JSON request file: rename it to a unique
+/// per-process processing name (atomic on NTFS), then read and remove the
+/// claimed copy. A newer request written to the original path after the rename
+/// is left untouched for the next poll. Filesystems without rename support
+/// fall back to read-then-remove.
+fn claim_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let processing = processing_path(path);
+    match std::fs::rename(path, &processing) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            let text = std::fs::read_to_string(path).ok()?;
+            let _ = std::fs::remove_file(path);
+            return serde_json::from_str(&text).ok();
+        }
+    }
+    let parsed = std::fs::read_to_string(&processing)
+        .ok()
+        .and_then(|text| serde_json::from_str::<T>(&text).ok());
+    let _ = std::fs::remove_file(&processing);
+    parsed
+}
+
+fn processing_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("request");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    path.with_file_name(format!("{name}.processing-{}-{nonce}", std::process::id()))
+}
+
 /// Cross-process request written by the tray runtime when the UI child is
 /// already open (second launch, tray double-click or right-click). The child
 /// polls `ui-request.json` and feeds the request back into `Shared::request_ui`
 /// so the existing window can switch/focus instead of the request being dropped.
+///
+/// Optional [`UiLaunchOptions`] (forwarded from a second launch: `--tab`,
+/// `--scroll`, `--topmost`, `--no-auto-close`) are omitted when default, so the
+/// legacy JSON shapes (`{"kind":"settings"}`, `{"kind":"tray",...}`) remain
+/// byte-compatible for older readers and old request files still decode.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UiRequestFile {
-    Settings,
+    Settings {
+        #[serde(default, skip_serializing_if = "UiLaunchOptions::is_default")]
+        options: UiLaunchOptions,
+    },
     Tray {
         cursor: (i32, i32),
         work: (i32, i32, i32, i32),
         dpi: u32,
+        #[serde(default, skip_serializing_if = "UiLaunchOptions::is_default")]
+        options: UiLaunchOptions,
     },
 }
 
-impl UiRequestFile {
-    pub fn from_request(request: &UiRequest) -> Self {
-        match request {
-            UiRequest::ShowSettings => Self::Settings,
-            UiRequest::ShowTray { cursor, work, dpi } => Self::Tray {
-                cursor: *cursor,
-                work: *work,
-                dpi: *dpi,
-            },
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Optional launch/navigation flags carried by a UI request or a second-launch
+/// request. Every field defaults to "absent/off", so a request without options
+/// serializes exactly like the legacy request shape.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiLaunchOptions {
+    /// Settings tab id (`scroll`, `advanced`, `apps`, `devices`,
+    /// `game_mode`/`gamemode`, `behavior`, `about`); absent/unknown = current.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
+    /// Initial scroll offset for the settings content (absent/<= 0 = default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scroll: Option<f32>,
+    /// Keep the window topmost (validation/screenshot aid).
+    #[serde(skip_serializing_if = "is_false")]
+    pub topmost: bool,
+    /// Do not auto-close the tray panel on focus loss (validation aid).
+    #[serde(skip_serializing_if = "is_false")]
+    pub no_auto_close: bool,
+}
+
+impl UiLaunchOptions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One-shot request written by a second launch (when the single-instance mutex
+/// is held) and consumed by the running runtime on its next loop iteration.
+///
+/// The old second-launch path only posted the tray "show settings" message and
+/// dropped `--tab`/`--tray-panel`/`--topmost`/`--no-auto-close`/`--scroll`;
+/// this file carries them to the runtime, which then either forwards them to a
+/// live UI child (`ui-request.json`) or spawns the child with the matching
+/// args. The runtime removes stale copies at startup and always consumes the
+/// file in its main loop, so forwarding works even when the tray host / cookie
+/// is unavailable (the second launch also signals the main wake event when it
+/// can).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecondInstanceRequest {
+    /// Second launch asked for the tray quick panel instead of settings.
+    #[serde(skip_serializing_if = "is_false")]
+    pub tray_panel: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scroll: Option<f32>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub topmost: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub no_auto_close: bool,
+}
+
+impl SecondInstanceRequest {
+    pub fn from_options(tray_panel: bool, options: &UiLaunchOptions) -> Self {
+        Self {
+            tray_panel,
+            tab: options.tab.clone(),
+            scroll: options.scroll,
+            topmost: options.topmost,
+            no_auto_close: options.no_auto_close,
         }
     }
 
-    pub fn into_request(self) -> UiRequest {
-        match self {
-            Self::Settings => UiRequest::ShowSettings,
-            Self::Tray { cursor, work, dpi } => UiRequest::ShowTray { cursor, work, dpi },
+    pub fn options(&self) -> UiLaunchOptions {
+        UiLaunchOptions {
+            tab: self.tab.clone(),
+            scroll: self.scroll,
+            topmost: self.topmost,
+            no_auto_close: self.no_auto_close,
         }
     }
 
@@ -134,9 +238,83 @@ impl UiRequestFile {
         crate::config::write_file_atomic(path, json.as_bytes()).is_ok()
     }
 
+    /// Read without consuming (tests/diagnostics); production uses [`Self::claim`].
+    #[allow(dead_code)]
     pub fn read(path: &std::path::Path) -> Option<Self> {
         let text = std::fs::read_to_string(path).ok()?;
         serde_json::from_str(&text).ok()
+    }
+
+    /// Atomically claim and consume a pending second-launch request (see
+    /// [`claim_json_file`]): a second launch writing a new request between the
+    /// runtime's read and delete can no longer be lost.
+    pub fn claim(path: &Path) -> Option<Self> {
+        claim_json_file(path)
+    }
+}
+
+impl UiRequestFile {
+    /// Request with default (absent) launch options: the legacy behaviour.
+    /// Production forwarding uses [`Self::from_request_with_options`]; this
+    /// convenience form is kept for tests / compatibility callers.
+    #[allow(dead_code)]
+    pub fn from_request(request: &UiRequest) -> Self {
+        Self::from_request_with_options(request, &UiLaunchOptions::default())
+    }
+
+    pub fn from_request_with_options(request: &UiRequest, options: &UiLaunchOptions) -> Self {
+        match request {
+            UiRequest::ShowSettings => Self::Settings {
+                options: options.clone(),
+            },
+            UiRequest::ShowTray { cursor, work, dpi } => Self::Tray {
+                cursor: *cursor,
+                work: *work,
+                dpi: *dpi,
+                options: options.clone(),
+            },
+        }
+    }
+
+    /// Request action only, discarding launch options (tests / compatibility
+    /// callers; production code uses [`Self::into_parts`]).
+    #[allow(dead_code)]
+    pub fn into_request(self) -> UiRequest {
+        self.into_parts().0
+    }
+
+    /// Split the request into the UI action and its optional launch options.
+    pub fn into_parts(self) -> (UiRequest, UiLaunchOptions) {
+        match self {
+            Self::Settings { options } => (UiRequest::ShowSettings, options),
+            Self::Tray {
+                cursor,
+                work,
+                dpi,
+                options,
+            } => (UiRequest::ShowTray { cursor, work, dpi }, options),
+        }
+    }
+
+    pub fn write(&self, path: &std::path::Path) -> bool {
+        let Ok(json) = serde_json::to_string(self) else {
+            return false;
+        };
+        crate::config::write_file_atomic(path, json.as_bytes()).is_ok()
+    }
+
+    /// Read without consuming (tests/diagnostics); production uses [`Self::claim`].
+    #[allow(dead_code)]
+    pub fn read(path: &std::path::Path) -> Option<Self> {
+        let text = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    /// Atomically claim and consume a pending forwarded request (see
+    /// [`claim_json_file`]). A request written between the child's read and
+    /// delete is no longer lost; the new file stays for the next poll.
+    pub fn claim(path: &Path) -> Option<Self> {
+        claim_json_file(path)
     }
 }
 
@@ -298,9 +476,8 @@ impl Shared {
     /// lines are on disk before the process ends.
     pub fn log(&self, msg: &str) {
         let path = self.lock().log_file.clone();
-        let tick = smoothscroll_platform::monotonic_ms();
-        let line = format!("[{tick}] {msg}\n");
-        crate::config::log_async(&path, &line);
+        // Same unified `[unix-ms]` timestamp base/format as `AppPaths::log`.
+        crate::config::log_async(&path, &crate::config::log_line(msg));
     }
 }
 
@@ -375,5 +552,190 @@ mod tests {
         let mut changed = rf.clone();
         changed.os_reduce_motion = true;
         assert_ne!(rf, changed);
+    }
+
+    #[test]
+    fn ui_request_file_keeps_legacy_json_shape_when_options_are_default() {
+        let settings = UiRequestFile::from_request(&UiRequest::ShowSettings);
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap(),
+            serde_json::json!({ "kind": "settings" })
+        );
+        let tray = UiRequestFile::from_request(&UiRequest::ShowTray {
+            cursor: (11, 22),
+            work: (1, 2, 3, 4),
+            dpi: 144,
+        });
+        let value = serde_json::to_value(&tray).unwrap();
+        assert_eq!(value["kind"], "tray");
+        assert_eq!(value["cursor"], serde_json::json!([11, 22]));
+        assert!(
+            value.get("options").is_none(),
+            "default options must be omitted: {value}"
+        );
+        // Legacy request JSON (written by older builds / before options) decodes.
+        let legacy: UiRequestFile = serde_json::from_str(r#"{"kind":"settings"}"#).unwrap();
+        assert!(matches!(legacy.into_request(), UiRequest::ShowSettings));
+        let legacy_tray: UiRequestFile =
+            serde_json::from_str(r#"{"kind":"tray","cursor":[1,2],"work":[3,4,5,6],"dpi":96}"#)
+                .unwrap();
+        assert!(matches!(
+            legacy_tray.into_request(),
+            UiRequest::ShowTray { .. }
+        ));
+    }
+
+    #[test]
+    fn ui_request_file_round_trips_launch_options() {
+        let options = UiLaunchOptions {
+            tab: Some("apps".to_owned()),
+            scroll: Some(420.0),
+            topmost: true,
+            no_auto_close: true,
+        };
+        let file = UiRequestFile::from_request_with_options(&UiRequest::ShowSettings, &options);
+        let json = serde_json::to_string(&file).unwrap();
+        let back: UiRequestFile = serde_json::from_str(&json).unwrap();
+        let (request, got) = back.into_parts();
+        assert!(matches!(request, UiRequest::ShowSettings));
+        assert_eq!(got, options);
+
+        // Tray request also carries options.
+        let tray_opts = UiLaunchOptions {
+            topmost: true,
+            ..UiLaunchOptions::default()
+        };
+        let tray = UiRequestFile::from_request_with_options(
+            &UiRequest::ShowTray {
+                cursor: (5, 6),
+                work: (0, 0, 100, 100),
+                dpi: 96,
+            },
+            &tray_opts,
+        );
+        let back: UiRequestFile =
+            serde_json::from_str(&serde_json::to_string(&tray).unwrap()).unwrap();
+        let (request, got) = back.into_parts();
+        assert!(matches!(request, UiRequest::ShowTray { .. }));
+        assert_eq!(got, tray_opts);
+    }
+
+    #[test]
+    fn ui_request_claim_is_atomic_and_preserves_a_newer_request() {
+        let dir =
+            std::env::temp_dir().join(format!("smoothscroll-claim-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ui-request.json");
+        let first = UiRequestFile::from_request_with_options(
+            &UiRequest::ShowSettings,
+            &UiLaunchOptions {
+                tab: Some("apps".to_owned()),
+                ..UiLaunchOptions::default()
+            },
+        );
+        assert!(first.write(&path));
+        let claimed = UiRequestFile::claim(&path).expect("first claim");
+        assert_eq!(claimed.into_parts().1.tab.as_deref(), Some("apps"));
+        assert!(!path.exists(), "claimed request file must be consumed");
+        assert!(
+            UiRequestFile::claim(&path).is_none(),
+            "second claim with no new request returns None"
+        );
+
+        // A request written after the claim is not deleted by the claim.
+        let second = UiRequestFile::from_request_with_options(
+            &UiRequest::ShowSettings,
+            &UiLaunchOptions {
+                tab: Some("advanced".to_owned()),
+                ..UiLaunchOptions::default()
+            },
+        );
+        assert!(second.write(&path));
+        let claimed2 = UiRequestFile::claim(&path).expect("second claim");
+        assert_eq!(claimed2.into_parts().1.tab.as_deref(), Some("advanced"));
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".processing-"))
+            .collect();
+        assert!(leftovers.is_empty(), "processing files must be removed");
+        assert!(UiRequestFile::claim(&path).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_instance_claim_consumes_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "smoothscroll-second-claim-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("second-instance.json");
+        let req = SecondInstanceRequest {
+            tray_panel: true,
+            tab: Some("devices".to_owned()),
+            scroll: Some(120.0),
+            topmost: true,
+            no_auto_close: true,
+        };
+        assert!(req.write(&path));
+        let claimed = SecondInstanceRequest::claim(&path).expect("claim");
+        assert_eq!(claimed, req);
+        assert!(!path.exists());
+        assert!(SecondInstanceRequest::claim(&path).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_instance_request_round_trips_and_defaults_cleanly() {
+        let default = SecondInstanceRequest::default();
+        assert_eq!(
+            serde_json::to_value(&default).unwrap(),
+            serde_json::json!({})
+        );
+        let parsed: SecondInstanceRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed, default);
+        assert!(!parsed.tray_panel);
+        assert_eq!(parsed.options(), UiLaunchOptions::default());
+
+        let req = SecondInstanceRequest {
+            tray_panel: false,
+            tab: Some("apps".to_owned()),
+            scroll: Some(120.0),
+            topmost: true,
+            no_auto_close: true,
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let back: SecondInstanceRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, req);
+        assert_eq!(back.options().tab.as_deref(), Some("apps"));
+        assert_eq!(back.options().scroll, Some(120.0));
+        assert!(back.options().topmost);
+        assert!(back.options().no_auto_close);
+
+        let tray = SecondInstanceRequest::from_options(
+            true,
+            &UiLaunchOptions {
+                no_auto_close: true,
+                ..UiLaunchOptions::default()
+            },
+        );
+        assert!(tray.tray_panel);
+        assert!(tray.options().no_auto_close);
+        assert!(!tray.options().topmost);
+
+        let path = std::env::temp_dir().join(format!(
+            "smoothscroll-second-instance-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        assert!(tray.write(&path));
+        assert_eq!(SecondInstanceRequest::read(&path), Some(tray));
+        let _ = std::fs::remove_file(&path);
     }
 }

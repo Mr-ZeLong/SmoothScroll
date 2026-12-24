@@ -10,38 +10,46 @@ impl SmoothApp {
         let p = self.p;
         let mut save = false;
         let mut cancel = false;
+        let draft_name = st.draft.name.trim();
         let title = if st.is_new {
             self.t("native.profile_new")
+        } else if draft_name.is_empty() {
+            self.t("native.profile_edit")
         } else {
-            self.tf("native.profile_edit", &[("name", st.draft.name.as_str())])
+            self.tf("profiles.edit_title", &[("name", draft_name)])
         };
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(640.0)
-            .min_width(600.0)
-            .max_width(720.0)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_width(600.0);
+        w::modal_dialog(
+            ctx,
+            &p,
+            "smoothscroll_profile_editor_modal",
+            &title,
+            600.0,
+            |ui| {
                 ScrollArea::vertical()
                     .max_height(540.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        w::section_label(ui, &p, self.t_ref("profiles.field.name"));
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut st.draft.name)
-                                .hint_text(self.t("native.profile_name_placeholder"))
-                                .desired_width(ui.available_width())
-                                .font(regular_font(13.5)),
+                        let name_label =
+                            w::section_label(ui, &p, self.t_ref("profiles.field.name"));
+                        let name_hint = self.t("native.profile_name_placeholder");
+                        let name_aria = self.t("native.profile_name");
+                        let width = ui.available_width();
+                        w::text_input(
+                            ui,
+                            &mut st.draft.name,
+                            &name_hint,
+                            &name_aria,
+                            Some(name_label.id),
+                            width,
+                            Some(regular_font(13.5)),
                         );
-                        let _ = resp;
                         ui.add_space(6.0);
                         w::hsep(ui, &p);
                         w::section_label(ui, &p, self.t_ref("tabs.advanced.title"));
                         w::slider_row(
                             ui,
                             &p,
+                            &self.i18n,
                             self.t_ref("settings.step_size.title"),
                             self.t_ref("settings.step_size.desc"),
                             &mut st.draft.step_size_px,
@@ -55,6 +63,7 @@ impl SmoothApp {
                         w::slider_row(
                             ui,
                             &p,
+                            &self.i18n,
                             self.t_ref("settings.anim_time.title"),
                             self.t_ref("settings.anim_time.desc"),
                             &mut st.draft.animation_time_ms,
@@ -68,6 +77,7 @@ impl SmoothApp {
                         w::slider_row(
                             ui,
                             &p,
+                            &self.i18n,
                             self.t_ref("settings.max_velocity.title"),
                             self.t_ref("settings.max_velocity.desc"),
                             &mut st.draft.max_velocity,
@@ -81,6 +91,7 @@ impl SmoothApp {
                         w::slider_row(
                             ui,
                             &p,
+                            &self.i18n,
                             self.t_ref("settings.accel_max.title"),
                             self.t_ref("settings.accel_max.desc"),
                             &mut st.draft.acceleration_max,
@@ -94,6 +105,7 @@ impl SmoothApp {
                         w::slider_row(
                             ui,
                             &p,
+                            &self.i18n,
                             self.t_ref("settings.tail_ratio.title"),
                             self.t_ref("settings.tail_ratio.desc"),
                             &mut st.draft.tail_to_head_ratio,
@@ -140,6 +152,7 @@ impl SmoothApp {
                                 ui,
                                 &p,
                                 "profile_easing",
+                                &self.t("settings.easing_curve.title"),
                                 &st.draft.easing_mode,
                                 &easing_opts,
                                 190.0,
@@ -205,6 +218,7 @@ impl SmoothApp {
                         w::slider_row(
                             ui,
                             &p,
+                            &self.i18n,
                             self.t_ref("settings.zoom_sensitivity.title"),
                             self.t_ref("settings.zoom_sensitivity.desc"),
                             &mut st.draft.zoom_sensitivity,
@@ -221,7 +235,7 @@ impl SmoothApp {
                         let shift_opts = [
                             (
                                 ShiftWheelBehavior::Preserve,
-                                self.t("settings.shift_wheel_conversion.title"),
+                                self.t("settings.shift_wheel_conversion.keep_vertical"),
                             ),
                             (
                                 ShiftWheelBehavior::ConvertToHorizontal,
@@ -238,6 +252,7 @@ impl SmoothApp {
                                 ui,
                                 &p,
                                 "profile_shift",
+                                &self.t("settings.shift_wheel_conversion.title"),
                                 &st.draft.shift_wheel_behavior,
                                 &shift_opts,
                                 180.0,
@@ -270,6 +285,7 @@ impl SmoothApp {
                                 ui,
                                 &p,
                                 "profile_out",
+                                &self.t("settings.wheel_output_mode.title"),
                                 &st.draft.wheel_output_mode,
                                 &out_opts,
                                 190.0,
@@ -303,6 +319,7 @@ impl SmoothApp {
                             w::slider_row(
                                 ui,
                                 &p,
+                                &self.i18n,
                                 self.t_ref("settings.max_speed_cap.title"),
                                 "",
                                 cap,
@@ -317,6 +334,7 @@ impl SmoothApp {
                         w::slider_row(
                             ui,
                             &p,
+                            &self.i18n,
                             self.t_ref("settings.high_res_soft_knee.title"),
                             self.t_ref("settings.high_res_soft_knee.desc"),
                             &mut st.draft.high_res_soft_knee_boost,
@@ -330,6 +348,7 @@ impl SmoothApp {
                         w::slider_row(
                             ui,
                             &p,
+                            &self.i18n,
                             self.t_ref("settings.high_res_grab_grace.title"),
                             self.t_ref("settings.high_res_grab_grace.desc"),
                             &mut st.draft.high_res_grab_grace_ms,
@@ -356,7 +375,8 @@ impl SmoothApp {
                         }
                     });
                 });
-            });
+            },
+        );
         if cancel {
             return;
         }
@@ -368,11 +388,9 @@ impl SmoothApp {
                 return;
             }
             st.draft.name = name.clone();
-            let is_new = st.is_new;
             let original_id = st.original_id.clone();
             let mut draft = st.draft.clone();
-            let mut err: Option<String> = None;
-            let ok = self.patch(|s| {
+            let _changed = self.patch(|s| {
                 if let Some(orig) = &original_id {
                     if let Some(existing) = s.profiles.iter_mut().find(|p| &p.id == orig) {
                         draft.id = existing.id.clone();
@@ -388,17 +406,10 @@ impl SmoothApp {
                     s.profiles.push(draft.clone());
                 }
             });
-            if ok {
-                let msg = self.tf("profiles.saved", &[("name", name.as_str())]);
-                self.push_toast(msg, ToastKind::Ok);
-                let _ = is_new;
-            } else {
-                err = Some(self.t("errors.profile_update_failed"));
-            }
-            if let Some(e) = err {
-                st.error = Some(e);
-                self.profile_editor = Some(st);
-            }
+            // `patch` returns whether the settings actually changed; saving an
+            // unchanged profile is a valid no-op, not a failure.
+            let msg = self.tf("profiles.saved", &[("name", name.as_str())]);
+            self.push_toast(msg, ToastKind::Ok);
         } else {
             self.profile_editor = Some(st);
         }

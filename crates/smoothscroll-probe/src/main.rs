@@ -16,6 +16,13 @@
 //!   * pacer: timer/compositor cadence, idle gating, and (via the pacer test
 //!     seam) forced compositor-failure -> timer fallback -> compositor retry
 //!
+//! The full probe refuses (exit 2) while any SmoothScroll runtime is present —
+//! a tray host window, the hook host window (survives a failed tray), or a
+//! `smoothscroll-app.exe`/`smoothscroll-native.exe` process image — so it can
+//! never inject input into a live runtime even when its tray never appeared.
+//! `--pacer-only` remains live-safe and the only mode allowed alongside a
+//! runtime.
+//!
 //! Output goes to stdout and, with `--log <path>`, to a UTF-8 file (avoids
 //! console-codepage issues when launched from WSL). Exit code 0 = all checks
 //! passed, 1 = at least one failed.
@@ -34,7 +41,10 @@ use smoothscroll_core::settings::parse_hotkey;
 use smoothscroll_platform as platform;
 
 use windows::core::{BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
@@ -151,6 +161,86 @@ fn any_tray_host_running() -> bool {
     // SAFETY: callback and state pointer are valid for the call.
     let _ = unsafe { EnumWindows(Some(proc), LPARAM(&mut state as *mut Search as isize)) };
     state.found
+}
+
+/// Hidden hook-host window class (from the platform crate's
+/// `HOOK_WINDOW_CLASS`). The runtime creates this host before the tray icon and
+/// it survives a tray-creation failure or tray-host teardown, so it detects a
+/// live runtime whose tray is absent.
+const HOOK_HOST_WINDOW_CLASS: &str = platform::HOOK_WINDOW_CLASS;
+
+/// Image names a SmoothScroll runtime runs as: the workspace debug/release
+/// binary (`smoothscroll-app.exe`) and the installed name
+/// (`smoothscroll-native.exe`). Exact (case-insensitive) match so unrelated
+/// test/helper binaries such as `smoothscroll_app-<hash>.exe` or
+/// `platform_probe.exe` are not mistaken for a runtime.
+fn is_runtime_image_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("smoothscroll-app.exe")
+        || name.eq_ignore_ascii_case("smoothscroll-native.exe")
+}
+
+/// NUL-terminated executable name from a `PROCESSENTRY32W` entry.
+fn process_entry_name(entry: &PROCESSENTRY32W) -> String {
+    let end = entry
+        .szExeFile
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(entry.szExeFile.len());
+    String::from_utf16_lossy(&entry.szExeFile[..end])
+}
+
+/// All running SmoothScroll runtime process images other than this process.
+fn running_runtime_processes() -> Vec<(u32, String)> {
+    let mut found = Vec::new();
+    // SAFETY: snapshot handle is closed before returning; `entry` is sized and
+    // initialized; Process32FirstW/NextW only fill that buffer.
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return found;
+    };
+    let me = std::process::id();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: valid snapshot handle and entry buffer; the snapshot is closed
+    // exactly once here after enumeration.
+    unsafe {
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        while more {
+            if entry.th32ProcessID != 0 && entry.th32ProcessID != me {
+                let name = process_entry_name(&entry);
+                if is_runtime_image_name(&name) {
+                    found.push((entry.th32ProcessID, name));
+                }
+            }
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    found
+}
+
+/// First running SmoothScroll runtime process image other than this process.
+fn find_running_runtime_process() -> Option<(u32, String)> {
+    running_runtime_processes().into_iter().next()
+}
+
+/// Why the full probe must refuse to run, if a SmoothScroll runtime is present.
+/// Checks tray host windows (default and per-instance), the hook host window
+/// (present even when tray creation failed/was torn down), and finally a
+/// process-image scan (covers custom config dirs and tray-less runtimes).
+fn running_runtime_indicator() -> Option<String> {
+    if any_tray_host_running() {
+        return Some(format!(
+            "tray host window ({} or {}_<instance>)",
+            platform::TRAY_WINDOW_CLASS,
+            platform::TRAY_WINDOW_CLASS
+        ));
+    }
+    if find_window(HOOK_HOST_WINDOW_CLASS).is_some() {
+        return Some(format!("hook host window ({HOOK_HOST_WINDOW_CLASS})"));
+    }
+    find_running_runtime_process().map(|(pid, name)| format!("runtime process {name} (pid {pid})"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1972,19 +2062,20 @@ fn run(log: &mut Logger, pacer_only: bool) -> i32 {
     // The full probe registers a tray host / global hotkeys and injects real
     // input; running it while a SmoothScroll runtime is active would post
     // OpenSettings/tray-callback messages to the live tray host (same window
-    // class) and synthesize keystrokes in the desktop. Refuse instead of
-    // disturbing the running app; `--pacer-only` stays live-safe.
-    if any_tray_host_running() {
+    // class), synthesize keystrokes/wheels on the desktop (captured by the
+    // live hook), and start a second pacer. Refuse instead of disturbing the
+    // running app — even when its tray failed or was torn down: the hook host
+    // window and a runtime process-image scan detect that case too.
+    // `--pacer-only` stays live-safe.
+    if let Some(indicator) = running_runtime_indicator() {
         let msg = format!(
-            "refusing to run the full probe: a SmoothScroll tray host ({} or {}_<instance>) is already running; \
-             stop it first or run with --pacer-only",
-            platform::TRAY_WINDOW_CLASS,
-            platform::TRAY_WINDOW_CLASS
+            "refusing to run the full probe: a SmoothScroll runtime is already running ({indicator}); \
+             stop it first or run with --pacer-only"
         );
         log.line(&msg);
         eprintln!("platform_probe: {msg}");
         log.section("summary");
-        log.line("checks: 0 passed, 0 failed, 0 skipped (refused: live tray host present)");
+        log.line("checks: 0 passed, 0 failed, 0 skipped (refused: live runtime present)");
         return 2;
     }
 
@@ -2012,10 +2103,24 @@ fn run(log: &mut Logger, pacer_only: bool) -> i32 {
     }
 }
 
+const USAGE: &str = "\
+usage: platform_probe [--log <path>] [--pacer-only]
+
+On-Windows smoke test for the SmoothScroll platform layer. The full run
+registers a tray host and global hotkeys and injects input, so it refuses
+(exit 2) while a SmoothScroll runtime is running; --pacer-only is live-safe.
+
+Options:
+  --log <path>   also write the UTF-8 log to <path>
+  --pacer-only   run only the pacer checks (timer/compositor/idle-gate/fallback)
+  --help         show this help and exit
+";
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut log_path: Option<std::path::PathBuf> = None;
     let mut pacer_only = false;
+    let mut show_help = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -2031,11 +2136,21 @@ fn main() {
                 pacer_only = true;
                 i += 1;
             }
+            "--help" | "-h" => {
+                show_help = true;
+                i += 1;
+            }
             other => {
-                eprintln!("platform_probe: ignoring unknown argument {other:?} (usage: platform_probe [--log <path>] [--pacer-only])");
+                eprintln!(
+                    "platform_probe: ignoring unknown argument {other:?} (usage: platform_probe [--log <path>] [--pacer-only]; see --help)"
+                );
                 i += 1;
             }
         }
+    }
+    if show_help {
+        print!("{USAGE}");
+        return;
     }
     let file = match &log_path {
         Some(path) => match File::create(path) {
@@ -2060,4 +2175,141 @@ fn main() {
     // Give the OS a beat to release any just-posted messages/handles before exit.
     thread::sleep(Duration::from_millis(80));
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_image_name_matching_is_exact_and_case_insensitive() {
+        assert!(is_runtime_image_name("smoothscroll-app.exe"));
+        assert!(is_runtime_image_name("SmoothScroll-Native.EXE"));
+        assert!(is_runtime_image_name("SMOOTHSCROLL-APP.EXE"));
+        assert!(!is_runtime_image_name("smoothscroll_app-0123abcd.exe"));
+        assert!(!is_runtime_image_name("smoothscroll-app.exe.bak"));
+        assert!(!is_runtime_image_name("smoothscroll-native"));
+        assert!(!is_runtime_image_name("platform_probe.exe"));
+        assert!(!is_runtime_image_name("notepad.exe"));
+        assert!(!is_runtime_image_name(""));
+    }
+
+    #[test]
+    fn current_probe_process_is_not_a_runtime_image() {
+        let exe = std::env::current_exe().expect("current exe path");
+        let name = exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("probe exe file name");
+        assert!(
+            !is_runtime_image_name(name),
+            "probe image {name:?} must not be classified as a SmoothScroll runtime"
+        );
+    }
+
+    #[test]
+    fn usage_documents_guard_and_modes() {
+        assert!(USAGE.contains("--pacer-only"));
+        assert!(USAGE.contains("--log"));
+        assert!(USAGE.contains("--help"));
+        assert!(USAGE.contains("refuses"));
+    }
+
+    /// F-07: the runtime starts the hook host before the tray, so a live hook
+    /// host window must be findable by the guard's class (and disappear after
+    /// stop). This is the tray-less-runtime detection path.
+    #[test]
+    fn guard_detects_hook_host_window_without_tray() {
+        // This is an isolation test: with a SmoothScroll runtime already
+        // running (e.g. the installed app on the user's desktop) another
+        // process legitimately owns the hook host window, so the "gone after
+        // stop" half cannot be observed. Skip rather than fail the developer's
+        // test run; `platform_probe` itself refuses to run in that state
+        // (exit 2) unless `--pacer-only` is used.
+        if find_window(HOOK_HOST_WINDOW_CLASS).is_some() {
+            eprintln!(
+                "skipping guard_detects_hook_host_window_without_tray: \
+                 another SmoothScroll runtime already owns {HOOK_HOST_WINDOW_CLASS}"
+            );
+            return;
+        }
+        let hook = platform::spawn_mouse_hook(|_| false).expect("hook host for guard test");
+        let found = find_window(HOOK_HOST_WINDOW_CLASS).is_some();
+        let indicator = running_runtime_indicator();
+        hook.stop();
+        assert!(
+            found,
+            "hook host window class {HOOK_HOST_WINDOW_CLASS} must be found while the hook runs"
+        );
+        assert!(
+            indicator.is_some(),
+            "running_runtime_indicator must report the hook host window"
+        );
+        assert!(
+            find_window(HOOK_HOST_WINDOW_CLASS).is_none(),
+            "hook host window must be gone after stop"
+        );
+    }
+
+    /// F-07 live check: a process whose image name is a runtime name must be
+    /// reported by the guard's process scan even with no tray/hook window. The
+    /// test copies its own test binary to a temp dir as `smoothscroll-app.exe`
+    /// and runs this ignored helper (a bounded sleep) under that name, so no
+    /// production runtime, config, tray or input is involved.
+    #[test]
+    fn guard_detects_runtime_image_process_live() {
+        let exe = std::env::current_exe().expect("current test exe");
+        let dir = std::env::temp_dir().join(format!(
+            "smoothscroll-probe-guard-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let fake = dir.join("smoothscroll-app.exe");
+        std::fs::copy(&exe, &fake).expect("copy test exe under a runtime image name");
+        let mut child = std::process::Command::new(&fake)
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::guard_child_holds_sleeping_for_parent",
+            ])
+            .env("PLATFORM_PROBE_GUARD_HELPER_MS", "15000")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn renamed helper process");
+        let child_pid = child.id();
+        let mut detected = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(entry) = running_runtime_processes()
+                .into_iter()
+                .find(|(pid, _)| *pid == child_pid)
+            {
+                detected = Some(entry);
+                break;
+            }
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        let (pid, name) =
+            detected.expect("a running process named smoothscroll-app.exe must be detected");
+        assert_eq!(pid, child_pid);
+        assert!(is_runtime_image_name(&name), "unexpected name {name:?}");
+    }
+
+    #[test]
+    #[ignore = "helper process for guard_detects_runtime_image_process_live (spawned with --ignored)"]
+    fn guard_child_holds_sleeping_for_parent() {
+        let ms = std::env::var("PLATFORM_PROBE_GUARD_HELPER_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(10_000);
+        thread::sleep(Duration::from_millis(ms));
+    }
 }

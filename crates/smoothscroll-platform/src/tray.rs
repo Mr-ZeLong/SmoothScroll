@@ -25,13 +25,14 @@
 //!   `WM_DISPLAYCHANGE` → `DisplayChanged`; `WM_POWERBROADCAST` resume
 //!   (`PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`) → `SystemResume`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use windows::core::{BOOL, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
@@ -51,22 +52,30 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadIconW, PostMessageW,
-    PostQuitMessage, PostThreadMessageW, RegisterWindowMessageW, SetTimer, TranslateMessage, HICON,
-    ICONINFO, IDI_APPLICATION, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WINDOW_EX_STYLE,
-    WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
-    WS_OVERLAPPED, WTS_SESSION_UNLOCK,
+    PostThreadMessageW, RegisterWindowMessageW, SetTimer, TranslateMessage, HICON, ICONINFO,
+    IDI_APPLICATION, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WINDOW_EX_STYLE, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_NCDESTROY, WM_NULL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SYSCOMMAND, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED, WTS_SESSION_UNLOCK,
 };
 
 use crate::classify::{random_icon_id, window_class};
-use crate::util::{init_dpi_awareness, lock, register_window_class, wide, win32_error_text};
+use crate::util::{
+    init_dpi_awareness, lock, register_window_class, wide, win32_error_text, StopEvent,
+};
 use crate::{TrayEvent, TrayIcon};
 
 /// Callback message for the classic tray notifications (WM_APP + 0x53).
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 0x53;
 /// Internal: `set_tooltip` posts this to the tray thread.
 const TRAY_TOOLTIP_MESSAGE: u32 = WM_APP + 0x52;
-const TIMER_LEFT_CLICK: usize = 1;
+/// Per-launch random non-zero timer id for the deferred single-click timer.
+/// `WM_TIMER` (0x0113, below `WM_USER`) passes the UIPI filter regardless of
+/// the sender, so a fixed id would let any process toggle smoothing with
+/// `PostMessage(hwnd, WM_TIMER, 1, 0)`; the random id is never published.
+fn random_left_click_timer_id() -> usize {
+    (random_icon_id() as usize % 0x7fff_fffe) + 1
+}
 /// Used only if `GetDoubleClickTime` ever reports 0 (it does not in practice).
 const DEFAULT_DOUBLE_CLICK_MS: u32 = 500;
 const MIN_LEFT_CLICK_DELAY_MS: u32 = 200;
@@ -172,12 +181,39 @@ struct TrayState {
     cookie: u64,
     /// True when `WTSRegisterSessionNotification` succeeded (unregister on teardown).
     wts_registered: bool,
+    /// Per-launch random timer id for the deferred single-click `LeftClick`.
+    left_click_timer_id: usize,
+    /// True only between a successful `SetTimer` arm and its fire/cancel; a
+    /// forged `WM_TIMER` with the right id (and without an armed click) is
+    /// ignored.
+    left_click_timer_armed: bool,
     /// True after `WM_LBUTTONDBLCLK` so the trailing `WM_LBUTTONUP` is ignored.
     ignore_next_lbuttonup: bool,
+    /// Duplicate-broadcast guard: `(payload, received_at)` for the last
+    /// display/session/power broadcast. A same-payload storm faster than
+    /// [`BROADCAST_DUPLICATE_WINDOW`] is coalesced (a forged posted broadcast
+    /// cannot force unbounded refresh work); distinct payloads such as
+    /// `PBT_APMRESUMEAUTOMATIC` + `PBT_APMRESUMESUSPEND` are still delivered.
+    last_display_event: Option<(usize, Instant)>,
+    last_session_event: Option<(usize, Instant)>,
+    last_power_event: Option<(usize, Instant)>,
 }
 
 thread_local! {
     static TRAY_STATE: RefCell<Option<TrayState>> = const { RefCell::new(None) };
+    /// True only while this thread is tearing down its own tray host window:
+    /// lets the real `WM_NCDESTROY` reach `DefWindowProcW` while a forged
+    /// posted `WM_NCDESTROY` is ignored.
+    static TRAY_HOST_TEARDOWN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Destroy the tray host window on the tray thread; marks teardown so the
+/// resulting `WM_NCDESTROY` gets normal default handling.
+fn destroy_tray_window(hwnd: HWND) {
+    TRAY_HOST_TEARDOWN.with(|flag| flag.set(true));
+    // SAFETY: our own host window created on this thread.
+    let _ = unsafe { DestroyWindow(hwnd) };
+    TRAY_HOST_TEARDOWN.with(|flag| flag.set(false));
 }
 
 // ---------------------------------------------------------------------------
@@ -243,14 +279,14 @@ fn notify_icon_modify_tip(hwnd: HWND, icon: HICON, tip: &str, icon_id: u32) {
 fn destroy_tray_state(state: TrayState) {
     // SAFETY: state is owned by the tray thread; handles are valid until closed.
     unsafe {
-        let _ = KillTimer(Some(state.hwnd), TIMER_LEFT_CLICK);
+        let _ = KillTimer(Some(state.hwnd), state.left_click_timer_id);
         if state.wts_registered {
             wts_unregister_session_notification(state.hwnd);
         }
         let tip = lock(&state.tooltips).clone();
         let nid = make_nid(state.hwnd, state.icon, &tip, state.icon_id);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-        let _ = DestroyWindow(state.hwnd);
+        destroy_tray_window(state.hwnd);
         if state.icon_owned {
             let _ = DestroyIcon(state.icon);
         }
@@ -379,6 +415,35 @@ fn send_tray_event(event: TrayEvent) {
     crate::signal_main_wake();
 }
 
+/// Minimum spacing between two broadcasts of the same kind with the same
+/// payload that both produce a tray event.
+const BROADCAST_DUPLICATE_WINDOW: Duration = Duration::from_millis(150);
+
+/// Coalesce duplicate `WM_DISPLAYCHANGE`/`WM_WTSSESSION_CHANGE`/
+/// `WM_POWERBROADCAST` broadcasts: `kind` selects the slot (0 display,
+/// 1 session, 2 power), `payload` is the distinguishing wParam (0 for
+/// display). A repeated identical payload inside the window is ignored.
+fn broadcast_event_allowed(kind: u8, payload: usize, now: Instant) -> bool {
+    TRAY_STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        let slot = match kind {
+            0 => &mut state.last_display_event,
+            1 => &mut state.last_session_event,
+            _ => &mut state.last_power_event,
+        };
+        if slot.is_some_and(|(last_payload, at)| {
+            last_payload == payload && now.duration_since(at) < BROADCAST_DUPLICATE_WINDOW
+        }) {
+            return false;
+        }
+        *slot = Some((payload, now));
+        true
+    })
+}
+
 /// `catch_unwind` wrapper: a panic inside the tray window proc must never unwind
 /// across the FFI boundary (it would abort the process).
 unsafe extern "system" fn tray_wndproc(
@@ -441,39 +506,54 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             return LRESULT(0);
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_LEFT_CLICK {
-                let payload = TRAY_STATE.with(|cell| {
-                    cell.borrow()
-                        .as_ref()
-                        .map(|state| (state.hwnd, state.events.clone()))
-                });
-                if let Some((state_hwnd, events)) = payload {
-                    // SAFETY: best-effort timer cleanup; no pointers.
-                    unsafe {
-                        let _ = KillTimer(Some(state_hwnd), TIMER_LEFT_CLICK);
-                    }
-                    let _ = events.send(TrayEvent::LeftClick);
-                    crate::signal_main_wake();
+            // Only our own armed random single-click timer may emit LeftClick:
+            // `wParam` must equal this launch's id and the timer must have been
+            // armed by a genuine icon-id-gated `WM_LBUTTONUP`.
+            let payload = TRAY_STATE.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let state = guard.as_mut()?;
+                if wparam.0 != state.left_click_timer_id || !state.left_click_timer_armed {
+                    return None;
                 }
+                state.left_click_timer_armed = false;
+                Some((state.hwnd, state.events.clone()))
+            });
+            if let Some((state_hwnd, events)) = payload {
+                // SAFETY: best-effort timer cleanup; no pointers.
+                unsafe {
+                    let _ = KillTimer(Some(state_hwnd), wparam.0);
+                }
+                let _ = events.send(TrayEvent::LeftClick);
+                crate::signal_main_wake();
+            }
+            return LRESULT(0);
+        }
+        WM_CLOSE | WM_DESTROY | WM_QUIT | WM_SYSCOMMAND => {
+            // All below WM_USER (pass UIPI): a posted copy from another process
+            // must never tear down the tray icon or alter the hidden host. Stop
+            // is driven only by the host's stop event.
+            return LRESULT(0);
+        }
+        WM_NCDESTROY => {
+            if !TRAY_HOST_TEARDOWN.with(|flag| flag.get()) {
                 return LRESULT(0);
             }
-        }
-        WM_DESTROY => {
-            // SAFETY: standard WM_DESTROY handling; the message loop then exits.
-            unsafe { PostQuitMessage(0) };
-            return LRESULT(0);
         }
         // Session unlock (requires the best-effort WTS registration done when
         // the tray starts; a post with the unlock code is still honoured).
         WM_WTSSESSION_CHANGE => {
-            if wparam.0 as u32 == WTS_SESSION_UNLOCK {
+            if wparam.0 as u32 == WTS_SESSION_UNLOCK
+                && broadcast_event_allowed(1, wparam.0, Instant::now())
+            {
                 send_tray_event(TrayEvent::SessionUnlocked);
             }
             return LRESULT(0);
         }
         // Display mode/resolution/DPI/monitor topology changed.
         WM_DISPLAYCHANGE => {
-            send_tray_event(TrayEvent::DisplayChanged);
+            if broadcast_event_allowed(0, 0, Instant::now()) {
+                send_tray_event(TrayEvent::DisplayChanged);
+            }
             return LRESULT(0);
         }
         // Resume from sleep/hibernate: PBT_APMRESUMEAUTOMATIC (0x12) or
@@ -481,7 +561,9 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
         // left to the default handler and emit nothing.
         WM_POWERBROADCAST => {
             let event = wparam.0 as u32;
-            if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
+            if (event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND)
+                && broadcast_event_allowed(2, wparam.0, Instant::now())
+            {
                 send_tray_event(TrayEvent::SystemResume);
                 // Returning TRUE tells the system the app handled the resume.
                 return LRESULT(1);
@@ -539,23 +621,26 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         state.ignore_next_lbuttonup = false;
                     } else {
                         // SAFETY: best-effort timer on our own window; the
-                        // WM_TIMER handler emits LeftClick after the delay.
-                        unsafe {
-                            let _ = KillTimer(Some(state.hwnd), TIMER_LEFT_CLICK);
-                            let _ = SetTimer(
+                        // WM_TIMER handler emits LeftClick after the delay. Only
+                        // a successfully armed timer may fire LeftClick.
+                        let armed = unsafe {
+                            let _ = KillTimer(Some(state.hwnd), state.left_click_timer_id);
+                            SetTimer(
                                 Some(state.hwnd),
-                                TIMER_LEFT_CLICK,
+                                state.left_click_timer_id,
                                 left_click_delay_ms(),
                                 None,
-                            );
-                        }
+                            ) != 0
+                        };
+                        state.left_click_timer_armed = armed;
                     }
                 }
                 WM_LBUTTONDBLCLK => {
                     state.ignore_next_lbuttonup = true;
+                    state.left_click_timer_armed = false;
                     // SAFETY: cancel the pending single-click timer.
                     unsafe {
-                        let _ = KillTimer(Some(state.hwnd), TIMER_LEFT_CLICK);
+                        let _ = KillTimer(Some(state.hwnd), state.left_click_timer_id);
                     }
                     let _ = state.events.send(TrayEvent::LeftDoubleClick);
                     crate::signal_main_wake();
@@ -582,7 +667,8 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
         };
     }
 
-    // SAFETY: default window proc handles everything else (WM_CLOSE etc.).
+    // SAFETY: default window proc handles everything else (including creation
+    // messages; lifecycle/command messages were rejected above).
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -599,6 +685,7 @@ fn run_tray_thread(
     icon_id: u32,
     class_name: String,
     ready_tx: mpsc::Sender<Result<(u32, isize), String>>,
+    stop_event: Arc<StopEvent>,
 ) {
     init_dpi_awareness();
     // SAFETY: all Win32 resources created here are released on every exit path
@@ -665,7 +752,7 @@ fn run_tray_thread(
             if icon_owned {
                 let _ = DestroyIcon(icon);
             }
-            let _ = DestroyWindow(hwnd);
+            destroy_tray_window(hwnd);
             let _ = ready_tx.send(Err(e));
             crate::signal_main_wake();
             return;
@@ -690,7 +777,12 @@ fn run_tray_thread(
                 taskbar_created_msg,
                 cookie,
                 wts_registered,
+                left_click_timer_id: random_left_click_timer_id(),
+                left_click_timer_armed: false,
                 ignore_next_lbuttonup: false,
+                last_display_event: None,
+                last_session_event: None,
+                last_power_event: None,
             });
         });
 
@@ -706,9 +798,26 @@ fn run_tray_thread(
 
         let mut msg = MSG::default();
         loop {
-            let ret = GetMessageW(&mut msg, None, 0, 0);
-            if ret.0 == 0 || ret.0 == -1 {
+            if stop_event.is_signaled() {
                 break;
+            }
+            let ret = GetMessageW(&mut msg, None, 0, 0);
+            if ret.0 == -1 {
+                break;
+            }
+            if ret.0 == 0 {
+                // A retrieved WM_QUIT (thread-queue or window-targeted, possibly
+                // forged via PostThreadMessage/PostMessage) must not end the
+                // loop: only our stop event does. Continue pumping.
+                if stop_event.is_signaled() {
+                    break;
+                }
+                continue;
+            }
+            // Thread-queued messages (forged PostThreadMessage, stop wake-up)
+            // have no window; never dispatch them to a window procedure.
+            if msg.hwnd.0.is_null() {
+                continue;
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -746,6 +855,8 @@ pub fn spawn_tray_with_cookie_and_instance(
     let icon_id = random_icon_id();
     let shared_tooltip = Arc::new(Mutex::new(tooltip.to_owned()));
     let shared_thread = shared_tooltip.clone();
+    let stop_event = Arc::new(StopEvent::new()?);
+    let thread_stop = Arc::clone(&stop_event);
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, isize), String>>();
     let (event_tx, event_rx) = mpsc::channel::<TrayEvent>();
 
@@ -761,6 +872,7 @@ pub fn spawn_tray_with_cookie_and_instance(
                 icon_id,
                 class_name,
                 ready_tx,
+                thread_stop,
             );
         })
         .map_err(|e| format!("failed to spawn tray thread: {e}"))?;
@@ -772,6 +884,7 @@ pub fn spawn_tray_with_cookie_and_instance(
                 thread_id,
                 icon_id,
                 shared: shared_tooltip,
+                stop_event,
                 join: Some(join),
             },
             event_rx,
@@ -808,14 +921,17 @@ pub(crate) fn set_tray_tooltip(icon: &TrayIcon, tooltip: &str) {
     }
 }
 
-/// Post `WM_QUIT` to the tray thread and join it; the thread deletes the icon,
-/// destroys its window and frees the icon. Idempotent.
+/// Signal the tray thread's stop event, wake its message loop and join it; the
+/// thread deletes the icon, destroys its window and frees the icon. Idempotent;
+/// never relies on `WM_QUIT`.
 pub(crate) fn stop_tray(icon: &mut TrayIcon) {
     if let Some(join) = icon.join.take() {
+        icon.stop_event.signal();
         if icon.thread_id != 0 {
-            // SAFETY: PostThreadMessageW to the tray thread; failure means it
-            // already exited and join returns immediately.
-            let _ = unsafe { PostThreadMessageW(icon.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            // SAFETY: benign thread-queue wake-up so a blocked GetMessageW
+            // returns; the loop's only stop condition is the stop event.
+            // Failure means the thread already exited.
+            let _ = unsafe { PostThreadMessageW(icon.thread_id, WM_NULL, WPARAM(0), LPARAM(0)) };
         }
         let _ = join.join();
         icon.thread_id = 0;
@@ -826,5 +942,118 @@ pub(crate) fn stop_tray(icon: &mut TrayIcon) {
 impl Drop for TrayIcon {
     fn drop(&mut self) {
         stop_tray(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindow};
+
+    #[test]
+    fn random_click_timer_ids_are_nonzero_and_vary() {
+        let ids: std::collections::HashSet<usize> =
+            (0..64).map(|_| random_left_click_timer_id()).collect();
+        assert!(ids.iter().all(|id| *id >= 1));
+        assert!(ids.len() > 1, "per-launch timer ids must vary");
+    }
+
+    #[test]
+    fn forged_lifecycle_messages_do_not_stop_tray_host() {
+        let instance = format!("test{:x}{:x}", std::process::id(), random_icon_id());
+        let cookie: u64 = 0x5343_0000_0000_0000 ^ ((std::process::id() as u64) << 8) ^ 0x5A5A;
+        let icon_rgba = vec![0u8; 32 * 32 * 4];
+        let (icon, rx) = match spawn_tray_with_cookie_and_instance(
+            icon_rgba,
+            32,
+            "tray host test",
+            cookie,
+            &instance,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => panic!("tray host must start for the hardening test: {e}"),
+        };
+        let hwnd = HWND(icon.hwnd as *mut c_void);
+        let thread_id = icon.thread_id;
+        assert_ne!(thread_id, 0, "tray thread id must be reported");
+        assert_ne!(icon.hwnd, 0, "tray host hwnd must be reported");
+        // SAFETY: plain window query on a handle created by this test.
+        assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
+
+        // Forged thread-queue WM_QUIT plus window-targeted WM_QUIT/WM_CLOSE/
+        // WM_DESTROY and a command message must not terminate the tray thread
+        // or destroy its host window.
+        // SAFETY: plain Post* calls with handles created by this test.
+        unsafe {
+            let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            let _ = PostThreadMessageW(thread_id, WM_CLOSE, WPARAM(0), LPARAM(0));
+            let _ = PostThreadMessageW(thread_id, WM_DESTROY, WPARAM(0), LPARAM(0));
+            let _ = PostThreadMessageW(thread_id, WM_SYSCOMMAND, WPARAM(0xF120), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), WM_QUIT, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), WM_DESTROY, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), WM_NCDESTROY, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(0xF120), LPARAM(0));
+        }
+        thread::sleep(Duration::from_millis(80));
+
+        // SAFETY: plain window/thread queries on handles created by this test.
+        assert!(
+            unsafe { IsWindow(Some(hwnd)) }.as_bool(),
+            "forged WM_CLOSE/WM_DESTROY/WM_NCDESTROY must not destroy the tray host"
+        );
+        assert!(
+            unsafe { PostThreadMessageW(thread_id, WM_NULL, WPARAM(0), LPARAM(0)) }.is_ok(),
+            "tray thread must still be alive and pumping messages"
+        );
+        // A forged WM_TIMER (the old fixed id 1, or any unarmed timer) must not
+        // emit LeftClick; only an icon-id-gated LBUTTONUP arms the random timer.
+        // SAFETY: plain PostMessageW to our own host window.
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_TIMER, WPARAM(1), LPARAM(0)) };
+        assert!(
+            rx.recv_timeout(Duration::from_millis(120)).is_err(),
+            "forged/unarmed WM_TIMER must not emit LeftClick"
+        );
+        // The host is still functional: a correctly cookie-gated request is
+        // processed and delivered through its event channel.
+        // SAFETY: plain PostMessageW with the spawn-time cookie.
+        let posted = unsafe {
+            PostMessageW(
+                Some(hwnd),
+                crate::TRAY_SHOW_SETTINGS_MESSAGE,
+                WPARAM(cookie as usize),
+                LPARAM(0),
+            )
+        }
+        .is_ok();
+        assert!(posted, "cookie-gated OpenSettings post must succeed");
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(TrayEvent::OpenSettings) => {}
+            other => panic!("tray host must stay functional after forged messages, got {other:?}"),
+        }
+
+        // Normal stop still works: icon removed, window destroyed, thread joined.
+        let t0 = Instant::now();
+        icon.stop();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "tray stop took {:?}",
+            t0.elapsed()
+        );
+        // SAFETY: plain window/thread queries after stop.
+        assert!(
+            !unsafe { IsWindow(Some(hwnd)) }.as_bool(),
+            "stop must destroy the tray host window"
+        );
+        assert!(
+            unsafe { PostThreadMessageW(thread_id, WM_NULL, WPARAM(0), LPARAM(0)) }.is_err(),
+            "tray thread must have exited after stop"
+        );
+        let class_w = wide(&window_class(&instance));
+        assert!(
+            unsafe { FindWindowW(PCWSTR(class_w.as_ptr()), PCWSTR::null()) }.is_err(),
+            "instance tray window class must not be findable after stop"
+        );
     }
 }

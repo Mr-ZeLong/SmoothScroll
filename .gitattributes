@@ -6,3 +6,18 @@
 research/** linguist-documentation
 docs/** linguist-documentation
 *.log linguist-documentation
+
+# Line endings / binary assets: keep shell scripts LF so WSL `source` works
+# after a Windows checkout, and mark binary assets explicitly.
+* text=auto
+*.sh text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.ps1 text eol=lf
+*.ico binary
+*.ttf binary
+*.png binary
+*.rgba binary
+*.exe binary

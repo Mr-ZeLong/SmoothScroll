@@ -14,6 +14,7 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
+                &self.i18n,
                 self.t_ref("settings.step_size.title"),
                 self.t_ref("settings.step_size.desc"),
                 &mut step,
@@ -30,6 +31,7 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
+                &self.i18n,
                 self.t_ref("settings.anim_time.title"),
                 self.t_ref("settings.anim_time.desc"),
                 &mut anim,
@@ -46,6 +48,7 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
+                &self.i18n,
                 self.t_ref("settings.max_velocity.title"),
                 self.t_ref("settings.max_velocity.desc"),
                 &mut vel,
@@ -62,6 +65,7 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
+                &self.i18n,
                 self.t_ref("settings.accel_max.title"),
                 self.t_ref("settings.accel_max.desc"),
                 &mut accel,
@@ -78,6 +82,7 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
+                &self.i18n,
                 self.t_ref("settings.tail_ratio.title"),
                 self.t_ref("settings.tail_ratio.desc"),
                 &mut tail,
@@ -145,7 +150,7 @@ impl SmoothApp {
                     let opts = [
                         (
                             ShiftWheelBehavior::Preserve,
-                            self.t("settings.shift_wheel_conversion.title"),
+                            self.t("settings.shift_wheel_conversion.keep_vertical"),
                         ),
                         (
                             ShiftWheelBehavior::ConvertToHorizontal,
@@ -156,6 +161,7 @@ impl SmoothApp {
                         ui,
                         &p,
                         "shift_behavior",
+                        &self.t("settings.shift_wheel_conversion.title"),
                         &settings.shift_wheel_behavior,
                         &opts,
                         210.0,
@@ -190,6 +196,7 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
+                &self.i18n,
                 self.t_ref("settings.zoom_sensitivity.title"),
                 self.t_ref("settings.zoom_sensitivity.desc"),
                 &mut zs,
@@ -239,6 +246,7 @@ impl SmoothApp {
                         ui,
                         &p,
                         "wheel_output_mode",
+                        &self.t("settings.wheel_output_mode.title"),
                         &settings.wheel_output_mode,
                         &out_opts,
                         200.0,
@@ -276,6 +284,7 @@ impl SmoothApp {
                 if w::slider_row(
                     ui,
                     &p,
+                    &self.i18n,
                     self.t_ref("settings.max_speed_cap.title"),
                     self.t_ref("settings.max_speed_cap.unlimited"),
                     &mut cap,
@@ -293,6 +302,7 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
+                &self.i18n,
                 self.t_ref("settings.high_res_soft_knee.title"),
                 self.t_ref("settings.high_res_soft_knee.desc"),
                 &mut knee,
@@ -309,6 +319,7 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
+                &self.i18n,
                 self.t_ref("settings.high_res_grab_grace.title"),
                 self.t_ref("settings.high_res_grab_grace.desc"),
                 &mut grace,
@@ -418,6 +429,8 @@ impl SmoothApp {
                 ),
             ];
             let mut chosen: Option<MotionMode> = None;
+            let mut card_ids: Vec<(MotionMode, egui::Id)> = Vec::new();
+            let mut focused_mode: Option<MotionMode> = None;
             let gap = 8.0;
             let cols = 4usize;
             let card_w =
@@ -431,6 +444,7 @@ impl SmoothApp {
                         let (rect, resp) =
                             ui.allocate_exact_size(Vec2::new(card_w, 78.0), Sense::click());
                         let hovered = resp.hovered();
+                        let focused = resp.has_focus();
                         let painter = ui.painter_at(rect);
                         painter.rect_filled(
                             rect,
@@ -447,8 +461,12 @@ impl SmoothApp {
                             rect,
                             CornerRadius::same(10),
                             Stroke::new(
-                                if selected { 1.5 } else { 1.0 },
-                                if selected { p.accent } else { p.border },
+                                if selected || focused { 1.5 } else { 1.0 },
+                                if selected || focused {
+                                    p.accent
+                                } else {
+                                    p.border
+                                },
                             ),
                             egui::StrokeKind::Inside,
                         );
@@ -469,6 +487,32 @@ impl SmoothApp {
                         if hovered {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
+                        // `Sense::click()` makes the card focusable and
+                        // Space/Enter activates it; expose role + selected
+                        // state + label to screen readers and paint the same
+                        // accent outline as the selected state for focus.
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::RadioButton,
+                                true,
+                                selected,
+                                name.as_str(),
+                            )
+                        });
+                        card_ids.push((*mode, resp.id));
+                        if resp.has_focus() {
+                            focused_mode = Some(*mode);
+                            // Keep Left/Right for the roving radio-card handler.
+                            ui.ctx().memory_mut(|m| {
+                                m.set_focus_lock_filter(
+                                    resp.id,
+                                    egui::EventFilter {
+                                        horizontal_arrows: true,
+                                        ..Default::default()
+                                    },
+                                );
+                            });
+                        }
                         if resp.clicked() {
                             chosen = Some(*mode);
                         }
@@ -477,6 +521,39 @@ impl SmoothApp {
                         }
                     }
                 });
+            // Roving arrow-key focus across the single-row radio-card group:
+            // Left/Right step by one card, Home/End jump to the first/last
+            // mode; the selection follows the focus. Up/Down stay available
+            // for normal spatial navigation out of the group.
+            if let Some(cur) = focused_mode {
+                let keys = ui.input(|i| {
+                    (
+                        i.key_pressed(Key::ArrowLeft),
+                        i.key_pressed(Key::ArrowRight),
+                        i.key_pressed(Key::Home),
+                        i.key_pressed(Key::End),
+                    )
+                });
+                if keys.0 || keys.1 || keys.2 || keys.3 {
+                    let idx = modes.iter().position(|(m, _, _)| *m == cur).unwrap_or(0);
+                    let target_idx = if keys.2 {
+                        0
+                    } else if keys.3 {
+                        modes.len().saturating_sub(1)
+                    } else {
+                        let delta = if keys.0 { -1 } else { 1 };
+                        crate::ui::logic::roving_step(idx, modes.len(), delta, true).unwrap_or(idx)
+                    };
+                    let target = modes[target_idx].0;
+                    if let Some((_, id)) = card_ids.iter().find(|(m, _)| *m == target) {
+                        ui.ctx().memory_mut(|m| m.request_focus(*id));
+                    }
+                    if target != cur {
+                        chosen = Some(target);
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
             if let Some(mode) = chosen {
                 self.patch(|s| match mode {
                     MotionMode::Legacy => {
@@ -613,9 +690,13 @@ impl SmoothApp {
                     self.patch(|s| {
                         // Match the built-in default feel: Fine output, no
                         // Adaptive/flick/cadence, Physics on, compositor pacing on.
+                        // Keep unknown/forward-compatible motion fields across
+                        // the reset so S-1 data round-trips through this action.
+                        let extra = std::mem::take(&mut s.motion_options.extra);
                         s.motion_options = MotionOptions {
                             precision: Precision::Unit,
                             physics: true,
+                            extra,
                             ..MotionOptions::default()
                         };
                         s.suspend_v3_motion = false;
@@ -623,7 +704,7 @@ impl SmoothApp {
                         s.easing_mode = EasingMode::QuinticOut;
                         s.animation_easing = true;
                     });
-                    self.push_toast(self.t("native.saved"), ToastKind::Ok);
+                    self.toast_saved();
                 }
                 ui.label(
                     RichText::new(self.t("motion_v3.description"))
@@ -709,13 +790,13 @@ impl SmoothApp {
             let b = self.ab.b.as_ref().unwrap_or(&empty);
             let max_abs = a.total.abs().max(b.total.abs()).max(1.0);
             let bar_w = (ui.available_width() - 150.0).max(120.0);
-            for (label, sim, color_soft, color) in [
-                (self.t_ref("motion_v3.side_a"), a, p.card_soft, p.muted),
-                (self.t_ref("motion_v3.side_b"), b, p.accent_soft, p.accent),
+            for (label, sim, color) in [
+                (self.t_ref("motion_v3.side_a"), a, p.muted),
+                (self.t_ref("motion_v3.side_b"), b, p.accent),
             ] {
                 let value = AbState::value_at(sim, playhead);
                 let frac = (value.abs() / max_abs).clamp(0.0, 1.0) as f32;
-                let (rect, _) =
+                let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
                 let painter = ui.painter_at(rect);
                 painter.text(
@@ -744,7 +825,6 @@ impl SmoothApp {
                     6.0,
                     if color == p.muted { p.muted } else { p.accent },
                 );
-                let _ = color_soft;
                 // Settle marker at the bar's end.
                 painter.text(
                     egui::pos2(rect.right() - 2.0, rect.top() + 10.0),
@@ -753,6 +833,22 @@ impl SmoothApp {
                     regular_font(10.5),
                     p.muted,
                 );
+                // Painted motion bars: expose each side's current value and
+                // settle time as a localized image description + hover hint.
+                let value_text = format!("{:.0}", value);
+                let time_text = format!("{:.0}", playhead);
+                let settle_text = format!("{:.0}", sim.settle_ms);
+                let bar_aria = self.tf(
+                    "native.a11y_ab_bar",
+                    &[
+                        ("side", label),
+                        ("value", value_text.as_str()),
+                        ("t", time_text.as_str()),
+                        ("settle", settle_text.as_str()),
+                    ],
+                );
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &bar_aria));
+                let _ = resp.on_hover_text(&bar_aria);
             }
             ui.add_space(4.0);
             // Stats grid: one label row per side, with four aligned cells.

@@ -71,6 +71,12 @@ const COMPOSITOR_RETRY_PERIOD: Duration = Duration::from_secs(2);
 /// malformed value is ignored).
 const TEST_FORCE_COMPOSITOR_FAIL_ENV: &str = "SMOOTHSCROLL_TEST_FORCE_COMPOSITOR_FAIL_MS";
 
+/// Test-only seam: when set, the next pacer thread panics at startup so the
+/// exit/panic state-clearing path (`DoneGuard`) is exercised deterministically
+/// (including when `DwmFlush` would block on a locked desktop).
+#[cfg(test)]
+static TEST_FORCE_THREAD_PANIC: AtomicBool = AtomicBool::new(false);
+
 /// Auto-reset wake event shared between the engine worker (which signals it
 /// whenever a wheel starts/retargets motion) and the pacer (which blocks on it
 /// while no motion is active). Cheap to clone; the underlying event is closed
@@ -384,6 +390,10 @@ fn pacer_thread<F: FnMut()>(
     compositor_active: Arc<AtomicBool>,
     mut on_tick: F,
 ) {
+    #[cfg(test)]
+    if TEST_FORCE_THREAD_PANIC.swap(false, Ordering::SeqCst) {
+        panic!("forced pacer thread panic (test)");
+    }
     match mode {
         PacerMode::Timer => {
             let _ = timer_loop(hz, stop_event, &gate, &mut on_tick, false, None);
@@ -501,6 +511,12 @@ where
     // flips it to false only when it actually enters timer fallback.
     let compositor_active = Arc::new(AtomicBool::new(mode == PacerMode::Compositor));
     let thread_compositor_active = Arc::clone(&compositor_active);
+    let guard_compositor_active = Arc::clone(&compositor_active);
+    // True while the thread is alive; cleared by `DoneGuard` on every exit
+    // path (normal return, timer failure, or panic unwind) so `is_running()`
+    // never reports a dead pacer thread.
+    let running = Arc::new(AtomicBool::new(true));
+    let thread_running = Arc::clone(&running);
     let join = match thread::Builder::new()
         .name("smoothscroll-pacer".to_owned())
         .spawn(move || {
@@ -508,15 +524,29 @@ where
             // stay open until `stop_pacer` has joined this thread (or are
             // intentionally leaked if the thread is detached after a timeout).
             let stop_event = HANDLE(raw_event as *mut c_void);
-            struct DoneGuard(isize);
+            struct DoneGuard {
+                raw: isize,
+                running: Arc<AtomicBool>,
+                compositor_active: Arc<AtomicBool>,
+            }
             impl Drop for DoneGuard {
                 fn drop(&mut self) {
+                    // Clear liveness/compositor state *before* acknowledging
+                    // done: `stop_pacer` waits on the done event, and observers
+                    // (`is_running`/`is_compositor_active`) must not see stale
+                    // state after the thread exits or unwinds from a panic.
+                    self.running.store(false, Ordering::Release);
+                    self.compositor_active.store(false, Ordering::Release);
                     // SAFETY: the done event stays valid for the thread's whole
                     // lifetime (closed only after the thread has acknowledged).
-                    let _ = unsafe { SetEvent(HANDLE(self.0 as *mut c_void)) };
+                    let _ = unsafe { SetEvent(HANDLE(self.raw as *mut c_void)) };
                 }
             }
-            let _done = DoneGuard(raw_done);
+            let _done = DoneGuard {
+                raw: raw_done,
+                running: thread_running,
+                compositor_active: guard_compositor_active,
+            };
             pacer_thread(
                 mode,
                 hz,
@@ -539,6 +569,7 @@ where
     Pacer {
         stop_event: raw_event,
         done_event: raw_done,
+        running,
         compositor_active,
         join: Some(join),
     }
@@ -548,6 +579,7 @@ fn dead_pacer() -> Pacer {
     Pacer {
         stop_event: 0,
         done_event: 0,
+        running: Arc::new(AtomicBool::new(false)),
         compositor_active: Arc::new(AtomicBool::new(false)),
         join: None,
     }
@@ -616,5 +648,86 @@ pub(crate) fn stop_pacer(pacer: &mut Pacer) {
 impl Drop for Pacer {
     fn drop(&mut self) {
         stop_pacer(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    fn wait_until_not_running(pacer: &Pacer, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while pacer.is_running() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        !pacer.is_running()
+    }
+
+    /// F-06: a panicking callback (and any other panic unwinding the pacer
+    /// thread) must clear liveness/compositor state instead of leaving
+    /// `is_running()`/`is_compositor_active()` stale, and `stop()` must still
+    /// return promptly (the thread has already exited).
+    #[test]
+    fn panic_clears_pacer_running_and_compositor_state() {
+        // 1) The user callback panics on its first tick: the timer loop must
+        //    unwind cleanly (TimerHandle/TimePeriod RAII), clear state, and
+        //    `stop()` must join without waiting for the 2 s detach timeout.
+        let ticks = Arc::new(AtomicU32::new(0));
+        let ticks_cb = Arc::clone(&ticks);
+        let pacer = spawn_pacer(PacerMode::Timer, 100, None, None, move || {
+            if ticks_cb.fetch_add(1, Ordering::Relaxed) == 0 {
+                panic!("test pacer callback panic");
+            }
+        });
+        assert!(
+            wait_until_not_running(&pacer, Duration::from_secs(3)),
+            "pacer thread must exit and clear `is_running` after a callback panic"
+        );
+        assert!(
+            ticks.load(Ordering::Relaxed) >= 1,
+            "callback must have run before panicking"
+        );
+        assert!(
+            !pacer.is_running(),
+            "is_running() must be false for a dead pacer thread"
+        );
+        assert!(
+            !pacer.is_compositor_active(),
+            "is_compositor_active() must not stay stale after the thread panicked"
+        );
+        let t0 = Instant::now();
+        pacer.stop();
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "stop() after a panicked pacer must join promptly, took {:?}",
+            t0.elapsed()
+        );
+
+        // 2) A panic at pacer-thread entry in compositor mode (where
+        //    `compositor_active` is seeded true at spawn) must clear both flags
+        //    via DoneGuard. Deterministic even on a locked desktop where
+        //    DwmFlush could otherwise block.
+        TEST_FORCE_THREAD_PANIC.store(true, Ordering::SeqCst);
+        let pacer = spawn_pacer(PacerMode::Compositor, 60, None, None, || {});
+        assert!(
+            wait_until_not_running(&pacer, Duration::from_secs(3)),
+            "pacer thread panic must clear `is_running` and signal done"
+        );
+        assert!(
+            !pacer.is_running(),
+            "is_running() must be false after thread panic"
+        );
+        assert!(
+            !pacer.is_compositor_active(),
+            "seeded compositor_active must be cleared on panic unwind"
+        );
+        let t0 = Instant::now();
+        pacer.stop();
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "stop() after thread panic must join promptly, took {:?}",
+            t0.elapsed()
+        );
     }
 }

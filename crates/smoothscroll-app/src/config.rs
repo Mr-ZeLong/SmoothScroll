@@ -22,10 +22,12 @@ mod tests;
 pub use cookie::{
     generate_runtime_cookie, read_runtime_cookie, remove_runtime_cookie, write_runtime_cookie,
 };
-pub use legacy::drop_legacy_persisted_keys;
+#[allow(unused_imports)] // compatibility re-export used by tests / internal callers
+pub use legacy::{drop_legacy_persisted_keys, LegacyCleanup};
 pub use lock::SettingsLock;
 #[allow(unused_imports)] // compatibility re-exports used by tests / internal callers
 pub use lock::{settings_lock_name, SETTINGS_LOCK_TIMEOUT};
+pub(crate) use logging::log_line;
 #[allow(unused_imports)]
 // append_log_line/dropped_log_lines kept as public API for tests/diagnostics
 pub use logging::{append_log_line, dropped_log_lines, flush_log, log_async};
@@ -38,11 +40,17 @@ pub use merge::{
 };
 #[allow(unused_imports)] // compatibility re-exports used by tests / internal callers
 pub use paths::{default_config_dir, same_directory};
+#[allow(unused_imports)] // compatibility re-exports used by tests / internal callers
 pub use paths::{
-    is_custom_config_dir, is_live_config_target, main_wake_event_name, tray_instance_key,
-    ui_wake_event_name, AppPaths,
+    default_config_dir_with, fallback_startup_log_path, is_custom_config_dir,
+    is_drive_relative_config_dir, is_live_config_target, is_parent_runtime_lock_name,
+    main_wake_event_name, parent_runtime_lock_name, report_startup_error,
+    sweep_stale_runtime_files, tray_instance_key, ui_wake_event_name, write_fallback_startup_line,
+    AppPaths, FALLBACK_STARTUP_LOG_NAME,
 };
 pub use settings_io::{
-    load_settings, load_settings_for_poll, parse_imported_settings, save_retry_backoff,
-    save_settings, write_file_atomic, LoadedSettings, WriteLockInfo, WriteLockKind,
+    file_signature, load_settings, load_settings_for_poll, load_settings_read_only,
+    missing_write_locked_confirmed, parse_imported_settings,
+    reset_missing_write_locked_confirmation, save_retry_backoff, save_settings, write_file_atomic,
+    LoadedSettings, WriteLockInfo, WriteLockKind,
 };

@@ -1,6 +1,9 @@
 //! Palette, bundled font setup and egui style. Dark palette is derived
 //! from the web UI's CSS variables (dark bg #17181c, cards #1f2127, border
 //! #2c2f37, accent #4c9aff, green #34d399, red #f87171).
+//!
+//! Text tokens are tuned for WCAG 2.x AA (>= 4.5:1 for small text on every
+//! surface/soft-pill they are drawn on; see the `contrast` tests at the bottom).
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke,
@@ -43,7 +46,8 @@ pub fn palette(dark: bool) -> Palette {
             border_strong: Color32::from_rgb(0x3c, 0x41, 0x4d),
             text: Color32::from_rgb(0xf2, 0xf4, 0xf7),
             muted: Color32::from_rgb(0x9a, 0xa2, 0xb1),
-            faint: Color32::from_rgb(0x6b, 0x72, 0x80),
+            // Was #6b7280 (3.33:1 on card); lightened for AA small text.
+            faint: Color32::from_rgb(0x8b, 0x93, 0xa1),
             accent: Color32::from_rgb(0x4c, 0x9a, 0xff),
             accent_soft: Color32::from_rgba_unmultiplied(0x4c, 0x9a, 0xff, 36),
             green: Color32::from_rgb(0x34, 0xd3, 0x99),
@@ -66,14 +70,21 @@ pub fn palette(dark: bool) -> Palette {
             border_strong: Color32::from_rgb(0xc7, 0xcd, 0xd9),
             text: Color32::from_rgb(0x17, 0x1a, 0x20),
             muted: Color32::from_rgb(0x5c, 0x64, 0x73),
-            faint: Color32::from_rgb(0x86, 0x8e, 0x9c),
+            // Was #868e9c (3.30:1 on card); darkened for AA small text.
+            faint: Color32::from_rgb(0x66, 0x6d, 0x7a),
             accent: Color32::from_rgb(0x25, 0x63, 0xeb),
             accent_soft: Color32::from_rgba_unmultiplied(0x25, 0x63, 0xeb, 24),
-            green: Color32::from_rgb(0x0e, 0x9f, 0x6e),
-            green_soft: Color32::from_rgba_unmultiplied(0x0e, 0x9f, 0x6e, 24),
-            red: Color32::from_rgb(0xdc, 0x26, 0x26),
-            red_soft: Color32::from_rgba_unmultiplied(0xdc, 0x26, 0x26, 22),
-            amber: Color32::from_rgb(0xb4, 0x53, 0x09),
+            // Was #0e9f6e (3.39:1 on card, 3.04:1 on green_soft); darkened so
+            // green status text/pills meet AA in light mode. green_soft keeps
+            // the same hue so the tint matches the text token.
+            green: Color32::from_rgb(0x03, 0x72, 0x52),
+            green_soft: Color32::from_rgba_unmultiplied(0x03, 0x72, 0x52, 24),
+            // Was #dc2626 (4.22:1 on red_soft, 4.43:1 on bg); slightly darkened.
+            red: Color32::from_rgb(0xc4, 0x1f, 0x1f),
+            red_soft: Color32::from_rgba_unmultiplied(0xc4, 0x1f, 0x1f, 22),
+            // Was #b45309 (4.40:1 on the red_soft "safety mode" pill); slightly
+            // darkened.
+            amber: Color32::from_rgb(0xa5, 0x4a, 0x08),
             input: Color32::from_rgb(0xf6, 0xf7, 0xfa),
             hover: Color32::from_rgb(0xea, 0xee, 0xf5),
             toggle_off: Color32::from_rgb(0xc2, 0xc9, 0xd6),
@@ -290,4 +301,198 @@ pub fn apply_style(ctx: &egui::Context, p: &Palette, dark: bool) {
         ]
         .into();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linearize(v: f64) -> f64 {
+        let s = (v / 255.0).clamp(0.0, 1.0);
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn luminance([r, g, b]: [f64; 3]) -> f64 {
+        0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+    }
+
+    fn contrast(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    /// Unmultiplied sRGB channels of a palette token.
+    fn rgb(c: Color32) -> [f64; 3] {
+        let [r, g, b, _] = c.to_srgba_unmultiplied();
+        [f64::from(r), f64::from(g), f64::from(b)]
+    }
+
+    /// Composite a (possibly translucent) token over an opaque background in
+    /// sRGB space, matching the audit's WCAG computation for soft pills/toasts.
+    fn over(fg: Color32, bg: Color32) -> [f64; 3] {
+        let [fr, fg_, fb, fa] = fg.to_srgba_unmultiplied();
+        let a = f64::from(fa) / 255.0;
+        let base = rgb(bg);
+        [
+            f64::from(fr) * a + base[0] * (1.0 - a),
+            f64::from(fg_) * a + base[1] * (1.0 - a),
+            f64::from(fb) * a + base[2] * (1.0 - a),
+        ]
+    }
+
+    fn check_scheme(scheme: &str, p: Palette) {
+        // Every text token on every opaque surface it is drawn on. Small text
+        // needs 4.5:1 (WCAG AA normal text); `faint` is used by 11 px `tiny`
+        // and 10.5 px bold `section_label`, `red`/`amber` by 11-12 px status
+        // text, so all pairs are checked at the normal-text threshold.
+        let surfaces = [
+            ("bg", p.bg),
+            ("card", p.card),
+            ("sidebar", p.sidebar),
+            ("input", p.input),
+            ("card_soft", p.card_soft),
+        ];
+        for (surface, bg) in surfaces {
+            for (token, fg) in [
+                ("text", p.text),
+                ("muted", p.muted),
+                ("faint", p.faint),
+                ("accent", p.accent),
+                ("green", p.green),
+                ("red", p.red),
+                ("amber", p.amber),
+            ] {
+                let r = contrast(rgb(fg), rgb(bg));
+                assert!(
+                    r >= 4.5,
+                    "{scheme}: {token} on {surface} = {r:.2}:1 (< 4.5:1)"
+                );
+            }
+        }
+
+        // Accent text on accent-tinted pills/active nav: over card (white) and
+        // sidebar (white); the tinted surface only appears on those two bases.
+        for (surface, bg) in [("card", p.card), ("sidebar", p.sidebar)] {
+            let r = contrast(rgb(p.accent), over(p.accent_soft, bg));
+            assert!(
+                r >= 4.5,
+                "{scheme}: accent on accent_soft/{surface} = {r:.2}:1 (< 4.5:1)"
+            );
+        }
+
+        // Status pills and toasts: green/red text on their soft tint over each
+        // base (header on bg, card pills, sidebar/tray status, toasts on bg).
+        for (surface, bg) in [("bg", p.bg), ("card", p.card), ("sidebar", p.sidebar)] {
+            for (token, fg, soft) in [("green", p.green, p.green_soft), ("red", p.red, p.red_soft)]
+            {
+                let r = contrast(rgb(fg), over(soft, bg));
+                assert!(
+                    r >= 4.5,
+                    "{scheme}: {token} on soft tint/{surface} = {r:.2}:1 (< 4.5:1)"
+                );
+            }
+        }
+
+        // "Safety mode" pill (V3 card) and status text: amber on red_soft.
+        for (surface, bg) in [("bg", p.bg), ("card", p.card)] {
+            let r = contrast(rgb(p.amber), over(p.red_soft, bg));
+            assert!(
+                r >= 4.5,
+                "{scheme}: amber on red_soft/{surface} = {r:.2}:1 (< 4.5:1)"
+            );
+        }
+
+        // Primary buttons and active segmented labels: on_accent on accent.
+        let r = contrast(rgb(p.on_accent), rgb(p.accent));
+        assert!(
+            r >= 4.5,
+            "{scheme}: on_accent on accent = {r:.2}:1 (< 4.5:1)"
+        );
+    }
+
+    #[test]
+    fn dark_palette_text_meets_wcag_aa() {
+        check_scheme("dark", palette(true));
+    }
+
+    #[test]
+    fn light_palette_text_meets_wcag_aa() {
+        check_scheme("light", palette(false));
+    }
+
+    /// Regression pins for the tokens that used to fail the audit (UI-15):
+    /// the failing pairs must clear 4.5:1 after the palette adjustment.
+    #[test]
+    fn previously_failing_pairs_are_fixed() {
+        let d = palette(true);
+        let l = palette(false);
+        let cases: [(&str, f64, f64); 8] = [
+            (
+                "dark faint on card",
+                contrast(rgb(d.faint), rgb(d.card)),
+                contrast(rgb(Color32::from_rgb(0x6b, 0x72, 0x80)), rgb(d.card)),
+            ),
+            (
+                "dark faint on bg",
+                contrast(rgb(d.faint), rgb(d.bg)),
+                contrast(rgb(Color32::from_rgb(0x6b, 0x72, 0x80)), rgb(d.bg)),
+            ),
+            (
+                "light faint on card",
+                contrast(rgb(l.faint), rgb(l.card)),
+                contrast(rgb(Color32::from_rgb(0x86, 0x8e, 0x9c)), rgb(l.card)),
+            ),
+            (
+                "light faint on bg",
+                contrast(rgb(l.faint), rgb(l.bg)),
+                contrast(rgb(Color32::from_rgb(0x86, 0x8e, 0x9c)), rgb(l.bg)),
+            ),
+            (
+                "light green on card",
+                contrast(rgb(l.green), rgb(l.card)),
+                contrast(rgb(Color32::from_rgb(0x0e, 0x9f, 0x6e)), rgb(l.card)),
+            ),
+            (
+                "light green on green_soft/card",
+                contrast(rgb(l.green), over(l.green_soft, l.card)),
+                contrast(
+                    rgb(Color32::from_rgb(0x0e, 0x9f, 0x6e)),
+                    over(
+                        Color32::from_rgba_unmultiplied(0x0e, 0x9f, 0x6e, 24),
+                        l.card,
+                    ),
+                ),
+            ),
+            (
+                "light red on red_soft/card",
+                contrast(rgb(l.red), over(l.red_soft, l.card)),
+                contrast(
+                    rgb(Color32::from_rgb(0xdc, 0x26, 0x26)),
+                    over(
+                        Color32::from_rgba_unmultiplied(0xdc, 0x26, 0x26, 22),
+                        l.card,
+                    ),
+                ),
+            ),
+            (
+                "light red on bg",
+                contrast(rgb(l.red), rgb(l.bg)),
+                contrast(rgb(Color32::from_rgb(0xdc, 0x26, 0x26)), rgb(l.bg)),
+            ),
+        ];
+        for (label, after, before) in cases {
+            assert!(
+                before < 4.5,
+                "{label}: expected the documented before ratio to fail AA, got {before:.2}:1"
+            );
+            assert!(
+                after >= 4.5,
+                "{label}: {after:.2}:1 (< 4.5:1) after palette fix"
+            );
+        }
+    }
 }

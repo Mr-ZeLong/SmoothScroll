@@ -8,7 +8,10 @@ impl SmoothApp {
         w::card(ui, &p, |ui| {
             ui.horizontal(|ui| {
                 if let Some(tex) = &self.logo {
-                    ui.add(egui::Image::new((tex.id(), Vec2::new(64.0, 64.0))));
+                    ui.add(
+                        egui::Image::new((tex.id(), Vec2::new(64.0, 64.0)))
+                            .alt_text("SmoothScroll"),
+                    );
                 }
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
@@ -44,7 +47,9 @@ impl SmoothApp {
                 }
                 if w::secondary_button(ui, &p, self.t_ref("native.logs"), true) {
                     let dir = self.shared.lock().config_dir.join("logs");
-                    let _ = platform::open_folder(&dir);
+                    if platform::open_folder(&dir).is_err() {
+                        self.push_toast(self.t("errors.open_logs_failed"), ToastKind::Error);
+                    }
                 }
                 if w::secondary_button(ui, &p, self.t_ref("backup.title"), true) {
                     self.open_backup();
@@ -81,31 +86,39 @@ impl SmoothApp {
         w::card(ui, &p, |ui| {
             let rt = self.shared.lock().runtime.clone();
             let settings = self.settings();
+            let os_reduce_motion = self.shared.lock().os_reduce_motion;
+            let acc = settings.hotkey_accelerator.trim();
+            let hotkey_status = if !settings.enable_global_hotkey || acc.is_empty() {
+                // Disabled, or enabled with no accelerator bound (e.g. after
+                // clicking "Clear"): don't print a dangling "OK: " status.
+                self.t("native.hotkey_none")
+            } else {
+                format!(
+                    "{}: {}",
+                    self.t(if rt.hotkey_ok {
+                        "native.hotkey_status_ok"
+                    } else {
+                        "native.hotkey_status_off"
+                    }),
+                    acc
+                )
+            };
+            // Neutral row labels with state in the value column; the hook row
+            // never repeats "Mouse hook active" on both sides, and the
+            // pre-snapshot/default `(false, None)` state reads as unknown
+            // instead of failed (mirrors the sidebar and tray panel).
+            let hook_status = if rt.hook_ok {
+                self.t("native.hook_ok")
+            } else if let Some(err) = &rt.hook_error {
+                err.clone()
+            } else {
+                self.t("native.hook_unknown")
+            };
             let rows = [
+                (self.t("settings.global_hotkey.title"), hotkey_status),
+                (self.t("native.hook"), hook_status),
                 (
-                    self.t("settings.global_hotkey.title"),
-                    if settings.enable_global_hotkey {
-                        format!(
-                            "{}: {}",
-                            if rt.hotkey_ok { "OK" } else { "OFF" },
-                            settings.hotkey_accelerator
-                        )
-                    } else {
-                        self.t("native.hotkey_none")
-                    },
-                ),
-                (
-                    self.t("native.hook_ok"),
-                    if rt.hook_ok {
-                        self.t("native.hook_ok")
-                    } else {
-                        rt.hook_error
-                            .clone()
-                            .unwrap_or_else(|| self.t("native.hook_error"))
-                    },
-                ),
-                (
-                    self.t("native.pacing_compositor"),
+                    self.t("native.pacing"),
                     if rt.compositor_active {
                         self.t("native.pacing_compositor")
                     } else {
@@ -117,8 +130,8 @@ impl SmoothApp {
                     routing::profile_label(&settings, "", ""),
                 ),
                 (
-                    self.t("native.os_reduce_motion_on"),
-                    self.t(if self.shared.lock().os_reduce_motion {
+                    self.t("native.reduce_motion"),
+                    self.t(if os_reduce_motion {
                         "native.os_reduce_motion_on"
                     } else {
                         "native.os_reduce_motion_off"
@@ -147,11 +160,14 @@ impl SmoothApp {
                     .color(p.muted),
             );
             ui.add_space(2.0);
-            ui.label(
-                RichText::new(self.t("native.read_only_note"))
-                    .font(regular_font(11.0))
-                    .color(p.faint),
-            );
+            // In-process previews (`--ui-only`, tests) never persist edits;
+            // only the on-demand UI child saves straight to disk.
+            let note = if self.direct_save {
+                self.t("native.read_only_note")
+            } else {
+                self.t("native.preview_note")
+            };
+            ui.label(RichText::new(note).font(regular_font(11.0)).color(p.faint));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if w::secondary_button(ui, &p, self.t_ref("native.replay_onboarding"), true) {
@@ -170,14 +186,13 @@ impl SmoothApp {
             });
         });
         ui.add_space(8.0);
+        // The egui version is intentionally omitted: egui exposes no
+        // compile-time version constant, and a hardcoded literal goes stale on
+        // every dependency upgrade.
         w::tiny(
             ui,
             &p,
-            &format!(
-                "SmoothScroll {} · native Rust (egui {}) · Windows",
-                env!("CARGO_PKG_VERSION"),
-                "0.38"
-            ),
+            &self.tf("native.footer", &[("version", env!("CARGO_PKG_VERSION"))]),
         );
     }
 }

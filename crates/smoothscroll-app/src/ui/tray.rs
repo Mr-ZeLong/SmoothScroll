@@ -24,7 +24,10 @@ impl SmoothApp {
                 // Header.
                 ui.horizontal(|ui| {
                     if let Some(tex) = &self.logo {
-                        ui.add(egui::Image::new((tex.id(), Vec2::new(38.0, 38.0))));
+                        ui.add(
+                            egui::Image::new((tex.id(), Vec2::new(38.0, 38.0)))
+                                .alt_text("SmoothScroll"),
+                        );
                     }
                     ui.vertical(|ui| {
                         ui.add_space(1.0);
@@ -47,11 +50,18 @@ impl SmoothApp {
                         .fill(Color32::TRANSPARENT)
                         .corner_radius(6)
                         .min_size(Vec2::new(26.0, 26.0));
-                        if ui
-                            .add(close)
-                            .on_hover_text(self.t("common.close"))
-                            .clicked()
-                        {
+                        let close_label = self.t("common.close");
+                        let close_resp = ui.add(close).on_hover_text(close_label.clone());
+                        // The painted glyph "×" is not a useful accessible
+                        // name: expose the localized "Close" label instead.
+                        close_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                true,
+                                close_label.as_str(),
+                            )
+                        });
+                        if close_resp.clicked() {
                             self.close_self(&ctx);
                         }
                         w::status_pill(
@@ -153,6 +163,7 @@ impl SmoothApp {
                                 ui,
                                 &p,
                                 "tray_app_profile",
+                                &self.t("tray.profile_label"),
                                 &current_pid,
                                 &opts,
                                 190.0,
@@ -232,8 +243,13 @@ impl SmoothApp {
                         let rt = self.shared.lock().runtime.clone();
                         if rt.hook_ok {
                             w::pill(ui, self.t_ref("native.hook_ok"), p.green, p.green_soft);
-                        } else {
+                        } else if rt.hook_error.is_some() {
                             w::pill(ui, self.t_ref("native.hook_error"), p.red, p.red_soft);
+                        } else {
+                            // Pre-snapshot/default state: neither active nor a
+                            // known failure; keep the tray consistent with the
+                            // sidebar and About tab.
+                            w::pill(ui, self.t_ref("native.hook_unknown"), p.muted, p.card_soft);
                         }
                     });
                 });

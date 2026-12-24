@@ -1,9 +1,8 @@
 //! Merged read-modify-write updates of `settings.json` under the settings lock.
 
-use std::fs;
 use std::io;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use smoothscroll_core::settings::AppSettings;
 
@@ -50,6 +49,14 @@ fn merge_json_diff(
             for (key, edited_value) in e {
                 match b.get(key) {
                     Some(base_value) => {
+                        // R16: the UI did not change this key and the latest
+                        // disk state deleted it (e.g. an unknown/future field
+                        // removed externally). Leave it absent instead of
+                        // resurrecting it as JSON `null`; only a key the UI
+                        // actually changed may be re-added by the UI edit.
+                        if !l.contains_key(key) && base_value == edited_value {
+                            continue;
+                        }
                         let latest_value = l.get(key).unwrap_or(&Value::Null);
                         out.insert(
                             key.clone(),
@@ -78,13 +85,8 @@ fn merge_json_diff(
 /// Result of a merged read-modify-write of `settings.json`.
 #[derive(Debug)]
 pub enum SettingsSaveOutcome {
-    Saved {
-        settings: AppSettings,
-        mtime: Option<SystemTime>,
-    },
-    WriteLocked {
-        write_lock: Option<WriteLockInfo>,
-    },
+    Saved { settings: AppSettings },
+    WriteLocked { write_lock: Option<WriteLockInfo> },
 }
 
 /// Serialize a read-modify-write of `settings.json` under the cross-process
@@ -165,11 +167,5 @@ where
     update(&mut merged);
     merged.sanitize();
     save_settings(&paths.settings, &merged)?;
-    let mtime = fs::metadata(&paths.settings)
-        .ok()
-        .and_then(|m| m.modified().ok());
-    Ok(SettingsSaveOutcome::Saved {
-        settings: merged,
-        mtime,
-    })
+    Ok(SettingsSaveOutcome::Saved { settings: merged })
 }

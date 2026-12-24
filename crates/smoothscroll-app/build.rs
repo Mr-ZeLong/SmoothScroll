@@ -4,8 +4,11 @@
 //!
 //! The resource script is compiled with the toolchain matching the target:
 //! `windres` for the GNU cross build, `rc.exe` from the Windows SDK for MSVC.
-//! If no resource compiler can be found/fails, the build continues with a
-//! warning (resource embedding is polish, not required to link the app).
+//! Release builds (and `SMOOTHSCROLL_REQUIRE_RESOURCES=1`) fail when the
+//! resources cannot be embedded, so a published exe can never silently lack its
+//! manifest (PerMonitorV2 / long paths / asInvoker), icon or VERSIONINFO.
+//! Debug builds only warn; `SMOOTHSCROLL_ALLOW_MISSING_RESOURCES=1` overrides
+//! even in release for local experiments.
 
 use std::env;
 use std::fs;
@@ -33,22 +36,52 @@ fn main() {
     for p in [&ico, &manifest] {
         println!("cargo:rerun-if-changed={}", p.display());
     }
+    // Track every environment input that can change the resource build: fixing
+    // a broken WINDRES/RC/CC or linker without touching build.rs/assets must
+    // re-run this script instead of reusing the previously skipped/failed state.
+    let target = env::var("TARGET").unwrap_or_default();
+    let mut env_keys = vec![
+        "WINDRES".to_owned(),
+        "RC".to_owned(),
+        "CC".to_owned(),
+        "TARGET".to_owned(),
+        "SMOOTHSCROLL_REQUIRE_RESOURCES".to_owned(),
+        "SMOOTHSCROLL_ALLOW_MISSING_RESOURCES".to_owned(),
+    ];
+    if !target.is_empty() {
+        let target_env = target.replace('-', "_");
+        env_keys.push(format!("CC_{target_env}"));
+        env_keys.push(format!("CARGO_TARGET_{}_LINKER", target_env.to_uppercase()));
+    }
+    for key in &env_keys {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     if let Err(err) = fs::copy(&ico, out_dir.join("app.ico")) {
-        println!("cargo:warning=could not copy app.ico: {err}");
+        resources_failure(&format!("could not copy app.ico: {err}"));
         return;
     }
-    if let Err(err) = fs::copy(&manifest, out_dir.join("app.manifest")) {
-        println!("cargo:warning=could not copy app.manifest: {err}");
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned());
+    let manifest_text = match fs::read_to_string(&manifest) {
+        Ok(text) => text,
+        Err(err) => {
+            resources_failure(&format!("could not read app.manifest: {err}"));
+            return;
+        }
+    };
+    // Keep the manifest identity version in lockstep with CARGO_PKG_VERSION
+    // instead of a hand-edited constant that goes stale every release.
+    let manifest_text = manifest_with_version(&manifest_text, &manifest_version(&version));
+    if let Err(err) = fs::write(out_dir.join("app.manifest"), manifest_text) {
+        resources_failure(&format!("could not write app.manifest: {err}"));
         return;
     }
 
-    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned());
     let rc = resource_script(&version);
     let rc_path = out_dir.join("app.rc");
     if let Err(err) = fs::write(&rc_path, rc) {
-        println!("cargo:warning=could not write app.rc: {err}");
+        resources_failure(&format!("could not write app.rc: {err}"));
         return;
     }
 
@@ -61,21 +94,79 @@ fn main() {
     };
     match compiled {
         Some(obj) => println!("cargo:rustc-link-arg-bins={}", obj.display()),
-        None => println!(
-            "cargo:warning=no Windows resource compiler (windres/rc.exe) available; \
-             building without icon/manifest/version resources"
+        None => resources_failure(
+            "no Windows resource compiler (windres/rc.exe) available; \
+             cannot embed icon/manifest/version resources",
         ),
     }
 }
 
+/// Whether missing PE resources are a hard build error. Release builds are
+/// strict by default; `SMOOTHSCROLL_ALLOW_MISSING_RESOURCES=1` restores the old
+/// best-effort behaviour for local experiments.
+fn require_resources() -> bool {
+    if env::var("SMOOTHSCROLL_ALLOW_MISSING_RESOURCES").as_deref() == Ok("1") {
+        return false;
+    }
+    if env::var("SMOOTHSCROLL_REQUIRE_RESOURCES").as_deref() == Ok("1") {
+        return true;
+    }
+    env::var("PROFILE").as_deref() == Ok("release")
+}
+
+fn resources_failure(message: &str) {
+    if require_resources() {
+        panic!(
+            "{message} (release builds require PE resources; \
+             set SMOOTHSCROLL_ALLOW_MISSING_RESOURCES=1 to build without them)"
+        );
+    }
+    println!("cargo:warning={message}; building without icon/manifest/version resources");
+}
+
+/// Numeric VERSIONINFO quad from a semver string. Pre-release/build metadata is
+/// stripped first, so "2.1.2-rc.1" becomes [2, 1, 2, 0] (not [2, 1, 0, 1] or
+/// [2, 1, 2, 1] from the "rc.1" suffix).
+fn version_quad(version: &str) -> [u32; 4] {
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    let mut quad = [0u32; 4];
+    for (i, part) in core.split('.').take(4).enumerate() {
+        quad[i] = part.parse::<u32>().unwrap_or(0);
+    }
+    quad
+}
+
+fn manifest_version(version: &str) -> String {
+    let q = version_quad(version);
+    format!("{}.{}.{}.{}", q[0], q[1], q[2], q[3])
+}
+
+/// Replace the `version` attribute of the manifest's `<assemblyIdentity>`.
+fn manifest_with_version(text: &str, version: &str) -> String {
+    if let Some(identity) = text.find("<assemblyIdentity") {
+        if let Some(rel) = text[identity..].find("version=\"") {
+            let start = identity + rel + "version=\"".len();
+            if let Some(end_rel) = text[start..].find('"') {
+                let end = start + end_rel;
+                return format!("{}{}{}", &text[..start], version, &text[end..]);
+            }
+        }
+    }
+    text.to_owned()
+}
+
 fn resource_script(version: &str) -> String {
-    let v: Vec<u32> = version
-        .split('.')
-        .take(4)
-        .map(|p| p.parse::<u32>().unwrap_or(0))
-        .collect();
-    let part = |i: usize| v.get(i).copied().unwrap_or(0);
-    let comma = format!("{},{},{},{}", part(0), part(1), part(2), part(3));
+    // VERSIONINFO metadata:
+    // * FileDescription stays "SmoothScroll native" (and is asserted by
+    //   scripts/build-windows.sh along with the LegalCopyright marker below).
+    // * LegalCopyright intentionally points at the license/notices instead of
+    //   asserting a copyright owner: the root LICENSE attribution (upstream
+    //   Quang Truong vs the native rewrite) is an owner/legal decision (OPS-24).
+    // * CompanyName stays the product name "SmoothScroll" for the same reason.
+    // If these strings change, update the PE marker check in
+    // scripts/build-windows.sh.
+    let q = version_quad(version);
+    let comma = format!("{},{},{},{}", q[0], q[1], q[2], q[3]);
     let ver = if version.is_empty() {
         "0.0.0".to_owned()
     } else {
@@ -103,7 +194,7 @@ BEGIN
       VALUE "FileDescription", "SmoothScroll native"
       VALUE "FileVersion", "{ver}"
       VALUE "InternalName", "smoothscroll-native"
-      VALUE "LegalCopyright", "FSL-1.1-Apache-2.0"
+      VALUE "LegalCopyright", "FSL-1.1-Apache-2.0; see LICENSE and THIRD-PARTY-NOTICES.md"
       VALUE "OriginalFilename", "smoothscroll-native.exe"
       VALUE "ProductName", "SmoothScroll"
       VALUE "ProductVersion", "{ver}"
@@ -172,25 +263,28 @@ fn compile_gnu(out_dir: &Path, rc_path: &Path, arch: &str) -> Option<PathBuf> {
         cc_candidates.push("cc".to_owned());
 
         let wrapper = out_dir.join("rcpp.sh");
-        for cc in &cc_candidates {
-            let script = format!("#!/bin/sh\nexec \"{cc}\" -E -x c \"$@\"\n");
-            if fs::write(&wrapper, script).is_err() {
-                continue;
-            }
+        // The wrapper body is a fixed literal: the compiler command is passed
+        // via the environment at run time, so a CC value containing quotes,
+        // `$`, backticks or backslashes cannot break or inject into the script.
+        let script = "#!/bin/sh\nexec \"$SMOOTHSCROLL_RCPP_CC\" -E -x c \"$@\"\n";
+        if fs::write(&wrapper, script).is_ok() {
             let _ = fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755));
-            for bin in &windres_candidates {
-                let _ = fs::remove_file(&out);
-                let status = Command::new(bin)
-                    .current_dir(out_dir)
-                    .arg("-O")
-                    .arg("coff")
-                    .arg(format!("--preprocessor={}", wrapper.display()))
-                    .arg("-o")
-                    .arg("app.res.o")
-                    .arg(rc_path.file_name().unwrap_or_default())
-                    .status();
-                if matches!(status, Ok(s) if s.success()) && out.is_file() {
-                    return Some(out);
+            for cc in &cc_candidates {
+                for bin in &windres_candidates {
+                    let _ = fs::remove_file(&out);
+                    let status = Command::new(bin)
+                        .current_dir(out_dir)
+                        .env("SMOOTHSCROLL_RCPP_CC", cc)
+                        .arg("-O")
+                        .arg("coff")
+                        .arg(format!("--preprocessor={}", wrapper.display()))
+                        .arg("-o")
+                        .arg("app.res.o")
+                        .arg(rc_path.file_name().unwrap_or_default())
+                        .status();
+                    if matches!(status, Ok(s) if s.success()) && out.is_file() {
+                        return Some(out);
+                    }
                 }
             }
         }
@@ -291,6 +385,59 @@ fn find_rc_exe() -> Option<PathBuf> {
             }
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    // Sort by numeric version components (newest first): lexicographic order is
+    // wrong when build-number digit counts differ ("10.0.9999.0" vs "10.0.10000.0").
+    found.sort_by(|a, b| {
+        version_sort_key(&b.0)
+            .cmp(&version_sort_key(&a.0))
+            .then_with(|| b.0.cmp(&a.0))
+    });
     found.into_iter().next().map(|(_, p)| p)
+}
+
+/// Numeric sort key for SDK directory names such as "10.0.22621.0".
+fn version_sort_key(version: &str) -> Vec<u32> {
+    version
+        .split('.')
+        .map(|p| p.parse::<u32>().unwrap_or(0))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_quad_handles_plain_and_prerelease_versions() {
+        assert_eq!(version_quad("2.1.2"), [2, 1, 2, 0]);
+        assert_eq!(version_quad("2.1.2-rc.1"), [2, 1, 2, 0]);
+        assert_eq!(version_quad("2.1.2+build.7"), [2, 1, 2, 0]);
+        assert_eq!(version_quad("10.20.30.40"), [10, 20, 30, 40]);
+        assert_eq!(version_quad(""), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn manifest_version_rewrites_identity_version_only() {
+        let src = "<assemblyIdentity version=\"2.0.0.0\" name=\"SmoothScroll.Native\"/>";
+        let out = manifest_with_version(src, "2.1.2.0");
+        assert!(out.contains("version=\"2.1.2.0\""));
+        assert!(out.contains("name=\"SmoothScroll.Native\""));
+        assert!(!out.contains("2.0.0.0"));
+        assert_eq!(manifest_version("2.1.2"), "2.1.2.0");
+        // No version attribute: untouched.
+        assert_eq!(
+            manifest_with_version("<assemblyIdentity/>", "1.2.3.0"),
+            "<assemblyIdentity/>"
+        );
+    }
+
+    #[test]
+    fn sdk_version_sort_is_numeric_not_lexicographic() {
+        let mut versions = vec!["10.0.9999.0", "10.0.10000.0", "10.0.26100.0"];
+        versions.sort_by(|a, b| version_sort_key(b).cmp(&version_sort_key(a)));
+        assert_eq!(
+            versions,
+            vec!["10.0.26100.0", "10.0.10000.0", "10.0.9999.0"]
+        );
+    }
 }

@@ -1,7 +1,9 @@
 //! On-demand UI child process: preview (`--ui-only`), spawn/forward/watchdog and
 //! the in-process UI-child lifecycle methods on [`Runtime`].
 
-use crate::shared::{RuntimeFile, UiRequest, UiRequestFile};
+use crate::shared::{
+    RuntimeFile, SecondInstanceRequest, Tab, UiLaunchOptions, UiRequest, UiRequestFile,
+};
 
 use super::pacer::pacer_label;
 use super::snapshot::apply_runtime_file;
@@ -9,9 +11,13 @@ use super::*;
 
 /// In-process UI preview for screenshots/tests: no hook, tray, hotkey or
 /// child process; runtime status is reported from the configured settings.
+/// The preview is **read-only** for settings: `run_ui_only` does not create
+/// the config dir and `load_shared` uses the read-only loader, so an old-preset
+/// or corrupt config is never migrated, backed up or otherwise modified (only
+/// the best-effort log writer touches `logs/` when it can). Exits 1 when eframe
+/// fails to start/run so a failed preview is distinguishable from a clean close.
 pub(super) fn run_ui_only(args: Args) -> i32 {
     let paths = AppPaths::resolve(args.config_dir.as_deref());
-    let _ = paths.ensure_dirs();
     let (shared, _loaded) = load_shared(&paths, &args);
     let settings = shared.settings();
     let preview_refresh_hz = if settings.compositor_pacing {
@@ -25,7 +31,13 @@ pub(super) fn run_ui_only(args: Args) -> i32 {
         r.hook_error = None;
         r.hotkey_ok = settings.enable_global_hotkey;
         r.compositor_active = settings.compositor_pacing;
-        r.pacer_label = pacer_label(settings.compositor_pacing, preview_refresh_hz);
+        // No pacer thread runs in a preview; report the configured mode.
+        r.pacer_label = pacer_label(
+            settings.compositor_pacing,
+            settings.compositor_pacing,
+            true,
+            preview_refresh_hz,
+        );
     });
     // Seed the current-app row for previews (the real runtime polls this
     // continuously and publishes it via ui-runtime.json).
@@ -59,32 +71,54 @@ pub(super) fn run_ui_only(args: Args) -> i32 {
     };
     shared.request_ui(request);
     paths.log("ui-only preview start");
-    crate::ui::run(shared);
-    paths.log("ui-only preview exit");
+    let ok = crate::ui::run(shared);
+    if ok {
+        paths.log("ui-only preview exit");
+    } else {
+        paths.log("ui-only preview exit: eframe failed");
+    }
     // Persist the preview start/exit lines before returning to `main`.
     crate::config::flush_log();
-    0
+    if ok {
+        0
+    } else {
+        1
+    }
 }
 
 /// On-demand UI child process spawned by the tray runtime. Runs eframe on the
 /// process main thread; exits when the window closes so all UI/GL memory is
-/// returned to the OS.
+/// returned to the OS. Exits 1 when eframe fails to start/run (the runtime logs
+/// the non-success exit status instead of treating it as a clean close).
 pub(super) fn run_ui_child(args: Args) -> i32 {
     let paths = AppPaths::resolve(args.config_dir.as_deref());
-    let _ = paths.ensure_dirs();
+    if let Err(err) = paths.ensure_dirs() {
+        config::report_startup_error(&paths, &format!("cannot create config directory: {err}"));
+        return 1;
+    }
+    // Wake events include the runtime's per-launch cookie in their names so a
+    // pre-created deterministic event cannot be used to busy-spin the runtime
+    // or this child. The runtime writes `runtime-cookie` before spawning the
+    // child; if it is unreadable the child falls back to cookie 0 and relies on
+    // its 1 s idle file poll / the runtime's 300 ms poll (no wake events).
+    let wake_cookie = config::read_runtime_cookie(&paths).unwrap_or(0);
     // Open the named UI wake event before reading the runtime snapshot so a
     // signal sent while we start up is remembered (auto-reset events stay
     // signaled until consumed) and wakes the first frame.
-    let ui_wake =
-        platform::WakeEvent::open_or_create(&config::ui_wake_event_name(&paths.config_dir));
+    let ui_wake = platform::WakeEvent::open_or_create(&config::ui_wake_event_name(
+        &paths.config_dir,
+        wake_cookie,
+    ));
     if ui_wake.is_none() {
         paths.log("ui child: ui wake event unavailable; relying on 1 s idle file poll");
     }
     // Open the runtime's main wake event under the same process-wide slot so
     // `platform::signal_main_wake()` calls from this child (settings save,
     // quit) signal the runtime's named event across processes.
-    let main_wake =
-        platform::WakeEvent::open_or_create(&config::main_wake_event_name(&paths.config_dir));
+    let main_wake = platform::WakeEvent::open_or_create(&config::main_wake_event_name(
+        &paths.config_dir,
+        wake_cookie,
+    ));
     if main_wake.is_none() {
         paths.log("ui child: main wake event unavailable; runtime relies on 300 ms file poll");
     }
@@ -109,15 +143,28 @@ pub(super) fn run_ui_child(args: Args) -> i32 {
     shared.request_ui(request);
     paths.log("ui child starting");
     if let Some(parent_pid) = args.parent_pid {
-        spawn_parent_watchdog(parent_pid, shared.clone());
+        spawn_parent_watchdog(
+            parent_pid,
+            args.parent_lock.clone(),
+            paths.config_dir.clone(),
+            shared.clone(),
+        );
     }
-    crate::ui::run_client(shared);
-    paths.log("ui child exited");
+    let ok = crate::ui::run_client(shared);
+    if ok {
+        paths.log("ui child exited (status: ok)");
+    } else {
+        paths.log("ui child exited (status: error; eframe failed)");
+    }
     // The UI child is a short-lived process: flush the batch logger ("ui: start",
     // "ui: close_requested", "ui: run_native returned …", "ui child exited")
     // so those lines are on disk before the process exits.
     crate::config::flush_log();
-    0
+    if ok {
+        0
+    } else {
+        1
+    }
 }
 
 /// Daemon thread in the UI child: blocks on the named UI wake event and asks
@@ -135,19 +182,59 @@ fn spawn_ui_wake_waiter(event: platform::WakeEvent, shared: Arc<Shared>) {
         });
 }
 
+/// True when the parent runtime no longer holds its `runtime-parent-*.lock`
+/// liveness sentinel (the runtime holds an exclusive byte-range lock on it for
+/// its whole lifetime; a hard kill/crash releases that lock even though the
+/// file stays behind). The watchdog therefore no longer depends on the parent
+/// PID alone: a PID reused by an unrelated process cannot keep an orphaned UI
+/// child alive next to a new runtime. If the sentinel is held (the normal
+/// live-parent case) or cannot be opened, this returns `false` (keep running).
+pub(super) fn parent_liveness_lock_released(lock_path: &Path) -> bool {
+    platform::acquire_file_lock(lock_path, Duration::ZERO).is_some()
+}
+
+/// True when a `second-instance.json` request file is stale: older than
+/// [`SECOND_INSTANCE_REQUEST_MAX_AGE`] (e.g. left behind by a second launch
+/// whose runtime quit/crashed before consuming it), or when its mtime is in
+/// the future (coarse clock skew: never treat as stale).
+pub(super) fn second_instance_request_is_stale(modified: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|age| age > SECOND_INSTANCE_REQUEST_MAX_AGE)
+}
+
 /// Exit the on-demand UI child if the tray runtime that spawned it disappears
 /// without running cleanup (crash/Task Manager/Stop-Process), so a settings
 /// window is never orphaned and left saving settings next to a new runtime.
-fn spawn_parent_watchdog(parent_pid: u32, shared: Arc<Shared>) {
+///
+/// Preferred identity is the runtime's parent-liveness lock (`parent_lock`,
+/// the `runtime-parent-<cookie>.lock` sentinel name): it is impossible to
+/// confuse with an unrelated process that recycled `parent_pid`. Only when the
+/// runtime could not create the lock (no `--parent-lock` arg, e.g. an older
+/// runtime) does the watchdog fall back to the PID liveness check.
+fn spawn_parent_watchdog(
+    parent_pid: u32,
+    parent_lock: Option<String>,
+    config_dir: std::path::PathBuf,
+    shared: Arc<Shared>,
+) {
     let _ = std::thread::Builder::new()
         .name("smoothscroll-ui-watchdog".to_owned())
         .spawn(move || loop {
             std::thread::sleep(Duration::from_millis(500));
-            if platform::process_alive(parent_pid) {
+            let parent_gone = match &parent_lock {
+                Some(name) => parent_liveness_lock_released(&config_dir.join(name)),
+                None => !platform::process_alive(parent_pid),
+            };
+            if !parent_gone {
                 continue;
             }
             shared.log(&format!(
-                "ui child: parent runtime pid={parent_pid} is gone; closing"
+                "ui child: parent runtime pid={parent_pid} is gone ({}); closing",
+                if parent_lock.is_some() {
+                    "liveness lock released"
+                } else {
+                    "process no longer alive"
+                }
             ));
             shared.request_ui_close();
             // Give the normal close path (flush + exit) a moment; if the UI
@@ -160,21 +247,59 @@ fn spawn_parent_watchdog(parent_pid: u32, shared: Arc<Shared>) {
 }
 
 impl Runtime {
+    /// Log a UI child exit with its status, distinguishing a clean close from
+    /// a failure (e.g. eframe returned an error → child exits 1).
+    fn log_ui_child_exit(&self, status: &std::process::ExitStatus) {
+        if status.success() {
+            self.paths.log(&format!("ui child exited ({status})"));
+        } else {
+            self.paths
+                .log(&format!("ui child exited with failure ({status})"));
+        }
+    }
+
     pub(super) fn poll_ui_child(&mut self) {
         if let Some(child) = self.ui_child.as_mut() {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    self.paths.log(&format!("ui child exited ({status})"));
+                    self.log_ui_child_exit(&status);
                     self.ui_child = None;
                     self.ui_child_pid.store(0, Ordering::Release);
+                    // A request forwarded while the child was exiting must not
+                    // be lost: claim it before clearing the snapshot, then
+                    // reopen with the same action/options.
+                    let pending = crate::shared::UiRequestFile::claim(&self.paths.ui_request);
                     self.clear_runtime_snapshot();
+                    if let Some(file) = pending {
+                        let (req, options) = file.into_parts();
+                        self.paths
+                            .log("ui child exited with a pending forwarded request; reopening");
+                        self.open_ui_with(req, &options);
+                    }
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    self.paths.log(&format!("ui child wait failed: {err}"));
-                    self.ui_child = None;
-                    self.ui_child_pid.store(0, Ordering::Release);
-                    self.clear_runtime_snapshot();
+                    // Do not silently forget a child that may still be alive:
+                    // terminate and reap it; only drop the handle/PID once it
+                    // is confirmed gone, otherwise keep tracking it and retry
+                    // on the next poll (no second child is spawned meanwhile).
+                    let pid = child.id();
+                    self.paths.log(&format!(
+                        "ui child wait failed: {err}; terminating pid={pid}"
+                    ));
+                    let _ = child.kill();
+                    match child.wait() {
+                        Ok(_) => {
+                            self.ui_child = None;
+                            self.ui_child_pid.store(0, Ordering::Release);
+                            self.clear_runtime_snapshot();
+                        }
+                        Err(wait_err) => {
+                            self.paths.log(&format!(
+                                "ui child pid={pid} could not be reaped after wait error: {wait_err}; keeping handle and retrying"
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -185,6 +310,10 @@ impl Runtime {
     }
 
     pub(super) fn open_tray_panel(&mut self, click: Option<(i32, i32)>) {
+        self.open_tray_panel_with(click, &UiLaunchOptions::default());
+    }
+
+    fn open_tray_panel_with(&mut self, click: Option<(i32, i32)>, options: &UiLaunchOptions) {
         let (cx, cy) = click.unwrap_or_else(platform::cursor_position);
         let monitors = platform::list_monitors();
         let mon = monitors
@@ -199,16 +328,78 @@ impl Runtime {
             ),
             None => ((0, 0, 1920, 1040), 96),
         };
-        self.open_ui(UiRequest::ShowTray {
-            cursor: (cx, cy),
-            work,
-            dpi,
-        });
+        self.open_ui_with(
+            UiRequest::ShowTray {
+                cursor: (cx, cy),
+                work,
+                dpi,
+            },
+            options,
+        );
+    }
+
+    /// Consume a one-shot second-launch request (`second-instance.json`) and
+    /// open/forward the requested UI. Called on every main-loop iteration, so
+    /// the forwarded flags (`--tab`/`--tray-panel`/`--topmost`/`--no-auto-close`/
+    /// `--scroll`) reach the UI even when the tray host or cookie is not ready.
+    pub(super) fn poll_second_instance_request(&mut self) {
+        let path = self.paths.second_instance_request.clone();
+        if !path.is_file() {
+            return;
+        }
+        // A request left by a crashed/quit runtime must not pop the window on
+        // a much later startup; fresh requests are consumed within ~1 s.
+        let modified = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok();
+        if let Some(modified) = modified {
+            if second_instance_request_is_stale(modified, SystemTime::now()) {
+                let _ = std::fs::remove_file(&path);
+                self.paths
+                    .log("second launch: discarded stale request file");
+                return;
+            }
+        }
+        // Claim atomically: a second launch rewriting the file between read
+        // and delete must not be lost (the new file stays for the next poll).
+        let request = SecondInstanceRequest::claim(&path);
+        let Some(request) = request else {
+            self.paths
+                .log("second launch: unreadable request file discarded");
+            return;
+        };
+        self.paths
+            .log("second launch: request applied from a second instance");
+        let options = request.options();
+        if request.tray_panel {
+            self.open_tray_panel_with(None, &options);
+        } else {
+            self.open_ui_with(UiRequest::ShowSettings, &options);
+        }
     }
 
     /// Spawn the on-demand UI child process, or forward the request to the
     /// existing child so it can switch/focus instead of silently dropping it.
     pub(super) fn open_ui(&mut self, request: UiRequest) {
+        self.open_ui_with(request, &UiLaunchOptions::default());
+    }
+
+    /// Like [`Self::open_ui`], with launch/navigation options forwarded from a
+    /// second launch (or defaults for tray/hotkey activation). Options are
+    /// applied to the runtime's shared state (a new child gets them as spawn
+    /// args) and written into `ui-request.json` for an already-open child.
+    pub(super) fn open_ui_with(&mut self, request: UiRequest, options: &UiLaunchOptions) {
+        {
+            let mut inner = self.shared.lock();
+            if let Some(tab) = &options.tab {
+                inner.active_tab = Tab::parse(tab);
+            }
+            if let Some(scroll) = options.scroll {
+                inner.initial_scroll = scroll;
+            }
+            inner.topmost |= options.topmost;
+            inner.no_auto_close |= options.no_auto_close;
+        }
         // Refresh the snapshot before spawning so the child's first
         // `ui-runtime.json` read already has the current app/monitor and
         // reduced-motion state (periodic foreground polling is UI-gated).
@@ -220,8 +411,8 @@ impl Runtime {
                     // `ui-request.json` so second-instance activation and tray
                     // clicks focus/switch the existing window.
                     platform::allow_any_foreground();
-                    let forwarded =
-                        UiRequestFile::from_request(&request).write(&self.paths.ui_request);
+                    let forwarded = UiRequestFile::from_request_with_options(&request, options)
+                        .write(&self.paths.ui_request);
                     if forwarded {
                         self.paths.log(&format!(
                             "ui request forwarded to existing child pid={}",
@@ -239,15 +430,30 @@ impl Runtime {
                     return;
                 }
                 Ok(Some(status)) => {
-                    self.paths.log(&format!("ui child exited ({status})"));
+                    self.log_ui_child_exit(&status);
                     self.ui_child = None;
                     self.ui_child_pid.store(0, Ordering::Release);
                     self.clear_runtime_snapshot();
                 }
-                Err(_) => {
-                    self.ui_child = None;
-                    self.ui_child_pid.store(0, Ordering::Release);
-                    self.clear_runtime_snapshot();
+                Err(err) => {
+                    // Same as `poll_ui_child`: terminate/reap before dropping
+                    // the handle; if it cannot be reaped keep tracking it and
+                    // do not spawn a second child alongside a live one.
+                    let pid = child.id();
+                    self.paths.log(&format!(
+                        "ui child wait failed before forwarding: {err}; terminating pid={pid}"
+                    ));
+                    let _ = child.kill();
+                    if child.wait().is_ok() {
+                        self.ui_child = None;
+                        self.ui_child_pid.store(0, Ordering::Release);
+                        self.clear_runtime_snapshot();
+                    } else {
+                        self.paths.log(&format!(
+                            "ui child pid={pid} could not be reaped; keeping handle and retrying"
+                        ));
+                        return;
+                    }
                 }
             }
         }
@@ -267,6 +473,11 @@ impl Runtime {
             .arg(&self.paths.config_dir)
             .arg("--parent-pid")
             .arg(std::process::id().to_string());
+        if let Some(lock_file) = &self.parent_lock_file {
+            // Parent-liveness sentinel name: the child watchdog watches the
+            // lock (not just the PID) so PID reuse cannot orphan it.
+            cmd.arg("--parent-lock").arg(lock_file);
+        }
         match request {
             UiRequest::ShowSettings => {
                 cmd.arg("--show-settings");

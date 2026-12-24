@@ -2,7 +2,17 @@
 //! v1.41 `settings.json` in `%APPDATA%\SmoothScroll\SmoothScroll\config`.
 //!
 //! The structs intentionally keep unknown JSON fields (via `extra`) so a
-//! config written by a newer/older build is not silently destroyed.
+//! config written by a newer/older build is not silently destroyed: top-level
+//! unknown keys live in [`AppSettings::extra`], and every nested settings
+//! object ([`MotionOptions`], [`ModifierPassthrough`], [`ScrollProfile`],
+//! [`DeviceProfile`], [`MonitorProfile`], [`AppMonitorProfile`]) has its own
+//! flattened `extra` map. Known enum values that a build does not recognise
+//! fall back to the field default instead of failing the load.
+//!
+//! Duplicate JSON keys follow serde's standard behaviour: a duplicated known
+//! field fails deserialization (the app treats the file as corrupt), while a
+//! duplicated unknown key is last-wins in the matching `extra` map. Missing
+//! fields take their documented defaults.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
@@ -16,10 +26,26 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 /// version 4; see [`AppSettings::migrate_default_style`].
 pub const CURRENT_STYLE_VERSION: u32 = 4;
 pub const DEFAULT_PROFILE_ID: &str = "default";
+/// Default global-hotkey accelerator. An empty accelerator is valid and means
+/// "no global hotkey" (the platform unregisters and the UI shows it disabled).
+pub const DEFAULT_HOTKEY_ACCELERATOR: &str = "Ctrl+Alt+S";
 /// Value stored in `app_profiles` to disable smoothing for an app.
 pub const PROFILE_DISABLED: &str = "__disabled__";
 /// Sentinel used by the UI for "all monitors" when assigning an app profile.
 pub const ALL_MONITORS: &str = "__all__";
+/// Minimum effective `max_speed_px_s` measured from the shipped v1.41
+/// frontend + WASM: the slider starts at 600 px/s and the engine clamps any
+/// positive cap below 600 up to 600. Caps 100/300/500/550/590/600 all emit
+/// exactly 5 units per 120 Hz frame (15 at 25 ms, 30 at 50 ms, 600 px/s);
+/// 601+ scale with the configured value (601 -> 1111 rows vs 1113 for 600 on
+/// rolling 12x-120@50 ms). Zero, negative and non-finite values are
+/// "unlimited" (`None`), matching the WASM; `sanitize` normalises them to
+/// `None` instead of turning them into a 600 px/s cap.
+pub const MIN_SPEED_CAP_PX_S: f64 = 600.0;
+/// Largest `max_speed_px_s` persisted by `sanitize`; higher positive values
+/// clamp here (the UI slider tops out well below this, so only hand-edited
+/// configs reach the limit).
+pub const MAX_SPEED_CAP_PX_S: f64 = 100_000.0;
 
 // The single built-in default feel: the Physics engine at 1 px output
 // precision. A new wheel notch retargets the existing physics state instead of
@@ -255,6 +281,10 @@ pub struct MotionOptions {
     pub adaptive: bool,
     #[serde(default)]
     pub flick_momentum: bool,
+    /// Unknown fields from newer/older configs, flattened into the same JSON
+    /// object and preserved across round-trips and resets.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for MotionOptions {
@@ -266,6 +296,7 @@ impl Default for MotionOptions {
             physics: false,
             adaptive: false,
             flick_momentum: false,
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -276,6 +307,10 @@ pub struct ModifierPassthrough {
     pub ctrl: bool,
     pub alt: bool,
     pub clear_inertia_on_press: bool,
+    /// Unknown fields from newer/older configs, flattened into the same JSON
+    /// object and preserved across round-trips and resets.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for ModifierPassthrough {
@@ -284,6 +319,7 @@ impl Default for ModifierPassthrough {
             ctrl: false,
             alt: false,
             clear_inertia_on_press: true,
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -306,6 +342,10 @@ pub struct DeviceProfile {
     pub high_res_threshold: Option<f64>,
     pub high_res_soft_knee_boost: Option<f64>,
     pub high_res_grab_grace_ms: Option<f64>,
+    /// Unknown fields from newer/older configs, flattened into the same JSON
+    /// object and preserved across round-trips and sanitisation.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// Named scroll profile. The Tauri core's `ScrollProfile` serializes 22 fields;
@@ -333,9 +373,15 @@ pub struct ScrollProfile {
     pub zoom_sensitivity: f64,
     pub vertical_to_horizontal: bool,
     pub coast_brake_on_reversal: bool,
+    /// Profile override of the global speed cap; same semantics as
+    /// [`AppSettings::max_speed_px_s`] (`None`/non-positive = unlimited).
     pub max_speed_px_s: Option<f64>,
     pub high_res_soft_knee_boost: f64,
     pub high_res_grab_grace_ms: f64,
+    /// Unknown fields from newer/older configs, flattened into the same JSON
+    /// object and preserved across round-trips and sanitisation.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for ScrollProfile {
@@ -363,6 +409,7 @@ impl Default for ScrollProfile {
             max_speed_px_s: None,
             high_res_soft_knee_boost: 0.0,
             high_res_grab_grace_ms: 0.0,
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -373,6 +420,10 @@ pub struct MonitorProfile {
     pub device_name: String,
     pub friendly_name: String,
     pub profile_id: String,
+    /// Unknown fields from newer/older configs, flattened into the same JSON
+    /// object and preserved across round-trips and sanitisation.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -382,6 +433,10 @@ pub struct AppMonitorProfile {
     pub device_name: String,
     pub friendly_name: String,
     pub profile_id: String,
+    /// Unknown fields from newer/older configs, flattened into the same JSON
+    /// object and preserved across round-trips and sanitisation.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 pub fn default_known_games() -> Vec<String> {
@@ -445,6 +500,10 @@ pub struct AppSettings {
     pub motion_options: MotionOptions,
     pub horizontal_invert: bool,
     pub reverse_wheel_direction: bool,
+    /// Reserved / inert for v1.41 schema compatibility: persisted by older
+    /// builds, but neither the router nor the engine consumes it (there is no
+    /// vertical/horizontal direction-sync implementation in the native app).
+    /// Kept so existing configs round-trip unchanged.
     pub direction_sync_enabled: bool,
     pub start_with_os: bool,
     pub start_minimized: bool,
@@ -462,10 +521,19 @@ pub struct AppSettings {
     pub app_profiles: BTreeMap<String, String>,
     pub game_mode_enabled: bool,
     pub game_mode_known_apps: Vec<String>,
+    /// Reserved / inert: v1.41 persisted five edge-scroll keys (older builds
+    /// had UI for them), but the native rewrite has no edge-scroll feature and
+    /// nothing in `routing`/`engine` reads them. `sanitize` still clamps the
+    /// numeric fields so written configs stay in range; the keys are kept
+    /// purely so existing/newer configs round-trip without data loss.
     pub edge_scroll_enabled: bool,
+    /// Reserved / inert (see `edge_scroll_enabled`); clamped by `sanitize`.
     pub edge_scroll_zone_px: f64,
+    /// Reserved / inert (see `edge_scroll_enabled`); clamped by `sanitize`.
     pub edge_scroll_max_notches_per_sec: f64,
+    /// Reserved / inert (see `edge_scroll_enabled`).
     pub edge_scroll_modifier_required: bool,
+    /// Reserved / inert (see `edge_scroll_enabled`).
     pub edge_scroll_modifier: String,
     pub touchpad_smoothing_enabled: bool,
     pub touchpad_pixel_multiplier: f64,
@@ -479,8 +547,19 @@ pub struct AppSettings {
     pub monitor_profiles: Vec<MonitorProfile>,
     pub app_monitor_profiles: Vec<AppMonitorProfile>,
     pub force_enable_all_apps: bool,
+    /// Reserved / inert: profiles are selected per app/monitor/global by
+    /// routing; there is no active-profile selection and `profiles` is not
+    /// seeded with a `default` entry, so this value is never resolved to a
+    /// profile. `sanitize` only trims it and normalises an empty value to
+    /// [`DEFAULT_PROFILE_ID`] so the persisted key stays non-empty; it is
+    /// deliberately not validated against or pruned by `profiles` (old
+    /// configs may name a stale profile and nothing consumes the value).
     pub active_profile: String,
     pub coast_brake_on_reversal: bool,
+    /// Peak output speed cap in px/s. `None` is unlimited; zero, negative and
+    /// non-finite values are also treated as unlimited and normalised to
+    /// `None` by `sanitize`; positive caps are stored clamped to
+    /// [`MIN_SPEED_CAP_PX_S`]..=[`MAX_SPEED_CAP_PX_S`].
     pub max_speed_px_s: Option<f64>,
     pub high_res_soft_knee_boost: f64,
     pub high_res_grab_grace_ms: f64,
@@ -526,7 +605,7 @@ impl Default for AppSettings {
             language: "en".to_owned(),
             theme: Theme::System,
             enable_global_hotkey: true,
-            hotkey_accelerator: "Ctrl+Alt+S".to_owned(),
+            hotkey_accelerator: DEFAULT_HOTKEY_ACCELERATOR.to_owned(),
             show_tray_icon_state: true,
             excluded_apps: Vec::new(),
             engine_timing: EngineTiming::Windows,
@@ -608,11 +687,16 @@ impl AppSettings {
         self.max_velocity = DEFAULT_STYLE_MAX_VELOCITY;
         self.tail_to_head_ratio = DEFAULT_STYLE_TAIL_RATIO;
         self.easing_mode = EasingMode::QuinticOut;
+        // Reset the known feel switches in `motion_options` but keep unknown
+        // nested fields from newer/older configs (S-1): migrations replace the
+        // object, they must not drop forward-compatible data.
+        let motion_extra = std::mem::take(&mut self.motion_options.extra);
         self.motion_options = MotionOptions {
             precision: Precision::Unit,
             physics: DEFAULT_STYLE_PHYSICS,
             ..MotionOptions::default()
         };
+        self.motion_options.extra = motion_extra;
         self.horizontal_smoothness = true;
         self.compositor_pacing = true;
         self.wheel_output_mode = WheelOutputMode::SmoothPulses;
@@ -799,15 +883,30 @@ impl AppSettings {
         self.precise_scroll_multiplier =
             clamp_finite(self.precise_scroll_multiplier, 0.05, 2.0, 0.35);
         self.quick_scroll_multiplier = clamp_finite(self.quick_scroll_multiplier, 1.0, 10.0, 2.5);
-        if let Some(cap) = self.max_speed_px_s {
-            // The V3 engine floors the effective cap at 600 px/s (matches the
-            // v1.41 slider minimum); keep the stored value consistent.
-            self.max_speed_px_s = Some(clamp_finite(cap, 600.0, 100_000.0, 5000.0));
+        // `max_speed_px_s`: zero, negative and non-finite mean "unlimited"
+        // (`None`), matching the engine/WASM contract (see
+        // `MIN_SPEED_CAP_PX_S`); positive caps clamp to the supported range.
+        // Previously 0/negative became a 600 px/s cap only on the sanitize
+        // path, so the persisted value disagreed with the engine.
+        self.max_speed_px_s = sanitize_speed_cap(self.max_speed_px_s);
+        // Hotkey accelerator: an empty value intentionally disables the global
+        // hotkey (the platform treats empty as "unregister"; the UI Clear
+        // button writes an empty string). Any non-empty value must parse,
+        // must not be the Windows-reserved Ctrl+Alt+Del chord, and is stored
+        // in canonical order/spelling; otherwise fall back to the default so
+        // settings never persist an accelerator the platform cannot register.
+        let hotkey = self.hotkey_accelerator.trim();
+        if hotkey.is_empty() {
+            self.hotkey_accelerator.clear();
+        } else if let Some(parsed) = parse_hotkey(hotkey) {
+            self.hotkey_accelerator = parsed.to_accelerator();
+        } else {
+            self.hotkey_accelerator = DEFAULT_HOTKEY_ACCELERATOR.to_owned();
         }
-        if self.hotkey_accelerator.trim().is_empty() {
-            self.hotkey_accelerator = "Ctrl+Alt+S".to_owned();
-        }
-        if self.active_profile.trim().is_empty() {
+        // `active_profile` is inert (see the field docs); only normalise it so
+        // the persisted value stays non-empty.
+        self.active_profile = self.active_profile.trim().to_owned();
+        if self.active_profile.is_empty() {
             self.active_profile = DEFAULT_PROFILE_ID.to_owned();
         }
         // De-duplicate process-name lists while preserving order.
@@ -815,27 +914,48 @@ impl AppSettings {
         dedup_keys(&mut self.discrete_wheel_apps);
         dedup_keys(&mut self.game_mode_known_apps);
         dedup_keys(&mut self.vertical_to_horizontal_apps);
+        // Profile-ID hygiene: trim IDs, drop profiles carrying an empty ID or
+        // the reserved `__disabled__` sentinel (which is an assignment value,
+        // never a profile), and keep only the first profile for duplicate IDs.
+        // First-wins matches `profile_by_id`/routing, so existing bindings
+        // resolve to the same profile before and after sanitising.
+        let mut seen_profile_ids = std::collections::BTreeSet::new();
+        self.profiles.retain_mut(|profile| {
+            profile.id = profile.id.trim().to_owned();
+            if profile.id.is_empty() || profile.id == PROFILE_DISABLED {
+                return false;
+            }
+            if !seen_profile_ids.insert(profile.id.clone()) {
+                return false;
+            }
+            sanitize_profile(profile);
+            true
+        });
         // Profile references: keep the disabled sentinel and IDs that exist in
-        // `profiles`; drop bindings that point at a deleted/unknown profile and
-        // canonicalize app_profiles keys. Apply the same reference check to
-        // monitor and app+monitor bindings so stale IDs cannot linger.
+        // `profiles`; drop bindings that point at a deleted/unknown/invalid
+        // profile and canonicalize app_profiles keys. Bindings are trimmed
+        // like profile IDs so a padded hand-edited ID still resolves. Apply
+        // the same reference check to monitor and app+monitor bindings so
+        // stale IDs cannot linger.
         let known: std::collections::BTreeSet<String> =
             self.profiles.iter().map(|p| p.id.clone()).collect();
         let known_ref = |id: &str| id == PROFILE_DISABLED || known.contains(id);
         let old = std::mem::take(&mut self.app_profiles);
         for (key, value) in old {
             let canonical = canonical_process_key(&key);
-            if canonical.is_empty() || !known_ref(&value) {
+            let value = value.trim();
+            if canonical.is_empty() || !known_ref(value) {
                 continue;
             }
-            self.app_profiles.entry(canonical).or_insert(value);
+            self.app_profiles
+                .entry(canonical)
+                .or_insert_with(|| value.to_owned());
         }
-        self.monitor_profiles.retain(|m| known_ref(&m.profile_id));
+        self.monitor_profiles
+            .retain(|m| known_ref(m.profile_id.trim()));
         for monitor in &mut self.monitor_profiles {
             monitor.device_name = monitor.device_name.trim().to_owned();
-        }
-        for profile in &mut self.profiles {
-            sanitize_profile(profile);
+            monitor.profile_id = monitor.profile_id.trim().to_owned();
         }
         for device in &mut self.device_profiles {
             device.device_key = device.device_key.trim().to_lowercase();
@@ -863,11 +983,12 @@ impl AppSettings {
         self.app_monitor_profiles.retain(|p| {
             !canonical_process_key(&p.process_name).is_empty()
                 && !p.device_name.trim().is_empty()
-                && known_ref(&p.profile_id)
+                && known_ref(p.profile_id.trim())
         });
         for binding in &mut self.app_monitor_profiles {
             binding.process_name = canonical_process_key(&binding.process_name);
             binding.device_name = binding.device_name.trim().to_owned();
+            binding.profile_id = binding.profile_id.trim().to_owned();
         }
     }
 
@@ -923,19 +1044,42 @@ impl AppSettings {
         });
     }
 
+    /// Look up a profile by ID.
+    ///
+    /// Empty/whitespace IDs and the reserved [`PROFILE_DISABLED`] sentinel
+    /// never match a profile (the sentinel is an assignment value, not a
+    /// profile); unsanitised IDs are compared trimmed, matching what
+    /// `sanitize()` stores. For duplicate IDs the first profile wins, which is
+    /// also the deterministic profile `sanitize()` keeps.
     pub fn profile_by_id(&self, id: &str) -> Option<&ScrollProfile> {
-        self.profiles.iter().find(|p| p.id == id)
+        let id = id.trim();
+        if id.is_empty() || id == PROFILE_DISABLED {
+            return None;
+        }
+        self.profiles.iter().find(|p| p.id.trim() == id)
     }
 
     pub fn profile_by_id_mut(&mut self, id: &str) -> Option<&mut ScrollProfile> {
-        self.profiles.iter_mut().find(|p| p.id == id)
+        let id = id.trim();
+        if id.is_empty() || id == PROFILE_DISABLED {
+            return None;
+        }
+        self.profiles.iter_mut().find(|p| p.id.trim() == id)
     }
 
+    /// Remove a profile and every binding that references it. The reserved
+    /// [`PROFILE_DISABLED`] sentinel and empty IDs are not profiles, so they
+    /// are ignored instead of deleting unrelated/disabled bindings.
     pub fn remove_profile(&mut self, id: &str) {
-        self.profiles.retain(|p| p.id != id);
-        self.app_profiles.retain(|_, value| value != id);
-        self.monitor_profiles.retain(|m| m.profile_id != id);
-        self.app_monitor_profiles.retain(|m| m.profile_id != id);
+        let id = id.trim();
+        if id.is_empty() || id == PROFILE_DISABLED {
+            return;
+        }
+        self.profiles.retain(|p| p.id.trim() != id);
+        self.app_profiles.retain(|_, value| value.trim() != id);
+        self.monitor_profiles.retain(|m| m.profile_id.trim() != id);
+        self.app_monitor_profiles
+            .retain(|m| m.profile_id.trim() != id);
     }
 
     pub fn is_game(&self, process_name: &str) -> bool {
@@ -968,9 +1112,16 @@ fn sanitize_profile(profile: &mut ScrollProfile) {
     profile.high_res_soft_knee_boost =
         clamp_finite(profile.high_res_soft_knee_boost, 0.0, 4.0, 0.0);
     profile.high_res_grab_grace_ms = clamp_finite(profile.high_res_grab_grace_ms, 0.0, 2000.0, 0.0);
-    if let Some(cap) = profile.max_speed_px_s {
-        profile.max_speed_px_s = Some(clamp_finite(cap, 600.0, 100_000.0, 5000.0));
-    }
+    profile.max_speed_px_s = sanitize_speed_cap(profile.max_speed_px_s);
+}
+
+/// Normalise a `max_speed_px_s` value: `None` stays `None`; zero, negative and
+/// non-finite values mean "unlimited" and become `None` (matching
+/// [`crate::engine::effective_speed_cap`] / the WASM contract); a positive cap
+/// clamps to [`MIN_SPEED_CAP_PX_S`]..=[`MAX_SPEED_CAP_PX_S`].
+fn sanitize_speed_cap(cap: Option<f64>) -> Option<f64> {
+    cap.filter(|c| c.is_finite() && *c > 0.0)
+        .map(|c| c.clamp(MIN_SPEED_CAP_PX_S, MAX_SPEED_CAP_PX_S))
 }
 
 fn clamp_finite(value: f64, min: f64, max: f64, fallback: f64) -> f64 {
@@ -1050,6 +1201,13 @@ pub fn display_process_name(name: &str) -> String {
 /// Parse a hotkey accelerator such as `Ctrl+Alt+S` into a virtual key and
 /// modifier flags. Supports Ctrl, Alt, Shift, Win and A-Z, 0-9, F1-F24. At
 /// least one modifier is required, except for bare F1-F24 function keys.
+///
+/// Parsing is case-insensitive, tolerates spaces around `+`, and rejects
+/// malformed input: empty tokens (`Ctrl++S`, a trailing `+`), two keys, unknown
+/// names, leading-zero function keys (`f01`), and the Windows-reserved
+/// `Ctrl+Alt+Del` secure-attention chord. [`ParsedHotkey::to_accelerator`]
+/// returns the canonical spelling (`Ctrl+Alt+Shift+Win` order, canonical key
+/// names such as `Delete`/`PageUp`), which `sanitize` stores.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedHotkey {
     pub ctrl: bool,
@@ -1087,8 +1245,11 @@ pub fn parse_hotkey(accelerator: &str) -> Option<ParsedHotkey> {
     let mut vk = None;
     for raw in accelerator.split('+') {
         let part = raw.trim();
+        // A well-formed accelerator has one non-empty token per `+`-separated
+        // component. Reject empty tokens (`Ctrl++S`, `Ctrl+Alt+S+`) instead of
+        // silently skipping them.
         if part.is_empty() {
-            continue;
+            return None;
         }
         match part.to_ascii_lowercase().as_str() {
             "ctrl" | "control" => ctrl = true,
@@ -1112,6 +1273,12 @@ pub fn parse_hotkey(accelerator: &str) -> Option<ParsedHotkey> {
     if !ctrl && !alt && !shift && !win && !function_key {
         return None;
     }
+    // Windows reserves Ctrl+Alt+Del as the secure attention sequence and
+    // `RegisterHotKey` cannot register it; reject it here so the platform
+    // reports an invalid accelerator instead of a registration failure.
+    if ctrl && alt && !shift && !win && vk == 0x2E {
+        return None;
+    }
     Some(ParsedHotkey {
         ctrl,
         alt,
@@ -1130,9 +1297,13 @@ fn parse_vk(name: &str) -> Option<u32> {
         return None;
     }
     if let Some(rest) = name.strip_prefix('f') {
-        if let Ok(n) = rest.parse::<u32>() {
-            if (1..=24).contains(&n) {
-                return Some(0x70 + (n - 1));
+        // Canonical F1..F24 only: reject leading zeros (`f01`) and empty or
+        // non-numeric suffixes.
+        if !rest.is_empty() && !rest.starts_with('0') {
+            if let Ok(n) = rest.parse::<u32>() {
+                if (1..=24).contains(&n) {
+                    return Some(0x70 + (n - 1));
+                }
             }
         }
     }

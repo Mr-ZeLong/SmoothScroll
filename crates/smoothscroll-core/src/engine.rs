@@ -19,7 +19,9 @@
 //!   or high-resolution input;
 //! * `max_speed_px_s` caps emitted output speed (carrying the remaining travel
 //!   to later frames; the WASM/frontend floor is 600 px/s, see
-//!   [`MIN_SPEED_CAP_PX_S`]) and `MAX_STEP_OUTPUT` mirrors the WASM ±480 clamp;
+//!   [`MIN_SPEED_CAP_PX_S`]; zero/negative/non-finite means unlimited, and
+//!   `sanitize` normalises those to `None`) and `MAX_STEP_OUTPUT` mirrors the
+//!   WASM ±480 clamp;
 //! * `PreserveWholeNotches` is a compatibility output (V3 off, legacy motion)
 //!   that emits only whole 120-unit steps and preserves the input notch count:
 //!   acceleration is skipped and each event's unaccelerated distance is rounded
@@ -42,6 +44,13 @@ const GRACE_TAIL_UNITS: f64 = 300.0;
 pub const WHEEL_DETENT: f64 = 120.0;
 /// Coast-brake reversal threshold measured in the real engine.
 pub const COAST_BRAKE_GAP_MS: f64 = 160.0;
+/// Largest `|delta|` accepted by [`ScrollEngine::on_wheel`]. Platform wheel
+/// events carry a signed `i32` delta (mouse-wheel messages a signed 16-bit
+/// delta); larger finite API values are clamped to ±`i32::MAX` so queued travel
+/// is always governed by the per-axis pending-target bound rather than
+/// saturating `i64`/`f64` arithmetic ([`MAX_STEP_OUTPUT`] still caps each
+/// emitted step).
+pub const MAX_WHEEL_DELTA: f64 = i32::MAX as f64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineOutput {
@@ -733,6 +742,13 @@ impl ScrollEngine {
     ///
     /// The engine consumes only the resolved `EffectiveConfig`; route
     /// diagnostics (`RouteDecision::flags`) are not passed through.
+    ///
+    /// Invalid API input is contained: non-finite `delta` or `at_ms` is
+    /// ignored (a NaN/∞ timestamp would otherwise poison the acceleration
+    /// estimators for the rest of the session), and `|delta|` is clamped to
+    /// [`MAX_WHEEL_DELTA`] so extreme finite deltas cannot overflow the target
+    /// arithmetic or queue effectively-unbounded travel. Platform events
+    /// already satisfy both limits.
     pub fn on_wheel(
         &mut self,
         axis: Axis,
@@ -741,9 +757,10 @@ impl ScrollEngine {
         effective: &EffectiveConfig,
         source: InputSource,
     ) {
-        if !delta.is_finite() || delta.abs() < 1e-9 {
+        if !delta.is_finite() || !at_ms.is_finite() || delta.abs() < 1e-9 {
             return;
         }
+        let delta = delta.clamp(-MAX_WHEEL_DELTA, MAX_WHEEL_DELTA);
         let params = EventParams {
             effective,
             source,
@@ -785,14 +802,11 @@ fn axis_index(axis: Axis) -> usize {
     }
 }
 
-/// Minimum effective `max_speed_px_s` measured from the shipped v1.41
-/// frontend + WASM: the slider starts at 600 px/s and the engine clamps any
-/// positive cap below 600 up to 600. Caps 100/300/500/550/590/600 all emit
-/// exactly 5 units per 120 Hz frame (15 at 25 ms, 30 at 50 ms, 600 px/s);
-/// 601+ scale with the configured value (601 -> 1111 rows vs 1113 for 600 on
-/// rolling 12x-120@50 ms). Zero, negative and non-finite values are
-/// "unlimited" (`None`), matching the WASM.
-pub const MIN_SPEED_CAP_PX_S: f64 = 600.0;
+/// Minimum effective `max_speed_px_s`; re-exported from [`crate::settings`],
+/// where the v1.41 measurement notes and the matching `sanitize` floor live.
+/// Zero, negative and non-finite values are "unlimited" (`None`), matching the
+/// WASM.
+pub use crate::settings::MIN_SPEED_CAP_PX_S;
 
 fn effective_speed_cap(cap: Option<f64>) -> Option<f64> {
     cap.filter(|c| c.is_finite() && *c > 0.0)
@@ -988,7 +1002,17 @@ impl AxisState {
                         let rate = 0.3 * (p.delta.abs() / WHEEL_DETENT * step_px) / elapsed_s;
                         // Oracle decays with the gap in milliseconds over 200.
                         let decay = (-0.693 * elapsed / 200.0).exp();
-                        acc.hr_vel = rate + 0.7 * acc.hr_vel * decay;
+                        let velocity = rate + 0.7 * acc.hr_vel * decay;
+                        // Extreme API inputs (e.g. a subnormal positive gap
+                        // with a clamped i32::MAX delta) can overflow `rate`
+                        // to +∞; an infinite velocity makes the soft-knee
+                        // factor `v / (v + 800)` NaN, which would then bypass
+                        // the ordered pending-target comparison below and
+                        // leave `has_pending()` stuck forever. Treat a
+                        // non-finite estimate as "no velocity"; finite
+                        // estimates (all platform/oracle inputs) are
+                        // bit-identical.
+                        acc.hr_vel = if velocity.is_finite() { velocity } else { 0.0 };
                     }
                     // elapsed == 0 keeps the previous estimate (oracle skips).
                 } else {
@@ -1120,16 +1144,45 @@ impl AxisState {
         // resets the whole axis state and drops the event. Measured at
         // physics roll12x50 boost4: event 7 at 300 ms resets; boost 3.5
         // (projected 14368) does not.
-        if p.source == InputSource::HighResWheel && pending_before > 0 {
-            let threshold = if matches!(eff.engine_mode, EngineMode::Physics | EngineMode::Adaptive)
-            {
-                14400.0
+        let pending_limit = if matches!(eff.engine_mode, EngineMode::Physics | EngineMode::Adaptive)
+        {
+            14400.0
+        } else {
+            115200.0
+        };
+        // Treat a non-finite distance as over the limit as well: NaN fails
+        // every ordered comparison, so `pending + NaN > limit` would be false
+        // and the bound would be bypassed (non-finite `target` makes
+        // `final_magnitude` 0 while `phys`/segments never finish, leaving
+        // `has_pending()` stuck). With `on_wheel` clamping finite deltas and
+        // sanitising the acceleration estimate this is defensive only.
+        let over_limit = |distance: f64| {
+            !distance.is_finite() || pending_before as f64 + distance > pending_limit
+        };
+        if p.source == InputSource::HighResWheel && pending_before > 0 && over_limit(distance) {
+            // Oracle-pinned WASM behaviour: a rolling high-res stream whose
+            // queued target would pass the limit resets the axis and drops
+            // the event.
+            *self = AxisState::default();
+            return;
+        }
+        if over_limit(distance) {
+            // Bound the queued target for every other case too (a first
+            // high-res event, and Wheel/Adaptive rolling which the WASM guard
+            // did not cover). Extreme but sanitized settings (step 500,
+            // acceleration 20, quick x10, device x5, screen span 1.35) could
+            // otherwise queue millions of units: output ends within seconds
+            // while `has_pending()` stays true for many minutes, keeping the
+            // pacer (DwmFlush) running. Clamp this event's contribution so
+            // pending never passes the limit; the event is still applied.
+            let available = (pending_limit - pending_before as f64).max(0.0);
+            distance = if distance.is_finite() {
+                distance.clamp(0.0, available)
             } else {
-                115200.0
+                available
             };
-            if pending_before as f64 + distance > threshold {
-                *self = AxisState::default();
-                return;
+            if !d_base.is_finite() || d_base > distance {
+                d_base = distance;
             }
         }
 
@@ -1166,12 +1219,15 @@ impl AxisState {
                 self.quantum = q;
                 return;
             }
-            if adaptive_mode && p.source != InputSource::HighResWheel {
+            let mut defer_to_ring = false;
+            if adaptive_mode {
                 // Adaptive runs Pulse until a follow-up event arrives within
                 // 100 ms; then the remaining target and the new target are
                 // handed to the Physics integrator. High-resolution input
-                // bypasses Pulse and starts in Physics immediately (the WASM
-                // high-res path has no adaptive Pulse phase).
+                // starts in Physics immediately when no Pulse batch is active
+                // (the WASM high-res path has no adaptive Pulse phase); when a
+                // Pulse batch IS active it follows the same hand-off rule so
+                // the pending Pulse target is preserved.
                 let pulse_raw: f64 = self
                     .segments
                     .iter()
@@ -1228,33 +1284,89 @@ impl AxisState {
                 // to a live Pulse batch (mixing them dropped the Pulse target
                 // and produced a ~100 px backward jump when the second notch
                 // landed 101-104 ms after the first).
-                physics_chosen = false;
-            } else {
+                if p.source != InputSource::HighResWheel {
+                    physics_chosen = false;
+                    defer_to_ring = true;
+                }
+            }
+            if !defer_to_ring {
                 let base = self.emitted;
                 let cap = effective_speed_cap(eff.max_speed_px_s);
-                let ph = PhysState::new_batch(
-                    target_distance,
-                    0.0,
-                    gap_ms,
-                    phys_b,
-                    base,
-                    dirf,
-                    q,
-                    cap,
-                    anim,
-                );
-                self.base = base;
+                // A ring batch may still hold un-emitted travel (Ring ->
+                // Physics, or Adaptive HighRes following a Pulse batch without
+                // a qualifying hand-off). Carry that remainder into the
+                // Physics target instead of clearing `segments` and silently
+                // dropping the pending travel.
+                let ring_total = if self.segments.is_empty() {
+                    0.0
+                } else {
+                    ((self.final_target - self.base) as f64 * dirf).max(0.0)
+                };
+                let ring_remaining = if self.segments.is_empty() {
+                    0.0
+                } else {
+                    ((self.final_target - base) as f64 * dirf).max(0.0)
+                };
+                let total_target = ring_total + target_distance;
+                let (batch_base, ph) = if ring_total > 0.0 {
+                    (
+                        self.base,
+                        PhysState::from_handoff(
+                            total_target,
+                            ring_remaining + target_distance,
+                            d_base,
+                            gap_ms,
+                            phys_b,
+                            self.base,
+                            dirf,
+                            q,
+                            cap,
+                            anim,
+                        ),
+                    )
+                } else {
+                    (
+                        base,
+                        PhysState::new_batch(
+                            target_distance,
+                            0.0,
+                            gap_ms,
+                            phys_b,
+                            base,
+                            dirf,
+                            q,
+                            cap,
+                            anim,
+                        ),
+                    )
+                };
+                self.base = batch_base;
                 self.batch_sign = dirf;
                 self.quantum = q;
                 self.batch_physics = true;
-                self.batch_magnitude = 0.0;
+                self.batch_magnitude = total_target;
                 self.max_speed_cap = cap;
                 self.segments.clear();
-                self.final_target = base + dirf as i64 * ph.final_magnitude();
+                self.legacy_residual = 0.0;
+                self.final_target = batch_base + dirf as i64 * ph.final_magnitude();
                 self.phys = Some(ph);
                 return;
             }
         }
+
+        // A Physics/Adaptive batch may still be in flight when the effective
+        // mode switches to a ring mode (per-app profile change, or OS
+        // reduce-motion flipping `instant`). `step` dispatches to `step_phys`
+        // while `phys` is set, so leaving both alive let physics overwrite the
+        // ring target and retract its output. Fold the pending physics
+        // remainder into the ring batch instead (opposite-direction events
+        // were already reset above).
+        let phys_carry: i64 = if self.phys.take().is_some() {
+            self.final_target - self.emitted
+        } else {
+            0
+        };
+        let phys_carry_mag = (phys_carry as f64 * dirf).max(0.0);
 
         // Ring path: legacy/Pulse/whole-notch (and instant batches of any
         // mode) use additive eased segments. There is no physics-as-segment
@@ -1269,7 +1381,11 @@ impl AxisState {
         // Whole-notch output rounds each detent to complete 120-unit notches;
         // Legacy/V3 quantisation is applied to the cumulative target instead so
         // fractional physics/acceleration distances round only at flush time.
-        let distance = if quantum == 120 {
+        // A zero distance (only possible when the pending-target bound
+        // clamped this event's contribution to 0) must stay zero: forcing the
+        // one-notch minimum there would add 120 units per dropped event and
+        // let queued travel creep past the bound on repeated extreme events.
+        let distance = if quantum == 120 && distance > 0.0 {
             ((distance / qf).round().max(1.0)) * qf
         } else {
             distance
@@ -1313,16 +1429,21 @@ impl AxisState {
             self.base = self.emitted;
             self.batch_sign = dirf;
             self.quantum = quantum;
-            self.batch_magnitude = 0.0;
+            self.batch_magnitude = phys_carry_mag;
             self.batch_physics = physics_chosen;
             self.max_speed_cap = effective_speed_cap(eff.max_speed_px_s);
             self.cap_carry = 0.0;
             self.legacy_residual = if physics_chosen {
                 0.0
             } else {
-                dirf * quantum as f64
+                dirf * quantum as f64 + phys_carry as f64
             };
             self.segments.clear();
+        } else if phys_carry != 0 {
+            // Defensive: carries only originate from a physics batch, where
+            // the ring is empty; never drop travel if that ever changes.
+            self.batch_magnitude += phys_carry_mag;
+            self.legacy_residual += phys_carry as f64;
         }
         self.batch_magnitude += seg.distance;
         self.segments.push(seg);
@@ -1574,12 +1695,27 @@ impl AxisState {
         // above; the ring path only sees legacy/Pulse/whole-notch segments
         // (plus instant batches, which jump straight to `final_target`).
         let mut target_total = if all_finished || any_instant {
+            // A finished batch drains against `final_target`; its residual is
+            // unused on this path and must not leak into a follow-up event
+            // that extends the batch while it is still draining (reusing it
+            // as the carry made the next step target overshoot `final_target`
+            // and later snap back with negative rows).
+            self.legacy_residual = 0.0;
             self.final_target
         } else {
             let l30 = legacy_delta + self.legacy_residual;
             let n = (l30 / q).trunc() * q;
-            self.legacy_residual = l30 - n;
-            self.emitted + n as i64
+            // Never let the ring emit past the batch's final target: an
+            // oversized carry (grace drain, or a follow-up during a cap
+            // drain) would otherwise overshoot and later retract.
+            let remaining = self.final_target - self.emitted;
+            let n_clamped = if remaining >= 0 {
+                n.min(remaining as f64)
+            } else {
+                n.max(remaining as f64)
+            };
+            self.legacy_residual = l30 - n_clamped;
+            self.emitted + n_clamped as i64
         };
         // Ring-mode max_speed_px_s: per-step rate budget with fractional carry
         // (8,8,9... at 1000 px/s / 120 Hz). While the ring is still running,
@@ -1663,7 +1799,11 @@ impl AxisState {
             }
             return None;
         }
-        if !self.batch_physics && want_out != want {
+        // Clamp debt (un-emitted travel beyond the per-step limit) is carried
+        // for the next ring step; a finished/instant batch already drains
+        // against `final_target`, so adding debt to `legacy_residual` there
+        // only corrupted a follow-up extension.
+        if !self.batch_physics && want_out != want && !(all_finished || any_instant) {
             self.legacy_residual += (want - want_out) as f64;
         }
         self.emitted += want_out;

@@ -22,6 +22,11 @@ pub struct Modifiers {
 
 impl Modifiers {
     pub fn matches_quick(self, modifier: QuickScrollModifier) -> bool {
+        // The Windows key is never a quick-scroll modifier: Win+wheel chords
+        // pass through untouched instead of being swallowed as quick scroll.
+        if self.win {
+            return false;
+        }
         match modifier {
             QuickScrollModifier::None => false,
             QuickScrollModifier::Ctrl => self.ctrl && !self.alt && !self.shift,
@@ -218,6 +223,11 @@ pub enum ProfileChoice<'a> {
 }
 
 fn choice_from_id<'a>(settings: &'a AppSettings, profile_id: &str) -> Option<ProfileChoice<'a>> {
+    // Trim hand-edited IDs the same way `sanitize` does. The disabled sentinel
+    // is an assignment value, never a profile: `profile_by_id` rejects the
+    // reserved ID, empty IDs and matches trimmed IDs (first profile wins for
+    // duplicates, matching `sanitize`'s deterministic dedupe).
+    let profile_id = profile_id.trim();
     if profile_id == PROFILE_DISABLED {
         Some(ProfileChoice::Disabled)
     } else {
@@ -351,9 +361,12 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
     effective.reverse_wheel_direction = reverse_wheel;
     effective.horizontal_smoothness = horizontal_smoothness;
     // Profile `vertical_to_horizontal` was overlaid by `overlay_profile`;
-    // the global app list ORs on top of it.
-    let vertical_to_horizontal = settings.converts_vertical_to_horizontal(input.process_name)
-        || effective.vertical_to_horizontal;
+    // the global app list ORs on top of it. Conversion only applies to
+    // physical vertical input: a physical horizontal (tilt) wheel must stay
+    // horizontal and keep Raw passthrough.
+    let vertical_to_horizontal = input.axis == Axis::Vertical
+        && (settings.converts_vertical_to_horizontal(input.process_name)
+            || effective.vertical_to_horizontal);
     flags.vertical_to_horizontal = vertical_to_horizontal;
 
     // Modifier handling and axis/direction resolution.
@@ -373,14 +386,16 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
     if input.axis == Axis::Vertical {
         // Ctrl+wheel: zoom (only when Ctrl is the isolated modifier).
         if !quick_active && mods.ctrl {
-            if mods.alt || mods.shift {
+            if mods.alt || mods.shift || mods.win {
                 return RouteDecision::pass(effective, PassReason::CtrlPassthrough, input);
             }
             if settings.modifier_passthrough.ctrl {
                 return RouteDecision::pass(effective, PassReason::CtrlPassthrough, input);
             }
             let smooth_zoom = effective.smooth_zoom;
-            if !smooth_zoom || settings.wheel_output_mode == WheelOutputMode::Raw {
+            // Use the overlaid effective output mode: a profile may override
+            // the global Raw/SmoothPulses choice either way.
+            if !smooth_zoom || effective.wheel_output_mode == WheelOutputMode::Raw {
                 return RouteDecision::pass(effective, PassReason::ZoomDisabled, input);
             }
             let (zoom_invert, zoom_sensitivity) =
@@ -416,6 +431,19 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
         }
     } else {
         // Physical horizontal wheel / tilt wheel / touchpad horizontal.
+        //
+        // Ctrl is not zoom and Alt is not precision on this axis. Modifier
+        // passthrough is a chord policy rather than an axis policy: with
+        // `modifier_passthrough.ctrl`/`.alt` enabled the chord passes through
+        // raw here just like on the vertical axis, instead of being captured
+        // as smoothed horizontal scrolling. Without passthrough the modifier is
+        // preserved around the smoothed horizontal event.
+        if mods.ctrl && settings.modifier_passthrough.ctrl {
+            return RouteDecision::pass(effective, PassReason::CtrlPassthrough, input);
+        }
+        if mods.alt && settings.modifier_passthrough.alt {
+            return RouteDecision::pass(effective, PassReason::AltPassthrough, input);
+        }
         // `horizontal_smoothness` gates capture; when smoothed, the effective
         // reverse switch (device > profile > global) and global
         // `horizontal_invert` both flip the delta and compose with each other.
@@ -429,19 +457,30 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
         };
     }
 
-    // Touchpad requires the dedicated smoothing toggle.
+    // Touchpad requires the dedicated smoothing toggle. The pixel multiplier
+    // is applied once to the routed `delta` at the end of this function; it is
+    // deliberately not also folded into `speed_scale` (that squared the
+    // multiplier for non-1.0 settings). `RouteDecision::delta` documents that
+    // the multiplier is already included in the delta handed to the engine.
     if input.source == InputSource::Touchpad {
         flags.touchpad = true;
         if !settings.touchpad_smoothing_enabled {
             return RouteDecision::pass(effective, PassReason::TouchpadSmoothingOff, input);
         }
-        effective.speed_scale *= settings.touchpad_pixel_multiplier.max(0.01);
     }
     if input.source == InputSource::HighResWheel {
         flags.high_res = true;
     }
 
     // Quick scroll modifier and the fixed precision modifier (Alt).
+    //
+    // Both are keyed to the *vertical wheel gesture* (`input.axis`), not to
+    // the output axis: an app/profile in `vertical_to_horizontal` (or a Shift
+    // wheel conversion) still receives the user's vertical gesture, so
+    // Alt-alone precision applies to the converted travel. Alt is "precision"
+    // only when isolated: Ctrl+Alt is not precision (Ctrl passthrough/zoom
+    // handles it), Alt+Shift is not precision (`!mods.shift`), and physical
+    // horizontal Alt+wheel is a horizontal gesture, not precision.
     if input.axis == Axis::Vertical && !flags.zoom {
         if quick_active {
             flags.quick_scroll = true;
@@ -462,6 +501,14 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
     }
 
     // Output mode / compatibility switches.
+    //
+    // Raw passes plain events through, but not the deliberately re-targeted
+    // ones: Ctrl+zoom is handled above (Raw + zoom passes as `ZoomDisabled`),
+    // and Shift / vertical-to-horizontal conversion still captures (the user
+    // configured conversion). Because V3 requires SmoothPulses output,
+    // `EffectiveConfig::resolve` falls back to the Legacy 12-unit engine for
+    // those captured Raw events: intended — Raw means "do not smooth plain
+    // wheels", not "disable configured conversions".
     if effective.wheel_output_mode == WheelOutputMode::Raw
         && !flags.zoom
         && !flags.shift_converted
@@ -469,6 +516,13 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
     {
         return RouteDecision::pass(effective, PassReason::RawOutputMode, input);
     }
+    // Discrete-wheel apps force whole-notch compatibility output after the
+    // zoom branch: Ctrl+zoom there is still captured as zoom, but the engine
+    // emits only whole 120-unit steps (`quantum = 120`), so the
+    // zoom-sensitivity-scaled target is rounded to whole notches (e.g. step
+    // 144 × zoom 2 → 288 → 240). That quantisation is inherent to whole-notch
+    // output ("only whole notches reach the app"), not a bug; it also applies
+    // to touchpad events in those apps.
     if settings.is_discrete_wheel_app(input.process_name) {
         flags.discrete_wheel = true;
         effective.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
@@ -488,7 +542,8 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
     // re-normalises or clones the config per event.
     effective.resolve(settings, instant);
 
-    // Effective delta handed to the engine: sign and touchpad pixel scaling.
+    // Effective delta handed to the engine: sign and touchpad pixel scaling
+    // (the single place `touchpad_pixel_multiplier` is applied).
     let mut delta = input.delta as f64 * sign;
     if input.source == InputSource::Touchpad {
         delta *= settings.touchpad_pixel_multiplier.max(0.01);
@@ -532,6 +587,7 @@ pub fn set_app_monitor_profile(
                 device_name: device_name.to_owned(),
                 friendly_name: friendly_name.to_owned(),
                 profile_id: profile_id.to_owned(),
+                ..Default::default()
             });
     }
 }

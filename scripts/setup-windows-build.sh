@@ -7,13 +7,18 @@
 # What gets installed:
 #   1. rustup + pinned Rust (rustc/cargo 1.100.1, override with
 #      SMOOTHSCROLL_RUST_VERSION) with the x86_64-pc-windows-gnu standard
-#      library + rustfmt/clippy, via https://sh.rustup.rs -> <root>/{rustup,cargo}
+#      library + rustfmt/clippy, using the pinned rustup-init binary from
+#      https://static.rust-lang.org/rustup/archive/<version>/ (version + SHA-256
+#      in scripts/toolchain.lock) -> <root>/{rustup,cargo}
 #   2. Linux-hosted MinGW-w64 cross toolchain from Ubuntu 24.04 (noble) packages,
 #      downloaded with `apt-get download` (no root) and unpacked with dpkg-deb -x:
 #        gcc-mingw-w64-x86-64-posix  (GCC 13.2, C linker driver)
 #        binutils-mingw-w64-x86-64   (ld/dlltool/ar 2.41)
 #        mingw-w64-x86-64-dev        (headers, CRT objects, system import libs)
 #        gcc-mingw-w64-x86-64-posix-runtime, gcc-mingw-w64-base, mingw-w64-common
+#      Package versions, architectures and SHA-256 hashes are pinned in
+#      scripts/toolchain.lock; a changed Ubuntu archive package fails the
+#      bootstrap before extraction instead of silently installing different files.
 #      -> <root>/mingw-linux/usr/bin/x86_64-w64-mingw32-gcc-posix
 #      This is the linker rustc invokes; it is an ELF binary, so it consumes Linux
 #      paths natively (the Windows WinLibs gcc cannot do that from WSL).
@@ -23,7 +28,8 @@
 # Usage:
 #   scripts/setup-windows-build.sh [--check] [--write-config] [--with-winlibs]
 #
-#   --check         only verify the existing installation (fast, no downloads)
+#   --check         only verify the existing installation (fast, no downloads);
+#                   also checks cached MinGW .deb downloads against the lock
 #   --write-config  also write <repo>/.cargo/config.toml with absolute linker paths
 #                   (optional: sourcing scripts/windows-env.sh already exports the
 #                   same settings as CARGO_* env vars and needs no config file)
@@ -32,7 +38,8 @@
 # Idempotent: already-installed pieces are skipped.
 # Requires: curl, unzip, dpkg-deb, and `apt-get download` working for Ubuntu noble
 # (the image ships with usable apt lists; no root needed for `apt-get download`).
-# Downloads go to <root>/downloads/.
+# Downloads go to <root>/downloads/. Pins live in scripts/toolchain.lock:
+# update that file after reviewing new rustup/Ubuntu artefacts.
 
 set -uo pipefail
 
@@ -49,7 +56,7 @@ for arg in "$@"; do
     --check) CHECK_ONLY=1 ;;
     --write-config) WRITE_CONFIG=1 ;;
     --with-winlibs) WITH_WINLIBS=1 ;;
-    -h|--help) sed -n '2,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) awk 'NR > 1 { if (/^#/) { sub(/^# ?/, ""); print; next } exit }' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "setup-windows-build.sh: unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -60,6 +67,12 @@ CARGO_DIR="$ROOT/cargo"
 MINGW_DIR="$ROOT/mingw-linux"
 MINGW_GCC="$MINGW_DIR/usr/bin/x86_64-w64-mingw32-gcc-posix"
 DL_DIR="$ROOT/downloads"
+# Export the bundled homes for the whole script: the rustup proxies in
+# `cargo/bin` resolve against RUSTUP_HOME, so without these `check_installation`
+# would silently inspect `~/.rustup` (or fail on an unusable HOME) instead of
+# the bundled toolchain.
+export RUSTUP_HOME="$RUSTUP_DIR"
+export CARGO_HOME="$CARGO_DIR"
 
 # True when an installed Linux-hosted toolchain has the Windows GNU std.
 has_win_target() {
@@ -92,8 +105,71 @@ WINLIBS_ZIP="winlibs-x86_64-posix-seh-gcc-14.2.0-mingw-w64ucrt-12.0.0-r3.zip"
 WINLIBS_URL="https://github.com/brechtsanders/winlibs_mingw/releases/download/${WINLIBS_TAG}/${WINLIBS_ZIP}"
 WINLIBS_SHA256="88868d745b807f083a117ff69348d8bc021ad7389aa503379dbed1866efcaeb9"
 
+# Supply-chain pins (rustup-init + MinGW .deb packages), loaded from
+# scripts/toolchain.lock by load_lock below.
+LOCK_FILE="$SCRIPT_DIR/toolchain.lock"
+declare -A DEB_LOCK_VER=()
+declare -A DEB_LOCK_ARCH=()
+declare -A DEB_LOCK_SHA=()
+RUSTUP_INIT_VERSION=""
+RUSTUP_INIT_SHA256=""
+
 log() { printf '\n== %s ==\n' "$*"; }
 die() { echo "setup-windows-build.sh: $*" >&2; exit 1; }
+
+load_lock() {
+  [ -f "$LOCK_FILE" ] || die "missing toolchain lock file: $LOCK_FILE"
+  local kind a b c d extra
+  while read -r kind a b c d extra; do
+    case "$kind" in
+      ''|'#'*) continue ;;
+      rustup-init)
+        [ -z "$c" ] && [ -z "$d" ] && [ -z "$extra" ] || die "toolchain.lock: malformed rustup-init line"
+        RUSTUP_INIT_VERSION="$a"
+        RUSTUP_INIT_SHA256="$b" ;;
+      deb)
+        [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ -n "$d" ] && [ -z "$extra" ] || die "toolchain.lock: malformed deb line for '$a'"
+        DEB_LOCK_VER["$a"]="$b"
+        DEB_LOCK_ARCH["$a"]="$c"
+        DEB_LOCK_SHA["$a"]="$d" ;;
+      *) die "toolchain.lock: unknown entry kind '$kind'" ;;
+    esac
+  done < "$LOCK_FILE"
+  [ -n "$RUSTUP_INIT_VERSION" ] && [ -n "$RUSTUP_INIT_SHA256" ] || die "toolchain.lock: rustup-init pin missing"
+  local pkg
+  for pkg in "${MINGW_PKGS[@]}"; do
+    [ -n "${DEB_LOCK_SHA[$pkg]:-}" ] || die "toolchain.lock: missing pin for MinGW package '$pkg'"
+  done
+}
+
+# Verify the cached/downloaded .deb files against scripts/toolchain.lock.
+# Returns 0 only when every pinned package exists with the expected SHA-256.
+verify_debs() {
+  local dir="$1" ok=0 pkg ver arch want f got
+  for pkg in "${MINGW_PKGS[@]}"; do
+    ver="${DEB_LOCK_VER[$pkg]}"
+    arch="${DEB_LOCK_ARCH[$pkg]}"
+    want="${DEB_LOCK_SHA[$pkg]}"
+    f="$dir/${pkg}_${ver}_${arch}.deb"
+    if [ ! -f "$f" ]; then
+      echo "MISSING: $f (expected pinned $pkg $ver $arch)"
+      ok=1
+      continue
+    fi
+    got="$(sha256sum "$f" | awk '{print $1}')"
+    if [ "$got" != "$want" ]; then
+      echo "MISMATCH: $pkg $ver $arch: got sha256 $got, expected $want"
+      ok=1
+    else
+      echo "pin ok: $pkg $ver $arch ($want)"
+    fi
+  done
+  return "$ok"
+}
+
+# Load the supply-chain lock before any mode (the --check path verifies cached
+# .deb downloads against it; the install path enforces it during downloads).
+load_lock
 
 # ---------------------------------------------------------------------------
 # Checking helpers
@@ -102,12 +178,28 @@ check_installation() {
   local ok=0
   log "toolchain check ($ROOT)"
   if [ -x "$CARGO_DIR/bin/cargo" ]; then
-    echo "cargo: $("$CARGO_DIR/bin/cargo" --version 2>&1)"
+    local cargo_out cargo_rc
+    cargo_out="$("$CARGO_DIR/bin/cargo" --version 2>&1)"
+    cargo_rc=$?
+    echo "cargo: $cargo_out"
+    if [ "$cargo_rc" -ne 0 ] || ! printf '%s\n' "$cargo_out" | grep -q '^cargo '; then
+      echo "ERROR: cargo --version failed (RUSTUP_HOME=$RUSTUP_HOME, CARGO_HOME=$CARGO_HOME)"; ok=1
+    elif ! printf '%s\n' "$cargo_out" | grep -q "^cargo $RUST_VERSION "; then
+      echo "ERROR: bundled cargo is not the pinned $RUST_VERSION (expected cargo $RUST_VERSION; set SMOOTHSCROLL_RUST_VERSION to change the pin)"; ok=1
+    fi
   else
     echo "MISSING: $CARGO_DIR/bin/cargo"; ok=1
   fi
   if [ -x "$CARGO_DIR/bin/rustc" ]; then
-    echo "rustc: $("$CARGO_DIR/bin/rustc" --version 2>&1)"
+    local rustc_out rustc_rc
+    rustc_out="$("$CARGO_DIR/bin/rustc" --version 2>&1)"
+    rustc_rc=$?
+    echo "rustc: $rustc_out"
+    if [ "$rustc_rc" -ne 0 ] || ! printf '%s\n' "$rustc_out" | grep -q '^rustc '; then
+      echo "ERROR: rustc --version failed (RUSTUP_HOME=$RUSTUP_HOME, CARGO_HOME=$CARGO_HOME)"; ok=1
+    elif ! printf '%s\n' "$rustc_out" | grep -q "^rustc $RUST_VERSION "; then
+      echo "ERROR: bundled rustc is not the pinned $RUST_VERSION (expected rustc $RUST_VERSION)"; ok=1
+    fi
   else
     echo "MISSING: $CARGO_DIR/bin/rustc"; ok=1
   fi
@@ -131,6 +223,18 @@ check_installation() {
     echo "winlibs (optional fallback): present at $ROOT/winlibs/mingw64/bin"
   else
     echo "winlibs (optional fallback): not installed (not needed for cross builds)"
+  fi
+  if [ -d "$DL_DIR/debs" ] && compgen -G "$DL_DIR/debs/*.deb" >/dev/null; then
+    local pin_out pin_rc
+    pin_out="$(verify_debs "$DL_DIR/debs")"
+    pin_rc=$?
+    printf '%s\n' "$pin_out"
+    if [ "$pin_rc" -ne 0 ]; then
+      echo "ERROR: cached MinGW .deb files do not match scripts/toolchain.lock"
+      ok=1
+    fi
+  else
+    echo "deb pins: no cached .deb downloads to verify (a fresh bootstrap downloads and verifies them against scripts/toolchain.lock)"
   fi
   if [ "$ok" = "0" ]; then
     echo "RESULT: OK — run: source scripts/windows-env.sh"
@@ -163,12 +267,23 @@ install_rust() {
   fi
   log "installing Rust toolchain (rustup + $RUST_VERSION + x86_64-pc-windows-gnu + rustfmt/clippy)"
   mkdir -p "$ROOT" "$DL_DIR" "$RUSTUP_DIR" "$CARGO_DIR"
-  local init="$DL_DIR/rustup-init.sh"
+  # Pinned rustup-init binary (version + SHA-256 from scripts/toolchain.lock):
+  # the rolling https://sh.rustup.rs bootstrap script is intentionally not used.
+  local init="$DL_DIR/rustup-init"
+  local url="https://static.rust-lang.org/rustup/archive/${RUSTUP_INIT_VERSION}/x86_64-unknown-linux-gnu/rustup-init"
   if [ ! -s "$init" ]; then
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$init" || die "downloading rustup-init.sh failed"
+    curl --proto '=https' --tlsv1.2 -sSfL "$url" -o "$init" || die "downloading rustup-init failed ($url)"
   fi
+  local got
+  got="$(sha256sum "$init" | awk '{print $1}')"
+  if [ "$got" != "$RUSTUP_INIT_SHA256" ]; then
+    rm -f "$init"
+    die "rustup-init sha256 mismatch: got $got, expected $RUSTUP_INIT_SHA256 (removed $init; check scripts/toolchain.lock)"
+  fi
+  chmod +x "$init"
+  echo "rustup-init: pinned $RUSTUP_INIT_VERSION ($RUSTUP_INIT_SHA256)"
   RUSTUP_HOME="$RUSTUP_DIR" CARGO_HOME="$CARGO_DIR" \
-    sh "$init" -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION" \
+    "$init" -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION" \
       --component rustfmt clippy --target x86_64-pc-windows-gnu \
     || die "rustup-init failed"
   # Make sure the Windows target std is present even if a partial install existed.
@@ -196,9 +311,24 @@ install_mingw() {
   command -v dpkg-deb >/dev/null || die "dpkg-deb not found"
   mkdir -p "$DL_DIR/debs" "$MINGW_DIR"
   ( cd "$DL_DIR/debs" && apt-get download "${MINGW_PKGS[@]}" ) || die "apt-get download failed (need Ubuntu noble apt lists; see docs/research/windows-env.md)"
+  if ! verify_debs "$DL_DIR/debs"; then
+    if [ "${SMOOTHSCROLL_ALLOW_UNPINNED_DEBS:-0}" = "1" ]; then
+      echo "WARNING: MinGW .deb downloads do not match scripts/toolchain.lock; continuing because SMOOTHSCROLL_ALLOW_UNPINNED_DEBS=1" >&2
+    else
+      die "MinGW .deb downloads do not match scripts/toolchain.lock (has the Ubuntu archive updated?). Review the new packages and update scripts/toolchain.lock, or set SMOOTHSCROLL_ALLOW_UNPINNED_DEBS=1 for a one-off unpinned bootstrap."
+    fi
+  fi
   log "extracting debs into $MINGW_DIR"
-  local f
-  for f in "$DL_DIR"/debs/*.deb; do
+  local pkg f
+  for pkg in "${MINGW_PKGS[@]}"; do
+    f="$DL_DIR/debs/${pkg}_${DEB_LOCK_VER[$pkg]}_${DEB_LOCK_ARCH[$pkg]}.deb"
+    if [ ! -f "$f" ]; then
+      # Only reachable with SMOOTHSCROLL_ALLOW_UNPINNED_DEBS=1: extract whatever
+      # version apt-get downloaded for this package.
+      f="$(ls -t "$DL_DIR"/debs/"${pkg}"_*.deb 2>/dev/null | head -1 || true)"
+      [ -n "$f" ] || die "no downloaded .deb found for $pkg in $DL_DIR/debs"
+      echo "WARNING: extracting unpinned $f" >&2
+    fi
     dpkg-deb -x "$f" "$MINGW_DIR" || die "dpkg-deb -x failed for $f"
   done
   [ -x "$MINGW_GCC" ] || die "extraction finished but $MINGW_GCC is missing"

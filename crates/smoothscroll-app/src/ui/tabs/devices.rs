@@ -12,7 +12,8 @@ impl SmoothApp {
         // Input devices are enumerated off the frame thread (TTL ~10 s); keep
         // asking for a short repaint until the first snapshot lands.
         let devices = cached_input_devices(Instant::now());
-        if input_devices_refreshing() {
+        let refreshing = input_devices_refreshing();
+        if refreshing {
             ui.ctx().request_repaint_after(BG_REFRESH_REPAINT);
         }
         w::section_label(ui, &p, self.t_ref("section.touchpad"));
@@ -31,6 +32,7 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
+                &self.i18n,
                 self.t_ref("settings.touchpad.pixel_multiplier.title"),
                 self.t_ref("settings.touchpad.pixel_multiplier.desc"),
                 &mut mult,
@@ -72,7 +74,20 @@ impl SmoothApp {
         ui.add_space(6.0);
         if devices.is_empty() {
             w::card(ui, &p, |ui| {
-                w::muted(ui, &p, self.t_ref("device_profiles.empty"));
+                // The first background enumeration publishes an empty list for
+                // a few hundred ms; show the loading hint for that window and
+                // only report "no devices" once the worker has finished (an
+                // empty result or a failed/panicked worker leaves `refreshing`
+                // false, so the empty message and repaint both stop).
+                w::muted(
+                    ui,
+                    &p,
+                    self.t_ref(if refreshing {
+                        "device_profiles.loading"
+                    } else {
+                        "device_profiles.empty"
+                    }),
+                );
             });
             return;
         }
@@ -105,7 +120,7 @@ impl SmoothApp {
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(ov) = &existing {
+                        if existing.is_some() {
                             if w::link_button(
                                 ui,
                                 &p,
@@ -118,7 +133,6 @@ impl SmoothApp {
                                         .retain(|d| !d.device_key.eq_ignore_ascii_case(&lookup_key))
                                 });
                             }
-                            let _ = ov;
                         }
                     });
                 });
@@ -153,12 +167,21 @@ impl SmoothApp {
                         .and_then(|d| d.step_size_px)
                         .unwrap_or(settings.step_size_px);
                     let step_custom = existing.as_ref().and_then(|d| d.step_size_px).is_some();
-                    let _ = step_custom;
+                    // "Inherit global" is the absence of an override (`None`),
+                    // not a pinned snapshot of the current global value: only
+                    // show the hint while inheriting and offer an explicit
+                    // reset-to-inherit link once a custom value is set.
+                    let step_desc = if step_custom {
+                        ""
+                    } else {
+                        self.t_ref("device_profiles.inherit")
+                    };
                     if w::slider_row(
                         ui,
                         &p,
+                        &self.i18n,
                         self.t_ref("device_profiles.step_size"),
-                        self.t_ref("device_profiles.inherit"),
+                        step_desc,
                         &mut step,
                         10.0..=500.0,
                         1.0,
@@ -173,15 +196,31 @@ impl SmoothApp {
                             })
                         });
                     }
+                    if step_custom {
+                        let label =
+                            self.tf("device_profiles.reset_step_aria", &[("name", &dev.name)]);
+                        if w::link_button(ui, &p, &label) {
+                            self.patch(|s| {
+                                upsert_device(s, &lookup_key, &dev.name, |d| d.step_size_px = None)
+                            });
+                        }
+                    }
                     let mut speed = existing
                         .as_ref()
                         .and_then(|d| d.speed_multiplier)
                         .unwrap_or(1.0);
+                    let speed_custom = existing.as_ref().and_then(|d| d.speed_multiplier).is_some();
+                    let speed_desc = if speed_custom {
+                        ""
+                    } else {
+                        self.t_ref("device_profiles.inherit")
+                    };
                     if w::slider_row(
                         ui,
                         &p,
+                        &self.i18n,
                         self.t_ref("device_profiles.speed_mult"),
-                        self.t_ref("device_profiles.inherit"),
+                        speed_desc,
                         &mut speed,
                         0.25..=3.0,
                         0.05,
@@ -196,10 +235,25 @@ impl SmoothApp {
                             })
                         });
                     }
+                    if speed_custom {
+                        let label =
+                            self.tf("device_profiles.reset_speed_aria", &[("name", &dev.name)]);
+                        if w::link_button(ui, &p, &label) {
+                            self.patch(|s| {
+                                upsert_device(s, &lookup_key, &dev.name, |d| {
+                                    d.speed_multiplier = None
+                                })
+                            });
+                        }
+                    }
+                    let rev_custom = existing
+                        .as_ref()
+                        .and_then(|d| d.reverse_wheel_direction)
+                        .is_some();
                     let rev = existing
                         .as_ref()
                         .and_then(|d| d.reverse_wheel_direction)
-                        .unwrap_or(false);
+                        .unwrap_or(settings.reverse_wheel_direction);
                     if let Some(v) = w::toggle_row(
                         ui,
                         &p,
@@ -211,6 +265,15 @@ impl SmoothApp {
                         self.patch(|s| {
                             upsert_device(s, &lookup_key, &dev.name, |d| {
                                 d.reverse_wheel_direction = Some(v)
+                            })
+                        });
+                    }
+                    if rev_custom
+                        && w::link_button(ui, &p, self.t_ref("device_profiles.reset_field"))
+                    {
+                        self.patch(|s| {
+                            upsert_device(s, &lookup_key, &dev.name, |d| {
+                                d.reverse_wheel_direction = None
                             })
                         });
                     }

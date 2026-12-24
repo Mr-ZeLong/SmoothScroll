@@ -8,21 +8,71 @@
 //! genuinely unknown/future settings fields in `extra` are preserved.
 
 use std::fs;
+use std::time::Duration;
 
+use super::lock::SettingsLock;
 use super::paths::AppPaths;
 use super::settings_io::{write_file_atomic, LoadedSettings};
 
-/// Remove retired on-disk data. Returns true when anything was rewritten or
-/// deleted. Skips settings writes while the file is write-locked (corrupt/newer
-/// schema); the stats files are removed regardless.
-pub fn drop_legacy_persisted_keys(paths: &AppPaths, loaded: &LoadedSettings) -> bool {
-    let mut changed = false;
+/// What [`drop_legacy_persisted_keys`] actually did, so the runtime logs only
+/// the actions that took place (never a generic "dropped key and stats files"
+/// line when only one of them happened).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LegacyCleanup {
+    pub settings_rewritten: bool,
+    pub removed_stats: Vec<&'static str>,
+}
+
+impl LegacyCleanup {
+    /// True when anything was rewritten or deleted.
+    pub fn changed(&self) -> bool {
+        self.settings_rewritten || !self.removed_stats.is_empty()
+    }
+
+    /// Accurate one-line summary of the performed actions.
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.settings_rewritten {
+            parts.push(
+                "dropped legacy touchpad_acceleration_factor key from settings.json".to_owned(),
+            );
+        }
+        if !self.removed_stats.is_empty() {
+            parts.push(format!(
+                "removed retired stats files: {}",
+                self.removed_stats.join(", ")
+            ));
+        }
+        parts.join("; ")
+    }
+}
+
+/// Remove retired on-disk data and report exactly what was done.
+///
+/// The legacy key is detected as a **top-level JSON key** on the parsed file
+/// (not as a raw substring): a config that merely mentions
+/// `touchpad_acceleration_factor` inside a string value or a nested unknown
+/// object is not rewritten on every startup. Writes happen under the settings
+/// lock; settings writes are skipped while the file is write-locked
+/// (corrupt/newer schema), while retired stats files are removed regardless.
+pub fn drop_legacy_persisted_keys(paths: &AppPaths, loaded: &LoadedSettings) -> LegacyCleanup {
+    // Serialize with the UI child's settings writer: this normally runs before
+    // any child exists, but a closing child from a previous runtime could still
+    // be saving. If the lock is busy, skip and retry on the next startup.
+    let Some(_guard) = SettingsLock::acquire_timeout(&paths.config_dir, Duration::from_millis(500))
+    else {
+        return LegacyCleanup::default();
+    };
+    let mut cleanup = LegacyCleanup::default();
     if loaded.write_lock.is_none() {
         if let Ok(raw) = fs::read_to_string(&paths.settings) {
-            if raw.contains("touchpad_acceleration_factor") {
+            let has_legacy_key = serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .is_some_and(|value| value.get("touchpad_acceleration_factor").is_some());
+            if has_legacy_key {
                 if let Ok(json) = serde_json::to_string_pretty(&loaded.settings) {
                     if write_file_atomic(&paths.settings, json.as_bytes()).is_ok() {
-                        changed = true;
+                        cleanup.settings_rewritten = true;
                     }
                 }
             }
@@ -31,10 +81,10 @@ pub fn drop_legacy_persisted_keys(paths: &AppPaths, loaded: &LoadedSettings) -> 
     for name in ["stats.json", "stats-reset.request"] {
         let path = paths.config_dir.join(name);
         if path.is_file() && fs::remove_file(&path).is_ok() {
-            changed = true;
+            cleanup.removed_stats.push(name);
         }
     }
-    changed
+    cleanup
 }
 
 #[cfg(test)]
@@ -57,7 +107,10 @@ mod tests {
         let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
         fs::write(
             &paths.settings,
-            r#"{"touchpad_acceleration_factor": 2.0, "some_future_field": 7}"#,
+            // Current style marker so `load_settings` does not run the
+            // one-time default-style migration write: this test isolates the
+            // legacy top-level key cleanup.
+            r#"{"settings_schema_version": 3, "style_default_version": 4, "touchpad_acceleration_factor": 2.0, "some_future_field": 7}"#,
         )
         .unwrap();
         let stats_path = paths.config_dir.join("stats.json");
@@ -65,7 +118,17 @@ mod tests {
         fs::write(&stats_path, r#"{"date": "2026-12-19", "total_notches": 3}"#).unwrap();
         fs::write(&reset_path, "1797775000000").unwrap();
         let loaded = load_settings(&paths.settings, &paths);
-        assert!(drop_legacy_persisted_keys(&paths, &loaded));
+        let cleanup = drop_legacy_persisted_keys(&paths, &loaded);
+        assert!(cleanup.settings_rewritten);
+        assert_eq!(
+            cleanup.removed_stats,
+            vec!["stats.json", "stats-reset.request"]
+        );
+        assert!(cleanup.changed());
+        assert_eq!(
+            cleanup.summary(),
+            "dropped legacy touchpad_acceleration_factor key from settings.json; removed retired stats files: stats.json, stats-reset.request"
+        );
         let settings_text = fs::read_to_string(&paths.settings).unwrap();
         assert!(
             !settings_text.contains("touchpad_acceleration_factor"),
@@ -81,7 +144,9 @@ mod tests {
             "legacy stats-reset.request should be removed"
         );
         // Second call is a no-op.
-        assert!(!drop_legacy_persisted_keys(&paths, &loaded));
+        let second = drop_legacy_persisted_keys(&paths, &loaded);
+        assert!(!second.changed());
+        assert!(second.summary().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -94,7 +159,10 @@ mod tests {
         fs::write(paths.config_dir.join("stats.json"), "{}").unwrap();
         let loaded = load_settings(&paths.settings, &paths);
         assert!(loaded.write_lock.is_some());
-        assert!(drop_legacy_persisted_keys(&paths, &loaded));
+        let cleanup = drop_legacy_persisted_keys(&paths, &loaded);
+        assert!(!cleanup.settings_rewritten);
+        assert_eq!(cleanup.removed_stats, vec!["stats.json"]);
+        assert!(cleanup.changed());
         assert!(!paths.config_dir.join("stats.json").exists());
         assert_eq!(
             fs::metadata(&paths.settings).unwrap().modified().unwrap(),
@@ -102,5 +170,57 @@ mod tests {
             "write-locked settings must not be rewritten"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_key_inside_string_or_nested_object_does_not_trigger_rewrite() {
+        // R17: the token appearing in any string value (e.g. a profile name or
+        // `dismissed_announcement_id`) or inside a nested unknown object must
+        // not rewrite settings.json on every startup; only a top-level key is
+        // legacy data to drop.
+        let dir = tmp_dir("legacy-substring");
+        let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+        let original = r#"{
+  "settings_schema_version": 3,
+  "style_default_version": 4,
+  "dismissed_announcement_id": "touchpad_acceleration_factor",
+  "some_future_field": {"touchpad_acceleration_factor": 2.0},
+  "step_size_px": 150.0
+}"#;
+        fs::write(&paths.settings, original).unwrap();
+        let loaded = load_settings(&paths.settings, &paths);
+        assert!(loaded.write_lock.is_none());
+        let cleanup = drop_legacy_persisted_keys(&paths, &loaded);
+        assert!(
+            !cleanup.changed(),
+            "nothing legacy at top level: {cleanup:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&paths.settings).unwrap(),
+            original,
+            "settings.json must stay byte-identical when no top-level legacy key exists"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_cleanup_summary_reports_only_the_action_that_happened() {
+        let only_settings = LegacyCleanup {
+            settings_rewritten: true,
+            removed_stats: Vec::new(),
+        };
+        assert_eq!(
+            only_settings.summary(),
+            "dropped legacy touchpad_acceleration_factor key from settings.json"
+        );
+        let only_stats = LegacyCleanup {
+            settings_rewritten: false,
+            removed_stats: vec!["stats-reset.request"],
+        };
+        assert_eq!(
+            only_stats.summary(),
+            "removed retired stats files: stats-reset.request"
+        );
+        assert!(!LegacyCleanup::default().changed());
     }
 }

@@ -1,4 +1,9 @@
 {
+  "settings": {
+    "shift_wheel_conversion": {
+      "keep_vertical": "保持 Shift + 滚轮为纵向（默认）"
+    }
+  },
   "native": {
     "badge": "原生 Rust · 单文件",
     "subtitle": "Windows 原生 Rust 版",
@@ -47,7 +52,7 @@
     "coming_soon": "此个人构建未提供",
     "engine_section_desc": "Engine V3 是原生运动引擎：可选 Legacy、Pulse、Physics 或 Adaptive，并调节输出精度、响应式反向、滚轮节奏、甩动惯性与合成器节拍。",
     "legacy_motion": "恢复传统运动",
-    "suspend": "安全模式 · 全部回退传统",
+    "suspend": "安全模式 · 全局回退 Legacy",
     "reset_v3": "重置 V3 选项",
     "profile_new": "新建配置",
     "profile_edit": "编辑配置",
@@ -92,7 +97,7 @@
     "hotkey_click": "点击录制",
     "hotkey_clear": "清除",
     "hotkey_none": "未启用",
-    "hotkey_desc": "点击后按下如 Ctrl+Alt+S 的组合；按 Esc 取消。",
+    "hotkey_desc": "点击后按下如 Ctrl+Alt+S 或 Shift+Win+F12 的组合；按 Esc 取消。",
     "hotkey_saved": "快捷键已保存",
     "hotkey_failed": "快捷键注册失败：{{error}}",
     "enable_hotkey": "全局快捷键",
@@ -114,8 +119,28 @@
     "last_error": "最近错误",
     "os_reduce_motion_on": "系统减少动画：开",
     "os_reduce_motion_off": "系统减少动画：关",
-    "read_only_note": "此窗口为实时预览，改动会自动保存。",
+    "reduce_motion": "减少动画",
+    "read_only_note": "更改会自动保存。",
+    "preview_note": "预览模式：更改不会保存。",
     "show_tray_state": "托盘图标显示开关状态",
-    "hotkey_note_modifier": "请包含 Ctrl、Alt、Shift 或 Win，或使用功能键（F1–F24）。"
+    "hotkey_note_modifier": "请包含 Ctrl、Alt、Shift 或 Win，或使用功能键（F1–F24）。",
+    "hotkey_status_ok": "正常",
+    "hotkey_status_off": "未生效",
+    "hook": "鼠标钩子",
+    "hook_unknown": "鼠标钩子状态未知",
+    "pacing": "滚动节拍",
+    "autostart_default_only": "开机自启仅由默认配置目录管理",
+    "settings_lock_busy": "设置锁正忙，请重试",
+    "export_live_target": "无法覆盖正在使用的配置或状态文件，请选择备份路径。",
+    "import_hint": "备份文件路径…",
+    "a11y_search_games": "搜索游戏",
+    "a11y_search_running": "搜索正在运行的应用",
+    "a11y_filter_apps": "筛选应用",
+    "a11y_export_path": "导出文件路径",
+    "a11y_import_path": "备份文件路径",
+    "a11y_curve_preview": "缓动曲线预览：{{mode}}，首尾比例 {{tail}}。",
+    "a11y_ab_bar": "{{side}} 运动预览：{{t}} ms 时 {{value}} px，{{settle}} ms 稳定。",
+    "a11y_try_preview": "滚动预览：滚动鼠标滚轮时示例线条随之移动。",
+    "footer": "SmoothScroll {{version}} · 原生 Rust · Windows"
   }
 }

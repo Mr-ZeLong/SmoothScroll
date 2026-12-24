@@ -46,6 +46,47 @@ pub fn tray_position(geom: &TrayGeom, size: Vec2) -> Pos2 {
     Pos2::new(x, y)
 }
 
+/// Logical (egui-point) outer position that centers the full settings window
+/// in the monitor work area. Used when switching from the compact tray panel
+/// (anchored near the cursor) back to settings: resizing in place would keep
+/// the tray panel's top-left, which can push the larger window off-screen when
+/// the tray was opened near a screen edge.
+pub fn settings_position(geom: &TrayGeom, size: Vec2) -> Pos2 {
+    let scale = (geom.dpi as f32 / 96.0).max(1.0);
+    let wx = geom.work.0 as f32 / scale;
+    let wy = geom.work.1 as f32 / scale;
+    let ww = geom.work.2 as f32 / scale;
+    let wh = geom.work.3 as f32 / scale;
+    let x = if ww > size.x {
+        wx + (ww - size.x) / 2.0
+    } else {
+        wx + 8.0
+    };
+    let y = if wh > size.y {
+        wy + (wh - size.y) / 2.0
+    } else {
+        wy + 8.0
+    };
+    Pos2::new(x, y)
+}
+
+/// Next/previous index for an arrow-key roving composite (tab list, radio
+/// card group, segmented control). Returns `None` for an empty list; clamps at
+/// the ends unless `wrap` is set.
+pub fn roving_step(current: usize, len: usize, delta: isize, wrap: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let cur = current.min(len - 1) as isize;
+    let raw = cur + delta;
+    let next = if wrap {
+        raw.rem_euclid(len as isize)
+    } else {
+        raw.clamp(0, len as isize - 1)
+    };
+    Some(next as usize)
+}
+
 // ---------------------------------------------------------------------------
 // Theme resolution
 // ---------------------------------------------------------------------------
@@ -113,6 +154,46 @@ pub fn accelerator_key_name(key: Key) -> Option<String> {
         }
     };
     Some(mapped)
+}
+
+/// Build a canonical accelerator string from a captured key name and the
+/// physical modifier state, in the same modifier order the core parser emits
+/// (`Ctrl+Alt+Shift+Win+Key`). A bare non-function key is rejected so the UI
+/// can show the modifier hint; function keys (F1–F24) work on their own.
+///
+/// `win` is passed explicitly because egui-winit on Windows does not report
+/// the Super/Win key; the recorder reads it from
+/// `platform::current_modifier_state()`.
+pub fn recorded_accelerator(
+    key_name: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+) -> Result<String, ()> {
+    let mut parts: Vec<&str> = Vec::new();
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    if win {
+        parts.push("Win");
+    }
+    let has_mod = !parts.is_empty();
+    let is_fn = key_name
+        .strip_prefix('F')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n));
+    if !has_mod && !is_fn {
+        return Err(());
+    }
+    parts.push(key_name);
+    Ok(parts.join("+"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1033,6 +1114,53 @@ mod tests {
         assert_pos(tray_position(&geom, Vec2::new(TRAY_W, TRAY_H)), 8.0, 8.0);
     }
 
+    #[test]
+    fn settings_position_centers_in_work_area_at_dpi_scale() {
+        // 3840x2160 physical? Use the 2880x1800 / 175% desktop from the
+        // screenshot run: logical work area 1645.7x1028.6, settings 1040x720.
+        let geom = TrayGeom {
+            cursor: (2800, 800),
+            work: (0, 0, 2880, 1800),
+            dpi: 168,
+        };
+        let pos = settings_position(&geom, Vec2::new(1040.0, 720.0));
+        assert!(
+            (pos.x - (2880.0 / 1.75 - 1040.0) / 2.0).abs() < 0.01,
+            "{pos:?}"
+        );
+        assert!(
+            (pos.y - (1800.0 / 1.75 - 720.0) / 2.0).abs() < 0.01,
+            "{pos:?}"
+        );
+        // Switching back from a tray panel at the right edge therefore lands
+        // centered (physical ~530,270) instead of keeping the tray's x=1968.
+        assert!(pos.x * 1.75 < 600.0);
+    }
+
+    #[test]
+    fn settings_position_handles_tiny_work_area() {
+        let geom = TrayGeom {
+            cursor: (10, 10),
+            work: (0, 0, 300, 300),
+            dpi: 96,
+        };
+        assert_pos(settings_position(&geom, Vec2::new(1040.0, 720.0)), 8.0, 8.0);
+    }
+
+    #[test]
+    fn roving_step_wraps_and_clamps() {
+        assert_eq!(roving_step(0, 4, -1, true), Some(3));
+        assert_eq!(roving_step(3, 4, 1, true), Some(0));
+        assert_eq!(roving_step(1, 4, 1, true), Some(2));
+        assert_eq!(roving_step(0, 4, -1, false), Some(0));
+        assert_eq!(roving_step(3, 4, 1, false), Some(3));
+        assert_eq!(roving_step(9, 4, 0, true), Some(3));
+        assert_eq!(roving_step(0, 0, 1, true), None);
+        // 2D mode grid: Up/Down step by the column count and wrap.
+        assert_eq!(roving_step(1, 4, 4, true), Some(1));
+        assert_eq!(roving_step(1, 4, -4, true), Some(1));
+    }
+
     // -- theme resolution --------------------------------------------------
 
     #[test]
@@ -1104,6 +1232,37 @@ mod tests {
         assert_eq!(accelerator_key_name(Key::F1).as_deref(), Some("F1"));
         assert_eq!(accelerator_key_name(Key::F12).as_deref(), Some("F12"));
         assert_eq!(accelerator_key_name(Key::F24).as_deref(), Some("F24"));
+    }
+
+    #[test]
+    fn recorded_accelerator_builds_canonical_chords_including_win() {
+        // Modifier order matches core `parse_hotkey`/`to_accelerator`.
+        assert_eq!(
+            recorded_accelerator("S", true, true, false, false).as_deref(),
+            Ok("Ctrl+Alt+S")
+        );
+        assert_eq!(
+            recorded_accelerator("F12", false, false, true, true).as_deref(),
+            Ok("Shift+Win+F12")
+        );
+        // Win alone is a modifier; Win+F12 is a valid chord.
+        assert_eq!(
+            recorded_accelerator("F12", false, false, false, true).as_deref(),
+            Ok("Win+F12")
+        );
+        // Function keys need no modifier; bare letters/digits do.
+        assert_eq!(
+            recorded_accelerator("F1", false, false, false, false).as_deref(),
+            Ok("F1")
+        );
+        assert!(recorded_accelerator("S", false, false, false, false).is_err());
+        assert_eq!(
+            recorded_accelerator("5", true, false, false, false).as_deref(),
+            Ok("Ctrl+5")
+        );
+        // Out-of-range/unknown function names are not treated as F-keys.
+        assert!(recorded_accelerator("F25", false, false, false, false).is_err());
+        assert!(recorded_accelerator("F0", false, false, false, false).is_err());
     }
 
     #[test]

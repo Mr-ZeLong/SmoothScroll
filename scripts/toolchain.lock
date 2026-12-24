@@ -1,0 +1,28 @@
+# Pinned inputs for scripts/setup-windows-build.sh (supply-chain lock).
+#
+# The bootstrap downloads two kinds of artefacts:
+#   1. rustup-init (the versioned static.rust-lang.org archive binary, NOT the
+#      rolling https://sh.rustup.rs script) — pinned by version + SHA-256.
+#   2. Six Ubuntu 24.04 (noble) MinGW-w64 .deb packages fetched with
+#      `apt-get download` — pinned by version + architecture + SHA-256.
+#
+# If the Ubuntu archive updates a package (or you intentionally bump rustup),
+# the bootstrap fails with a hash/name mismatch instead of silently installing
+# different binaries: review the new artefacts, update this file, and re-run.
+# `SMOOTHSCROLL_ALLOW_UNPINNED_DEBS=1` is an explicit one-off escape hatch for
+# the .deb pins only (the rustup-init pin is always enforced).
+#
+# Format: <kind> <name> <version> <arch> <sha256>   (rustup-init has no arch field:
+#         rustup-init <version> <sha256>)
+#
+# rustup-init 1.29.4, x86_64-unknown-linux-gnu:
+#   https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
+#   + official .sha256 sidecar (verified 2026-12-24)
+rustup-init 1.29.4 dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
+# debs <name> <version> <arch> <sha256>
+deb binutils-mingw-w64-x86-64 2.41.90.20240122-1ubuntu1+11.4 amd64 28bfabbf64a68813a56360bca056072af9ff71ef4090a4b8a8a085afcda3e4dd
+deb gcc-mingw-w64-base 13.2.0-6ubuntu1+26.1 amd64 a30c07e807e9874ea93909448c5d6d37f9569ebe60ad32de8e490aad198538a3
+deb gcc-mingw-w64-x86-64-posix 13.2.0-6ubuntu1+26.1 amd64 0855fa1d4a618550faac3a3e4352aa3226833b28184ad3c3b496a68a22c4eda2
+deb gcc-mingw-w64-x86-64-posix-runtime 13.2.0-6ubuntu1+26.1 amd64 aca6b438e0b55b11cedcf1170a1ee26e7979e34192e34f6e6389e560908a5bfc
+deb mingw-w64-common 11.0.1-3build1 all 4a42fd30fbc3838c58c929d8a4882682fc12408bb7a0e6cafa913c0f0a57c187
+deb mingw-w64-x86-64-dev 11.0.1-3build1 all 018480a62907fcca19c6bf2975ae01f5c92c23dee8c3cf7a8355c10bf7d42c6f

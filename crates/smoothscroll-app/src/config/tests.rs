@@ -6,11 +6,12 @@ use super::*;
 use super::logging::{
     AsyncLogger, LOG_BATCH_MAX_BYTES, LOG_FLUSH_INTERVAL, LOG_FLUSH_TIMEOUT, LOG_QUEUE_MAX_LINES,
 };
+use super::settings_io::{initial_language, CORRUPT_BACKUP_KEEP};
 use smoothscroll_core::settings::AppSettings;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 fn tmp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("smoothscroll-test-{tag}-{}", std::process::id()));
@@ -752,21 +753,26 @@ fn runtime_cookie_roundtrip_and_lock_name() {
 fn wake_event_names_are_stable_distinct_and_config_keyed() {
     let dir = tmp_dir("wake-names");
     let other = tmp_dir("wake-names-other");
-    let main = main_wake_event_name(&dir);
-    let ui = ui_wake_event_name(&dir);
+    let cookie = 0x1122_3344_5566_7788u64;
+    let main = main_wake_event_name(&dir, cookie);
+    let ui = ui_wake_event_name(&dir, cookie);
     // Session-local names using the same deterministic config-dir hash as
     // the settings mutex / tray instance key.
     assert!(main.starts_with("Local\\SmoothScrollMainWake_"), "{main}");
     assert!(ui.starts_with("Local\\SmoothScrollUiWake_"), "{ui}");
     assert_ne!(main, ui, "main and UI wake events must be separate");
-    assert_eq!(main, main_wake_event_name(&dir));
-    assert_eq!(ui, ui_wake_event_name(&dir));
+    assert_eq!(main, main_wake_event_name(&dir, cookie));
+    assert_eq!(ui, ui_wake_event_name(&dir, cookie));
+    // The per-launch cookie makes the names unpredictable to a process that
+    // has not read `runtime-cookie`.
+    assert_ne!(main, main_wake_event_name(&dir, cookie ^ 1));
+    assert_ne!(ui, ui_wake_event_name(&dir, cookie ^ 1));
     // Same config dir with different spelling/casing/relative parts maps to
     // the same names; a different config dir never shares them.
     let alt = dir.join(".").join("sub").join("..");
-    assert_eq!(main, main_wake_event_name(&alt));
-    assert_ne!(main, main_wake_event_name(&other));
-    assert_ne!(ui, ui_wake_event_name(&other));
+    assert_eq!(main, main_wake_event_name(&alt, cookie));
+    assert_ne!(main, main_wake_event_name(&other, cookie));
+    assert_ne!(ui, ui_wake_event_name(&other, cookie));
     assert_ne!(main, settings_lock_name(&dir));
 }
 
@@ -794,6 +800,30 @@ fn file_lock_fallback_serializes_and_times_out() {
     let again = SettingsLock::acquire_file_lock_timeout(&dir, Duration::from_millis(500));
     assert!(again.is_some(), "lock must be reacquirable after RAII drop");
     drop(again);
+}
+
+#[test]
+fn nested_named_settings_lock_releases_fully() {
+    // Migration persistence acquires the settings lock from inside a caller
+    // that may already hold it (update_settings / update_settings_with). The
+    // nested acquire must not leak ownership after both guards drop.
+    let dir = tmp_dir("nested-lock");
+    let outer =
+        SettingsLock::acquire_timeout(&dir, Duration::from_millis(500)).expect("outer lock");
+    let inner =
+        SettingsLock::acquire_timeout(&dir, Duration::from_millis(500)).expect("inner lock");
+    drop(inner);
+    drop(outer);
+    let probe_dir = dir.clone();
+    let acquired = std::thread::spawn(move || {
+        SettingsLock::acquire_timeout(&probe_dir, Duration::from_millis(500)).is_some()
+    })
+    .join()
+    .expect("probe thread");
+    assert!(
+        acquired,
+        "settings lock still held after nested guards dropped"
+    );
 }
 
 #[test]
@@ -1095,8 +1125,27 @@ fn async_logger_drops_when_bounded_queue_is_full() {
         logger.log(&log, &format!("dropped-{i}\n"));
     }
     assert_eq!(logger.dropped(), 8);
+    assert_eq!(logger.activity_state(), (8, 0));
     assert!(logger.flush());
-    assert!(!log.exists(), "dropped lines must not be persisted");
+    // The dropped lines themselves are not persisted, but the worker surfaces
+    // the drop count with one marker line on the next flush.
+    let content = fs::read_to_string(&log).expect("drop marker must be persisted on flush");
+    assert!(
+        !content.contains("dropped-"),
+        "dropped lines must not be persisted: {content}"
+    );
+    assert!(
+        content.contains("8 line(s) dropped"),
+        "drop marker must report the dropped count: {content}"
+    );
+    assert!(
+        content.lines().count() == 1,
+        "exactly one drop marker line expected: {content}"
+    );
+    assert_eq!(logger.activity_state(), (8, 8));
+    // A repeated flush with nothing new is a no-op and adds no extra marker.
+    assert!(logger.flush());
+    assert_eq!(fs::read_to_string(&log).unwrap(), content);
     // Global helpers must stay panic-free regardless of other tests' state.
     let _ = dropped_log_lines();
     assert!(flush_log());
@@ -1173,4 +1222,888 @@ fn async_log_rotates_at_real_threshold_via_flush() {
         dropped_before,
         "no lines may be dropped at 1100 lines/round"
     );
+}
+
+#[test]
+fn live_export_guard_normalizes_trailing_dot_and_space_aliases() {
+    let dir = tmp_dir("guards-alias");
+    // Win32 strips trailing dots/spaces outside the `\\?\` namespace, so
+    // `settings.json.` would overwrite the live file; the guard must reject it.
+    assert!(is_live_config_target(&dir.join("settings.json."), &dir));
+    assert!(is_live_config_target(&dir.join("settings.json "), &dir));
+    assert!(is_live_config_target(&dir.join("SETTINGS.JSON."), &dir));
+    assert!(is_live_config_target(&dir.join("ui-runtime.json."), &dir));
+    assert!(is_live_config_target(&dir.join("runtime-cookie."), &dir));
+    assert!(!is_live_config_target(&dir.join("settings.json.bak"), &dir));
+    assert!(!is_live_config_target(&dir.join("backup.json."), &dir));
+    assert!(!is_live_config_target(
+        &tmp_dir("guards-alias-other").join("settings.json."),
+        &dir
+    ));
+}
+
+#[test]
+fn file_signature_detects_content_change_with_unchanged_mtime() {
+    // R18: polling compares content signatures, so a same-length rewrite whose
+    // mtime is preserved (coarse FAT/exFAT timestamps, SMB, clock rollback)
+    // must still be detected.
+    let dir = tmp_dir("signature");
+    let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+    let mut s = AppSettings::default();
+    s.step_size_px = 144.0;
+    save_settings(&paths.settings, &s).unwrap();
+    let sig_before = file_signature(&paths.settings).expect("signature before");
+    let mtime_before = fs::metadata(&paths.settings).unwrap().modified().unwrap();
+    let len_before = fs::metadata(&paths.settings).unwrap().len();
+
+    s.step_size_px = 145.0;
+    save_settings(&paths.settings, &s).unwrap();
+    let len_after = fs::metadata(&paths.settings).unwrap().len();
+    assert_eq!(len_before, len_after, "test needs a same-length rewrite");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&paths.settings)
+        .unwrap()
+        .set_modified(mtime_before)
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&paths.settings).unwrap().modified().unwrap(),
+        mtime_before,
+        "mtime must stay unchanged for this regression test"
+    );
+    let sig_after = file_signature(&paths.settings).expect("signature after");
+    assert_ne!(sig_before, sig_after);
+
+    // A missing file has no signature (poll keeps current state and retries).
+    fs::remove_file(&paths.settings).unwrap();
+    assert!(file_signature(&paths.settings).is_none());
+}
+
+// --- R16 merge: latest-deleted unknown fields -----------------------------
+
+#[test]
+fn merge_does_not_resurrect_latest_deleted_unknown_fields_as_null() {
+    use serde_json::json;
+    let mut base = AppSettings::default();
+    base.extra.insert("future".into(), json!({"a": 1, "b": 2}));
+    base.extra.insert("future_scalar".into(), json!(5));
+    // Latest on disk deleted both unknown fields (e.g. external edit) and
+    // flipped `enabled` (runtime toggle).
+    let mut latest = base.clone();
+    latest.extra.remove("future");
+    latest.extra.remove("future_scalar");
+    latest.enabled = !base.enabled;
+    // The UI edited an unrelated field.
+    let mut edited = base.clone();
+    edited.step_size_px = 200.0;
+    let merged = merge_settings_diff(&base, &edited, &latest);
+    assert_eq!(merged.step_size_px, 200.0);
+    assert_eq!(merged.enabled, latest.enabled);
+    assert!(
+        !merged.extra.contains_key("future"),
+        "latest-deleted unknown object field must stay absent: {:?}",
+        merged.extra
+    );
+    assert!(
+        !merged.extra.contains_key("future_scalar"),
+        "latest-deleted unknown scalar field must stay absent: {:?}",
+        merged.extra
+    );
+    let serialized = serde_json::to_string(&merged).unwrap();
+    assert!(
+        !serialized.contains("\"future\":null"),
+        "must not resurrect deleted unknown field as JSON null: {serialized}"
+    );
+    assert!(
+        !serialized.contains("\"future_scalar\":null"),
+        "must not resurrect deleted unknown scalar as JSON null: {serialized}"
+    );
+
+    // A field the UI actually changed still follows the UI edit, even when
+    // latest deleted it: the UI's explicit change wins.
+    let mut edited_changed = base.clone();
+    edited_changed
+        .extra
+        .insert("future".into(), json!({"a": 9}));
+    let merged = merge_settings_diff(&base, &edited_changed, &latest);
+    assert_eq!(merged.extra.get("future"), Some(&json!({"a": 9})));
+}
+
+// --- R19 config-dir fallback and startup-error diagnosability --------------
+
+#[test]
+fn default_config_dir_fallback_prefers_localappdata_then_temp_never_cwd() {
+    use std::collections::HashMap;
+    let temp_fallback = Path::new("Z:\\smoothscroll-fallback-temp");
+    let with = |pairs: &[(&str, &str)]| {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        default_config_dir_with(|key| map.get(key).cloned(), temp_fallback)
+    };
+    // Normal Windows layout is unchanged.
+    assert_eq!(
+        with(&[
+            ("APPDATA", "C:\\Users\\u\\AppData\\Roaming"),
+            ("LOCALAPPDATA", "C:\\Users\\u\\AppData\\Local"),
+        ]),
+        PathBuf::from("C:\\Users\\u\\AppData\\Roaming")
+            .join("SmoothScroll")
+            .join("SmoothScroll")
+            .join("config")
+    );
+    // APPDATA absent/blank falls back to LOCALAPPDATA, never cwd/config.
+    assert_eq!(
+        with(&[
+            ("APPDATA", "   "),
+            ("LOCALAPPDATA", "C:\\Local"),
+            ("TEMP", "C:\\Temp"),
+        ]),
+        PathBuf::from("C:\\Local")
+            .join("SmoothScroll")
+            .join("SmoothScroll")
+            .join("config")
+    );
+    assert_eq!(
+        with(&[("LOCALAPPDATA", "C:\\Local"), ("TEMP", "C:\\Temp")]),
+        PathBuf::from("C:\\Local")
+            .join("SmoothScroll")
+            .join("SmoothScroll")
+            .join("config")
+    );
+    // Then TEMP / TMP.
+    assert_eq!(
+        with(&[("TEMP", "C:\\Temp")]),
+        PathBuf::from("C:\\Temp")
+            .join("SmoothScroll")
+            .join("config")
+    );
+    assert_eq!(
+        with(&[("TMP", "C:\\Tmp")]),
+        PathBuf::from("C:\\Tmp").join("SmoothScroll").join("config")
+    );
+    // Last resort is the provided temp fallback (never a cwd-relative `config`).
+    let fallback = with(&[]);
+    assert_eq!(fallback, temp_fallback.join("SmoothScroll").join("config"));
+}
+
+#[test]
+fn fallback_startup_error_log_appends_unified_timestamp_lines() {
+    let dir = tmp_dir("fallback-log");
+    let log_path = fallback_startup_log_path(&dir);
+    assert_eq!(log_path, dir.join(FALLBACK_STARTUP_LOG_NAME));
+    write_fallback_startup_line(&dir, "cannot create config directory: denied").unwrap();
+    write_fallback_startup_line(&dir, "second failure").unwrap();
+    let text = fs::read_to_string(&log_path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    for line in &lines {
+        let (stamp, _) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once("] "))
+            .expect("fallback line carries the [unix-ms] prefix");
+        assert!(
+            stamp.parse::<u64>().unwrap() > 1_600_000_000_000,
+            "fallback log must use unix milliseconds: {line}"
+        );
+    }
+    assert!(lines[0].ends_with("cannot create config directory: denied"));
+    assert!(lines[1].ends_with("second failure"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// --- R26 drive-relative config dir and fresh-install language --------------
+
+#[test]
+fn drive_relative_config_dir_is_detected() {
+    for value in ["C:foo", "c:foo\\bar", "C:", "Z:relative", "D:.\\config"] {
+        assert!(is_drive_relative_config_dir(value), "{value:?}");
+    }
+    for value in [
+        "C:\\foo",
+        "c:/foo",
+        "C:\\",
+        "\\\\server\\share\\config",
+        "\\\\?\\C:\\foo",
+        "relative\\dir",
+        ".\\config",
+        "",
+    ] {
+        assert!(!is_drive_relative_config_dir(value), "{value:?}");
+    }
+}
+
+#[test]
+fn fresh_install_language_prefers_os_ui_language_then_lang_env() {
+    assert_eq!(initial_language(Some("zh-CN"), None), "zh");
+    assert_eq!(initial_language(Some("zh-TW"), Some("en_US.UTF-8")), "zh");
+    assert_eq!(initial_language(Some("de-DE"), None), "de");
+    assert_eq!(initial_language(Some("pt-BR"), None), "pt-BR");
+    assert_eq!(initial_language(Some("pt-PT"), None), "pt-BR");
+    assert_eq!(initial_language(Some("en-US"), Some("zh_CN.UTF-8")), "en");
+    assert_eq!(initial_language(Some("xx-YY"), Some("zh_CN.UTF-8")), "zh");
+    assert_eq!(initial_language(Some("  "), Some("de_DE")), "de");
+    assert_eq!(initial_language(None, Some("zh_CN.UTF-8")), "zh");
+    assert_eq!(initial_language(None, Some("fr_FR.UTF-8")), "fr");
+    assert_eq!(initial_language(None, Some("en_US.UTF-8")), "en");
+    assert_eq!(initial_language(None, Some("C")), "en");
+    assert_eq!(initial_language(None, None), "en");
+}
+
+// --- R24a missing write-locked settings confirmation ------------------------
+
+#[test]
+fn missing_write_locked_settings_needs_two_ticks_and_resets() {
+    let dir = tmp_dir("missing-locked");
+    let path = dir.join("settings.json");
+    assert!(
+        !missing_write_locked_confirmed(&path),
+        "first missing tick only arms confirmation"
+    );
+    assert!(
+        missing_write_locked_confirmed(&path),
+        "second consecutive missing tick confirms the deletion"
+    );
+    assert!(
+        !missing_write_locked_confirmed(&path),
+        "confirmation consumes the state; a later single tick is not enough"
+    );
+    // The file coming back resets any armed tick.
+    fs::write(&path, "{}").unwrap();
+    assert!(!missing_write_locked_confirmed(&path));
+    fs::remove_file(&path).unwrap();
+    assert!(!missing_write_locked_confirmed(&path));
+    assert!(missing_write_locked_confirmed(&path));
+    // Explicit reset disarms.
+    reset_missing_write_locked_confirmation(&path);
+    assert!(!missing_write_locked_confirmed(&path));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// --- R20 read-only (`--ui-only`) settings load ------------------------------
+
+const OLD_PRESET_CONFIG: &str = r#"{
+  "settings_schema_version": 3,
+  "step_size_px": 100,
+  "animation_time_ms": 500,
+  "max_velocity": 15,
+  "acceleration_max": 6,
+  "easing_mode": "Pulse",
+  "motion_options": {"precision": "unit"},
+  "horizontal_smoothness": false,
+  "compositor_pacing": false,
+  "shift_wheel_behavior": "ConvertToHorizontal",
+  "onboarding_completed_at": 123,
+  "excluded_apps": ["foo.exe"]
+}"#;
+
+#[test]
+fn read_only_load_migrates_in_memory_without_rewriting_old_preset_config() {
+    let dir = tmp_dir("readonly-migrate");
+    let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+    fs::write(&paths.settings, OLD_PRESET_CONFIG).unwrap();
+    let loaded = load_settings_read_only(&paths.settings, &paths);
+    let s = &loaded.settings;
+    // In-memory migration is applied exactly like the normal load...
+    assert_eq!(s.style_default_version, 4);
+    assert_eq!(
+        (
+            s.step_size_px,
+            s.animation_time_ms,
+            s.max_velocity,
+            s.acceleration_max
+        ),
+        (144.0, 260.0, 20.0, 4.0)
+    );
+    assert!(s.motion_options.physics);
+    assert!(loaded.write_lock.is_none());
+    assert!(loaded.loaded_from_disk);
+    // ...but the config file stays byte-identical and no backup appears.
+    assert_eq!(
+        fs::read_to_string(&paths.settings).unwrap(),
+        OLD_PRESET_CONFIG,
+        "read-only load must not persist the migration"
+    );
+    let names = dir_entries(&dir);
+    assert!(
+        names
+            .iter()
+            .all(|n| !n.starts_with("settings.corrupt-") && !n.starts_with("settings.unreadable-")),
+        "read-only load must not create backups: {names:?}"
+    );
+    assert!(flush_log());
+    let log = fs::read_to_string(&paths.log_file).unwrap_or_default();
+    assert!(
+        log.contains("read-only preview"),
+        "migration in read-only mode must be logged as preview-only: {log}"
+    );
+    assert!(
+        !log.contains("not persisted now"),
+        "read-only load must not log the normal lock-busy retry message: {log}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_only_load_does_not_back_up_corrupt_or_non_utf8_settings() {
+    let dir = tmp_dir("readonly-corrupt");
+    let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+    let corrupt = "{ not valid json";
+    fs::write(&paths.settings, corrupt).unwrap();
+    let loaded = load_settings_read_only(&paths.settings, &paths);
+    let lock = loaded.write_lock.expect("corrupt write lock");
+    assert_eq!(lock.kind, WriteLockKind::Corrupt);
+    assert!(
+        lock.backup.is_none(),
+        "read-only preview must not write a corrupt backup"
+    );
+    assert_eq!(fs::read_to_string(&paths.settings).unwrap(), corrupt);
+
+    // Non-UTF8 payload: same read-only behavior (in-memory lock, no backup).
+    let non_utf8 = [0xff, 0xfe, 0x00, 0x80];
+    fs::write(&paths.settings, non_utf8).unwrap();
+    let loaded = load_settings_read_only(&paths.settings, &paths);
+    let lock = loaded.write_lock.expect("non-utf8 write lock");
+    assert_eq!(lock.kind, WriteLockKind::Corrupt);
+    assert!(lock.backup.is_none());
+    assert_eq!(fs::read(&paths.settings).unwrap(), non_utf8);
+
+    let names = dir_entries(&dir);
+    assert!(
+        names
+            .iter()
+            .all(|n| !n.starts_with("settings.corrupt-") && !n.starts_with("settings.unreadable-")),
+        "read-only preview must not create backups: {names:?}"
+    );
+    assert!(flush_log());
+    let log = fs::read_to_string(&paths.log_file).unwrap_or_default();
+    assert!(log.contains("read-only preview"), "{log}");
+    assert!(
+        !log.contains("backed up to"),
+        "read-only preview must not claim a backup: {log}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// --- R14 corrupt/unreadable backup retention, dedup and log accuracy --------
+
+fn dir_entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn corrupt_backup_names(dir: &Path, tag: &str) -> Vec<String> {
+    let prefix = format!("settings.{tag}-");
+    dir_entries(dir)
+        .into_iter()
+        .filter(|name| name.starts_with(&prefix) && name.ends_with(".json"))
+        .collect()
+}
+
+#[test]
+fn corrupt_backups_are_deduplicated_and_pruned_per_tag() {
+    let dir = tmp_dir("corrupt-retention");
+    let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+    // Repeated `load_settings` of the same corrupt payload (every UI-child
+    // startup re-runs it) reuses the identical backup instead of piling up.
+    fs::write(&paths.settings, "{ not json").unwrap();
+    let first = load_settings(&paths.settings, &paths)
+        .write_lock
+        .unwrap()
+        .backup
+        .expect("backup");
+    let second = load_settings(&paths.settings, &paths)
+        .write_lock
+        .unwrap()
+        .backup
+        .expect("backup");
+    assert_eq!(
+        first, second,
+        "identical corrupt payload must reuse its backup"
+    );
+    assert_eq!(corrupt_backup_names(&dir, "corrupt").len(), 1);
+    let original_name = first.file_name().unwrap().to_string_lossy().into_owned();
+
+    // Distinct corrupt payloads accumulate but retention prunes to the newest
+    // CORRUPT_BACKUP_KEEP per tag.
+    for i in 0..8 {
+        fs::write(&paths.settings, format!("{{ not json {i}")).unwrap();
+        let loaded = load_settings(&paths.settings, &paths);
+        let backup = loaded.write_lock.unwrap().backup.expect("backup");
+        assert!(backup.exists(), "returned backup must survive pruning");
+    }
+    let names = corrupt_backup_names(&dir, "corrupt");
+    assert_eq!(
+        names.len(),
+        CORRUPT_BACKUP_KEEP,
+        "retention must keep the last {CORRUPT_BACKUP_KEEP} backups: {names:?}"
+    );
+    let mut contents: Vec<String> = names
+        .iter()
+        .map(|name| fs::read_to_string(dir.join(name)).unwrap())
+        .collect();
+    contents.sort();
+    assert!(
+        !contents.iter().any(|c| c == "{ not json"),
+        "oldest payload/backup must have been pruned: {names:?}"
+    );
+    for i in 3..8 {
+        let expected = format!("{{ not json {i}");
+        assert!(
+            contents.iter().any(|c| c == &expected),
+            "payload {expected:?} missing from retained backups {names:?}"
+        );
+    }
+    assert!(
+        !names.contains(&original_name),
+        "original backup should have aged out: {names:?}"
+    );
+
+    // Tags are pruned independently: unreadable backups are not counted
+    // against corrupt ones.
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn startup_non_utf8_is_tagged_corrupt_without_retry_wording_and_backed_up() {
+    let dir = tmp_dir("startup-nonutf8");
+    let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+    let payload = [0xff, 0xfe, 0x00, 0x80, b'{'];
+    fs::write(&paths.settings, payload).unwrap();
+    let loaded = load_settings(&paths.settings, &paths);
+    let lock = loaded.write_lock.expect("corrupt lock");
+    assert_eq!(lock.kind, WriteLockKind::Corrupt);
+    let backup = lock.backup.expect("backup path");
+    assert!(backup.exists());
+    assert!(
+        backup
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("settings.corrupt-"),
+        "startup non-UTF8 must use the corrupt tag: {}",
+        backup.display()
+    );
+    assert_eq!(fs::read(&backup).unwrap(), payload);
+    assert!(
+        corrupt_backup_names(&dir, "unreadable").is_empty(),
+        "non-UTF8 startup payload must not be tagged unreadable"
+    );
+    assert!(flush_log());
+    let log = fs::read_to_string(&paths.log_file).unwrap_or_default();
+    assert!(log.contains("not valid UTF-8"), "{log}");
+    assert!(
+        !log.contains("after retries"),
+        "non-UTF8 startup must not claim retries that never happened: {log}"
+    );
+    assert!(log.contains("backed up to"), "{log}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unreadable_startup_logs_could_not_back_up_and_writes_no_backup() {
+    let dir = tmp_dir("startup-unreadable");
+    let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+    // A directory at `settings.json` cannot be read by `fs::read_to_string`
+    // (and is not InvalidData): the read retries fail and the backup copy
+    // cannot read the source either.
+    fs::create_dir_all(paths.settings.join("child")).unwrap();
+    let loaded = load_settings(&paths.settings, &paths);
+    let lock = loaded.write_lock.expect("write lock");
+    assert_eq!(lock.kind, WriteLockKind::Corrupt);
+    assert!(
+        lock.backup.is_none(),
+        "no backup path may be reported when the copy failed"
+    );
+    assert!(
+        corrupt_backup_names(&dir, "unreadable").is_empty()
+            && corrupt_backup_names(&dir, "corrupt").is_empty(),
+        "a failed backup must not leave a backup file"
+    );
+    assert!(flush_log());
+    let log = fs::read_to_string(&paths.log_file).unwrap_or_default();
+    assert!(log.contains("after retries"), "{log}");
+    assert!(
+        log.contains("could not back up"),
+        "failed backup must be logged accurately: {log}"
+    );
+    assert!(
+        !log.contains("backed up to"),
+        "failed backup must not be logged as successful: {log}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// --- R24c live export guard: logs/ + canonicalized target names ------------
+
+#[test]
+fn live_export_guard_covers_logs_and_canonicalized_target_names() {
+    let dir = tmp_dir("guards-logs");
+    let logs = dir.join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("smoothscroll.log"), "log").unwrap();
+    fs::write(logs.join("panic.log"), "panic").unwrap();
+    // Every direct child of `<config>/logs/` is live log state.
+    assert!(is_live_config_target(&logs.join("smoothscroll.log"), &dir));
+    assert!(is_live_config_target(
+        &logs.join("smoothscroll.log.2"),
+        &dir
+    ));
+    assert!(is_live_config_target(&logs.join("panic.log"), &dir));
+    assert!(is_live_config_target(&logs.join("anything.log"), &dir));
+    assert!(is_live_config_target(
+        &dir.join("backups")
+            .join("..")
+            .join("logs")
+            .join("smoothscroll.log"),
+        &dir
+    ));
+    // Canonicalized dir spellings (`\\?\C:\...` on Windows) still match in
+    // both directions (target canonicalized / config dir canonicalized).
+    let canonical_dir = fs::canonicalize(&dir).unwrap();
+    assert!(is_live_config_target(
+        &canonical_dir.join("settings.json"),
+        &dir
+    ));
+    assert!(is_live_config_target(
+        &dir.join("settings.json"),
+        &canonical_dir
+    ));
+    assert!(is_live_config_target(
+        &canonical_dir.join("logs").join("smoothscroll.log"),
+        &dir
+    ));
+    assert!(is_live_config_target(
+        &canonical_dir.join("logs").join("panic.log.1"),
+        &canonical_dir
+    ));
+    // Reserved live control/state names (including the parent-liveness lock).
+    assert!(is_live_config_target(&dir.join("quit-request"), &dir));
+    assert!(is_live_config_target(
+        &dir.join("second-instance.json"),
+        &dir
+    ));
+    assert!(is_live_config_target(
+        &dir.join("runtime-parent-0123456789abcdef.lock"),
+        &dir
+    ));
+    // Non-live targets remain exportable.
+    assert!(!is_live_config_target(
+        &dir.join("backups").join("settings.json"),
+        &dir
+    ));
+    assert!(!is_live_config_target(&dir.join("backup.json"), &dir));
+    assert!(!is_live_config_target(
+        &dir.join("logs-backup").join("smoothscroll.log"),
+        &dir
+    ));
+    assert!(!is_live_config_target(
+        &dir.join("runtime-parent-note.txt"),
+        &dir
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// --- R23/R26 orphan temp + unheld parent-lock sweep -------------------------
+
+#[test]
+fn stale_temp_and_unheld_parent_lock_files_are_swept() {
+    let dir = tmp_dir("sweep");
+    let old = SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+    let stale_tmp = dir.join(".settings.json.tmp-123-abc-0");
+    let fresh_tmp = dir.join(".ui-runtime.json.tmp-123-def-1");
+    let stale_lock = dir.join("runtime-parent-0000000000000001.lock");
+    let held_lock = dir.join("runtime-parent-0000000000000002.lock");
+    let settings_file = dir.join("settings.json");
+    for (path, aged) in [
+        (&stale_tmp, true),
+        (&fresh_tmp, false),
+        (&stale_lock, true),
+        (&held_lock, true),
+        (&settings_file, true),
+    ] {
+        fs::write(path, "x").unwrap();
+        if aged {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+    }
+    let held_guard =
+        smoothscroll_platform::acquire_file_lock(&held_lock, Duration::from_millis(200))
+            .expect("hold the live parent lock");
+    let removed =
+        sweep_stale_runtime_files(&dir, SystemTime::now(), Duration::from_secs(24 * 60 * 60));
+    assert!(!stale_tmp.exists(), "stale temp file must be swept");
+    assert!(fresh_tmp.exists(), "fresh temp file must be kept");
+    assert!(
+        !stale_lock.exists(),
+        "unheld stale parent lock must be swept"
+    );
+    assert!(held_lock.exists(), "held parent lock must be kept");
+    assert!(
+        settings_file.exists(),
+        "live settings.json must never be swept"
+    );
+    assert_eq!(removed.len(), 2, "{removed:?}");
+    assert!(removed.contains(&stale_tmp) && removed.contains(&stale_lock));
+    drop(held_guard);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// --- R21 unified timestamps + drop marker + flush dedup ---------------------
+
+#[test]
+fn log_timestamps_share_one_unix_millisecond_base() {
+    use crate::shared::Shared;
+    let dir = tmp_dir("log-timestamps");
+    let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+    let shared = Shared::new(
+        AppSettings::default(),
+        None,
+        dir.clone(),
+        paths.log_file.clone(),
+    );
+    let before = super::logging::unix_ms_now();
+    paths.log("paths-log-line");
+    shared.log("shared-log-line");
+    assert!(flush_log());
+    let after = super::logging::unix_ms_now();
+    let text = fs::read_to_string(&paths.log_file).unwrap();
+    let mut stamps = Vec::new();
+    for line in text.lines() {
+        let (stamp, msg) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once("] "))
+            .expect("[unix-ms] prefix");
+        let stamp: u64 = stamp.parse().expect("numeric unix-ms timestamp");
+        assert!(
+            (before.saturating_sub(1_000)..=after.saturating_add(1_000)).contains(&stamp),
+            "timestamp {stamp} is not unix milliseconds near [{before}, {after}]: {line}"
+        );
+        assert!(
+            msg == "paths-log-line" || msg == "shared-log-line",
+            "unexpected line: {line}"
+        );
+        stamps.push(stamp);
+    }
+    assert_eq!(stamps.len(), 2, "{text}");
+    // Both paths use the same wall-clock base (not monotonic ms / unix seconds).
+    assert!(stamps.iter().all(|s| *s > 1_600_000_000_000), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn async_logger_counts_send_failures_and_persists_synchronously() {
+    let dir = tmp_dir("log-send-fail");
+    let log = dir.join("smoothscroll.log");
+    // Worker receiver already closed: the enqueue fails, is counted as a send
+    // failure and falls back to a synchronous append so the line is not lost.
+    let logger = AsyncLogger::disconnected_for_test(8);
+    logger.log(&log, "[1] send-failure-line\n");
+    assert_eq!(logger.dropped(), 1, "failed send must be counted");
+    assert!(!logger.flush(), "flush must report an unreachable worker");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "[1] send-failure-line\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repeated_flush_without_new_lines_is_a_noop() {
+    let dir = tmp_dir("log-flush-noop");
+    let log = dir.join("smoothscroll.log");
+    let logger = AsyncLogger::spawn(
+        LOG_MAX_BYTES,
+        LOG_ROTATIONS,
+        LOG_FLUSH_INTERVAL,
+        LOG_BATCH_MAX_BYTES,
+        16,
+    );
+    logger.log(&log, "[1] one\n");
+    assert!(logger.flush());
+    assert_eq!(logger.activity_state(), (1, 1));
+    let started = std::time::Instant::now();
+    assert!(
+        logger.flush(),
+        "a duplicate flush with nothing new succeeds"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "duplicate flush must not wait on the worker: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(logger.activity_state(), (1, 1));
+    assert_eq!(fs::read_to_string(&log).unwrap(), "[1] one\n");
+    // New activity after a flush is persisted by the next flush.
+    logger.log(&log, "[2] two\n");
+    assert_eq!(logger.activity_state(), (2, 1));
+    assert!(logger.flush());
+    assert_eq!(logger.activity_state(), (2, 2));
+    assert_eq!(fs::read_to_string(&log).unwrap(), "[1] one\n[2] two\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nested_unknown_fields_survive_load_save_update_and_merge() {
+    // S-1 + R16 end-to-end through the app config layer: unknown fields inside
+    // motion_options / modifier_passthrough / profiles / device_profiles /
+    // monitor_profiles / app_monitor_profiles must survive load, save, a
+    // merged UI+runtime save and `update_settings`, and a nested unknown field
+    // deleted on disk must not come back as null.
+    use serde_json::{json, Value};
+    let dir = tmp_dir("nested-extras");
+    let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+    let raw = json!({
+        "settings_schema_version": 3,
+        "style_default_version": 4,
+        "step_size_px": 150.0,
+        "enabled": true,
+        "future_top": {"keep": true},
+        "motion_options": {
+            "precision": "unit",
+            "physics": true,
+            "future_motion": 9
+        },
+        "modifier_passthrough": {
+            "ctrl": false,
+            "alt": false,
+            "clear_inertia_on_press": true,
+            "future_mod": "x"
+        },
+        "profiles": [{"id": "p1", "name": "P1", "future_profile": 7}],
+        "device_profiles": [{"device_key": "vid_1", "future_dev": 8}],
+        "monitor_profiles": [{
+            "device_name": r"\\.\DISPLAY1",
+            "friendly_name": "Main",
+            "profile_id": "p1",
+            "future_mon": 5
+        }],
+        "app_monitor_profiles": [{
+            "process_name": "chrome.exe",
+            "device_name": r"\\.\DISPLAY1",
+            "friendly_name": "Main",
+            "profile_id": "p1",
+            "future_appmon": 6
+        }]
+    });
+    fs::write(&paths.settings, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+    let loaded = load_settings(&paths.settings, &paths);
+    assert!(loaded.write_lock.is_none());
+    let s = loaded.settings;
+    assert_eq!(s.motion_options.extra.get("future_motion"), Some(&json!(9)));
+    assert_eq!(
+        s.modifier_passthrough.extra.get("future_mod"),
+        Some(&json!("x"))
+    );
+    assert_eq!(s.profiles[0].extra.get("future_profile"), Some(&json!(7)));
+    assert_eq!(
+        s.device_profiles[0].extra.get("future_dev"),
+        Some(&json!(8))
+    );
+    assert_eq!(
+        s.monitor_profiles[0].extra.get("future_mon"),
+        Some(&json!(5))
+    );
+    assert_eq!(
+        s.app_monitor_profiles[0].extra.get("future_appmon"),
+        Some(&json!(6))
+    );
+    assert_eq!(s.extra.get("future_top"), Some(&json!({"keep": true})));
+
+    // Plain save round-trip keeps every nested unknown field.
+    save_settings(&paths.settings, &s).unwrap();
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
+    assert_eq!(saved["motion_options"]["future_motion"], json!(9));
+    assert_eq!(saved["modifier_passthrough"]["future_mod"], json!("x"));
+    assert_eq!(saved["profiles"][0]["future_profile"], json!(7));
+    assert_eq!(saved["device_profiles"][0]["future_dev"], json!(8));
+    assert_eq!(saved["monitor_profiles"][0]["future_mon"], json!(5));
+    assert_eq!(saved["app_monitor_profiles"][0]["future_appmon"], json!(6));
+    assert_eq!(saved["future_top"], json!({"keep": true}));
+
+    // UI edit + concurrent runtime toggle merged: nested extras survive and a
+    // latest-only nested unknown field added on disk is kept.
+    let base = s.clone();
+    let mut edited = s.clone();
+    edited.step_size_px = 160.0;
+    edited.motion_options.physics = !s.motion_options.physics;
+    let mut latest = s.clone();
+    latest.enabled = !s.enabled;
+    latest
+        .motion_options
+        .extra
+        .insert("future_latest".into(), json!(11));
+    let merged = merge_settings_diff(&base, &edited, &latest);
+    assert_eq!(merged.enabled, latest.enabled);
+    assert_eq!(merged.step_size_px, 160.0);
+    assert_eq!(merged.motion_options.physics, edited.motion_options.physics);
+    assert_eq!(
+        merged.motion_options.extra.get("future_motion"),
+        Some(&json!(9))
+    );
+    assert_eq!(
+        merged.motion_options.extra.get("future_latest"),
+        Some(&json!(11))
+    );
+    assert_eq!(
+        merged.profiles[0].extra.get("future_profile"),
+        Some(&json!(7))
+    );
+    assert_eq!(merged.extra.get("future_top"), Some(&json!({"keep": true})));
+
+    // R16 + S-1: a nested unknown field deleted on disk while the UI edits a
+    // different field of the same object stays absent (never resurrected as null).
+    let mut latest_deleted = s.clone();
+    latest_deleted.motion_options.extra.remove("future_motion");
+    latest_deleted
+        .modifier_passthrough
+        .extra
+        .remove("future_mod");
+    let mut edited_other = s.clone();
+    edited_other.motion_options.detent_cadence = !s.motion_options.detent_cadence;
+    let merged = merge_settings_diff(&s, &edited_other, &latest_deleted);
+    assert!(
+        merged.motion_options.extra.get("future_motion").is_none(),
+        "deleted nested unknown field must not be resurrected"
+    );
+    assert!(
+        merged
+            .modifier_passthrough
+            .extra
+            .get("future_mod")
+            .is_none(),
+        "deleted nested unknown field must not be resurrected"
+    );
+    assert_eq!(
+        merged.motion_options.detent_cadence,
+        edited_other.motion_options.detent_cadence
+    );
+
+    // `update_settings` read-modify-write also preserves nested extras.
+    let outcome = update_settings(&paths, &s, |st| st.enabled = !st.enabled).unwrap();
+    let saved_settings = match outcome {
+        SettingsSaveOutcome::Saved { settings } => settings,
+        SettingsSaveOutcome::WriteLocked { .. } => panic!("expected a saved update"),
+    };
+    assert_eq!(
+        saved_settings.motion_options.extra.get("future_motion"),
+        Some(&json!(9))
+    );
+    let saved2: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
+    assert_eq!(saved2["profiles"][0]["future_profile"], json!(7));
+    assert_eq!(saved2["modifier_passthrough"]["future_mod"], json!("x"));
+    assert_eq!(saved2["monitor_profiles"][0]["future_mon"], json!(5));
+    assert_eq!(saved2["app_monitor_profiles"][0]["future_appmon"], json!(6));
+    assert_eq!(saved2["future_top"], json!({"keep": true}));
+    let _ = fs::remove_dir_all(&dir);
 }

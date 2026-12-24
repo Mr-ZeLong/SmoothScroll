@@ -1,5 +1,8 @@
 # Windows build & run environment for the SmoothScroll Rust rewrite
 
+> Paths are anonymized for portability: `$HOME` is the WSL user's home directory, `<user>` is the Windows account name, and `<repo>` is this checkout. Substitute your own values when running commands.
+
+
 **Status: verified working, 2026-12-18 23:35 CST (Asia/Shanghai).**
 Everything below was executed on this machine (WSL2 Ubuntu 24.04 → Windows 11 desktop).
 Owner: `env-smith` (shared task `task-3`). Write scope: `.research/env/`, `scripts/`,
@@ -17,7 +20,7 @@ installed SmoothScroll app at `E:\SmoothScroll` were **not** modified.
 ## 1. TL;DR — build the real app now
 
 ```bash
-cd /home/zelon/projects/SmoothScroll
+cd $HOME/projects/SmoothScroll
 source scripts/windows-env.sh          # sets RUSTUP_HOME/CARGO_HOME/PATH/linker + CARGO_BUILD_TARGET
 cargo build --release                  # cross-compiles x86_64-pc-windows-gnu (no --target needed)
 # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
@@ -49,12 +52,12 @@ cargo build --release                  # cross-compiles x86_64-pc-windows-gnu (n
 | Item | Value |
 |---|---|
 | WSL | WSL2, Ubuntu 24.04 (noble), 8 cores, 15 GiB RAM, ext4 `/` with ~780 GB free |
-| Permissions | **No sudo password**, no admin on Windows; `unprivileged_userns` not needed. Agent sandbox: writes only inside the workspace (+ ephemeral `/tmp`, `/dev/shm`); `/home/zelon` and `/mnt/c`, `/mnt/e` are read-only to Linux processes. |
-| Windows | 11 Insider Preview (Chinese), user `logilong`, real interactive desktop session |
+| Permissions | **No sudo password**, no admin on Windows; `unprivileged_userns` not needed. Agent sandbox: writes only inside the workspace (+ ephemeral `/tmp`, `/dev/shm`); `$HOME` and `/mnt/c`, `/mnt/e` are read-only to Linux processes. |
+| Windows | 11 Insider Preview (Chinese), user `<user>`, real interactive desktop session |
 | Display | 3840×2160 @ 175 % scaling (physical); single primary monitor, work area 3840×2076 |
 | GPU | Intel Arc 130T (integrated), driver 32.0.101.9261; CPU Core Ultra 5 225H |
 | Network | works via proxy `127.0.0.1:7897` (env vars already set: `https_proxy`, `http_proxy`, `all_proxy`); `archive.ubuntu.com`, GitHub, crates.io, static.rust-lang.org reachable |
-| Windows tools | `pwsh` 7.6.11 (`/home/zelon/.local/bin/win/pwsh`), `winget` 1.30, PowerShell 5.1, `node`; **no Rust, no Visual Studio / MSVC Build Tools, no admin** |
+| Windows tools | `pwsh` 7.6.11 (`$HOME/.local/bin/win/pwsh`), `winget` 1.30, PowerShell 5.1, `node`; **no Rust, no Visual Studio / MSVC Build Tools, no admin** |
 | Installed SmoothScroll | `E:\SmoothScroll` (Tauri). Its process is `smoothscroll-app` — **never kill by that name** (see §9.4). Do not write there. |
 | Scratch deploy dir | `E:\SmoothScrollTest\` (created for this work); WSL view `/mnt/e/SmoothScrollTest/` is read-only (readable) |
 | `/tmp` caveat | In this agent sandbox `/tmp` is **per-invocation** (a directory created in one bash call is gone in the next). Keep persistent scratch under `.research/env/tmp/` or the workspace, and never install the toolchain in `/tmp`. |
@@ -66,7 +69,7 @@ cargo build --release                  # cross-compiles x86_64-pc-windows-gnu (n
 
 ## 3. Toolchain layout
 
-Root: **`$ROOT = /home/zelon/projects/SmoothScroll/.research/env/toolchain`**
+Root: **`$ROOT = $HOME/projects/SmoothScroll/.research/env/toolchain`**
 (≈1.4 GB current, cold; cargo `registry/src` is extracted on demand by builds).
 Override with `SMOOTHSCROLL_TOOLCHAIN_ROOT` if you copy it elsewhere.
 
@@ -157,8 +160,8 @@ shell that did not source the env script), the equivalent template is:
 target = "x86_64-pc-windows-gnu"
 
 [target.x86_64-pc-windows-gnu]
-linker = "/home/zelon/projects/SmoothScroll/.research/env/toolchain/mingw-linux/usr/bin/x86_64-w64-mingw32-gcc-posix"
-ar = "/home/zelon/projects/SmoothScroll/.research/env/toolchain/mingw-linux/usr/bin/x86_64-w64-mingw32-ar"
+linker = "$HOME/projects/SmoothScroll/.research/env/toolchain/mingw-linux/usr/bin/x86_64-w64-mingw32-gcc-posix"
+ar = "$HOME/projects/SmoothScroll/.research/env/toolchain/mingw-linux/usr/bin/x86_64-w64-mingw32-ar"
 ```
 
 `--write-config` is opt-in and was **not** run here (root `Cargo.toml`/config untouched).
@@ -183,7 +186,7 @@ Other Cargo flags worth knowing for this target:
 ### 6.1 Real app (repo root)
 
 ```bash
-cd /home/zelon/projects/SmoothScroll
+cd $HOME/projects/SmoothScroll
 source scripts/windows-env.sh
 cargo build --release
 # -> target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
@@ -211,7 +214,7 @@ a nested crate without `[workspace]` is pulled into the root workspace and fails
 resolve members).
 
 ```bash
-cd /home/zelon/projects/SmoothScroll/.research/env/hello
+cd $HOME/projects/SmoothScroll/.research/env/hello
 cargo build --release --bin hello                     # glow (default feature)
 # -> target/x86_64-pc-windows-gnu/release/hello.exe
 CARGO_TARGET_DIR=$PWD/target-wgpu cargo build --release --bin hello \
@@ -231,7 +234,7 @@ launch it from Windows with `--topmost --auto-exit 40`, then use
 `scripts/win-capture.ps1` (§9.4) for screenshots and `Get-Process` (§7.2) for memory:
 
 ```bash
-cd /home/zelon/projects/SmoothScroll
+cd $HOME/projects/SmoothScroll
 source scripts/windows-env.sh
 (cd .research/env/hello && cargo build --release --bin hello)     # glow
 # wgpu: (cd .research/env/hello && CARGO_TARGET_DIR=$PWD/target-wgpu cargo build --release --bin hello --no-default-features --features wgpu-renderer)
@@ -396,14 +399,14 @@ All recipes assume the env script is sourced (`SMOOTHSCROLL_WIN_DEPLOY_DIR` defa
 Windows PowerShell can read/write both sides, so copy from the UNC view of the WSL path:
 
 ```bash
-EXE_WSL="/home/zelon/projects/SmoothScroll/target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe"
+EXE_WSL="$HOME/projects/SmoothScroll/target/x86_64-pc-windows-gnu/release/smoothscroll-app.exe"
 pwsh -NoProfile -NonInteractive -Command "
   New-Item -ItemType Directory -Force -Path 'E:\SmoothScrollTest\smoothscroll-app' | Out-Null
   Copy-Item -LiteralPath '$(wslpath -w "$EXE_WSL")' -Destination 'E:\SmoothScrollTest\smoothscroll-app\smoothscroll-app.exe' -Force
 "
 ```
 
-`wslpath -w <path>` → `\\wsl.localhost\Ubuntu\home\zelon\...`; `wslpath -u 'E:\...'` → `/mnt/e/...`.
+`wslpath -w <path>` → `\\wsl.localhost\Ubuntu\home\<user>\...`; `wslpath -u 'E:\...'` → `/mnt/e/...`.
 Works for any exe up to tens of MB (hello 12–21 MB copies in well under a second).
 
 ### 9.2 `scripts/run-on-windows.sh` — generic deploy + launch + verify + screenshot + memory + stop
@@ -621,7 +624,7 @@ can be called from Rust too if you need it before winit initializes.
 ## 13. Reproduce from scratch
 
 ```bash
-cd /home/zelon/projects/SmoothScroll
+cd $HOME/projects/SmoothScroll
 scripts/setup-windows-build.sh          # rustup + windows-gnu std + rustfmt/clippy + Ubuntu mingw debs (idempotent)
 scripts/setup-windows-build.sh --check  # verify
 source scripts/windows-env.sh

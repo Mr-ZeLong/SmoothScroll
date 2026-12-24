@@ -21,8 +21,9 @@ use crate::shared::{Shared, Tab, UiRequest};
 use dialogs::OnboardingState;
 use theme::Palette;
 
-pub use logic::{accelerator_key_name, resolve_dark, tray_position, TrayGeom, TRAY_H, TRAY_W};
-pub(crate) use sync::file_mtime;
+pub use logic::{
+    accelerator_key_name, resolve_dark, settings_position, tray_position, TrayGeom, TRAY_H, TRAY_W,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiMode {
@@ -32,7 +33,6 @@ pub enum UiMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToastKind {
-    Info,
     Ok,
     Error,
 }
@@ -79,6 +79,9 @@ pub struct SmoothApp {
     pub backup: Option<dialogs::BackupState>,
     pub hotkey_recording: bool,
     pub hotkey_note: Option<String>,
+    /// Screen rect of the hotkey record button from the last frame; used to
+    /// cancel an in-progress recording when the pointer is pressed elsewhere.
+    pub hotkey_record_rect: Option<egui::Rect>,
     pub ab: dialogs::AbState,
     pub tray_geom: Option<TrayGeom>,
     pub focus_seen: bool,
@@ -112,10 +115,14 @@ pub struct SmoothApp {
     pub client_dirty_since: Option<Instant>,
     /// Earliest next save attempt after a failed direct save (backoff).
     pub client_retry_at: Option<Instant>,
+    /// A "Saved" toast was requested by an edit in the UI child: show it when
+    /// the debounced save actually succeeds instead of immediately.
+    pub pending_saved_toast: bool,
     pub last_file_poll: Instant,
-    pub last_settings_mtime: Option<SystemTime>,
-    pub last_runtime_mtime: Option<SystemTime>,
-    pub last_ui_request_mtime: Option<SystemTime>,
+    /// Content signatures (FNV-1a) of the last-seen settings / runtime files:
+    /// coarse-timestamp filesystems can keep mtime unchanged across rewrites.
+    pub last_settings_sig: Option<u64>,
+    pub last_runtime_sig: Option<u64>,
 }
 
 impl SmoothApp {
@@ -166,11 +173,11 @@ impl SmoothApp {
             }
         };
         let settings_cache = Arc::new(settings.clone());
-        let (settings_mtime, runtime_mtime) = {
+        let (settings_sig, runtime_sig) = {
             let dir = shared.lock().config_dir.clone();
             (
-                file_mtime(&dir.join("settings.json")),
-                file_mtime(&dir.join("ui-runtime.json")),
+                crate::config::file_signature(&dir.join("settings.json")),
+                crate::config::file_signature(&dir.join("ui-runtime.json")),
             )
         };
         Self {
@@ -193,6 +200,7 @@ impl SmoothApp {
             backup: None,
             hotkey_recording: false,
             hotkey_note: None,
+            hotkey_record_rect: None,
             ab: dialogs::AbState::new(),
             tray_geom,
             focus_seen: false,
@@ -214,10 +222,10 @@ impl SmoothApp {
             client_save_failures: 0,
             client_dirty_since: None,
             client_retry_at: None,
+            pending_saved_toast: false,
             last_file_poll: Instant::now() - Duration::from_secs(10),
-            last_settings_mtime: settings_mtime,
-            last_runtime_mtime: runtime_mtime,
-            last_ui_request_mtime: None,
+            last_settings_sig: settings_sig,
+            last_runtime_sig: runtime_sig,
         }
     }
 
@@ -238,6 +246,19 @@ impl SmoothApp {
         self.toast_seq = self.toast_seq.wrapping_add(1);
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
+        }
+    }
+
+    /// Show the "Saved" toast. In the UI child the save is debounced and can
+    /// still fail or hit a write-lock, so it is deferred until
+    /// `flush_client_save` succeeds (a failure shows the save error instead,
+    /// and a write-locked file shows the lock banner); in-process previews
+    /// (no disk save) show it immediately.
+    pub fn toast_saved(&mut self) {
+        if self.direct_save {
+            self.pending_saved_toast = true;
+        } else {
+            self.push_toast(self.t("native.saved"), ToastKind::Ok);
         }
     }
 
@@ -330,8 +351,9 @@ impl SmoothApp {
         // `--config-dir` run must never rewrite or delete the production entry.
         if !self.shared.lock().autostart_allowed {
             let msg = format!(
-                "{}: autostart is only managed for the default config directory",
-                self.t("errors.autostart_failed")
+                "{}: {}",
+                self.t("errors.autostart_failed"),
+                self.t("native.autostart_default_only")
             );
             self.last_autostart_error = Some(msg.clone());
             self.push_toast(msg, ToastKind::Error);
@@ -369,7 +391,7 @@ impl SmoothApp {
         }
         self.mode = UiMode::Settings;
         self.focus_seen = false;
-        let commands = [
+        let mut commands = vec![
             egui::ViewportCommand::Decorations(true),
             egui::ViewportCommand::Resizable(true),
             egui::ViewportCommand::MinInnerSize(Vec2::new(900.0, 600.0)),
@@ -378,6 +400,13 @@ impl SmoothApp {
             egui::ViewportCommand::Title("SmoothScroll".to_owned()),
             egui::ViewportCommand::Focus,
         ];
+        // The tray panel is anchored near the cursor; resizing it in place
+        // would keep that top-left and can push the larger settings window
+        // off-screen. Re-center it in the tray panel's monitor work area.
+        if let Some(geom) = self.tray_geom.as_ref() {
+            let pos = settings_position(geom, Vec2::new(SETTINGS_W, SETTINGS_H));
+            commands.push(egui::ViewportCommand::OuterPosition(pos));
+        }
         for cmd in commands {
             ctx.send_viewport_cmd(cmd);
         }
@@ -458,68 +487,82 @@ impl SmoothApp {
         }
     }
 
-    /// Process global keyboard capture for the hotkey recorder and close
-    /// dialogs with Escape. Runs in `logic` so keys don't leak into widgets.
-    pub fn handle_keyboard(&mut self, ctx: &egui::Context) {
-        if self.hotkey_recording {
-            let events = ctx.input(|i| i.events.clone());
-            for ev in events {
-                if let egui::Event::Key {
-                    key,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                    ..
-                } = ev
-                {
-                    if key == Key::Escape {
-                        self.hotkey_recording = false;
-                        self.hotkey_note = None;
-                        break;
-                    }
-                    let Some(name) = accelerator_key_name(key) else {
-                        continue;
-                    };
-                    let mut parts: Vec<&str> = Vec::new();
-                    if modifiers.ctrl {
-                        parts.push("Ctrl");
-                    }
-                    if modifiers.alt {
-                        parts.push("Alt");
-                    }
-                    if modifiers.shift {
-                        parts.push("Shift");
-                    }
-                    if modifiers.mac_cmd || modifiers.command && !modifiers.ctrl {
-                        // On Windows `command` mirrors ctrl; ignore.
-                    }
-                    let has_mod = !parts.is_empty();
-                    let is_fn = name.starts_with('F') && name[1..].parse::<u8>().is_ok();
-                    if !has_mod && !is_fn {
-                        self.hotkey_note = Some(self.t("native.hotkey_note_modifier"));
-                        continue;
-                    }
-                    parts.push(&name);
-                    let accelerator = parts.join("+");
-                    let changed = self.patch(|s| {
-                        s.hotkey_accelerator = accelerator.clone();
-                        s.enable_global_hotkey = true;
-                    });
+    /// Cancel an in-progress hotkey recording when the window loses focus or
+    /// the pointer is pressed outside the record button, so the next stray key
+    /// press in another window cannot bind an accelerator.
+    fn cancel_hotkey_recording_on_blur_or_click(&mut self, ctx: &egui::Context) {
+        if !self.hotkey_recording {
+            return;
+        }
+        let cancel = ctx.input(|i| {
+            let focus_lost = i.viewport().focused == Some(false);
+            let clicked_outside = i.pointer.any_pressed()
+                && match (i.pointer.interact_pos(), self.hotkey_record_rect) {
+                    (Some(pos), Some(rect)) => !rect.contains(pos),
+                    _ => false,
+                };
+            focus_lost || clicked_outside
+        });
+        if cancel {
+            self.hotkey_recording = false;
+            self.hotkey_note = None;
+        }
+    }
+
+    /// Process global keyboard capture for the hotkey recorder. Runs in
+    /// `logic` so keys don't leak into widgets. Returns true when an Escape
+    /// press was consumed by cancelling an in-progress recording, so the same
+    /// key press does not also close a dialog or the onboarding wizard.
+    pub fn handle_keyboard(&mut self, ctx: &egui::Context) -> bool {
+        if !self.hotkey_recording {
+            return false;
+        }
+        let events = ctx.input(|i| i.events.clone());
+        for ev in events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } = ev
+            {
+                if key == Key::Escape {
                     self.hotkey_recording = false;
                     self.hotkey_note = None;
-                    if changed {
-                        self.push_toast(self.t("native.hotkey_saved"), ToastKind::Ok);
-                    }
-                    break;
+                    return true;
                 }
+                let Some(name) = accelerator_key_name(key) else {
+                    continue;
+                };
+                // egui-winit on Windows never reports Super/Win in `Modifiers`
+                // (`command` maps to Ctrl; `mac_cmd` is macOS-only), so read
+                // the physical modifier state to capture Win chords too. The
+                // event modifiers are OR-ed in for the other modifiers.
+                let (pc, pa, ps, pw) = platform::current_modifier_state();
+                let Ok(accelerator) = logic::recorded_accelerator(
+                    &name,
+                    modifiers.ctrl || pc,
+                    modifiers.alt || pa,
+                    modifiers.shift || ps,
+                    pw,
+                ) else {
+                    self.hotkey_note = Some(self.t("native.hotkey_note_modifier"));
+                    continue;
+                };
+                let changed = self.patch(|s| {
+                    s.hotkey_accelerator = accelerator.clone();
+                    s.enable_global_hotkey = true;
+                });
+                self.hotkey_recording = false;
+                self.hotkey_note = None;
+                if changed {
+                    self.push_toast(self.t("native.hotkey_saved"), ToastKind::Ok);
+                }
+                return false;
             }
-        } else {
-            ctx.input(|i| {
-                if i.key_pressed(Key::Escape) {
-                    // handled by close_self / dialogs in ui pass
-                }
-            });
         }
+        false
     }
 
     pub fn render_toasts(&mut self, ctx: &egui::Context) {
@@ -530,7 +573,10 @@ impl SmoothApp {
         }
         let p = self.p;
         egui::Area::new(egui::Id::unique("smoothscroll_toasts"))
-            .order(egui::Order::Foreground)
+            // Toasts are non-interactive feedback and must stay readable above
+            // modal dialogs and their dimmed backdrop (modals use the Foreground
+            // order; Tooltip is the next layer up and is non-interactive too).
+            .order(egui::Order::Tooltip)
             .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
             .interactable(false)
             .show(ctx, |ui| {
@@ -544,28 +590,32 @@ impl SmoothApp {
                             (age / 0.18).clamp(0.0, 1.0)
                         };
                         let (fg, bg) = match toast.kind {
-                            ToastKind::Info => (p.text, p.card),
                             ToastKind::Ok => (p.green, p.green_soft),
                             ToastKind::Error => (p.red, p.red_soft),
                         };
-                        let bg = bg.gamma_multiply(alpha.max(0.92));
+                        // Fade the whole toast (fill, border, dot and text) in
+                        // over the first 180 ms and out over the last 500 ms.
+                        // `gamma_multiply` scales alpha as well as RGB, so
+                        // translucent soft fills and opaque card fills both
+                        // fade correctly against the page.
+                        let border = match toast.kind {
+                            ToastKind::Ok => p.green.gamma_multiply(0.5),
+                            ToastKind::Error => p.red.gamma_multiply(0.5),
+                        };
+                        let bg = bg.gamma_multiply(alpha);
+                        let fg = fg.gamma_multiply(alpha);
+                        let border = border.gamma_multiply(alpha);
+                        let shadow = Color32::from_black_alpha(90).gamma_multiply(alpha);
                         Frame::new()
                             .fill(bg)
-                            .stroke(egui::Stroke::new(
-                                1.0,
-                                match toast.kind {
-                                    ToastKind::Info => p.border_strong,
-                                    ToastKind::Ok => p.green.gamma_multiply(0.5),
-                                    ToastKind::Error => p.red.gamma_multiply(0.5),
-                                },
-                            ))
+                            .stroke(egui::Stroke::new(1.0, border))
                             .corner_radius(egui::CornerRadius::same(10))
                             .inner_margin(Margin::symmetric(14, 10))
                             .shadow(egui::Shadow {
                                 offset: [0, 4],
                                 blur: 14,
                                 spread: 0,
-                                color: Color32::from_black_alpha(90),
+                                color: shadow,
                             })
                             .show(ui, |ui| {
                                 ui.set_max_width(380.0);
@@ -576,11 +626,7 @@ impl SmoothApp {
                                     ui.label(
                                         RichText::new(&toast.text)
                                             .font(theme::regular_font(12.5))
-                                            .color(if toast.kind == ToastKind::Info {
-                                                p.text
-                                            } else {
-                                                fg
-                                            }),
+                                            .color(fg),
                                     );
                                 });
                             });
@@ -592,19 +638,24 @@ impl SmoothApp {
     }
 }
 
-pub fn run(shared: Arc<Shared>) {
-    run_inner(shared, false);
+/// Run the in-process UI preview (`--ui-only`) on the calling thread.
+/// Returns `true` when eframe exited normally, `false` when it failed to start
+/// or run (so the preview can exit non-zero instead of looking like a clean
+/// close to the caller).
+pub fn run(shared: Arc<Shared>) -> bool {
+    run_inner(shared, false)
 }
 
 /// Run the on-demand UI child process. Settings are persisted straight to the
 /// config file and the tray runtime picks them up by polling the file; this
 /// keeps the background runtime tiny and lets the OS reclaim all UI/GL memory
-/// the moment the window closes.
-pub fn run_client(shared: Arc<Shared>) {
-    run_inner(shared, true);
+/// the moment the window closes. Returns `true` on a clean eframe exit, `false`
+/// when eframe failed (the child then exits 1 so the runtime can log/see it).
+pub fn run_client(shared: Arc<Shared>) -> bool {
+    run_inner(shared, true)
 }
 
-fn run_inner(shared: Arc<Shared>, direct_save: bool) {
+fn run_inner(shared: Arc<Shared>, direct_save: bool) -> bool {
     let request = shared.take_ui_request().unwrap_or(UiRequest::ShowSettings);
     shared.log(&format!(
         "ui {} start request={:?}",
@@ -626,11 +677,18 @@ fn run_inner(shared: Arc<Shared>, direct_save: bool) {
             )))
         }),
     );
-    match &result {
-        Ok(()) => shared.log("ui: run_native returned Ok; exiting"),
-        Err(err) => shared.log(&format!("eframe run_native failed: {err}")),
-    }
+    let ok = match &result {
+        Ok(()) => {
+            shared.log("ui: run_native returned Ok; exiting");
+            true
+        }
+        Err(err) => {
+            shared.log(&format!("eframe run_native failed: {err}"));
+            false
+        }
+    };
     shared.clear_ui_ctx();
+    ok
 }
 
 fn build_options(request: &UiRequest) -> eframe::NativeOptions {
@@ -708,7 +766,8 @@ impl eframe::App for SmoothApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.sync_theme_and_locale(ctx);
         self.handle_requests(ctx, frame);
-        self.handle_keyboard(ctx);
+        self.cancel_hotkey_recording_on_blur_or_click(ctx);
+        let hotkey_esc_consumed = self.handle_keyboard(ctx);
         self.on_settings_external_change();
         self.poll_client_files(ctx);
         // `poll_client_files` may reload settings written by the runtime.
@@ -727,7 +786,7 @@ impl eframe::App for SmoothApp {
         // Window close (X button / Alt+F4 / focus-loss close).
         if ctx.input(|i| i.viewport().close_requested()) {
             self.shared.log("ui: close_requested");
-            self.flush_client_save();
+            self.flush_client_save_before_exit();
         }
         self.drive_client_save(ctx);
         // A successful save stores the merged settings into the shared state.
@@ -744,23 +803,32 @@ impl eframe::App for SmoothApp {
             if !no_auto && self.focus_seen && focused == Some(false) {
                 self.close_self(ctx);
             }
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            // Let an open ComboBox/popup consume Escape first (popups close on
+            // Esc in the ui pass); only then close the tray panel.
+            if !hotkey_esc_consumed
+                && !egui::Popup::is_any_open(ctx)
+                && ctx.input(|i| i.key_pressed(Key::Escape))
+            {
                 self.close_self(ctx);
             }
         }
-        if self.mode == UiMode::Settings && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.hotkey_recording {
-                // handled above
-            } else if self.confirm.is_some() {
+        if self.mode == UiMode::Settings
+            && !hotkey_esc_consumed
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+        {
+            // Reverse of `render_dialogs` order: the last modal shown is the
+            // topmost one, so Escape always closes the topmost dialog first.
+            if self.confirm.is_some() {
                 self.confirm = None;
-            } else if self.profile_editor.is_some() {
-                self.profile_editor = None;
-            } else if self.assign.is_some() {
-                self.assign = None;
-            } else if self.excluded_add.is_some() {
-                self.excluded_add = None;
             } else if self.backup.is_some() {
                 self.backup = None;
+            } else if self.excluded_add.is_some() {
+                self.excluded_add = None;
+            } else if self.assign.is_some() {
+                self.assign = None;
+            } else if self.profile_editor.is_some() {
+                self.profile_editor = None;
             } else if self.onboarding.is_some() {
                 self.dismiss_onboarding();
             }

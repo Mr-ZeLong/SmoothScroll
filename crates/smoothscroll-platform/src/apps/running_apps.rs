@@ -18,28 +18,30 @@ struct WindowEnumState {
 }
 
 unsafe extern "system" fn enum_running_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    // SAFETY: `lparam` is the `&mut WindowEnumState` from `list_running_apps`.
-    let state = unsafe { &mut *(lparam.0 as *mut WindowEnumState) };
-    // SAFETY: plain window queries; all handles come from EnumWindows.
-    unsafe {
+    // A panic inside the callback body must never unwind across the FFI
+    // boundary; treat it as "skip this window and keep enumerating".
+    crate::util::guard_ffi(BOOL(1), || unsafe {
+        // SAFETY: `lparam` is the `&mut WindowEnumState` from `list_running_apps`.
+        let state = &mut *(lparam.0 as *mut WindowEnumState);
+        // SAFETY: plain window queries; all handles come from EnumWindows.
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
-    }
-    let cls = class_name(hwnd);
-    if is_shell_window_class(&cls) {
-        return BOOL(1);
-    }
-    let title = window_title(hwnd);
-    let title = title.trim();
-    if title.is_empty() {
-        return BOOL(1);
-    }
-    let pid = window_pid(hwnd);
-    if pid != 0 {
-        state.items.push((hwnd, pid, title.to_owned()));
-    }
-    BOOL(1)
+        let cls = class_name(hwnd);
+        if is_shell_window_class(&cls) {
+            return BOOL(1);
+        }
+        let title = window_title(hwnd);
+        let title = title.trim();
+        if title.is_empty() {
+            return BOOL(1);
+        }
+        let pid = window_pid(hwnd);
+        if pid != 0 {
+            state.items.push((hwnd, pid, title.to_owned()));
+        }
+        BOOL(1)
+    })
 }
 
 /// Running user-facing apps for pickers: visible top-level windows with a

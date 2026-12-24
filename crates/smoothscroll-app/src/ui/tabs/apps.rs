@@ -60,7 +60,7 @@ impl SmoothApp {
                                 w::pill(
                                     ui,
                                     &self.tf(
-                                        "profiles.assigned_to_plural",
+                                        assigned_to_key(assigned_apps),
                                         &[("count", &assigned_apps.to_string())],
                                     ),
                                     p.accent,
@@ -71,7 +71,15 @@ impl SmoothApp {
                             }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if w::danger_button(ui, &p, self.t_ref("native.remove"), true) {
+                            let delete_aria =
+                                self.tf("profiles.delete_aria", &[("name", &profile.name)]);
+                            if w::danger_button_aria(
+                                ui,
+                                &p,
+                                self.t_ref("native.remove"),
+                                &delete_aria,
+                                true,
+                            ) {
                                 let in_use =
                                     settings.app_profiles.values().any(|v| v == &profile.id)
                                         || settings
@@ -84,7 +92,7 @@ impl SmoothApp {
                                             .any(|m| m.profile_id == profile.id);
                                 if in_use {
                                     let msg = self
-                                        .t_ref("errors.profile_in_use")
+                                        .t_ref(profile_in_use_key(assigned_apps))
                                         .replace("{{count}}", &assigned_apps.to_string());
                                     self.push_toast(msg, ToastKind::Error);
                                 } else {
@@ -99,7 +107,15 @@ impl SmoothApp {
                                     });
                                 }
                             }
-                            if w::secondary_button(ui, &p, self.t_ref("native.edit"), true) {
+                            let edit_aria =
+                                self.tf("profiles.edit_aria", &[("name", &profile.name)]);
+                            if w::secondary_button_aria(
+                                ui,
+                                &p,
+                                self.t_ref("native.edit"),
+                                &edit_aria,
+                                true,
+                            ) {
                                 self.profile_editor = Some(ProfileEditorState::new(
                                     &settings,
                                     profile.id.clone(),
@@ -173,26 +189,38 @@ impl SmoothApp {
                         for prof in &settings.profiles {
                             opts.push((prof.id.clone(), prof.name.clone()));
                         }
+                        let aria = self.tf(
+                            "monitor_profiles.select_profile_aria",
+                            &[("name", friendly)],
+                        );
                         if let Some(sel) = w::select(
                             ui,
                             &p,
                             &format!("monitor_{device}"),
+                            &aria,
                             &current,
                             &opts,
                             200.0,
                             true,
                         ) {
                             self.patch(|s| {
+                                // Reuse the existing binding (if any) as the base
+                                // so fields this UI does not edit — including
+                                // forward-compatible unknown fields preserved by
+                                // core — survive an edit of the selected profile.
+                                let existing = s
+                                    .monitor_profiles
+                                    .iter()
+                                    .find(|m| m.device_name.eq_ignore_ascii_case(device))
+                                    .cloned();
                                 s.monitor_profiles
                                     .retain(|m| !m.device_name.eq_ignore_ascii_case(device));
                                 if !sel.is_empty() {
-                                    s.monitor_profiles.push(
-                                        smoothscroll_core::settings::MonitorProfile {
-                                            device_name: device.clone(),
-                                            friendly_name: friendly.clone(),
-                                            profile_id: sel,
-                                        },
-                                    );
+                                    let mut binding = existing.unwrap_or_default();
+                                    binding.device_name = device.clone();
+                                    binding.friendly_name = friendly.clone();
+                                    binding.profile_id = sel;
+                                    s.monitor_profiles.push(binding);
                                 }
                             });
                         }
@@ -259,7 +287,17 @@ impl SmoothApp {
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if w::danger_button(ui, &p, self.t_ref("native.remove"), true) {
+                        let remove_aria = self.tf(
+                            "app_profiles.remove_aria",
+                            &[("name", &display_process_name(&proc))],
+                        );
+                        if w::danger_button_aria(
+                            ui,
+                            &p,
+                            self.t_ref("native.remove"),
+                            &remove_aria,
+                            true,
+                        ) {
                             self.patch(|s| {
                                 if monitor.is_empty() {
                                     s.remove_app_profile(&proc);
@@ -313,7 +351,9 @@ impl SmoothApp {
             for app in &settings.vertical_to_horizontal_apps {
                 ui.horizontal(|ui| {
                     w::pill(ui, &display_process_name(app), p.text, p.card_soft);
-                    if w::link_button(ui, &p, "×") {
+                    let name = display_process_name(app);
+                    let remove_aria = self.tf("excluded.remove_aria", &[("name", name.as_str())]);
+                    if w::icon_link_button(ui, &p, "×", &remove_aria) {
                         remove = Some(app.clone());
                     }
                 });
@@ -324,10 +364,15 @@ impl SmoothApp {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let hint = self.t("native.manual_name");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.vertical_query)
-                        .hint_text(hint)
-                        .desired_width(240.0),
+                let aria = self.t("native.process_name");
+                w::text_input(
+                    ui,
+                    &mut self.vertical_query,
+                    &hint,
+                    &aria,
+                    None,
+                    240.0,
+                    None,
                 );
                 if w::secondary_button(
                     ui,
@@ -335,9 +380,10 @@ impl SmoothApp {
                     self.t_ref("common.add"),
                     !self.vertical_query.trim().is_empty(),
                 ) {
-                    let key = format!("{}.exe", canonical_process_key(&self.vertical_query));
+                    let base = canonical_process_key(&self.vertical_query);
                     self.vertical_query.clear();
-                    if canonical_process_key(&key) != ".exe" {
+                    if !base.is_empty() {
+                        let key = format!("{base}.exe");
                         self.patch(|s| {
                             if !s
                                 .vertical_to_horizontal_apps
@@ -362,7 +408,10 @@ impl SmoothApp {
                 for app in &settings.excluded_apps {
                     ui.horizontal(|ui| {
                         w::pill(ui, &display_process_name(app), p.text, p.card_soft);
-                        if w::link_button(ui, &p, "×") {
+                        let name = display_process_name(app);
+                        let remove_aria =
+                            self.tf("excluded.remove_aria", &[("name", name.as_str())]);
+                        if w::icon_link_button(ui, &p, "×", &remove_aria) {
                             let a = app.clone();
                             self.patch(|s| {
                                 s.excluded_apps.retain(|x| {
@@ -378,5 +427,95 @@ impl SmoothApp {
                 self.excluded_add = Some(ExcludedState::new());
             }
         });
+    }
+}
+
+/// Singular/plural locale key selection. The bundled locales use the
+/// English-style plural rule (singular for exactly one, plural for zero and
+/// 2+); the seven locales without inflection map both keys to the same text.
+fn plural_key(count: usize, singular: &'static str, plural: &'static str) -> &'static str {
+    if count == 1 {
+        singular
+    } else {
+        plural
+    }
+}
+
+/// Key for the "Assigned to {{count}} app(s)" profile pill.
+fn assigned_to_key(count: usize) -> &'static str {
+    plural_key(count, "profiles.assigned_to", "profiles.assigned_to_plural")
+}
+
+/// Key for the "Cannot delete: profile is assigned to {{count}} app(s)" toast.
+fn profile_in_use_key(count: usize) -> &'static str {
+    plural_key(
+        count,
+        "errors.profile_in_use",
+        "errors.profile_in_use_plural",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::I18n;
+
+    #[test]
+    fn plural_key_uses_singular_only_for_one() {
+        assert_eq!(assigned_to_key(1), "profiles.assigned_to");
+        assert_eq!(assigned_to_key(0), "profiles.assigned_to_plural");
+        assert_eq!(assigned_to_key(2), "profiles.assigned_to_plural");
+        assert_eq!(assigned_to_key(12), "profiles.assigned_to_plural");
+        assert_eq!(profile_in_use_key(1), "errors.profile_in_use");
+        assert_eq!(profile_in_use_key(0), "errors.profile_in_use_plural");
+        assert_eq!(profile_in_use_key(2), "errors.profile_in_use_plural");
+        assert_eq!(profile_in_use_key(12), "errors.profile_in_use_plural");
+    }
+
+    #[test]
+    fn plural_keys_resolve_and_inflect_in_every_locale() {
+        // Every locale has both keys and the `{{count}}` placeholder; the
+        // inflecting locales (en/fr/de/hi/pt-BR/es/ru) differ between them.
+        let inflecting = ["en", "fr", "de", "hi", "pt-BR", "es", "ru"];
+        for &locale in crate::i18n::LOCALES {
+            let i18n = I18n::new(locale);
+            let one = i18n.tf(assigned_to_key(1), &[("count", "1")]);
+            let many = i18n.tf(assigned_to_key(3), &[("count", "3")]);
+            assert!(!one.contains("{{count}}"), "{locale}: {one}");
+            assert!(!many.contains("{{count}}"), "{locale}: {many}");
+            assert_ne!(one, assigned_to_key(1), "{locale}: key fell through");
+            assert_ne!(many, assigned_to_key(3), "{locale}: key fell through");
+            let one_in_use = i18n.tf(profile_in_use_key(1), &[("count", "1")]);
+            let many_in_use = i18n.tf(profile_in_use_key(3), &[("count", "3")]);
+            assert!(!one_in_use.contains("{{count}}"), "{locale}: {one_in_use}");
+            assert!(
+                !many_in_use.contains("{{count}}"),
+                "{locale}: {many_in_use}"
+            );
+            if inflecting.contains(&locale) {
+                assert_ne!(one, many, "{locale}: singular/plural keys identical");
+                assert_ne!(
+                    one_in_use, many_in_use,
+                    "{locale}: singular/plural keys identical"
+                );
+            }
+        }
+        let en = I18n::new("en");
+        assert_eq!(
+            en.tf(assigned_to_key(1), &[("count", "1")]),
+            "Assigned to 1 app"
+        );
+        assert_eq!(
+            en.tf(assigned_to_key(2), &[("count", "2")]),
+            "Assigned to 2 apps"
+        );
+        assert_eq!(
+            en.tf(profile_in_use_key(1), &[("count", "1")]),
+            "Cannot delete: profile is assigned to 1 app"
+        );
+        assert_eq!(
+            en.tf(profile_in_use_key(2), &[("count", "2")]),
+            "Cannot delete: profile is assigned to 2 apps"
+        );
     }
 }

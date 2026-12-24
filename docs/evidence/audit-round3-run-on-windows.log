@@ -16,6 +16,6 @@ copied=.research/tmp/app-audit/round3/shots/round3-audit-window.png
 == stop ==
 stopped_pids=15940,9740 remaining_pids=
 == done ==
-deployed exe : E:\SmoothScrollTest\round3-audit\smoothscroll-app.exe  (WSL: /home/zelon/projects/SmoothScroll/target/x86_64-pc-windows-gnu/debug/smoothscroll-app.exe)
+deployed exe : E:\SmoothScrollTest\round3-audit\smoothscroll-app.exe  (WSL: $HOME/projects/SmoothScroll/target/x86_64-pc-windows-gnu/debug/smoothscroll-app.exe)
 config dir   : E:\SmoothScrollTest\round3-audit\config (scratch; autostart reconciliation disabled)
 screenshots  : .research/tmp/app-audit/round3/shots/round3-audit-full.png, .research/tmp/app-audit/round3/shots/round3-audit-window.png

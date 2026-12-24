@@ -15,8 +15,10 @@
 //!   wheel event. Keep `SendInput` (i.e. [`emit_wheel`]) out of the hook
 //!   callback: queue engine output and emit it from the pacer/app thread.
 //! * `tray::spawn_tray_with_cookie_and_instance`, `hotkey::spawn_hotkey` and `pacer::spawn_pacer` each
-//!   run their own thread; `stop()`/drop posts `WM_QUIT` (or signals the stop
-//!   event) and joins.
+//!   run their own thread; `stop()`/drop signals the host's stop event (and wakes
+//!   its message loop) and joins. The tray/hotkey/hook threads never exit on a
+//!   queued `WM_QUIT` (window- or thread-targeted, possibly forged): only their
+//!   own stop event ends the loop.
 //! * `MouseHook`, `TrayIcon`, `HotkeyService`, `Pacer` and `SingleInstance` are
 //!   `Drop`-safe: forgetting to call `stop()` still unhooks/removes the tray
 //!   icon/unregisters the hotkey/joins the thread/close the mutex. The lock
@@ -78,6 +80,12 @@ pub const WHEEL_MARKER: usize = 0x534D_4F4F; // "SMOO"
 /// `SmoothScrollTrayHostNative_<instance>` (see
 /// [`spawn_tray_with_cookie_and_instance`]).
 pub const TRAY_WINDOW_CLASS: &str = "SmoothScrollTrayHostNative";
+/// Hidden hook-host window class (`WH_MOUSE_LL` + Raw Input sink). The runtime
+/// creates it before the tray icon and it survives a tray-creation failure, so
+/// tooling (e.g. the platform probe's full-probe guard) can use it to detect a
+/// live runtime whose tray is absent. Forged lifecycle messages posted to it
+/// are ignored; the hook thread stops only via its stop event.
+pub const HOOK_WINDOW_CLASS: &str = "SmoothScrollHookHostNative";
 /// Posted to the tray host to ask it to show settings. `wParam` must equal the
 /// cookie the tray was spawned with (`spawn_tray_with_cookie_and_instance`);
 /// a mismatched cookie is ignored by the host.
@@ -206,6 +214,11 @@ pub enum PacerMode {
 /// Handle to the low-level mouse hook thread. Dropping/unhooking stops it.
 pub struct MouseHook {
     pub(crate) thread_id: u32,
+    /// Hidden hook-host window (Raw Input sink) owned by the hook thread.
+    pub(crate) hwnd: isize,
+    /// Manual-reset stop event shared with the hook thread; the only
+    /// authoritative stop condition for its message loop.
+    pub(crate) stop_event: Arc<util::StopEvent>,
     pub(crate) join: Option<JoinHandle<()>>,
 }
 
@@ -219,13 +232,24 @@ pub struct TrayIcon {
     /// Latest tooltip text, shared with the tray thread (for `NIM_MODIFY` and
     /// `TaskbarCreated` re-adds).
     pub(crate) shared: Arc<Mutex<String>>,
+    /// Manual-reset stop event shared with the tray thread; the only
+    /// authoritative stop condition for its message loop.
+    pub(crate) stop_event: Arc<util::StopEvent>,
     pub(crate) join: Option<JoinHandle<()>>,
 }
 
 #[cfg(windows)]
 pub struct HotkeyService {
+    /// Hidden message-only control window; hotkey registration is thread-scoped
+    /// (`RegisterHotKey(None, ...)`), so a window-targeted `WM_HOTKEY` is ignored.
     pub(crate) hwnd: isize,
     pub(crate) thread_id: u32,
+    /// Per-launch random hotkey id used for `RegisterHotKey` and thread-queue
+    /// `WM_HOTKEY` matching.
+    pub(crate) hotkey_id: i32,
+    /// Manual-reset stop event shared with the hotkey thread; the only
+    /// authoritative stop condition for its message loop.
+    pub(crate) stop_event: Arc<util::StopEvent>,
     pub(crate) join: Option<JoinHandle<()>>,
 }
 
@@ -235,8 +259,12 @@ pub struct Pacer {
     /// Manual-reset event signalled by the pacer thread as its last action;
     /// lets `stop()` bound the join (see `pacer::stop_pacer`).
     pub(crate) done_event: isize,
+    /// True while the pacer thread is alive; cleared on its exit path
+    /// (including panic unwind via `DoneGuard`) so `is_running` never reports a
+    /// dead thread.
+    pub(crate) running: Arc<AtomicBool>,
     /// Mirrors whether the compositor loop is currently driving the pacer
-    /// (`false` in timer mode, during timer fallback, after stop/failure).
+    /// (`false` in timer mode, during timer fallback, after stop/exit/failure).
     pub(crate) compositor_active: Arc<AtomicBool>,
     pub(crate) join: Option<JoinHandle<()>>,
 }
@@ -337,6 +365,17 @@ pub fn is_os_reduce_motion() -> bool {
     system::is_os_reduce_motion()
 }
 
+#[cfg(windows)]
+/// User's Windows UI display language as a BCP-47 locale name (e.g. `"zh-CN"`,
+/// `"en-US"`), from `GetUserDefaultUILanguage` with `GetUserDefaultLocaleName`
+/// as fallback. Intended for fresh-install UI language selection (runtime
+/// R26): normalize it to the shipped locales (`zh-CN` → `zh`, `pt-BR` →
+/// `pt-BR`, unsupported → `en`) before persisting. Returns `None` if Windows
+/// reports no usable locale.
+pub fn system_ui_language() -> Option<String> {
+    system::system_ui_language()
+}
+
 // ---------------------------------------------------------------------------
 // Autostart, shell, single instance
 // ---------------------------------------------------------------------------
@@ -427,7 +466,7 @@ impl SingleInstance {
 #[cfg(windows)]
 pub use system::{
     acquire_file_lock, acquire_named_mutex, activate_raw_window, allow_any_foreground,
-    process_alive, FileLock, NamedMutex, NamedMutexLock,
+    current_modifier_state, process_alive, FileLock, NamedMutex, NamedMutexLock,
 };
 
 // ---------------------------------------------------------------------------
@@ -651,6 +690,11 @@ impl HotkeyService {
 /// high-resolution timer and keeps pacing; while motion is active it probes
 /// `DwmFlush` again about every 2 s and returns to compositor pacing as soon as
 /// one succeeds (never while idle-gated).
+///
+/// A panic in `on_tick` (or anywhere else in the pacer thread) unwinds the
+/// thread cleanly and clears `is_running()`/`is_compositor_active()` via its
+/// exit guard; `stop()` then joins promptly. Callers can detect the dead pacer
+/// through `is_running()` and restart it.
 pub fn spawn_pacer<F>(
     mode: PacerMode,
     refresh_hz: u32,
@@ -675,11 +719,14 @@ impl Pacer {
     }
 
     /// True while a live pacer thread is owned by this handle. `false` after
-    /// `stop()`, or when the pacer could not be started (event creation/thread
-    /// spawn failure) — callers can surface that as a runtime error instead of
+    /// `stop()`, when the pacer could not be started (event creation/thread
+    /// spawn failure), or as soon as the pacer thread exits on its own
+    /// (including a panic in the user callback, which unwinds the thread): the
+    /// thread clears a shared running flag on every exit path. Callers can
+    /// surface that as a runtime error or restart the pacer, instead of
     /// assuming smoothing is active.
     pub fn is_running(&self) -> bool {
-        self.join.is_some()
+        self.join.is_some() && self.running.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// True while the compositor loop is driving the pacer (requested
@@ -687,9 +734,10 @@ impl Pacer {
     /// compositor pacer spawns (including while idle-gated), becomes `false`
     /// while in timer fallback, stays `false` in `Timer` mode and on failed
     /// start, and flips back to `true` when the ~2 s retry reaches `DwmFlush`
-    /// again.
+    /// again. Cleared when the pacer thread exits (stop, failure, or panic), so
+    /// it is never left stale `true` for a dead thread.
     pub fn is_compositor_active(&self) -> bool {
         self.compositor_active
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 }

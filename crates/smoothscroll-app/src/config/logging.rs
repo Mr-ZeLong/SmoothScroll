@@ -15,6 +15,18 @@
 //! same file) is unchanged: a batch checks the current size and rotates before
 //! opening the file in append mode, so a concurrent rotation can at worst drop
 //! one older generation, never a live line.
+//!
+//! Every line written through [`AppPaths::log`](super::paths::AppPaths::log),
+//! `Shared::log`, the fallback startup-error log and the drop marker shares one
+//! timestamp base/format (`[unix-ms] message`), so lines from the runtime, the
+//! UI child and the engine worker can be interleaved and correlated.
+//!
+//! Dropped lines are surfaced: when the bounded queue overflowed (or an
+//! enqueue failed), the worker appends one `log: N line(s) dropped ...` marker
+//! to the log on the next flush, and `dropped_log_lines` reports the count.
+//! A repeated `flush` with nothing new enqueued since the last acknowledged
+//! flush is a cheap no-op, so the exit path can flush defensively without
+//! paying the timeout twice if the worker/filesystem hangs.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -25,7 +37,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Rotate the runtime log once it reaches this size; keep the last
 /// [`LOG_ROTATIONS`] generations as `smoothscroll.log.1` … `.3`.
@@ -46,6 +58,23 @@ pub(crate) const LOG_BATCH_MAX_BYTES: usize = 16 * 1024;
 /// Upper bound for [`flush_log`] so a stuck/slow filesystem cannot hang a
 /// normal process exit forever.
 pub(crate) const LOG_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Current wall-clock time in unix milliseconds: the single timestamp base
+/// shared by every log path in the app (runtime `paths.log`, `Shared::log`,
+/// the async worker's drop marker and the fallback startup-error log).
+pub(crate) fn unix_ms_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Format one complete log line with the unified `[unix-ms]` prefix and a
+/// trailing newline. Callers only format; [`log_async`] does the file I/O on
+/// the worker thread.
+pub(crate) fn log_line(message: &str) -> String {
+    format!("[{}] {}\n", unix_ms_now(), message)
+}
 
 /// Append one already-formatted line to `path`, rotating by size first.
 ///
@@ -129,6 +158,17 @@ pub(crate) struct AsyncLogger {
     tx: Mutex<Option<Sender<LogMsg>>>,
     queued_lines: Arc<AtomicUsize>,
     dropped_lines: Arc<AtomicU64>,
+    /// Count of enqueue attempts (lines accepted, dropped, or failed to send).
+    /// `flush` snapshots it under the sender lock so a second flush with no
+    /// new activity since the last acknowledged flush returns immediately.
+    activity: AtomicU64,
+    /// Highest `activity` count known to be on disk after an acknowledged
+    /// flush. Only ever raised (`fetch_max`), so concurrent flushes cannot
+    /// regress it.
+    flushed_activity: AtomicU64,
+    /// Most recent log path a line was enqueued for (shared with the worker
+    /// so a drop marker lands in the log the dropped lines belonged to).
+    last_path: Arc<Mutex<Option<PathBuf>>>,
     max_queued_lines: usize,
 }
 
@@ -146,7 +186,10 @@ impl AsyncLogger {
         let (tx, rx) = mpsc::channel::<LogMsg>();
         let queued_lines = Arc::new(AtomicUsize::new(0));
         let dropped_lines = Arc::new(AtomicU64::new(0));
+        let last_path = Arc::new(Mutex::new(None));
         let worker_queued = queued_lines.clone();
+        let worker_dropped = dropped_lines.clone();
+        let worker_last_path = last_path.clone();
         let spawned = thread::Builder::new()
             .name("smoothscroll-log".to_owned())
             .spawn(move || {
@@ -157,6 +200,8 @@ impl AsyncLogger {
                     flush_interval,
                     batch_max_bytes,
                     worker_queued,
+                    worker_dropped,
+                    worker_last_path,
                 )
             });
         Self {
@@ -166,13 +211,45 @@ impl AsyncLogger {
             tx: Mutex::new(spawned.ok().map(|_handle| tx)),
             queued_lines,
             dropped_lines,
+            activity: AtomicU64::new(0),
+            flushed_activity: AtomicU64::new(0),
+            last_path,
+            max_queued_lines,
+        }
+    }
+
+    /// Test-only logger whose worker receiver is already closed: every enqueue
+    /// fails and is counted as a send failure (and appended synchronously).
+    #[cfg(test)]
+    pub(crate) fn disconnected_for_test(max_queued_lines: usize) -> Self {
+        let (tx, rx) = mpsc::channel::<LogMsg>();
+        drop(rx);
+        Self {
+            tx: Mutex::new(Some(tx)),
+            queued_lines: Arc::new(AtomicUsize::new(0)),
+            dropped_lines: Arc::new(AtomicU64::new(0)),
+            activity: AtomicU64::new(0),
+            flushed_activity: AtomicU64::new(0),
+            last_path: Arc::new(Mutex::new(None)),
             max_queued_lines,
         }
     }
 
     /// Enqueue one line. Never blocks on I/O and never blocks on a full queue:
-    /// when the queue is at capacity the line is dropped and counted.
+    /// when the queue is at capacity the line is dropped and counted. The
+    /// reservation and channel send happen under the same sender lock as
+    /// [`Self::flush`], so a line enqueued before a flush is always ordered
+    /// before that flush's marker and can never be overtaken by it.
     pub(crate) fn log(&self, path: &Path, line: &str) {
+        let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
+        *self.last_path.lock().unwrap_or_else(|p| p.into_inner()) = Some(path.to_path_buf());
+        let Some(tx) = guard.as_ref() else {
+            // Worker thread could not be spawned: persist synchronously so the
+            // line is not lost.
+            drop(guard);
+            let _ = append_log_line(path, line);
+            return;
+        };
         let reserved =
             self.queued_lines
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
@@ -180,45 +257,103 @@ impl AsyncLogger {
                 });
         if reserved.is_err() {
             self.dropped_lines.fetch_add(1, Ordering::Relaxed);
+            self.activity.fetch_add(1, Ordering::Release);
             return;
         }
         let msg = LogMsg::Line {
             path: path.to_path_buf(),
             line: line.to_owned(),
         };
-        let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(tx) = guard.as_ref() else {
-            // Worker thread could not be spawned: persist synchronously so the
-            // line is not lost.
-            drop(guard);
-            self.queued_lines.fetch_sub(1, Ordering::Relaxed);
-            let _ = append_log_line(path, line);
-            return;
-        };
         if tx.send(msg).is_err() {
             self.queued_lines.fetch_sub(1, Ordering::Relaxed);
+            // The worker is gone (panicked/closed). Count the failed enqueue
+            // and fall back to a synchronous append so the line is not lost.
+            self.dropped_lines.fetch_add(1, Ordering::Relaxed);
+            self.activity.fetch_add(1, Ordering::Release);
+            drop(guard);
+            let _ = append_log_line(path, line);
+            return;
         }
+        self.activity.fetch_add(1, Ordering::Release);
     }
 
     /// Wait until every line enqueued before this call has been appended (or
     /// the worker is unreachable / [`LOG_FLUSH_TIMEOUT`] elapses). Returns
-    /// `true` on acknowledgement (or when no worker was ever started).
+    /// `true` on acknowledgement (or when no worker was ever started, or when
+    /// nothing was enqueued/dropped since the last acknowledged flush).
     pub(crate) fn flush(&self) -> bool {
         let (done_tx, done_rx) = mpsc::channel::<()>();
-        {
+        let target = {
             let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
             let Some(tx) = guard.as_ref() else {
                 return true;
             };
+            let current = self.activity.load(Ordering::Acquire);
+            if current == self.flushed_activity.load(Ordering::Acquire) {
+                // A repeated flush (e.g. main's defensive flush after cleanup
+                // or the UI child already flushed) with nothing new enqueued
+                // must not wait on the worker/filesystem again.
+                return true;
+            }
             if tx.send(LogMsg::Flush(done_tx)).is_err() {
                 return false;
             }
+            current
+        };
+        if matches!(done_rx.recv_timeout(LOG_FLUSH_TIMEOUT), Ok(())) {
+            self.flushed_activity.fetch_max(target, Ordering::AcqRel);
+            true
+        } else {
+            false
         }
-        matches!(done_rx.recv_timeout(LOG_FLUSH_TIMEOUT), Ok(()))
     }
 
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped_lines.load(Ordering::Relaxed)
+    }
+
+    /// `(activity, flushed_activity)` counters; lets tests assert that a
+    /// duplicate flush with nothing new enqueued is skipped as a no-op.
+    #[cfg(test)]
+    pub(crate) fn activity_state(&self) -> (u64, u64) {
+        (
+            self.activity.load(Ordering::Acquire),
+            self.flushed_activity.load(Ordering::Acquire),
+        )
+    }
+}
+
+/// Writes a single `log: N line(s) dropped` marker to the most recent log path
+/// when the drop counter advanced since the previous report. Kept separate so
+/// the worker can report drops before acknowledging a flush without changing
+/// the batch ordering (dropped lines are already lost; the marker is written
+/// after the lines that did make it).
+struct DropMarker<'a> {
+    dropped: &'a AtomicU64,
+    reported: u64,
+    last_path: &'a Mutex<Option<PathBuf>>,
+}
+
+impl DropMarker<'_> {
+    fn write_if_needed(&mut self, max_bytes: u64, keep: u32) {
+        let total = self.dropped.load(Ordering::Relaxed);
+        if total <= self.reported {
+            return;
+        }
+        let delta = total - self.reported;
+        self.reported = total;
+        let path = self
+            .last_path
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(path) = path else {
+            return;
+        };
+        let line = log_line(&format!(
+            "log: {delta} line(s) dropped (queue full or async worker unavailable; {total} total)"
+        ));
+        let _ = append_log_batch_rotating(&path, line.as_bytes(), max_bytes, keep);
     }
 }
 
@@ -233,16 +368,24 @@ fn run_worker(
     flush_interval: Duration,
     batch_max_bytes: usize,
     queued_lines: Arc<AtomicUsize>,
+    dropped_lines: Arc<AtomicU64>,
+    last_path: Arc<Mutex<Option<PathBuf>>>,
 ) {
     let mut pending: HashMap<PathBuf, String> = HashMap::new();
     let mut pending_bytes: usize = 0;
     let mut waiters: Vec<Sender<()>> = Vec::new();
+    let mut marker = DropMarker {
+        dropped: &dropped_lines,
+        reported: 0,
+        last_path: &last_path,
+    };
 
     let drain_until = |next: Option<LogMsg>,
                        pending: &mut HashMap<PathBuf, String>,
                        pending_bytes: &mut usize,
                        waiters: &mut Vec<Sender<()>>,
-                       queued: &AtomicUsize|
+                       queued: &AtomicUsize,
+                       marker: &mut DropMarker<'_>|
      -> bool {
         // Process messages until the batch is full, a flush was requested, the
         // flush interval elapses, or the channel disconnects. Returns `true`
@@ -256,12 +399,14 @@ fn run_worker(
                     let now = Instant::now();
                     if now >= deadline {
                         flush_pending(pending, pending_bytes, max_bytes, keep);
+                        marker.write_if_needed(max_bytes, keep);
                         return false;
                     }
                     match rx.recv_timeout(deadline - now) {
                         Ok(msg) => msg,
                         Err(RecvTimeoutError::Timeout) => {
                             flush_pending(pending, pending_bytes, max_bytes, keep);
+                            marker.write_if_needed(max_bytes, keep);
                             return false;
                         }
                         Err(RecvTimeoutError::Disconnected) => return true,
@@ -288,6 +433,7 @@ fn run_worker(
             }
             if !waiters.is_empty() || *pending_bytes >= batch_max_bytes {
                 flush_pending(pending, pending_bytes, max_bytes, keep);
+                marker.write_if_needed(max_bytes, keep);
                 for done in waiters.drain(..) {
                     let _ = done.send(());
                 }
@@ -308,9 +454,11 @@ fn run_worker(
             &mut pending_bytes,
             &mut waiters,
             &queued_lines,
+            &mut marker,
         );
         if disconnected {
             flush_pending(&mut pending, &mut pending_bytes, max_bytes, keep);
+            marker.write_if_needed(max_bytes, keep);
             for done in waiters.drain(..) {
                 let _ = done.send(());
             }
@@ -318,6 +466,7 @@ fn run_worker(
         }
     }
     flush_pending(&mut pending, &mut pending_bytes, max_bytes, keep);
+    marker.write_if_needed(max_bytes, keep);
     for done in waiters.drain(..) {
         let _ = done.send(());
     }

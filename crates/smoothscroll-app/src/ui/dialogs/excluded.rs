@@ -23,21 +23,20 @@ impl SmoothApp {
         let mut add: Option<String> = None;
         let mut cancel = false;
         let mut refresh = false;
-        egui::Window::new(self.t("excluded.dialog.title"))
-            .collapsible(false)
-            .resizable(true)
-            .default_width(500.0)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_width(460.0);
+        let title = self.t("excluded.dialog.title");
+        w::modal_dialog(
+            ctx,
+            &p,
+            "smoothscroll_excluded_modal",
+            &title,
+            460.0,
+            |ui| {
                 w::muted(ui, &p, self.t_ref("excluded.dialog.desc"));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut st.query)
-                            .hint_text(self.t("excluded.dialog.filter"))
-                            .desired_width(340.0),
-                    );
+                    let hint = self.t("excluded.dialog.filter");
+                    let aria = self.t("native.a11y_filter_apps");
+                    w::text_input(ui, &mut st.query, &hint, &aria, None, 340.0, None);
                     if w::link_button(ui, &p, self.t_ref("apppicker.refresh")) {
                         refresh = true;
                     }
@@ -81,11 +80,9 @@ impl SmoothApp {
                     });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut st.manual)
-                            .hint_text(self.t("excluded.dialog.manual"))
-                            .desired_width(280.0),
-                    );
+                    let hint = self.t("excluded.dialog.manual");
+                    let aria = self.t("native.process_name");
+                    w::text_input(ui, &mut st.manual, &hint, &aria, None, 280.0, None);
                     if w::primary_button(
                         ui,
                         &p,
@@ -101,7 +98,8 @@ impl SmoothApp {
                         cancel = true;
                     }
                 });
-            });
+            },
+        );
         if refresh {
             // Force a background re-enumeration instead of blocking the frame
             // thread: the current snapshot stays visible while the worker reloads
@@ -118,7 +116,9 @@ impl SmoothApp {
                 self.excluded_add = Some(st);
                 return;
             }
-            self.patch(|s| {
+            // Duplicate entries are a no-op: only report success when a new
+            // exclusion was actually added.
+            let changed = self.patch(|s| {
                 if !s
                     .excluded_apps
                     .iter()
@@ -127,8 +127,10 @@ impl SmoothApp {
                     s.excluded_apps.push(format!("{key}.exe"));
                 }
             });
-            let msg = self.tf("excluded.added", &[("name", &format!("{key}.exe"))]);
-            self.push_toast(msg, ToastKind::Ok);
+            if changed {
+                let msg = self.tf("excluded.added", &[("name", &format!("{key}.exe"))]);
+                self.push_toast(msg, ToastKind::Ok);
+            }
         } else {
             self.excluded_add = Some(st);
         }

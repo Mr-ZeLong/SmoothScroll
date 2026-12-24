@@ -5,10 +5,11 @@
 
 use eframe::egui;
 use smoothscroll_platform as platform;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use super::logic::{self, ui_request_label, ClientSaveAction, CLIENT_SAVE_LOCK_TIMEOUT};
 use super::{SmoothApp, ToastKind};
+use crate::shared::Tab;
 
 /// Idle fallback repaint interval for the UI child's runtime→UI file poll.
 ///
@@ -18,12 +19,6 @@ use super::{SmoothApp, ToastKind};
 /// signal can go unnoticed. The 220 ms [`logic::CLIENT_POLL_INTERVAL`] still
 /// gates the actual file checks when frames run for other reasons.
 pub const CLIENT_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(1000);
-
-/// Read a file's modification time, treating a missing/unreadable file as
-/// "unknown" so the caller retries on the next poll.
-pub(crate) fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
-    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
-}
 
 /// Whether the UI child runs its runtime→UI file checks on this frame: a named
 /// wake event (`woken`) bypasses the 220 ms poll gate so runtime-originated
@@ -57,6 +52,7 @@ impl SmoothApp {
         self.client_save_failures = 0;
         self.client_dirty_since = None;
         self.client_retry_at = None;
+        self.pending_saved_toast = false;
     }
 
     /// Record a failed direct save: bump the failure streak, schedule the next
@@ -127,9 +123,10 @@ impl SmoothApp {
             CLIENT_SAVE_LOCK_TIMEOUT,
         );
         match outcome {
-            Ok(crate::config::SettingsSaveOutcome::Saved { settings, mtime }) => {
+            Ok(crate::config::SettingsSaveOutcome::Saved { settings, .. }) => {
                 let language = settings.language.clone();
                 let theme = settings.theme;
+                let saved_toast = self.pending_saved_toast;
                 {
                     let mut inner = self.shared.lock();
                     inner.settings = settings.clone();
@@ -139,7 +136,10 @@ impl SmoothApp {
                 self.theme_pref = theme;
                 self.client_base = Some(settings.clone());
                 self.reset_client_save_state();
-                self.last_settings_mtime = mtime;
+                self.last_settings_sig = crate::config::file_signature(&paths.settings);
+                if saved_toast {
+                    self.push_toast(self.t("native.saved"), ToastKind::Ok);
+                }
                 self.shared.log(&format!(
                     "ui child saved settings enabled={} (merged)",
                     settings.enabled
@@ -160,6 +160,47 @@ impl SmoothApp {
             Err(err) => {
                 self.record_client_save_failure(&err);
             }
+        }
+    }
+
+    /// Persist pending edits before the window closes / the app quits, with a
+    /// bounded synchronous retry. A single attempt can fail on momentary
+    /// settings-lock contention or a transient rename/antivirus failure; the
+    /// normal path still performs one attempt with no delay.
+    pub fn flush_client_save_before_exit(&mut self) {
+        if !self.direct_save || !self.client_dirty {
+            return;
+        }
+        for attempt in 1..=3 {
+            self.flush_client_save();
+            if !self.client_dirty || self.shared.lock().write_lock.is_some() {
+                return;
+            }
+            if attempt < 3 {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
+        self.shared
+            .log("ui child: settings still unsaved after close retries");
+    }
+
+    /// Apply navigation/window flags forwarded with a UI request (a second
+    /// launch's `--tab`/`--scroll`/`--topmost`/`--no-auto-close`): switch the
+    /// settings tab, arm the one-shot scroll offset and OR the window flags
+    /// into the shared state before the request reaches `handle_requests`.
+    fn apply_launch_options(&mut self, options: &crate::shared::UiLaunchOptions) {
+        if let Some(tab) = &options.tab {
+            self.tab = Tab::parse(tab);
+        }
+        if let Some(scroll) = options.scroll {
+            if scroll > 0.0 {
+                self.pending_scroll = Some(scroll);
+            }
+        }
+        if options.topmost || options.no_auto_close {
+            let mut inner = self.shared.lock();
+            inner.topmost |= options.topmost;
+            inner.no_auto_close |= options.no_auto_close;
         }
     }
 
@@ -191,46 +232,74 @@ impl SmoothApp {
         let paths = crate::config::AppPaths::resolve(Some(dir.to_string_lossy().as_ref()));
 
         // Forwarded cross-process UI request (second launch / tray activation
-        // while this window is already open): switch/focus this window.
-        // A wake from the runtime is either a snapshot change or a forwarded
-        // request, so read the request on a wake even when the mtime matches
-        // (two requests can land within one filesystem timestamp tick).
-        let req_mtime = file_mtime(&paths.ui_request);
-        if req_mtime.is_some() && (woken || req_mtime != self.last_ui_request_mtime) {
-            if let Some(req) = crate::shared::UiRequestFile::read(&paths.ui_request) {
-                self.last_ui_request_mtime = req_mtime;
-                let req = req.into_request();
+        // while this window is already open): atomically claim the one-shot
+        // request file (rename → read → remove) so a request arriving between
+        // read and delete is neither lost nor replayed, and same-timestamp
+        // rewrites are still seen without any mtime comparison.
+        if paths.ui_request.is_file() {
+            if let Some(file) = crate::shared::UiRequestFile::claim(&paths.ui_request) {
+                let (req, options) = file.into_parts();
                 let label = ui_request_label(&req);
-                self.shared
-                    .log(&format!("ui child applying forwarded request: {label}"));
+                self.apply_launch_options(&options);
+                if options.is_default() {
+                    self.shared
+                        .log(&format!("ui child applying forwarded request: {label}"));
+                } else {
+                    self.shared.log(&format!(
+                        "ui child applying forwarded request: {label} options={options:?}"
+                    ));
+                }
                 self.shared.request_ui(req);
-                // One-shot: remove it so a later UI open cannot replay a stale
-                // request (the runtime also clears it on startup/child exit).
-                let _ = std::fs::remove_file(&paths.ui_request);
                 ctx.request_repaint();
             } else {
                 self.shared
-                    .log("ui child: could not read forwarded ui request");
+                    .log("ui child: forwarded ui request was unreadable; discarded");
             }
+        }
+
+        // R24a: a write-locked settings file that the user deletes to recover
+        // is treated as "lock cleared" after a second consecutive poll with no
+        // file, so a corrupt/newer-schema lock cannot keep UI edits blocked
+        // until the next runtime toggle or restart. Any poll that sees the
+        // file again resets the confirmation.
+        let set_sig = crate::config::file_signature(&paths.settings);
+        if set_sig.is_none() {
+            if self.shared.lock().write_lock.is_some()
+                && crate::config::missing_write_locked_confirmed(&paths.settings)
+            {
+                let cleared = {
+                    let mut inner = self.shared.lock();
+                    inner.write_lock.take().is_some()
+                };
+                if cleared {
+                    self.shared.log(
+                        "ui child: settings file deleted while write-locked; write lock cleared",
+                    );
+                    ctx.request_repaint();
+                }
+            }
+        } else {
+            crate::config::reset_missing_write_locked_confirmation(&paths.settings);
         }
 
         // Runtime snapshot (current app, hook/hotkey/pacing status).
         let rt_path = paths.config_dir.join("ui-runtime.json");
-        let rt_mtime = file_mtime(&rt_path);
-        if rt_mtime != self.last_runtime_mtime {
-            self.last_runtime_mtime = rt_mtime;
+        let rt_sig = crate::config::file_signature(&rt_path);
+        if rt_sig != self.last_runtime_sig {
+            self.last_runtime_sig = rt_sig;
             if let Some(rt) = crate::shared::RuntimeFile::read(&rt_path) {
                 crate::runtime::apply_runtime_file(&self.shared, &rt);
             }
         }
 
         // Settings written by the runtime (tray left-click, hotkey toggle).
-        let set_mtime = file_mtime(&paths.settings);
-        if set_mtime != self.last_settings_mtime && !self.client_dirty {
+        // Content signature, not mtime: coarse-timestamp filesystems and
+        // same-tick rewrites can keep the mtime unchanged.
+        if set_sig != self.last_settings_sig && !self.client_dirty {
             // Missing file or transient read error: keep our state and leave
-            // `last_settings_mtime` unchanged so the next poll retries.
+            // `last_settings_sig` unchanged so the next poll retries.
             if let Some(loaded) = crate::config::load_settings_for_poll(&paths.settings, &paths) {
-                self.last_settings_mtime = set_mtime;
+                self.last_settings_sig = set_sig;
                 // Disk is the new merge base for subsequent UI edits.
                 self.client_base = Some(loaded.settings.clone());
                 let changed = {
@@ -258,14 +327,30 @@ impl SmoothApp {
     pub fn request_quit(&mut self, ctx: &egui::Context) {
         self.quit_requested = true;
         if self.direct_save {
-            self.flush_client_save();
+            self.flush_client_save_before_exit();
             let config_dir = self.shared.lock().config_dir.clone();
             let paths =
                 crate::config::AppPaths::resolve(Some(config_dir.to_string_lossy().as_ref()));
             let instance = crate::config::tray_instance_key(&paths.config_dir);
             // Tray hosts only accept the cookieed message for this instance.
+            // If the cookie is missing/stale or the tray host does not accept
+            // the message, leave a one-shot marker the runtime checks on its
+            // next loop iteration, so "Quit SmoothScroll" cannot leave the
+            // runtime alive in the tray.
+            let mut posted = false;
             if let Some(cookie) = crate::config::read_runtime_cookie(&paths) {
-                let _ = platform::signal_runtime_quit_with_cookie_and_instance(cookie, &instance);
+                posted = platform::signal_runtime_quit_with_cookie_and_instance(cookie, &instance);
+            }
+            if !posted {
+                match crate::config::write_file_atomic(&paths.config_dir.join("quit-request"), b"1")
+                {
+                    Ok(()) => self
+                        .shared
+                        .log("ui child: quit marker written (tray signal unavailable)"),
+                    Err(err) => self
+                        .shared
+                        .log(&format!("ui child: quit marker write failed: {err}")),
+                }
             }
             // The tray host also wakes the runtime via its event; signal
             // directly so a quit request is not lost if the tray is unhealthy.

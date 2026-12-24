@@ -1,9 +1,9 @@
-prod_pids_before= prod_run_before=["C:\Users\logilong\AppData\Local\Programs\SmoothScroll\smoothscroll-native.exe"]
-[PASS] production Run value recorded before test 
+prod_pids_before= prod_run_before=["C:\Users\<user>\AppData\Local\Programs\SmoothScroll\smoothscroll-native.exe"]
+[PASS] production Run value recorded before test
 SmoothScrollAuditTest=["E:\SmoothScrollTest\app-audit12\bin\smoothscroll-audit-dummy.exe"]
 dummyA_pid=29316 dummyB_pid=10912
-[PASS] dummyA running before uninstaller 
-[PASS] dummyB (same basename, different path) running 
+[PASS] dummyA running before uninstaller
+[PASS] dummyB (same basename, different path) running
 --- scenario WhatIf ---
 What if: 正在对目标“process smoothscroll-audit-dummy.exe (PID 29316)”执行操作“Stop”。
 What if: 正在对目标“E:\SmoothScrollTest\app-audit12\configA”执行操作“Back up to E:\SmoothScrollTest\app-audit12\backupsA\uninstall-backup-20261219-201847 and remove”。
@@ -16,12 +16,12 @@ What if: 正在对目标“E:\SmoothScrollTest\app-audit12\bin\smoothscroll-audi
   | autostart  : kept (-KeepAutostart); Run value 'SmoothScrollAuditTest' left untouched
   | config     : would back up to E:\SmoothScrollTest\app-audit12\backupsA\uninstall-backup-20261219-201847 and remove (preview only)
   | == done ==
-[PASS] WhatIf: dummyA still running 
-[PASS] WhatIf: configA still exists 
-[PASS] WhatIf: no backup created 
-[PASS] WhatIf: dummyA exe still exists 
-[PASS] WhatIf: audit Run value untouched 
-[PASS] WhatIf: prod Run untouched 
+[PASS] WhatIf: dummyA still running
+[PASS] WhatIf: configA still exists
+[PASS] WhatIf: no backup created
+[PASS] WhatIf: dummyA exe still exists
+[PASS] WhatIf: audit Run value untouched
+[PASS] WhatIf: prod Run untouched
 --- scenario KeepAutostart ---
   | == SmoothScroll uninstall ==
   | config dir : E:\SmoothScrollTest\app-audit12\configA
@@ -33,18 +33,18 @@ What if: 正在对目标“E:\SmoothScrollTest\app-audit12\bin\smoothscroll-audi
   | config     : removed
   | binary     : kept (pass -RemoveBinary to delete the exe)
   | == done ==
-[PASS] A: dummyA stopped 
-[PASS] A: dummyB (same basename, different path) NOT stopped 
-[PASS] A: configA removed 
+[PASS] A: dummyA stopped
+[PASS] A: dummyB (same basename, different path) NOT stopped
+[PASS] A: configA removed
 [PASS] A: backup dir created dirs=uninstall-backup-20261219-201848
-[PASS] A: backup has settings.json 
-[PASS] A: backup has stats.json 
-[PASS] A: backup has logs/smoothscroll.log 
-[PASS] A: backup has backups/old-backup.json 
-[PASS] A: backup content matches 
-[PASS] A: binary kept without -RemoveBinary 
-[PASS] A: audit Run value kept with -KeepAutostart 
-[PASS] A: prod Run untouched 
+[PASS] A: backup has settings.json
+[PASS] A: backup has stats.json
+[PASS] A: backup has logs/smoothscroll.log
+[PASS] A: backup has backups/old-backup.json
+[PASS] A: backup content matches
+[PASS] A: binary kept without -RemoveBinary
+[PASS] A: audit Run value kept with -KeepAutostart
+[PASS] A: prod Run untouched
 --- scenario remove Run + binary ---
 dummyA2_pid=10220 auditRun=["E:\SmoothScrollTest\app-audit12\bin2\smoothscroll-audit-dummy.exe"]
   | == SmoothScroll uninstall ==
@@ -57,14 +57,14 @@ dummyA2_pid=10220 auditRun=["E:\SmoothScrollTest\app-audit12\bin2\smoothscroll-a
   | config     : removed
   | binary     : removed E:\SmoothScrollTest\app-audit12\bin2\smoothscroll-audit-dummy.exe
   | == done ==
-[PASS] B: dummyA2 stopped 
-[PASS] B: dummyB still running (path scope) 
-[PASS] B: configB removed 
+[PASS] B: dummyA2 stopped
+[PASS] B: dummyB still running (path scope)
+[PASS] B: configB removed
 [PASS] B: backup dir created dirs=uninstall-backup-20261219-201850
-[PASS] B: backup has settings.json 
-[PASS] B: -RemoveBinary removed exe 
-[PASS] B: audit Run value removed 
-[PASS] B: prod Run untouched 
+[PASS] B: backup has settings.json
+[PASS] B: -RemoveBinary removed exe
+[PASS] B: audit Run value removed
+[PASS] B: prod Run untouched
 prod_pids_after=
 note: production runtime was not running before this isolated test (nothing to preserve)
 === uninstaller e2e summary: failures=0 ===

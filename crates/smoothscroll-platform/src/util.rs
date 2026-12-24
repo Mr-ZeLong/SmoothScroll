@@ -1,11 +1,16 @@
 //! Small Win32 helpers shared by the platform submodules.
 
-use std::ffi::OsStr;
+use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::sync::{Mutex, MutexGuard, Once};
 
-use windows::Win32::Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, WIN32_ERROR};
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_CLASS_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0, WIN32_ERROR,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcessId, SetEvent, WaitForSingleObject,
+};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -95,4 +100,113 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub fn current_pid() -> u32 {
     // SAFETY: no preconditions.
     unsafe { GetCurrentProcessId() }
+}
+
+/// Manual-reset stop signal shared by a hidden host handle (tray/hotkey/hook)
+/// and its thread.
+///
+/// The owning handle and the host thread share one `Arc<StopEvent>`. `signal`
+/// sets the event; host message loops treat it as the only authoritative stop
+/// condition, so queued `WM_QUIT` messages — including a forged
+/// `PostThreadMessage(thread_id, WM_QUIT)` or `PostMessage(hwnd, WM_QUIT)` —
+/// can never terminate a host.
+pub(crate) struct StopEvent {
+    raw: isize,
+}
+
+// SAFETY: the only state is a Win32 manual-reset event handle; all access goes
+// through thread-safe Win32 calls (`SetEvent`/`WaitForSingleObject`), and the
+// handle is closed only when the last `Arc` is dropped.
+unsafe impl Send for StopEvent {}
+unsafe impl Sync for StopEvent {}
+
+impl StopEvent {
+    pub(crate) fn new() -> Result<Self, String> {
+        // SAFETY: unnamed manual-reset, initially non-signalled event; owned
+        // and closed exactly once in `Drop`.
+        let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+            .map_err(|e| format!("CreateEventW(stop) failed: {}", e.message()))?;
+        if event.0.is_null() {
+            return Err("CreateEventW(stop) returned NULL".to_owned());
+        }
+        Ok(Self {
+            raw: event.0 as isize,
+        })
+    }
+
+    /// Placeholder for a host that could not be started; never shared with a
+    /// live thread. Treated as already signalled so a stray `stop` is a no-op.
+    pub(crate) fn unavailable() -> Self {
+        Self { raw: 0 }
+    }
+
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.raw as *mut c_void)
+    }
+
+    /// Signal the stop event; idempotent and safe from any thread.
+    pub(crate) fn signal(&self) {
+        if self.raw != 0 {
+            // SAFETY: valid event handle owned by this value until Drop.
+            unsafe {
+                let _ = SetEvent(self.handle());
+            }
+        }
+    }
+
+    /// True once `signal` was called (non-blocking poll).
+    pub(crate) fn is_signaled(&self) -> bool {
+        if self.raw == 0 {
+            return true;
+        }
+        // SAFETY: valid event handle; zero timeout is a non-blocking poll.
+        unsafe { WaitForSingleObject(self.handle(), 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for StopEvent {
+    fn drop(&mut self) {
+        if self.raw != 0 {
+            let raw = self.raw;
+            self.raw = 0;
+            // SAFETY: last owner is being dropped; the handle was created here
+            // and is never closed elsewhere.
+            unsafe {
+                let _ = CloseHandle(HANDLE(raw as *mut c_void));
+            }
+        }
+    }
+}
+
+/// Run an FFI callback body with `catch_unwind`; on panic return `fallback`.
+///
+/// A panic must never unwind across an `extern "system"` boundary (with
+/// `panic = "unwind"` that aborts the process). Used by the mouse hook
+/// callback's target resolution and by all `Enum*` callbacks.
+pub(crate) fn guard_ffi<R>(fallback: R, body: impl FnOnce() -> R) -> R {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or(fallback)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_event_signals_and_stays_signaled() {
+        let event = StopEvent::new().expect("stop event must be created");
+        assert!(!event.is_signaled());
+        event.signal();
+        assert!(event.is_signaled());
+        event.signal();
+        assert!(event.is_signaled());
+    }
+
+    #[test]
+    fn guard_ffi_contains_panics_and_returns_fallback() {
+        assert_eq!(guard_ffi(0, || 7), 7);
+        assert_eq!(guard_ffi(0, || panic!("test panic inside FFI callback")), 0);
+        assert!(!guard_ffi(false, || panic!(
+            "test panic inside FFI callback"
+        )));
+    }
 }

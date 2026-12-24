@@ -212,15 +212,19 @@ unsafe extern "system" fn enum_monitor_proc(
     _clip: *mut RECT,
     lparam: LPARAM,
 ) -> BOOL {
-    // SAFETY: `lparam` is the `&mut MonitorEnumState` from `list_monitors`.
-    let state = unsafe { &mut *(lparam.0 as *mut MonitorEnumState) };
-    let mut mi = MONITORINFOEXW::default();
-    mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    // SAFETY: sized MONITORINFOEXW out struct.
-    if unsafe { GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut MONITORINFO) }.as_bool() {
-        state.list.push((hmon, mi));
-    }
-    BOOL(1)
+    // A panic inside the callback body must never unwind across the FFI
+    // boundary; treat it as "skip this monitor and keep enumerating".
+    crate::util::guard_ffi(BOOL(1), || unsafe {
+        // SAFETY: `lparam` is the `&mut MonitorEnumState` from `list_monitors`.
+        let state = &mut *(lparam.0 as *mut MonitorEnumState);
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: sized MONITORINFOEXW out struct.
+        if GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut MONITORINFO).as_bool() {
+            state.list.push((hmon, mi));
+        }
+        BOOL(1)
+    })
 }
 
 /// Enumerate monitors in physical pixels (process becomes per-monitor DPI aware

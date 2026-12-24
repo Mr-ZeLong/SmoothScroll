@@ -519,34 +519,46 @@ fn sanitize_prunes_unknown_profile_references() {
         device_name: r"\\.\DISPLAY1".into(),
         friendly_name: "Primary".into(),
         profile_id: "p_mon".into(),
+
+        ..Default::default()
     });
     s.monitor_profiles.push(MonitorProfile {
         device_name: r"\\.\DISPLAY2".into(),
         friendly_name: "Second".into(),
         profile_id: "deleted".into(),
+
+        ..Default::default()
     });
     s.monitor_profiles.push(MonitorProfile {
         device_name: r"\\.\DISPLAY3".into(),
         friendly_name: "Third".into(),
         profile_id: PROFILE_DISABLED.into(),
+
+        ..Default::default()
     });
     s.app_monitor_profiles.push(AppMonitorProfile {
         process_name: "Firefox.exe".into(),
         device_name: r"\\.\DISPLAY1".into(),
         friendly_name: "Primary".into(),
         profile_id: "p_app".into(),
+
+        ..Default::default()
     });
     s.app_monitor_profiles.push(AppMonitorProfile {
         process_name: "Firefox.exe".into(),
         device_name: r"\\.\DISPLAY2".into(),
         friendly_name: "Second".into(),
         profile_id: "deleted".into(),
+
+        ..Default::default()
     });
     s.app_monitor_profiles.push(AppMonitorProfile {
         process_name: "Chrome.exe".into(),
         device_name: r"\\.\DISPLAY1".into(),
         friendly_name: "Primary".into(),
         profile_id: PROFILE_DISABLED.into(),
+
+        ..Default::default()
     });
     s.sanitize();
 
@@ -594,23 +606,31 @@ fn sanitize_prunes_unknown_profile_references() {
         device_name: r"\\.\DISPLAY1".into(),
         friendly_name: "Primary".into(),
         profile_id: "deleted".into(),
+
+        ..Default::default()
     });
     empty.monitor_profiles.push(MonitorProfile {
         device_name: r"\\.\DISPLAY2".into(),
         friendly_name: "Second".into(),
         profile_id: PROFILE_DISABLED.into(),
+
+        ..Default::default()
     });
     empty.app_monitor_profiles.push(AppMonitorProfile {
         process_name: "chrome.exe".into(),
         device_name: r"\\.\DISPLAY1".into(),
         friendly_name: "Primary".into(),
         profile_id: "deleted".into(),
+
+        ..Default::default()
     });
     empty.app_monitor_profiles.push(AppMonitorProfile {
         process_name: "chrome.exe".into(),
         device_name: r"\\.\DISPLAY2".into(),
         friendly_name: "Second".into(),
         profile_id: PROFILE_DISABLED.into(),
+
+        ..Default::default()
     });
     empty.sanitize();
     assert_eq!(empty.app_profiles.len(), 1);
@@ -632,12 +652,16 @@ fn remove_app_monitor_profile_is_case_insensitive() {
         device_name: r"\\.\DISPLAY1".into(),
         friendly_name: "Primary".into(),
         profile_id: "p1".into(),
+
+        ..Default::default()
     });
     s.app_monitor_profiles.push(AppMonitorProfile {
         process_name: "weixin.exe".into(),
         device_name: r"\\.\DISPLAY2".into(),
         friendly_name: "Second".into(),
         profile_id: "p1".into(),
+
+        ..Default::default()
     });
     s.remove_app_monitor_profile("weixin", r"\\.\display1");
     assert_eq!(s.app_monitor_profiles.len(), 1);
@@ -649,6 +673,8 @@ fn remove_app_monitor_profile_is_case_insensitive() {
         device_name: r"\\.\DISPLAY1".into(),
         friendly_name: "Primary".into(),
         profile_id: "p1".into(),
+
+        ..Default::default()
     });
     s.remove_app_monitor_profile("CHROME.EXE", r"\\.\display1");
     assert_eq!(s.app_monitor_profiles.len(), 1);
@@ -923,4 +949,703 @@ fn legacy_touchpad_acceleration_key_is_dropped_on_sanitize() {
     let out = serde_json::to_string(&s).unwrap();
     assert!(!out.contains("touchpad_acceleration_factor"), "{out}");
     assert!(out.contains("some_future_field"), "{out}");
+}
+
+#[test]
+fn nested_unknown_fields_roundtrip_and_survive_sanitize() {
+    // S-1: every nested settings object keeps unknown fields, not just the
+    // top-level `AppSettings.extra` map.
+    let sample = r#"{
+      "future_top": 10,
+      "motion_options": {"precision":"unit","future_motion_field":9},
+      "modifier_passthrough": {"ctrl":true,"alt":false,"clear_inertia_on_press":true,"future_passthrough_field":13},
+      "profiles": [{
+        "id":"p","name":"P","step_size_px":200,
+        "future_profile_field":7,
+        "motion_options":{"precision":"legacy","future_profile_motion_field":14}
+      }],
+      "device_profiles": [{"device_key":"vid_1","future_dev_field":8}],
+      "monitor_profiles": [{"device_name":"\\\\.\\DISPLAY1","profile_id":"p","future_mon_field":11}],
+      "app_monitor_profiles": [{"process_name":"chrome","device_name":"\\\\.\\DISPLAY1","profile_id":"p","future_appmon_field":12}]
+    }"#;
+    let mut s: AppSettings = serde_json::from_str(sample).unwrap();
+    assert_eq!(s.extra["future_top"], serde_json::json!(10));
+    assert_eq!(
+        s.motion_options.extra["future_motion_field"],
+        serde_json::json!(9)
+    );
+    assert_eq!(
+        s.modifier_passthrough.extra["future_passthrough_field"],
+        serde_json::json!(13)
+    );
+    assert_eq!(
+        s.profiles[0].extra["future_profile_field"],
+        serde_json::json!(7)
+    );
+    assert_eq!(
+        s.profiles[0].motion_options.extra["future_profile_motion_field"],
+        serde_json::json!(14)
+    );
+    assert_eq!(
+        s.device_profiles[0].extra["future_dev_field"],
+        serde_json::json!(8)
+    );
+    assert_eq!(
+        s.monitor_profiles[0].extra["future_mon_field"],
+        serde_json::json!(11)
+    );
+    assert_eq!(
+        s.app_monitor_profiles[0].extra["future_appmon_field"],
+        serde_json::json!(12)
+    );
+
+    s.sanitize();
+    // Sanitising normalises known fields but never drops nested extras.
+    assert_eq!(s.device_profiles[0].device_key, "vid_1");
+    assert_eq!(s.profiles[0].id, "p");
+    assert_eq!(s.monitor_profiles.len(), 1);
+    assert_eq!(s.app_monitor_profiles.len(), 1);
+    assert_eq!(s.extra["future_top"], serde_json::json!(10));
+    assert_eq!(
+        s.motion_options.extra["future_motion_field"],
+        serde_json::json!(9)
+    );
+    assert_eq!(
+        s.modifier_passthrough.extra["future_passthrough_field"],
+        serde_json::json!(13)
+    );
+    assert_eq!(
+        s.profiles[0].extra["future_profile_field"],
+        serde_json::json!(7)
+    );
+    assert_eq!(
+        s.profiles[0].motion_options.extra["future_profile_motion_field"],
+        serde_json::json!(14)
+    );
+    assert_eq!(
+        s.device_profiles[0].extra["future_dev_field"],
+        serde_json::json!(8)
+    );
+    assert_eq!(
+        s.monitor_profiles[0].extra["future_mon_field"],
+        serde_json::json!(11)
+    );
+    assert_eq!(
+        s.app_monitor_profiles[0].extra["future_appmon_field"],
+        serde_json::json!(12)
+    );
+
+    // Serialising writes the unknown fields back into their nested objects
+    // (no synthetic `extra` key) and the result parses to the same settings.
+    let value = serde_json::to_value(&s).unwrap();
+    assert_eq!(value["future_top"], serde_json::json!(10));
+    assert!(value.get("extra").is_none());
+    assert_eq!(
+        value["motion_options"]["future_motion_field"],
+        serde_json::json!(9)
+    );
+    assert!(value["motion_options"].get("extra").is_none());
+    assert_eq!(
+        value["modifier_passthrough"]["future_passthrough_field"],
+        serde_json::json!(13)
+    );
+    assert_eq!(
+        value["profiles"][0]["future_profile_field"],
+        serde_json::json!(7)
+    );
+    assert_eq!(
+        value["profiles"][0]["motion_options"]["future_profile_motion_field"],
+        serde_json::json!(14)
+    );
+    assert_eq!(
+        value["profiles"][0]["step_size_px"],
+        serde_json::json!(200.0)
+    );
+    assert_eq!(
+        value["device_profiles"][0]["future_dev_field"],
+        serde_json::json!(8)
+    );
+    assert_eq!(
+        value["monitor_profiles"][0]["future_mon_field"],
+        serde_json::json!(11)
+    );
+    assert_eq!(
+        value["app_monitor_profiles"][0]["future_appmon_field"],
+        serde_json::json!(12)
+    );
+    let again: AppSettings = serde_json::from_value(value).unwrap();
+    assert_eq!(s, again);
+
+    // Defaults have empty extras and serialise no extra keys.
+    let default = AppSettings::default();
+    assert!(default.extra.is_empty());
+    assert!(default.motion_options.extra.is_empty());
+    assert!(default.modifier_passthrough.extra.is_empty());
+    assert!(ScrollProfile::default().extra.is_empty());
+    assert!(ScrollProfile::default().motion_options.extra.is_empty());
+    assert!(DeviceProfile::default().extra.is_empty());
+    assert!(MonitorProfile::default().extra.is_empty());
+    assert!(AppMonitorProfile::default().extra.is_empty());
+    let value = serde_json::to_value(&default).unwrap();
+    assert!(value.get("extra").is_none());
+    assert!(value["motion_options"].get("extra").is_none());
+    assert!(value["modifier_passthrough"].get("extra").is_none());
+}
+
+#[test]
+fn migration_preserves_nested_unknown_fields() {
+    // The one-time preset migration replaces `motion_options` and rewrites
+    // other known fields; nested unknown fields must survive it (and be
+    // written back on the migration save).
+    let mut raw = serde_json::to_value(AppSettings::default()).unwrap();
+    let obj = raw.as_object_mut().unwrap();
+    obj.remove("style_default_version");
+    raw["step_size_px"] = 100.0.into(); // mac_like preset
+    raw["animation_time_ms"] = 500.0.into();
+    raw["max_velocity"] = 15.0.into();
+    raw["acceleration_max"] = 6.0.into();
+    raw["easing_mode"] = "Pulse".into();
+    raw["motion_options"]["precision"] = "legacy".into();
+    raw["motion_options"]["physics"] = false.into();
+    raw["motion_options"]["future_motion_field"] = 9.into();
+    raw["future_top"] = 10.into();
+    raw["profiles"] = serde_json::json!([
+        {"id":"p","name":"P","step_size_px":180,"future_profile_field":7}
+    ]);
+    raw["device_profiles"] = serde_json::json!([
+        {"device_key":"vid_1","future_dev_field":8}
+    ]);
+    raw["monitor_profiles"] = serde_json::json!([
+        {"device_name":"\\\\.\\DISPLAY1","profile_id":"p","future_mon_field":11}
+    ]);
+    raw["app_monitor_profiles"] = serde_json::json!([
+        {"process_name":"chrome","device_name":"\\\\.\\DISPLAY1","profile_id":"p","future_appmon_field":12}
+    ]);
+    raw["modifier_passthrough"]["future_passthrough_field"] = 13.into();
+
+    let mut s: AppSettings = serde_json::from_value(raw).unwrap();
+    assert_eq!(s.style_default_version, 0);
+    let migration = s.migrate_default_style();
+    assert!(migration.changed);
+    assert_eq!(migration.replaced_preset, Some("mac_like"));
+    assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
+    // Known feel switches were reset...
+    assert_eq!(s.animation_time_ms, DEFAULT_STYLE_ANIMATION_MS);
+    assert_eq!(s.acceleration_max, DEFAULT_STYLE_ACCELERATION_MAX);
+    assert_eq!(s.motion_options.precision, Precision::Unit);
+    assert!(s.motion_options.physics);
+    // ...but every nested unknown field (including on the replaced
+    // `motion_options` object) survived.
+    assert_eq!(s.extra["future_top"], serde_json::json!(10));
+    assert_eq!(
+        s.motion_options.extra["future_motion_field"],
+        serde_json::json!(9)
+    );
+    assert_eq!(
+        s.profiles[0].extra["future_profile_field"],
+        serde_json::json!(7)
+    );
+    assert_eq!(s.profiles[0].step_size_px, 180.0);
+    assert_eq!(
+        s.device_profiles[0].extra["future_dev_field"],
+        serde_json::json!(8)
+    );
+    assert_eq!(
+        s.monitor_profiles[0].extra["future_mon_field"],
+        serde_json::json!(11)
+    );
+    assert_eq!(
+        s.app_monitor_profiles[0].extra["future_appmon_field"],
+        serde_json::json!(12)
+    );
+    assert_eq!(
+        s.modifier_passthrough.extra["future_passthrough_field"],
+        serde_json::json!(13)
+    );
+    let value = serde_json::to_value(&s).unwrap();
+    assert_eq!(
+        value["motion_options"]["future_motion_field"],
+        serde_json::json!(9)
+    );
+    assert_eq!(value["future_top"], serde_json::json!(10));
+    let again: AppSettings = serde_json::from_value(value).unwrap();
+    assert_eq!(s, again);
+
+    // `apply_default_style` (setup wizard / reset) also keeps `motion_options`
+    // extras while resetting the known feel switches.
+    s.motion_options
+        .extra
+        .insert("wizard_future".into(), serde_json::json!(1));
+    s.apply_default_style();
+    assert_eq!(
+        s.motion_options.extra["wizard_future"],
+        serde_json::json!(1)
+    );
+    assert_eq!(s.motion_options.precision, Precision::Unit);
+    assert!(s.motion_options.physics);
+
+    // v3 -> v4 WeChat revert only removes the default app binding; nested
+    // extras on the surviving objects are untouched.
+    let mut raw = serde_json::to_value(AppSettings::default()).unwrap();
+    raw["style_default_version"] = 3.into();
+    raw["app_profiles"] = serde_json::json!({"weixin": PROFILE_DISABLED});
+    raw["motion_options"]["future_motion_field"] = 21.into();
+    raw["profiles"] = serde_json::json!([{"id":"p","name":"P","future_profile_field":22}]);
+    let mut s: AppSettings = serde_json::from_value(raw).unwrap();
+    let migration = s.migrate_default_style();
+    assert!(migration.changed);
+    assert!(migration.removed_passthrough_apps);
+    assert!(s.app_profiles.is_empty());
+    assert_eq!(
+        s.motion_options.extra["future_motion_field"],
+        serde_json::json!(21)
+    );
+    assert_eq!(
+        s.profiles[0].extra["future_profile_field"],
+        serde_json::json!(22)
+    );
+}
+
+#[test]
+fn v0_config_with_v1_feel_is_not_upgraded() {
+    // S-4: a config with no style marker (0) but the v1 default feel
+    // (144/190/20/8) is not treated as the v1 default; only `previous == 1`
+    // upgrades `matches_v1_default_style`. The marker is still bumped so the
+    // migration runs once. This documents the accepted behaviour for a
+    // hand-edited/unexpected v0 config.
+    let mut raw = serde_json::to_value(AppSettings::default()).unwrap();
+    raw.as_object_mut().unwrap().remove("style_default_version");
+    raw["step_size_px"] = 144.0.into();
+    raw["animation_time_ms"] = 190.0.into();
+    raw["max_velocity"] = 20.0.into();
+    raw["acceleration_max"] = 8.0.into();
+    raw["motion_options"]["precision"] = "unit".into();
+    raw["motion_options"]["physics"] = false.into();
+    let mut s: AppSettings = serde_json::from_value(raw).unwrap();
+    assert_eq!(s.style_default_version, 0);
+    assert_eq!(s.motion_mode(), MotionMode::Legacy);
+    let migration = s.migrate_default_style();
+    assert!(migration.changed);
+    assert_eq!(migration.replaced_preset, None);
+    assert!(!migration.upgraded_previous_default);
+    assert!(!migration.removed_passthrough_apps);
+    assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
+    assert_eq!(s.animation_time_ms, 190.0);
+    assert_eq!(s.acceleration_max, 8.0);
+    assert!(!s.motion_options.physics);
+    assert_eq!(s.motion_mode(), MotionMode::Legacy);
+    assert!(!s.migrate_default_style().changed);
+}
+
+#[test]
+fn duplicate_keys_and_partial_json_follow_serde_rules() {
+    // Accepted serde behaviour (documented in the module docs): duplicated
+    // known fields fail deserialization (the app treats the file as corrupt);
+    // duplicated unknown keys are last-wins in `extra`.
+    assert!(
+        serde_json::from_str::<AppSettings>(r#"{"step_size_px":120,"step_size_px":144}"#).is_err()
+    );
+    assert!(serde_json::from_str::<AppSettings>(
+        r#"{"profiles":[{"id":"p","step_size_px":120,"step_size_px":144}]}"#
+    )
+    .is_err());
+    let s: AppSettings = serde_json::from_str(r#"{"some_future":1,"some_future":2}"#).unwrap();
+    assert_eq!(s.extra["some_future"], serde_json::json!(2));
+    let s: AppSettings =
+        serde_json::from_str(r#"{"motion_options":{"precision":"unit","future":1,"future":2}}"#)
+            .unwrap();
+    assert_eq!(s.motion_options.extra["future"], serde_json::json!(2));
+
+    // Partial JSON: missing fields get their defaults and unknown enum values
+    // fall back to the field default instead of failing the load.
+    let s: AppSettings = serde_json::from_str(
+        r#"{"easing_mode":"FutureCurve","wheel_output_mode":"Future","future":{"x":1}}"#,
+    )
+    .unwrap();
+    assert_eq!(s.easing_mode, EasingMode::QuinticOut);
+    assert_eq!(s.wheel_output_mode, WheelOutputMode::SmoothPulses);
+    assert_eq!(s.step_size_px, DEFAULT_STYLE_STEP_PX);
+    assert_eq!(s.motion_mode(), MotionMode::Physics);
+    assert_eq!(s.extra["future"], serde_json::json!({"x": 1}));
+    // A completely empty object is a valid config: every field defaults, and
+    // the missing style marker deserializes as 0 so the one-time migration
+    // runs once (see `legacy_style_version`).
+    let s: AppSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(s.style_default_version, 0);
+    assert_eq!(s.step_size_px, DEFAULT_STYLE_STEP_PX);
+    assert_eq!(s.hotkey_accelerator, DEFAULT_HOTKEY_ACCELERATOR);
+    assert_eq!(s.motion_mode(), MotionMode::Physics);
+}
+
+#[test]
+fn max_speed_px_s_sanitize_matches_engine_unlimited_semantics() {
+    // S-2: zero/negative/non-finite caps mean "unlimited" (`None`) like the
+    // engine/WASM; positive caps clamp to 600..=100000. `Some(0)` used to
+    // become a 600 px/s cap only on the sanitize path.
+    let cases: [(Option<f64>, Option<f64>); 10] = [
+        (None, None),
+        (Some(0.0), None),
+        (Some(-0.0), None),
+        (Some(-100.0), None),
+        (Some(f64::NAN), None),
+        (Some(f64::INFINITY), None),
+        (Some(f64::NEG_INFINITY), None),
+        (Some(500.0), Some(MIN_SPEED_CAP_PX_S)),
+        (Some(1234.0), Some(1234.0)),
+        (Some(1e9), Some(MAX_SPEED_CAP_PX_S)),
+    ];
+    for (input, expected) in cases {
+        let mut s = AppSettings::default();
+        s.max_speed_px_s = input;
+        s.sanitize();
+        assert_eq!(s.max_speed_px_s, expected, "global cap {input:?}");
+
+        let mut profile = ScrollProfile::default();
+        profile.id = "p".into();
+        profile.max_speed_px_s = input;
+        let mut s = AppSettings::default();
+        s.profiles.push(profile);
+        s.sanitize();
+        assert_eq!(
+            s.profiles[0].max_speed_px_s, expected,
+            "profile cap {input:?}"
+        );
+    }
+    // The normalised value round-trips as JSON null.
+    let mut s = AppSettings::default();
+    s.max_speed_px_s = Some(0.0);
+    s.sanitize();
+    let json = serde_json::to_string(&s).unwrap();
+    assert!(json.contains(r#""max_speed_px_s":null"#), "{json}");
+}
+
+#[test]
+fn hotkey_sanitize_canonicalises_and_repairs_invalid_values() {
+    // Default remains Ctrl+Alt+S.
+    let mut s = AppSettings::default();
+    s.sanitize();
+    assert_eq!(s.hotkey_accelerator, "Ctrl+Alt+S");
+
+    // Valid accelerators are canonicalised (case, whitespace, modifier order,
+    // alias key names).
+    for (input, expected) in [
+        ("  control + alt + s  ", "Ctrl+Alt+S"),
+        ("ctrl+shift+f12", "Ctrl+Shift+F12"),
+        ("super+shift+delete", "Shift+Win+Delete"),
+        ("alt+ctrl+pgup", "Ctrl+Alt+PageUp"),
+        ("Ctrl+Alt+Space", "Ctrl+Alt+Space"),
+        ("F12", "F12"),
+        ("Ctrl+S", "Ctrl+S"),
+    ] {
+        let mut s = AppSettings::default();
+        s.hotkey_accelerator = input.to_owned();
+        s.sanitize();
+        assert_eq!(s.hotkey_accelerator, expected, "input {input:?}");
+        assert_eq!(
+            parse_hotkey(&s.hotkey_accelerator)
+                .unwrap()
+                .to_accelerator(),
+            expected,
+            "canonical form must be stable for {input:?}"
+        );
+    }
+
+    // Malformed or Windows-reserved accelerators are repaired to the default
+    // so an unregistrable hotkey never persists in settings.
+    for bad in [
+        "Ctrl+Alt+Del",
+        "Ctrl+Alt+Delete",
+        "Ctrl+",
+        "Ctrl+Alt+S+",
+        "Ctrl++S",
+        "Ctrl+Alt+F0",
+        "Ctrl+F01",
+        "Hyper+Ctrl+S",
+        "S",
+    ] {
+        let mut s = AppSettings::default();
+        s.hotkey_accelerator = bad.to_owned();
+        s.sanitize();
+        assert_eq!(
+            s.hotkey_accelerator, DEFAULT_HOTKEY_ACCELERATOR,
+            "input {bad:?}"
+        );
+    }
+
+    // An empty accelerator is the "no global hotkey" state that the platform
+    // unregisters and the UI Clear button writes; it stays empty instead of
+    // being reset to the default.
+    for empty in ["", "   "] {
+        let mut s = AppSettings::default();
+        s.hotkey_accelerator = empty.to_owned();
+        s.sanitize();
+        assert_eq!(s.hotkey_accelerator, "", "input {empty:?}");
+    }
+    // Sanitising is idempotent.
+    let mut s = AppSettings::default();
+    s.hotkey_accelerator = "  control+alt+s ".into();
+    s.sanitize();
+    let once = s.hotkey_accelerator.clone();
+    s.sanitize();
+    assert_eq!(s.hotkey_accelerator, once);
+}
+
+#[test]
+fn hotkey_parser_rejects_malformed_and_reserved_chords() {
+    for bad in [
+        "",
+        "   ",
+        "Ctrl+",
+        "Ctrl++",
+        "Ctrl+Alt++",
+        "Ctrl+Alt+S+",
+        "Ctrl++S",
+        "Ctrl + + S",
+        "Alt+A+B",
+        "Ctrl+Alt",
+        "Ctrl+Alt+Shift",
+        "S",
+        "1",
+        "Space",
+        "Ctrl+Alt+Del",
+        "Ctrl+Alt+Delete",
+        "ctrl+alt+del",
+        "Ctrl+F0",
+        "Ctrl+F01",
+        "Ctrl+F25",
+        "Ctrl+F001",
+        "Hyper+Ctrl+S",
+        "Ctrl+Alt+é",
+        "Ctrl+Alt+Ctrl+S+???",
+    ] {
+        assert!(parse_hotkey(bad).is_none(), "should reject {bad:?}");
+    }
+    // Only the exact Ctrl+Alt+Del secure-attention chord is reserved; extra
+    // modifiers or other keys remain valid.
+    assert!(parse_hotkey("Ctrl+Alt+Shift+Del").is_some());
+    assert!(parse_hotkey("Ctrl+Shift+Del").is_some());
+    assert!(parse_hotkey("Win+Ctrl+Alt+Del").is_some());
+
+    // Valid edges: spaces around '+', case-insensitivity, modifier aliases,
+    // canonical key names and canonical modifier order.
+    for (input, canonical) in [
+        ("Ctrl + Alt + S", "Ctrl+Alt+S"),
+        ("control+alt+s", "Ctrl+Alt+S"),
+        ("Win+Super+Meta+Alt+F1", "Alt+Win+F1"),
+        ("f1", "F1"),
+        ("F24", "F24"),
+        ("Ctrl+PgUp", "Ctrl+PageUp"),
+        ("Ctrl+Del", "Ctrl+Delete"),
+        ("Ctrl+Alt+Shift+S", "Ctrl+Alt+Shift+S"),
+        ("Ctrl+Alt+Del+Shift", "Ctrl+Alt+Shift+Delete"),
+    ] {
+        let parsed = parse_hotkey(input).unwrap_or_else(|| panic!("should accept {input:?}"));
+        assert_eq!(parsed.to_accelerator(), canonical, "input {input:?}");
+    }
+    // The default accelerator remains valid and canonical.
+    assert_eq!(
+        parse_hotkey(DEFAULT_HOTKEY_ACCELERATOR)
+            .unwrap()
+            .to_accelerator(),
+        "Ctrl+Alt+S"
+    );
+}
+
+#[test]
+fn profile_id_hygiene_repairs_ids_and_references() {
+    fn profile(id: &str, step: f64) -> ScrollProfile {
+        let mut p = ScrollProfile::default();
+        p.id = id.into();
+        p.name = format!("name-{id}");
+        p.step_size_px = step;
+        p
+    }
+    let mut s = AppSettings::default();
+    s.profiles = vec![
+        profile("__disabled__", 500.0),
+        profile("", 600.0),
+        profile("   ", 700.0),
+        profile("  p1  ", 100.0),
+        profile("p1", 200.0),
+        profile("p2", 300.0),
+    ];
+    s.set_app_profile("Chrome.EXE", " p1 ");
+    s.set_app_profile("edge", "__disabled__ ");
+    s.set_app_profile("empty", "");
+    s.set_app_profile("ghost", "missing");
+    s.set_app_profile("keep", "__disabled__");
+    let mut mon1 = MonitorProfile {
+        device_name: r"\\.\DISPLAY1".into(),
+        friendly_name: "One".into(),
+        profile_id: " p1 ".into(),
+        ..Default::default()
+    };
+    mon1.extra
+        .insert("future_mon_field".into(), serde_json::json!(31));
+    let mut mon2 = MonitorProfile {
+        device_name: r"\\.\DISPLAY2".into(),
+        friendly_name: "Two".into(),
+        profile_id: "ghost".into(),
+        ..Default::default()
+    };
+    mon2.extra
+        .insert("future_mon_field".into(), serde_json::json!(32));
+    s.monitor_profiles = vec![
+        mon1,
+        mon2,
+        MonitorProfile {
+            device_name: r"\\.\DISPLAY3".into(),
+            friendly_name: "Three".into(),
+            profile_id: PROFILE_DISABLED.into(),
+            ..Default::default()
+        },
+        MonitorProfile {
+            device_name: r"\\.\DISPLAY4".into(),
+            friendly_name: "Four".into(),
+            profile_id: "  ".into(),
+            ..Default::default()
+        },
+    ];
+    let mut binding1 = AppMonitorProfile {
+        process_name: "Chrome.EXE".into(),
+        device_name: r"\\.\DISPLAY1".into(),
+        friendly_name: "One".into(),
+        profile_id: "p1".into(),
+        ..Default::default()
+    };
+    binding1
+        .extra
+        .insert("future_appmon_field".into(), serde_json::json!(41));
+    s.app_monitor_profiles = vec![
+        binding1,
+        AppMonitorProfile {
+            process_name: "firefox.exe".into(),
+            device_name: r"\\.\DISPLAY1".into(),
+            friendly_name: "One".into(),
+            profile_id: "ghost".into(),
+            ..Default::default()
+        },
+        AppMonitorProfile {
+            process_name: "edge.exe".into(),
+            device_name: r"\\.\DISPLAY2".into(),
+            friendly_name: "Two".into(),
+            profile_id: " p2 ".into(),
+            ..Default::default()
+        },
+    ];
+    s.sanitize();
+
+    // Empty and reserved profile IDs are dropped; duplicate IDs keep the first
+    // profile (matching routing's first-wins lookup); IDs are trimmed; known
+    // numeric fields are still sanitised.
+    let ids: Vec<&str> = s.profiles.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, vec!["p1", "p2"]);
+    assert_eq!(s.profile_by_id("p1").unwrap().step_size_px, 100.0);
+    assert_eq!(s.profile_by_id(" p1 ").unwrap().step_size_px, 100.0);
+    assert!(s.profile_by_id("").is_none());
+    assert!(s.profile_by_id("   ").is_none());
+    assert!(s.profile_by_id(PROFILE_DISABLED).is_none());
+    assert!(s.profile_by_id("ghost").is_none());
+    assert!(s.profile_by_id_mut(PROFILE_DISABLED).is_none());
+    assert!(s.profile_by_id_mut("").is_none());
+    assert_eq!(s.profile_by_id_mut("p2").unwrap().step_size_px, 300.0);
+
+    // App bindings are canonicalised/trimmed; unknown and empty references are
+    // pruned; the disabled sentinel and valid trimmed IDs stay.
+    assert_eq!(s.app_profiles.get("chrome").map(String::as_str), Some("p1"));
+    assert_eq!(
+        s.app_profiles.get("edge").map(String::as_str),
+        Some(PROFILE_DISABLED)
+    );
+    assert_eq!(
+        s.app_profiles.get("keep").map(String::as_str),
+        Some(PROFILE_DISABLED)
+    );
+    assert!(!s.app_profiles.contains_key("empty"));
+    assert!(!s.app_profiles.contains_key("ghost"));
+    assert_eq!(s.app_profiles.len(), 3);
+
+    // Monitor bindings: DISPLAY1 (p1) and DISPLAY3 (disabled sentinel) stay;
+    // ghost/blank references are pruned; unknown fields survive.
+    assert_eq!(
+        s.monitor_profiles
+            .iter()
+            .map(|m| m.device_name.as_str())
+            .collect::<Vec<_>>(),
+        vec![r"\\.\DISPLAY1", r"\\.\DISPLAY3"]
+    );
+    assert_eq!(s.monitor_profiles[0].profile_id, "p1");
+    assert_eq!(
+        s.monitor_profiles[0].extra["future_mon_field"],
+        serde_json::json!(31)
+    );
+    assert_eq!(s.monitor_profiles[1].profile_id, PROFILE_DISABLED);
+
+    // App+monitor bindings: valid/trimmed references stay (with extras),
+    // unknown references are pruned.
+    assert_eq!(s.app_monitor_profiles.len(), 2);
+    let chrome_binding = s
+        .app_monitor_profiles
+        .iter()
+        .find(|b| b.process_name == "chrome")
+        .unwrap();
+    assert_eq!(chrome_binding.profile_id, "p1");
+    assert_eq!(
+        chrome_binding.extra["future_appmon_field"],
+        serde_json::json!(41)
+    );
+    assert!(s
+        .app_monitor_profiles
+        .iter()
+        .any(|b| b.process_name == "edge" && b.profile_id == "p2"));
+
+    // Sanitising is idempotent.
+    let once = s.clone();
+    s.sanitize();
+    assert_eq!(s, once);
+
+    // Routing resolves the trimmed first profile and the disabled sentinel.
+    use crate::routing::{resolve_profile_choice, ProfileChoice};
+    match resolve_profile_choice(&s, "chrome.exe", r"\\.\DISPLAY1") {
+        ProfileChoice::Profile(p) => {
+            assert_eq!(p.id, "p1");
+            assert_eq!(p.step_size_px, 100.0);
+        }
+        other => panic!("chrome resolved to {other:?}"),
+    }
+    match resolve_profile_choice(&s, "edge.exe", r"\\.\DISPLAY9") {
+        ProfileChoice::Disabled => {}
+        other => panic!("edge resolved to {other:?}"),
+    }
+    // A dropped `ghost` app binding falls through to the monitor binding.
+    match resolve_profile_choice(&s, "ghost.exe", r"\\.\DISPLAY1") {
+        ProfileChoice::Profile(p) => assert_eq!(p.id, "p1"),
+        other => panic!("ghost resolved to {other:?}"),
+    }
+
+    // remove_profile ignores the sentinel/empty ID (never deletes disabled
+    // bindings) and removes a real profile plus all its bindings.
+    s.remove_profile(PROFILE_DISABLED);
+    assert!(s.app_profiles.contains_key("edge"));
+    assert!(s
+        .monitor_profiles
+        .iter()
+        .any(|m| m.profile_id == PROFILE_DISABLED));
+    s.remove_profile("");
+    assert_eq!(s.profiles.len(), 2);
+    s.remove_profile(" p1 ");
+    assert_eq!(
+        s.profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        vec!["p2"]
+    );
+    assert!(!s.app_profiles.contains_key("chrome"));
+    assert_eq!(
+        s.monitor_profiles
+            .iter()
+            .map(|m| m.device_name.as_str())
+            .collect::<Vec<_>>(),
+        vec![r"\\.\DISPLAY3"]
+    );
+    assert_eq!(s.app_monitor_profiles.len(), 1);
+    assert_eq!(s.app_monitor_profiles[0].process_name, "edge");
 }

@@ -8,7 +8,7 @@ use super::snapshot::snapshot_unchanged;
 use super::wake::{next_loop_wait_ms, LoopWaitInputs};
 use super::*;
 use crate::config;
-use crate::shared::RuntimeFile;
+use crate::shared::{RuntimeFile, UiLaunchOptions};
 use smoothscroll_core::settings::AppSettings;
 
 #[test]
@@ -18,6 +18,57 @@ fn own_window_pid_covers_runtime_and_ui_child() {
     assert!(!is_own_window_pid(30, 10, 20));
     // A zero UI-child PID must never make PID 0 / unknown match.
     assert!(!is_own_window_pid(0, 10, 0));
+}
+
+#[test]
+fn single_instance_mutex_name_is_default_or_per_config_dir() {
+    let default = config::default_config_dir();
+    assert_eq!(single_instance_name(&default), "SmoothScrollNative");
+    // A real custom dir gets its own mutex keyed by the same instance hash as
+    // the tray class / wake events / settings lock.
+    let custom = std::env::temp_dir().join(format!(
+        "smoothscroll-test-single-instance-{}",
+        std::process::id()
+    ));
+    let name = single_instance_name(&custom);
+    assert_ne!(name, "SmoothScrollNative");
+    assert!(name.starts_with("SmoothScrollNative_"));
+    assert_eq!(name, single_instance_name(&custom.join(".")));
+    assert_eq!(name, single_instance_name(&custom.join("sub").join("..")));
+    assert_ne!(name, single_instance_name(&custom.with_extension("other")));
+}
+
+#[test]
+fn explicit_empty_config_dir_is_rejected() {
+    let mut args = Args::default();
+    assert!(!empty_config_dir_requested(&args));
+    args.config_dir = Some("C:\\scratch".into());
+    assert!(!empty_config_dir_requested(&args));
+    for empty in ["", "   ", "\t"] {
+        args.config_dir = Some(empty.into());
+        assert!(
+            empty_config_dir_requested(&args),
+            "explicit empty --config-dir {empty:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn autostart_reconciliation_skips_write_locked_or_corrupt_settings() {
+    use AutostartAction::*;
+    // Corrupt/unreadable/newer-schema settings are write-locked and
+    // `start_with_os=false` is only the fallback default: never delete or
+    // rewrite the Run entry from it.
+    assert_eq!(autostart_action(true, false, false, true), SkipWriteLocked);
+    assert_eq!(autostart_action(true, true, false, true), SkipWriteLocked);
+    assert_eq!(autostart_action(true, true, true, false), SkipWriteLocked);
+    // Clean settings keep the existing reconciliation behavior.
+    assert_eq!(autostart_action(false, false, false, true), Disable);
+    assert_eq!(autostart_action(false, false, true, true), Disable);
+    assert_eq!(autostart_action(false, true, false, true), Enable);
+    assert_eq!(autostart_action(false, true, false, false), Enable);
+    assert_eq!(autostart_action(false, true, true, true), Noop);
+    assert_eq!(autostart_action(false, false, false, false), Noop);
 }
 
 #[test]
@@ -283,8 +334,8 @@ fn named_wake_events_are_separate_cross_process_channels() {
     // waiter, signaling the main event wakes the runtime loop, and neither
     // signal leaks into the other channel.
     let dir = std::env::temp_dir().join(format!("smoothscroll-wake-events-{}", std::process::id()));
-    let main_name = config::main_wake_event_name(&dir);
-    let ui_name = config::ui_wake_event_name(&dir);
+    let main_name = config::main_wake_event_name(&dir, 0x5eed_1234);
+    let ui_name = config::ui_wake_event_name(&dir, 0x5eed_1234);
     let runtime_main = platform::WakeEvent::open_or_create(&main_name).expect("runtime main event");
     let runtime_ui = platform::WakeEvent::open_or_create(&ui_name).expect("runtime ui event");
     // The UI child opens its own handles to the same named events.
@@ -324,4 +375,163 @@ fn named_wake_events_are_separate_cross_process_channels() {
         late_child.wait(1000),
         "pre-wait signal must not be lost for a late waiter"
     );
+}
+
+#[test]
+fn tray_tooltip_uses_localized_state_keys_and_plain_fallback() {
+    let mut settings = AppSettings::default();
+    settings.language = "en".to_owned();
+    settings.enabled = true;
+    assert_eq!(tray_tooltip(&settings), "SmoothScroll · ON");
+    settings.enabled = false;
+    assert_eq!(tray_tooltip(&settings), "SmoothScroll · OFF");
+    // Localized state text (existing tray.status_on / tray.status_off keys).
+    settings.language = "zh".to_owned();
+    settings.enabled = true;
+    assert_eq!(tray_tooltip(&settings), "SmoothScroll · 开");
+    settings.enabled = false;
+    assert_eq!(tray_tooltip(&settings), "SmoothScroll · 关");
+    // Without the state suffix the tooltip stays the plain product name.
+    settings.show_tray_icon_state = false;
+    assert_eq!(tray_tooltip(&settings), "SmoothScroll");
+}
+
+#[test]
+fn pacer_label_reports_actual_fallback_and_running_state() {
+    use super::pacer::pacer_label;
+    // Requested compositor and actually compositor-driven.
+    assert_eq!(
+        pacer_label(true, true, true, 60),
+        "Compositor / VSync · 60 Hz"
+    );
+    // Timer mode.
+    assert_eq!(
+        pacer_label(false, false, true, 160),
+        "High-resolution timer · 160 Hz"
+    );
+    // Requested compositor but the pacer is in its timer fallback: the label
+    // must not claim "Compositor / VSync".
+    let fallback = pacer_label(true, false, true, 60);
+    assert!(
+        fallback.contains("Timer fallback") && fallback.contains("60 Hz"),
+        "{fallback}"
+    );
+    assert!(!fallback.contains("Compositor / VSync"), "{fallback}");
+    // Pacer thread not running: never claim an active mode.
+    let down = pacer_label(true, false, false, 60);
+    assert!(down.contains("Pacer unavailable"), "{down}");
+    assert!(!down.contains("Compositor / VSync"), "{down}");
+    assert!(!down.contains("High-resolution timer"), "{down}");
+}
+
+#[test]
+fn hotkey_retry_backoff_starts_at_5s_and_caps_at_60s() {
+    use super::settings::hotkey_retry_backoff;
+    assert_eq!(hotkey_retry_backoff(1), Duration::from_secs(5));
+    assert_eq!(hotkey_retry_backoff(2), Duration::from_secs(10));
+    assert_eq!(hotkey_retry_backoff(3), Duration::from_secs(20));
+    assert_eq!(hotkey_retry_backoff(4), Duration::from_secs(40));
+    assert_eq!(hotkey_retry_backoff(5), Duration::from_secs(60));
+    assert_eq!(hotkey_retry_backoff(50), Duration::from_secs(60));
+}
+
+#[test]
+fn empty_accelerator_is_an_intentional_disabled_hotkey() {
+    use super::settings::hotkey_effective;
+    assert!(hotkey_effective(true, "Ctrl+Alt+S"));
+    assert!(hotkey_effective(true, "  Ctrl+Alt+S  "));
+    // Empty/whitespace accelerator = disabled even when enabled=true; this is
+    // an intentional state (no retry, hotkey_ok=false), not a failure.
+    assert!(!hotkey_effective(true, ""));
+    assert!(!hotkey_effective(true, "   "));
+    assert!(!hotkey_effective(false, "Ctrl+Alt+S"));
+    assert!(!hotkey_effective(false, ""));
+}
+
+#[test]
+fn engine_thread_liveness_detects_finished_worker() {
+    use super::health::engine_thread_needs_restart;
+    assert!(!engine_thread_needs_restart(None));
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let live = std::thread::spawn(move || {
+        let _ = rx.recv();
+    });
+    assert!(
+        !engine_thread_needs_restart(Some(&live)),
+        "a live worker thread must not be restarted"
+    );
+    tx.send(()).unwrap();
+    live.join().unwrap();
+    let done = std::thread::spawn(|| {});
+    while !done.is_finished() {
+        std::thread::yield_now();
+    }
+    assert!(
+        engine_thread_needs_restart(Some(&done)),
+        "a finished engine worker must be detected as dead"
+    );
+    done.join().unwrap();
+}
+
+#[test]
+fn parent_liveness_lock_is_released_only_when_the_runtime_guard_drops() {
+    use super::ui_child::parent_liveness_lock_released;
+    let dir = std::env::temp_dir().join(format!("smoothscroll-parent-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock_path = dir.join(config::parent_runtime_lock_name(0xabc));
+    assert!(lock_path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("runtime-parent-"));
+    let guard = platform::acquire_file_lock(&lock_path, Duration::from_millis(200))
+        .expect("runtime holds the parent-liveness lock");
+    // While the runtime holds the lock the child watchdog sees it as alive
+    // (regardless of what a PID check would say).
+    assert!(!parent_liveness_lock_released(&lock_path));
+    // Hard-kill simulation: dropping the guard releases the byte-range lock;
+    // the child's next poll can acquire the sentinel and closes the window.
+    drop(guard);
+    assert!(parent_liveness_lock_released(&lock_path));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn second_instance_options_forward_navigation_and_window_flags() {
+    let mut args = Args::default();
+    assert_eq!(second_instance_options(&args), UiLaunchOptions::default());
+    args.tab = Some("apps".to_owned());
+    args.scroll = 240.0;
+    args.topmost = true;
+    args.no_auto_close = true;
+    let options = second_instance_options(&args);
+    assert_eq!(options.tab.as_deref(), Some("apps"));
+    assert_eq!(options.scroll, Some(240.0));
+    assert!(options.topmost && options.no_auto_close);
+    // `--scroll 0` / negative keeps the default (no forwarded scroll).
+    args.scroll = 0.0;
+    assert_eq!(second_instance_options(&args).scroll, None);
+    args.scroll = -5.0;
+    assert_eq!(second_instance_options(&args).scroll, None);
+}
+
+#[test]
+fn stale_second_instance_requests_are_discarded_but_fresh_and_future_skew_kept() {
+    use super::ui_child::second_instance_request_is_stale;
+    let now = std::time::SystemTime::now();
+    assert!(second_instance_request_is_stale(
+        now - Duration::from_secs(20),
+        now
+    ));
+    assert!(!second_instance_request_is_stale(
+        now - Duration::from_secs(2),
+        now
+    ));
+    // A mtime slightly in the future (clock skew / coarse timestamps) is not
+    // treated as stale: `duration_since` would error, which must not discard.
+    assert!(!second_instance_request_is_stale(
+        now + Duration::from_secs(5),
+        now
+    ));
 }

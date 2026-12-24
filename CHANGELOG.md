@@ -5,7 +5,371 @@ All notable changes to SmoothScroll documented here.
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 Versioning: [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 
-## [Unreleased]
+## [2.1.2] - 2026-12-24
+
+Released 2026-12-24: the workspace/app version is bumped `2.1.1 → 2.1.2`
+(Cargo workspace/lock, `app.manifest` `2.1.2.0`, VERSIONINFO `2.1.2`, About
+footer, `--version`), `dist/` is rebuilt and the installed binary is updated.
+This release contains all fixes from the 2026-12-24 full audit
+(`docs/research/audit-2026-12-24.md`) and its hardening passes, plus the
+fifth pass completing the remaining UI-14 accessibility items.
+
+### Fixed
+- **Autostart**: corrupt/unreadable/newer-schema settings no longer cause the
+  startup HKCU Run reconciliation to delete the existing autostart entry
+  (`start_with_os=false` was only the fallback default).
+- **Runtime toggle**: a merged toggle save now also applies concurrent
+  hotkey/pacer changes and advances the mtime only after them; the toggle
+  decision reloads pending on-disk settings first so a UI save in the same
+  loop iteration is not swallowed.
+- **Scratch/portable instances**: a custom `--config-dir` now gets its own
+  single-instance mutex (the default config dir keeps the historical
+  `SmoothScrollNative` name), so a scratch/portable runtime can run alongside
+  the installed app; second-launch activation retries briefly and logs when
+  the running instance is unreachable.
+- **UI close/quit**: pending edits are retried (3 bounded attempts) before the
+  window closes, instead of a single attempt on a 250 ms lock wait.
+- **Backup export guard**: `is_live_config_target` resolves existing paths and
+  normalizes Win32 trailing dots/spaces, closing the `settings.json.` alias
+  bypass; `write_file_atomic` syncs the temp file before rename.
+- **Platform hardening**: tray single-click timer id and hotkey id are now
+  per-launch random; tray/hotkey/hook host windows ignore forged `WM_CLOSE`;
+  message loops ignore window-targeted `WM_QUIT` (thread-queue quit only).
+- **`panic.log`**: written through the rotating 4 MiB × 3 append helper.
+- **Uninstaller**: runs on stock Windows PowerShell 5.1 (guarded `$PSStyle`);
+  refuses a `-BackupRoot` inside `-ConfigDir` before any action; requires the
+  config dir to look like a SmoothScroll config dir; normalizes Run/exe paths;
+  backs up the config before removing the Run value. README commands now pass
+  `-ExecutionPolicy Bypass` and document PS 5.1/7 and `-Confirm:$false`.
+- **`build-windows.sh`**: honours `CARGO_TARGET_DIR`, rejects
+  `--target/--target-dir/--profile`, de-duplicates `--locked`, and fails when
+  the expected exe is missing instead of leaving a stale `dist/`.
+- **`setup-windows-build.sh --check`**: exports `RUSTUP_HOME`/`CARGO_HOME`,
+  validates `cargo`/`rustc` output and the pinned 1.100.1 version.
+- **Hygiene/docs**: `.gitignore` ignores `.cargo/`; `.gitattributes` pins LF
+  for scripts and marks binary assets; README/NATIVE_REWRITE test counts
+  updated (platform 26 / app 114); NATIVE_REWRITE "119 app tests" → 111.
+
+### Tests
+- app 114/114 (both thread modes; +3: per-config mutex naming, autostart
+  write-lock skip, export-alias guard), platform 26 Windows / 9 host (+2:
+  random hotkey/timer ids), core 98 + 174/174 oracle unchanged; fmt/check/
+  core clippy clean.
+
+### Fixed (second pass: priority real issues from the audit)
+- **Engine overflow guard (E-4)**: the per-axis pending limit now also bounds
+  first high-res events and `Wheel`/Adaptive rolling (clamping the event's
+  contribution instead of dropping it). Extreme but sanitized settings
+  (step 500, accel 20, quick ×10, device ×5, span 1.35) could queue millions of
+  units and keep the pacer running for minutes after output finished; the
+  high-res rolling reset oracle behaviour is unchanged (174/174).
+- **Engine ring drain (E-2/E-3)**: `all_finished`/instant paths clear
+  `legacy_residual` and stop adding clamp debt; the non-finished drain clamps
+  `target_total` to `final_target`. Appending events during a drain window no
+  longer overshoots and steps back (also covers WholeNotch grace drain at
+  q=120).
+- **Engine mixed-mode handoff (E-1)**: switching between Physics and
+  ring/Pulse/Legacy/WholeNotch/instant within one scroll no longer drops
+  in-flight travel or retracts; Adaptive handoff also covers HighRes events.
+- **Routing**: physical horizontal input in a `vertical_to_horizontal` app is
+  no longer captured/flagged as a vertical conversion (Raw passthrough is
+  preserved); Ctrl+zoom's Raw check uses the overlaid profile output mode;
+  `Win` chords are no longer stolen by zoom/quick scroll.
+- **Reset to defaults (UI-2/UI-3)**: reset now uses the same persisted
+  reset/unlock path as the write-lock dialog — keeps language and onboarding
+  state, unlocks saving, saves under the settings lock (busy lock = error, not
+  a fake "Saved"), updates theme, and wakes the runtime; `poll_settings_reload`
+  reconciles HKCU Run when Reset/Import/unlock-reset changes `start_with_os`.
+- **Quit fallback (UI-5/R08)**: if the runtime cookie/tray host is unavailable,
+  the UI writes a one-shot `quit-request` marker that the runtime loop honours
+  (removed at startup so stale markers are harmless).
+- **Dialogs (UI-6/7/8/9/10/11/12)**: Assign/Profile "save unchanged" is no
+  longer an error; moving an existing assignment to another app/monitor
+  removes the old binding; onboarding try-it preview accumulates and eases
+  scroll state; device step/speed/reverse override can return to "inherit
+  global" (`None`) and shows the hint only while inheriting; Shift+Wheel
+  options use distinct labels ("Keep Shift + Wheel vertical (default)" vs
+  "Convert Shift + Wheel to horizontal"); "Saved" toasts are deferred until
+  the debounced save actually succeeds in the UI child.
+- **Runtime/config robustness**: settings/runtime change detection uses an
+  FNV-1a content signature instead of mtime alone; `--config-dir` with an
+  empty/whitespace value or missing value fails with exit code 2 instead of
+  silently using the production config dir; tray icon installation retries
+  every 5 s when `NIM_ADD` fails at startup; default-style migration and
+  legacy-key cleanup persist under the settings lock and only rewrite a file
+  that is byte-identical to what was parsed; instance keys canonicalize custom
+  config dirs (default dir keeps its historical hash for upgrade
+  compatibility); wake event names include the per-launch runtime cookie;
+  elevated-focus exit re-baselines the raw-input liveness tracker on the first
+  unblocked tick instead of reinstalling the hook.
+- **Platform**: `GetRawInputDeviceList` retries with the updated count on
+  `ERROR_INSUFFICIENT_BUFFER`; an enumeration failure no longer clears
+  `TOUCHPAD_IDENTITIES` or bumps the device generation.
+- **Scripts**: `run-on-windows.sh` validates `--name`/`--tag`, resolves paths
+  with `ntpath`, rejects deploying into the installed app folder or using the
+  production config dir (script option, app args, or seed path), requires
+  `--config-dir` inside the scratch root unless `--allow-external-config-dir`;
+  `build-windows.sh` verifies PE resources before copying and supports
+  `SMOOTHSCROLL_DIST_DIR`; `build.rs` fails release builds without PE
+  resources, tracks `WINDRES`/`RC`/`CC`/`TARGET`, derives the manifest identity
+  version from the package version and parses prerelease version components
+  correctly; `app.manifest` identity updated to 2.1.1.0.
+- **i18n**: fixed the mixed-Chinese `pt-BR` zoom-invert description; removed
+  the unreferenced zh-only `motion_v3.remember`.
+
+### Tests (second pass)
+- core **104** unit tests (+4: mixed-mode switches, ring-drain follow-up,
+  whole-notch grace drain, extreme-settings bound) + **174/174** oracle;
+- platform **26** Windows / **9** host; app **117** both thread modes (+3:
+  content-signature same-mtime detection, empty `--config-dir` rejection);
+  fmt/check/core clippy clean; font coverage 1,458 cp / 0 missing;
+- live scratch-config smoke (locked desktop): empty `--config-dir` exits 2;
+  `quit-request` marker exits runtime in ~1 s with clean shutdown; stale
+  marker ignored on startup; second launch exits in 122 ms and spawns the UI
+  child; no leftover processes;
+- rebuild (candidate, not deployed): **9,665,536 B**, SHA-256
+  `221bd1df8267362e0ee743b2c7fb9948acb26f89076d0a8afc2f7304e7a38297`;
+  `dist/smoothscroll-native.exe` remains the v2.1.1 artifact
+  `39a2fc45…3891c`.
+
+### Fixed (third pass: remaining worthwhile P3 / i18n / hardening items)
+- **Engine/settings (S-1/S-2/E-5/E-6/R-4/R-5/R-6/S-3/S-4)**:
+  nested unknown fields in `motion_options`, `modifier_passthrough`,
+  `profiles`, `device_profiles`, `monitor_profiles` and
+  `app_monitor_profiles` now round-trip through load/save/merge/migration/UI
+  edits; `max_speed_px_s` 0/negative/non-finite = unlimited (matching the
+  engine); extreme finite `delta`/non-finite timestamps from the public API
+  are clamped/ignored; profile IDs are sanitised (trim, drop empty/
+  `__disabled__`/duplicate first-wins, prune dangling bindings); modifier
+  passthrough now also covers physical horizontal input; `Alt` precision
+  follows the vertical gesture; `touchpad_pixel_multiplier` is applied once
+  (was squared for non-1.0 values); hotkey values are canonicalised, empty =
+  disabled, malformed/`Ctrl+Alt+Del` → default; inert fields documented for
+  schema compatibility; duplicate/partial JSON rules pinned by tests.
+- **Runtime/config/CLI (R14–R26)**:
+  corrupt/unreadable backups are deduplicated, pruned to the last 5 per tag,
+  accurately logged and non-UTF8 tagged `corrupt`; `merge_settings_diff` no
+  longer resurrects a latest-deleted unknown field as `null`; legacy-key
+  cleanup detects the parsed top-level key (not raw substring) with accurate
+  logs; UI-child exit status propagates (eframe failure → exit 1) and the
+  child is tied to the runtime by a per-launch `runtime-parent-<cookie>.lock`
+  sentinel (PID fallback only when byte-range locks are unavailable);
+  `try_wait` errors reap the child instead of forgetting it; startup
+  config-dir failure writes `%TEMP%\SmoothScroll-startup-error.log` and
+  `APPDATA`-absent fallback uses LOCALAPPDATA/TEMP (never cwd); `--ui-only` is
+  strictly read-only (no migration save/backup/config-dir creation);
+  logs use unix-ms timestamps everywhere, surface dropped-line counts and
+  skip duplicate flushes; SendInput failures are counted/logged, a finished
+  engine thread is detected/restarted, the snapshot publishes the actual
+  pacer running/compositor/fallback state, dead pacer and failed hotkey
+  registration are retried; a deleted settings file clears the write-lock
+  after two polls; `is_live_config_target` also blocks `logs/*`,
+  `second-instance.json`, `quit-request`, `runtime-parent-*.lock` and
+  canonical aliases; CLI gains `--help`, strict argument/value validation
+  (exit 2), drive-relative `--config-dir` rejection, OS-UI-language
+  fresh-install default, orphan temp/lock sweep, and second-launch forwarding
+  of `--tab`/`--tray-panel`/`--scroll`/`--topmost`/`--no-auto-close` through
+  `second-instance.json`; tray tooltip state is localized via
+  `tray.status_on/off`.
+- **Platform (F-01 completion/F-05/F-06/F-07)**:
+  tray/hook/hotkey hosts stop through private stop events (forged
+  `WM_QUIT`/`WM_CLOSE`/`WM_DESTROY`/`WM_SYSCOMMAND`/`WM_NCDESTROY` ignored);
+  hotkey uses thread-scoped `RegisterHotKey(None, random_id, …)` + a
+  message-only random-class control window, validating thread-queue
+  `WM_HOTKEY` id/vk; tray `WM_TIMER` requires an armed flag plus the random
+  id; hook target resolution and `Enum*` callbacks are wrapped in
+  `catch_unwind`; `Pacer` clears its running/compositor state on exit/panic;
+  probe's live-runtime guard also checks the hook host window and exact
+  runtime process images, and probe gains `--help`; new
+  `platform::system_ui_language()` (BCP-47) and `HOOK_WINDOW_CLASS`; five
+  unused `windows` crate features removed.
+- **UI/i18n (UI-13..UI-24, I18N-4/5, R24b)**:
+  dialogs converted to `egui::Modal` (blocked background, focus/scroll trap,
+  topmost-first Esc, toasts above modals); custom toggles/nav/V3 cards/
+  sliders/icon buttons expose AccessKit roles/labels and focus rings; hotkey
+  recorder Cancel/Clear/Esc/blur behavior fixed (Win capture added in the
+  fourth pass below); About/backup/loading/hook-status/pacer labels localized (new
+  `native.*` en/zh keys, egui version dropped from the footer); About shows
+  unknown hook state neutrally and no duplicate hook row; sidebar/tray/About
+  agree on unknown vs failed hook; toast fade-out repaired; theme text tokens
+  meet WCAG AA (dark/light `faint`, light `green`/`red`/`amber` and soft
+  fills); plural helper for "Assigned to N apps"; `unlock_keep_current`
+  re-reads disk under the settings lock (adopts fixed/deleted file, still
+  overwrites corrupt/newer-schema); S-1 extras preserved in monitor bindings
+  and `reset_v3`.
+- **i18n (I18N-1/2/3)**: all 13 non-English locales now carry the full
+  533-key `en.json` set: `motion_v3.*` (53 keys) and
+  `settings.easing_curve.physics_note` translated, stale `motion_v3`
+  descriptions refreshed, `zh` untranslated `refresh`/`environment_override`/
+  `restart_required`/`worker_*` translated, `pt-BR` mixed-Chinese fixed,
+  orphan `motion_v3.remember` removed. Noto Sans SC subsets rebuilt for 42
+  new codepoints (Regular 595,484 B / Bold 607,464 B; 3,026 glyphs / 1,641
+  cmap codepoints); `glyphs.txt` 1,708 codepoints; coverage 1,499 / 0 missing.
+- **Ops/docs**:
+  `THIRD-PARTY-NOTICES.md` added (bundled Noto OFL; egui default fonts
+  Ubuntu-Light UFL 1.0, Hack MIT + Bitstream Vera, egui-icons MIT; egui/
+  eframe/winit + full license texts) and linked from README;
+  `app.manifest` now declares Windows 10/11 supportedOS only and VERSIONINFO
+  `LegalCopyright` references LICENSE + notices; `build-windows.sh` checks the
+  new markers; `build.rs` tracks more env inputs, sorts SDK versions
+  numerically, fixes prerelease quads and stops shell-interpolating `CC`;
+  uninstaller `-RemoveBinary` only deletes the known exe names (else
+  `-ForceRemoveBinary`), refuses roots/system/user-profile dirs, verifies
+  backups by file list + size + SHA-256 before removing config/Run;
+  `run-on-windows.sh`/`win-capture.ps1` verify PID→exe before stopping, escape
+  WQL, pin `-ExePath`, capture the full virtual desktop, validate
+  `-Tag`/`-ProcessName`, report missing tools/drives; `gen-app-ico.py` gains
+  `--help`/`--check`/`--output`; toolchain bootstrap pins rustup-init 1.29.4
+  and six MinGW `.deb` hashes in `scripts/toolchain.lock`; new
+  `scripts/clean-scratch.sh`; `windows-env.md` updated (installed path,
+  `$HOME` note, `.research` cleanup).
+
+### Tests (third pass)
+- core **124** unit (+20) + **174/174** oracle; platform **34** Windows (+8) /
+  **9** host; probe **5** (+1 ignored); app **164** both thread modes (+47
+  total over round 2); fmt/workspace check/core clippy clean; font coverage
+  **1,499 / 0 missing**; `gen-app-ico.py --check` ok; `setup-windows-build.sh
+  --check` OK (6 pins); `bash -n` all scripts.
+- candidate release build (not deployed): **9,852,416 B**, SHA-256
+  `4c5bf860a2db4169fcb84a560b3d84b5f05b0e32c83de520ede52d8e805b576a`;
+  PE manifest/VERSIONINFO markers verified (Win10/11 GUID only, LegalCopyright
+  notice); `--version`/`--help` side-effect free; `dist/` untouched
+  (`39a2fc45…3891c`).
+- live scratch-config smoke (locked desktop): startup logs; second launch with
+  forwarded flags exits 0 in 140 ms and spawns the UI child; a second request
+  forwards `UiLaunchOptions { tab: Some("advanced"), scroll: Some(200.0), … }`;
+  `quit-request` exits runtime + child cleanly; CLI guards exit 2; invalid
+  config dir → exit 1 + `%TEMP%` startup log; `--ui-only` leaves a corrupt
+  settings file untouched with no backup.
+
+### Fixed (fourth pass: unlocked-desktop verification & remaining items)
+- **Request consumption race (R18)**: `ui-request.json` and
+  `second-instance.json` are now claimed atomically (rename to
+  `*.processing-<pid>-<nonce>`, then read/remove) so a request written between
+  read and delete is not lost and same-timestamp rewrites are seen without an
+  mtime gate. The UI child no longer deletes the request after reading; a
+  runtime child exit with a pending forwarded request reopens with the same
+  action/options; stale processing copies are cleaned at startup and included
+  in the stale-file sweep / live-config export guard. New claim tests.
+- **Win hotkey recording (UI-19 residual closed)**: new
+  `platform::current_modifier_state()` reads the physical Ctrl/Alt/Shift/Win
+  state; the recorder combines it with the key event so `Win+…` chords can be
+  captured (e.g. `Shift+Win+F12`), saved, registered and triggered; hook
+  `read_modifiers` again reports Win (so `Ctrl+Win+wheel` passes through per
+  R-3); `recorded_accelerator` helper + tests; hotkey hint/description updated.
+- **`clear_inertia_on_press` now works**: the engine worker polls physical
+  modifiers during motion and clears inertia only on a no-modifier→modifier
+  press edge when the setting is enabled (a modifier held at motion start,
+  e.g. Alt precision, keeps scrolling). Pure helper + tests.
+- **Tray→settings placement**: switching from the compact tray panel back to
+  the full settings window now re-centers in the tray's monitor work area
+  (`settings_position`), instead of keeping the tray's top-left and pushing
+  the larger window partly off-screen near a screen edge.
+- **Broadcast duplicate coalescing (F-01 residual)**: tray coalesces repeated
+  same-payload `WM_DISPLAYCHANGE`/`WM_WTSSESSION_CHANGE`/`WM_POWERBROADCAST`
+  events within 150 ms while still delivering distinct payloads (e.g.
+  `PBT_APMRESUMEAUTOMATIC` + `PBT_APMRESUMESUSPEND`).
+- **Probe test isolation**: the hook-host guard unit test skips with a note
+  when another SmoothScroll runtime already owns the hook host window.
+- **Licensing (OPS-24)**: new root `NOTICE` (native rewrite Copyright 2026
+  Mr-ZeLong and contributors; derivative of the original project by Nguyen
+  Quang Truong; FSL-1.1-Apache-2.0); root `LICENSE` text unchanged; README and
+  `THIRD-PARTY-NOTICES.md` reference it.
+- **Docs/privacy (OPS-15/OPS-19)**: all six README screenshots re-captured from
+  the current v2.1.1 build (footer unchanged, new UI/Engine V3 text); local
+  user/home paths in tracked docs and evidence are anonymized to
+  `<user>`/`$HOME` with an anonymization note in `windows-env.md` (git history
+  untouched; touched evidence logs normalized to LF).
+- **MSRV verified**: Rust 1.95.0 passes `cargo check --workspace --all-targets`
+  and a release build of `smoothscroll-app` (binary runs and reports
+  `SmoothScroll 2.1.1 (native Rust)`); the temporary 1.95 toolchain was
+  removed afterwards.
+
+### Tests (fourth pass)
+- core **124** + **174/174** oracle; platform **34** Windows / **9** host;
+  probe **5** (+1 ignored); app **170** both thread modes (+6: request claims ×2,
+  Win recorder, clear-inertia edge, settings placement ×2); fmt/check clean;
+  font coverage **1,499 / 0**; `gen-app-ico.py --check` / `setup --check` OK.
+- **unlocked-desktop full `platform_probe` 54/54** (`docs/evidence/
+  platform-probe.log`), `--pacer-only` **5/5** (`pacer-gate-probe.log`);
+  live GUI verification: six tabs/pages, reset/backup modals (backdrop blocks,
+  Cancel/Esc close), onboarding steps 1→2, tray panel 672×861, second-instance
+  forwarding, tray→settings centering, real `Ctrl+Alt+S` toggle, real
+  recorded `Shift+Win+F12` toggle, hotkey registration failure/backoff then
+  auto-recovery while the production instance held the key.
+- intermediate working-tree build **deployed to the installed path**
+  (`E:\SmoothScrollRust\smoothscroll-native.exe`; previous v2.1.1
+  `39a2fc45…` backed up as `.research/audit-20261224/installed-before-r4-39a2fc45.exe`):
+  **9,859,584 B**, SHA-256
+  `6d3a72f3980c77740539656cf694d364874fb3a6ff594b93d0cdd8a49f50bd3b`;
+  smoke-tested from the installed path (`--version`, About UI, hook/pacer/hotkey,
+  clean quit) with a scratch config; production config/HKCU Run untouched;
+  at that point `dist/` was still the old v2.1.1 artifact (`39a2fc45…3891c`,
+  9,649,664 B); it is superseded by the 2.1.2 release build below. R06
+  cross-session dual-instance remains intentionally not implemented.
+
+### Fixed (fifth pass: UI-14 completion + 2.1.2 release)
+- **UI-14 accessibility completion**:
+  - Every single-line `TextEdit` now has an explicit accessible name
+    (`widgets::text_input` → `Response::accessible_name`); the profile-name
+    field additionally uses `labelled_by` with its visible "Profile name"
+    label. Covered: profile name, backup export/import paths, game-mode
+    search, running-app search (Assign), app filter (Excluded), manual
+    process-name inputs (Assign/Excluded), vertical-to-horizontal app input.
+    Eight new localized `native.a11y_*` keys (en/zh; other locales keep the
+    existing English fallback).
+  - Every `ComboBox` (`widgets::select`) now sets an explicit accessible name
+    from its visible/localized label: reduce motion, display language,
+    Shift+wheel behaviour, wheel compatibility, easing curve, monitor profile
+    (`monitor_profiles.select_profile_aria`), profile-editor easing/shift/
+    output, Assign profile/monitor, tray app profile and V3 precision.
+  - Painted decorative visuals expose localized image descriptions + hover
+    text: easing curve preview (mode + tail-to-head ratio), A/B motion bars
+    (side, current value, playhead time, settle time) and the onboarding
+    try-it scroll preview; the three SmoothScroll logo images carry
+    `alt_text("SmoothScroll")`.
+  - Roving arrow-key focus for composite controls: sidebar tab list
+    (Up/Down wrapping, Home/End; selection follows focus), segmented radio
+    groups (Left/Right wrapping, Home/End) and V3 mode radio cards
+    (Left/Right wrapping, Home/End). Focused widgets set an egui
+    `EventFilter` focus lock so egui's spatial navigation does not fight the
+    roving handler; `roving_step` pure helper + tests. Live-verified on the
+    deployed build: Tab → 滚动, Down → 设备, Down → 高级, Up → 设备, Up → 滚动
+    with the focus ring following.
+- **Version 2.1.2**: workspace/app `2.1.1 → 2.1.2` (`Cargo.toml`,
+  `Cargo.lock`), `assets/windows/app.manifest` `2.1.2.0`, VERSIONINFO
+  `2.1.2` (`build.rs` test updated), About/footer/`--version`,
+  README/NATIVE_REWRITE/CHANGELOG/THIRD-PARTY-NOTICES; README release link
+  points at `v2.1.2`.
+- **Release build & deploy**: `scripts/build-windows.sh --bin
+  smoothscroll-app --locked` produced `dist/smoothscroll-native.exe`
+  **9,885,696 B**, SHA-256
+  `697ab4130e4211e123090135a0ceda822c3c2f3a858f22e26883a80020befe38`
+  (PE `2.1.2`, `--version` → `SmoothScroll 2.1.2 (native Rust)`), deployed
+  to `E:\SmoothScrollRust\smoothscroll-native.exe` (same hash). Backups:
+  `installed-before-r4-39a2fc45.exe` (v2.1.1 release),
+  `installed-before-2.1.2-6d3a72f3.exe` (round-4 working tree),
+  `installed-interim-2.1.2-e3c843aa.exe`, `dist-v2.1.1-backup.exe`. The
+  running production tray runtime was gracefully stopped via `quit-request`
+  (`shutdown complete`), the binary replaced, the installed build
+  smoke-tested with a scratch config, then restarted tray-only (`--minimized`)
+  on the default config; HKCU Run stayed
+  `"E:\SmoothScrollRust\smoothscroll-native.exe"`.
+- **Screenshots/evidence**: six README screenshots re-captured from the
+  2.1.2 build (footer `v2.1.2`); About 2.1.2 and roving-nav evidence saved
+  in `.research/audit-20261224/screenshots/`; probe evidence updated from a
+  2.1.2 full run.
+
+### Tests (fifth pass)
+- app **171/171** in both thread modes (+1 `roving_step`; new a11y
+  key/placeholder assertions in `new_ui_keys_resolve_in_en_and_zh`); core
+  **124** + **174/174** oracle; platform **34** Windows / **9** host; probe
+  **5** (+1 ignored); fmt/check clean; font coverage **1,499 / 0**;
+  `gen-app-ico.py --check` / `setup --check` OK; `git diff --check` clean.
+- full `platform_probe` **54/54** + `--pacer-only` **5/5** on the unlocked
+  desktop for 2.1.2 (`docs/evidence/platform-probe.log`,
+  `pacer-gate-probe.log`); deployed-build GUI smoke (About 2.1.2) and live
+  roving-nav keyboard test; all six README screenshots visually checked.
 
 ## [2.1.1] - 2026-12-24
 

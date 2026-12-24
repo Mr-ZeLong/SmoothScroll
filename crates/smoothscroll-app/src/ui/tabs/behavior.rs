@@ -64,6 +64,7 @@ impl SmoothApp {
                         ui,
                         &p,
                         "reduce_motion",
+                        &self.t("settings.reduce_motion.title"),
                         &settings.respect_reduce_motion,
                         &opts,
                         190.0,
@@ -130,12 +131,20 @@ impl SmoothApp {
                 ))
                 .corner_radius(8)
                 .min_size(Vec2::new(180.0, 32.0));
-                if ui.add_enabled(settings.enable_global_hotkey, btn).clicked() {
+                let record_resp = ui.add_enabled(settings.enable_global_hotkey, btn);
+                // Remember the button's screen rect so `logic` can cancel a
+                // recording when the pointer is pressed anywhere else.
+                self.hotkey_record_rect = Some(record_resp.rect);
+                if record_resp.clicked() {
                     self.hotkey_recording = !recording;
                     self.hotkey_note = None;
                 }
                 if recording {
-                    if w::secondary_button(ui, &p, self.t_ref("native.hotkey_clear"), true) {
+                    // While recording this button cancels the recording and
+                    // keeps the existing accelerator; only the idle link below
+                    // clears it. Using a distinct "Cancel" label avoids the
+                    // misleading "Clear" that previously did not clear.
+                    if w::secondary_button(ui, &p, self.t_ref("common.cancel"), true) {
                         self.hotkey_recording = false;
                         self.hotkey_note = None;
                     }
@@ -262,8 +271,9 @@ impl SmoothApp {
                         .map(|loc| (loc.to_string(), self.i18n.language_name(loc)))
                         .collect();
                     let cur = settings.language.clone();
+                    let aria = self.t("language.select_label");
                     if let Some(sel) =
-                        w::select(ui, &p, "language_select", &cur, &opts, 190.0, true)
+                        w::select(ui, &p, "language_select", &aria, &cur, &opts, 190.0, true)
                     {
                         self.patch(|s| s.language = sel.clone());
                         self.i18n.set_locale(&sel);
@@ -347,6 +357,7 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
+                &self.i18n,
                 self.t_ref("settings.quick_scroll_mult.title"),
                 self.t_ref("settings.quick_scroll_mult.desc"),
                 &mut qm,
@@ -363,6 +374,7 @@ impl SmoothApp {
             if w::slider_row(
                 ui,
                 &p,
+                &self.i18n,
                 self.t_ref("settings.precise_scroll_mult.title"),
                 self.t_ref("settings.precise_scroll_mult.desc"),
                 &mut pm,

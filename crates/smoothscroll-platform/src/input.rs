@@ -30,7 +30,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM};
+use windows::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM};
 use windows::Win32::UI::Input::{
     GetRawInputData, GetRawInputDeviceInfoW, GetRawInputDeviceList, RegisterRawInputDevices,
     HRAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICELIST, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE,
@@ -374,9 +374,10 @@ fn touchpad_identity(path: &str, info: Option<&RID_DEVICE_INFO>) -> TouchpadIden
 // Touchpad identity cache + matching
 // ---------------------------------------------------------------------------
 
-fn enumerate_touchpad_identities() -> Vec<TouchpadIdentity> {
+fn enumerate_touchpad_identities() -> Option<Vec<TouchpadIdentity>> {
+    let raw = enumerate_raw_devices()?;
     let mut out: Vec<TouchpadIdentity> = Vec::new();
-    for dev in enumerate_raw_devices() {
+    for dev in &raw {
         let Some(identity) = dev.touchpad.as_ref() else {
             continue;
         };
@@ -388,7 +389,7 @@ fn enumerate_touchpad_identities() -> Vec<TouchpadIdentity> {
         }
         out.push(identity.clone());
     }
-    out
+    Some(out)
 }
 
 fn touchpad_identities() -> Vec<TouchpadIdentity> {
@@ -398,7 +399,15 @@ fn touchpad_identities() -> Vec<TouchpadIdentity> {
             return list.clone();
         }
     }
-    let list = enumerate_touchpad_identities();
+    // A transient enumeration failure (device hotplug race, API error) must
+    // not replace a known-good snapshot with an empty one or bump the device
+    // generation: keep the existing cache (or retry on the next call).
+    let Some(list) = enumerate_touchpad_identities() else {
+        return lock(&TOUCHPAD_IDENTITIES)
+            .as_ref()
+            .cloned()
+            .unwrap_or_default();
+    };
     let mut guard = lock(&TOUCHPAD_IDENTITIES);
     if let Some(existing) = guard.as_ref() {
         // Another thread rebuilt the snapshot while we enumerated (e.g.
@@ -748,28 +757,49 @@ pub(crate) fn unregister_input() {
 // Device enumeration
 // ---------------------------------------------------------------------------
 
-/// All Raw Input devices (mouse + HID), with parsed metadata.
-fn enumerate_raw_devices() -> Vec<RawDevice> {
+/// All Raw Input devices (mouse + HID), with parsed metadata. `None` means the
+/// enumeration itself failed (callers must keep their previous snapshot rather
+/// than treating it as "no devices").
+fn enumerate_raw_devices() -> Option<Vec<RawDevice>> {
     let mut count = 0u32;
     // SAFETY: size query form (NULL list).
     let ret =
         unsafe { GetRawInputDeviceList(None, &mut count, size_of::<RAWINPUTDEVICELIST>() as u32) };
-    if ret == u32::MAX || count == 0 || count > 4096 {
-        return Vec::new();
+    if ret == u32::MAX || count > 4096 {
+        return None;
     }
-    let mut list = vec![RAWINPUTDEVICELIST::default(); count as usize];
-    // SAFETY: buffer is sized for `count` entries and `count` is in/out.
-    let ret = unsafe {
-        GetRawInputDeviceList(
-            Some(list.as_mut_ptr()),
-            &mut count,
-            size_of::<RAWINPUTDEVICELIST>() as u32,
-        )
-    };
-    if ret == u32::MAX {
-        return Vec::new();
+    if count == 0 {
+        return Some(Vec::new());
     }
-    let n = (ret as usize).min(list.len());
+    // A device added between the size query and the list call makes the second
+    // call fail with ERROR_INSUFFICIENT_BUFFER and the actual count; retry with
+    // the updated capacity instead of dropping the whole list.
+    let mut list;
+    let n;
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        list = vec![RAWINPUTDEVICELIST::default(); count as usize];
+        let capacity = count;
+        // SAFETY: buffer is sized for `count` entries and `count` is in/out.
+        let ret = unsafe {
+            GetRawInputDeviceList(
+                Some(list.as_mut_ptr()),
+                &mut count,
+                size_of::<RAWINPUTDEVICELIST>() as u32,
+            )
+        };
+        if ret != u32::MAX {
+            n = (ret as usize).min(list.len());
+            break;
+        }
+        // SAFETY: GetLastError immediately after the failing call.
+        let err = unsafe { GetLastError() };
+        if err == ERROR_INSUFFICIENT_BUFFER && count > capacity && count <= 4096 && attempts < 4 {
+            continue;
+        }
+        return None;
+    }
 
     let mut devices = Vec::new();
     for entry in &list[..n] {
@@ -801,7 +831,7 @@ fn enumerate_raw_devices() -> Vec<RawDevice> {
             mouse_id,
         });
     }
-    devices
+    Some(devices)
 }
 
 /// Scroll-capable input devices: precision touchpads (HID digitizer usage
@@ -810,7 +840,12 @@ fn enumerate_raw_devices() -> Vec<RawDevice> {
 /// Deduped by id; a touchpad's companion mouse collection is folded into the
 /// touchpad entry (its events report the touchpad key + touchpad flag).
 pub fn list_input_devices() -> Vec<InputDevice> {
-    let raw = enumerate_raw_devices();
+    let Some(raw) = enumerate_raw_devices() else {
+        // Enumeration failed (hotplug race / API error): return an empty list
+        // for this refresh but keep the touchpad identity cache untouched so
+        // wheel classification is not degraded to "unknown".
+        return Vec::new();
+    };
 
     // Seed/replace the shared touchpad identity cache from this snapshot so
     // matching below (and later WM_INPUT classification) sees current devices.

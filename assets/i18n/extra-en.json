@@ -1,4 +1,9 @@
 {
+  "settings": {
+    "shift_wheel_conversion": {
+      "keep_vertical": "Keep Shift + Wheel vertical (default)"
+    }
+  },
   "native": {
     "badge": "Native Rust · Single exe",
     "subtitle": "Native Rust for Windows",
@@ -92,7 +97,7 @@
     "hotkey_click": "Click to record",
     "hotkey_clear": "Clear",
     "hotkey_none": "Disabled",
-    "hotkey_desc": "Click and press a combination like Ctrl+Alt+S. Press Esc to cancel.",
+    "hotkey_desc": "Click and press a combination like Ctrl+Alt+S or Shift+Win+F12. Press Esc to cancel.",
     "hotkey_saved": "Hotkey saved",
     "hotkey_failed": "Failed to register hotkey: {{error}}",
     "enable_hotkey": "Global hotkey",
@@ -114,8 +119,28 @@
     "last_error": "Last error",
     "os_reduce_motion_on": "OS Reduce Motion: ON",
     "os_reduce_motion_off": "OS Reduce Motion: OFF",
-    "read_only_note": "This window is a live preview; changes save automatically.",
+    "reduce_motion": "Reduce Motion",
+    "read_only_note": "Changes save automatically.",
+    "preview_note": "Preview mode: changes are not saved.",
     "show_tray_state": "Show ON/OFF state on the tray icon",
-    "hotkey_note_modifier": "Include Ctrl, Alt, Shift or Win — or use a function key (F1–F24)."
+    "hotkey_note_modifier": "Include Ctrl, Alt, Shift or Win — or use a function key (F1–F24).",
+    "hotkey_status_ok": "OK",
+    "hotkey_status_off": "OFF",
+    "hook": "Mouse hook",
+    "hook_unknown": "Mouse hook status unknown",
+    "pacing": "Pacing",
+    "autostart_default_only": "autostart is only managed for the default config directory",
+    "settings_lock_busy": "settings lock is busy; try again",
+    "export_live_target": "Refusing to overwrite a live config or state file; choose a backup path.",
+    "import_hint": "Path to backup file…",
+    "a11y_search_games": "Search games",
+    "a11y_search_running": "Search running apps",
+    "a11y_filter_apps": "Filter apps",
+    "a11y_export_path": "Export file path",
+    "a11y_import_path": "Backup file path",
+    "a11y_curve_preview": "Easing curve preview: {{mode}}, tail-to-head ratio {{tail}}.",
+    "a11y_ab_bar": "{{side}} motion preview: {{value}} px at {{t}} ms, settles at {{settle}} ms.",
+    "a11y_try_preview": "Scroll preview: sample lines move as you scroll with the mouse wheel.",
+    "footer": "SmoothScroll {{version}} · native Rust · Windows"
   }
 }

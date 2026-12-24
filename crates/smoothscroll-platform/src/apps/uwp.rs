@@ -40,20 +40,24 @@ struct CoreSearch {
 }
 
 unsafe extern "system" fn enum_child_core_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    // SAFETY: `lparam` is the `&mut CoreSearch` passed by `find_core_window`,
-    // which outlives the EnumChildWindows call.
-    let search = unsafe { &mut *(lparam.0 as *mut CoreSearch) };
-    if search.found.is_some() {
-        return BOOL(0);
-    }
-    if class_name(hwnd).eq_ignore_ascii_case("Windows.UI.Core.CoreWindow") {
-        let pid = window_pid(hwnd);
-        if pid != 0 && pid != search.root_pid {
-            search.found = Some((hwnd, pid));
+    // A panic inside the callback body must never unwind across the FFI
+    // boundary; treat it as "skip this child and keep enumerating".
+    crate::util::guard_ffi(BOOL(1), || unsafe {
+        // SAFETY: `lparam` is the `&mut CoreSearch` passed by `find_core_window`,
+        // which outlives the EnumChildWindows call.
+        let search = &mut *(lparam.0 as *mut CoreSearch);
+        if search.found.is_some() {
             return BOOL(0);
         }
-    }
-    BOOL(1)
+        if class_name(hwnd).eq_ignore_ascii_case("Windows.UI.Core.CoreWindow") {
+            let pid = window_pid(hwnd);
+            if pid != 0 && pid != search.root_pid {
+                search.found = Some((hwnd, pid));
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    })
 }
 
 /// For an `ApplicationFrameHost.exe` frame window, find the hosted app's
@@ -104,37 +108,39 @@ fn rect_intersection_area(a: &RECT, b: &RECT) -> i64 {
 }
 
 unsafe extern "system" fn enum_top_core_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    // SAFETY: `lparam` is the `&mut TopCoreSearch` passed by `find_uwp_core_window`.
-    let search = unsafe { &mut *(lparam.0 as *mut TopCoreSearch) };
-    // SAFETY: plain window queries on handles supplied by EnumWindows.
-    unsafe {
+    // A panic inside the callback body must never unwind across the FFI
+    // boundary; treat it as "skip this window and keep enumerating".
+    crate::util::guard_ffi(BOOL(1), || unsafe {
+        // SAFETY: `lparam` is the `&mut TopCoreSearch` passed by `find_uwp_core_window`.
+        let search = &mut *(lparam.0 as *mut TopCoreSearch);
+        // SAFETY: plain window queries on handles supplied by EnumWindows.
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
-    }
-    if !class_name(hwnd).eq_ignore_ascii_case("Windows.UI.Core.CoreWindow") {
-        return BOOL(1);
-    }
-    let pid = window_pid(hwnd);
-    if pid == 0 || pid == search.root_pid {
-        return BOOL(1);
-    }
-    let wtitle = window_title(hwnd);
-    if wtitle.trim().is_empty() || !wtitle.trim().eq_ignore_ascii_case(search.title.trim()) {
-        return BOOL(1);
-    }
-    let mut rect = RECT::default();
-    // SAFETY: valid window handle and sized RECT out-parameter.
-    let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
-    let root_area = rect_area(&search.root_rect).max(1);
-    let overlap = rect_intersection_area(&rect, &search.root_rect);
-    // Title match is required (safe against shell frames with odd rects); the
-    // overlap ratio only picks the best among same-titled windows.
-    let score = overlap * 1000 / root_area;
-    if search.best.map(|(s, _, _)| score > s).unwrap_or(true) {
-        search.best = Some((score, hwnd, pid));
-    }
-    BOOL(1)
+        if !class_name(hwnd).eq_ignore_ascii_case("Windows.UI.Core.CoreWindow") {
+            return BOOL(1);
+        }
+        let pid = window_pid(hwnd);
+        if pid == 0 || pid == search.root_pid {
+            return BOOL(1);
+        }
+        let wtitle = window_title(hwnd);
+        if wtitle.trim().is_empty() || !wtitle.trim().eq_ignore_ascii_case(search.title.trim()) {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        // SAFETY: valid window handle and sized RECT out-parameter.
+        let _ = GetWindowRect(hwnd, &mut rect);
+        let root_area = rect_area(&search.root_rect).max(1);
+        let overlap = rect_intersection_area(&rect, &search.root_rect);
+        // Title match is required (safe against shell frames with odd rects); the
+        // overlap ratio only picks the best among same-titled windows.
+        let score = overlap * 1000 / root_area;
+        if search.best.map(|(s, _, _)| score > s).unwrap_or(true) {
+            search.best = Some((score, hwnd, pid));
+        }
+        BOOL(1)
+    })
 }
 
 /// Resolve a frame-host window to the hosted app's CoreWindow: child first

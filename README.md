@@ -20,7 +20,8 @@ portable `.exe` with zero telemetry.
   Settings and the tray panel run in an on-demand `egui` child process that
   exits when closed.
 - **Complete UI** — seven settings tabs, onboarding, tray panel, 14 languages
-  (bundled CJK/Devanagari/symbol fonts), backup/restore.
+  (including the Engine V3 page; bundled CJK/Devanagari/symbol fonts),
+  backup/restore, modal dialogs, keyboard/AccessKit-labelled controls.
 - **Portable & compatible** — one exe using only stock Windows DLLs; config in
   `%APPDATA%\SmoothScroll\SmoothScroll\config` (auto-migrates old settings);
   autostart via `HKCU\...\Run`; optional `scripts/uninstall.ps1`.
@@ -35,10 +36,13 @@ portable `.exe` with zero telemetry.
 |---|---|---|
 | ![Tray](docs/screenshots/tray-panel-zh.png) | ![A/B](docs/screenshots/ab-compare-zh.png) | ![Onboarding](docs/screenshots/onboarding-en.png) |
 
+*Screenshots were captured from the current v2.1.2 build on a
+native Windows 11 desktop (Chinese UI; onboarding shown in English).*
+
 ## Install
 
 Download the single portable `smoothscroll-native.exe` from
-[GitHub Releases](https://github.com/Mr-ZeLong/SmoothScroll/releases/tag/v2.1.1).
+[GitHub Releases](https://github.com/Mr-ZeLong/SmoothScroll/releases/tag/v2.1.2).
 Windows 10/11 x64 only; download and run it with standard user rights.
 
 1. Run the exe — it starts in the tray. Open settings/tray panel from the tray
@@ -48,14 +52,25 @@ Windows 10/11 x64 only; download and run it with standard user rights.
    With the default config, `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SmoothScroll`
    is reconciled to the current exe path.
 3. Upgrade: exit from the tray and replace the exe.
-   Uninstall: `pwsh -NoProfile -File scripts\uninstall.ps1 -WhatIf`, then run
-   without `-WhatIf` (optional `-RemoveBinary`, `-KeepConfig`, `-KeepAutostart`).
+   Uninstall (built-in Windows PowerShell 5.1 or PowerShell 7): run
+   `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\uninstall.ps1 -WhatIf`
+   (or `pwsh ...` with the same arguments), then run it without `-WhatIf`
+   (it asks for confirmation; add `-Confirm:$false` when non-interactive).
+   Optional: `-RemoveBinary`, `-KeepConfig`, `-KeepAutostart`.
+   `-RemoveBinary` only deletes `smoothscroll-native.exe` / `smoothscroll-app.exe`
+   (pass `-ForceRemoveBinary` for any other file name); the config backup is
+   verified by file list + size + SHA-256 before the config or Run value is
+   removed, and system/user-profile directories are refused.
 
 The exe is not code-signed, so SmartScreen may show "Windows protected your PC":
 choose **More info → Run anyway** after checking the SHA-256 in the release notes.
 
-Useful flags: `--config-dir <dir>`, `--minimized`, `--show-settings`,
-`--tray-panel`, `--version`.
+Useful flags: `--help`, `--config-dir <dir>`, `--minimized`, `--show-settings`,
+`--tray-panel`, `--tab <id>`, `--scroll <px>`, `--topmost`, `--version`.
+A second launch while SmoothScroll is already running forwards `--tab`,
+`--tray-panel`, `--scroll`, `--topmost` and `--no-auto-close` to the running
+instance / open settings window. Unknown flags and missing option values exit
+with code 2 instead of silently falling back to defaults.
 
 ## Build & test
 
@@ -66,16 +81,27 @@ Cross-built from WSL2 (Ubuntu) with the bundled toolchain — see
 source scripts/windows-env.sh
 scripts/build-windows.sh   # -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (SHA-256 printed)
 
-env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked   # 98 tests + 174 oracle vectors
-cargo test -p smoothscroll-platform --lib --locked                  # 24 tests
-cargo test -p smoothscroll-app --locked                             # 111 tests
+env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked   # 124 tests + 174 oracle vectors
+cargo test -p smoothscroll-platform --lib --locked                  # 34 tests (9 host-pure too)
+cargo test -p smoothscroll-probe --locked                           # 5 probe tests (+1 ignored live helper)
+cargo test -p smoothscroll-app --locked                             # 171 tests
+python3 scripts/check-font-coverage.py                              # 1,499 codepoints / 0 missing
+python3 scripts/gen-app-ico.py --check                              # app.ico matches RGBA assets
 cargo build --release -p smoothscroll-probe                         # platform_probe: 54 self-checks
 ```
 
 Builds and releases are produced locally. The tree is `cargo fmt`-clean and
-`smoothscroll-core` passes `clippy -D warnings`. MSRV is 1.95 (eframe/egui
-0.38.1); the bundled toolchain is pinned to 1.100.1. Rebuilds are reproducible
-(identical hashes).
+`smoothscroll-core` passes `clippy -D warnings`. MSRV is 1.95 (declared floor
+from eframe/egui 0.38.1). It is verified: with rustc/cargo 1.95.0,
+`cargo check --workspace --all-targets --target x86_64-pc-windows-gnu` and a
+release build of `smoothscroll-app` both succeed (the 1.95 binary reports
+`SmoothScroll 2.1.2 (native Rust)`); regular builds use the pinned 1.100.1
+toolchain. The bootstrap pins rustup-init
+1.29.4 and the six MinGW `.deb` SHA-256s in `scripts/toolchain.lock`; changed
+upstream artefacts fail loudly instead of silently installing different
+binaries. Rebuilds are reproducible (identical hashes). `scripts/clean-scratch.sh`
+(dry-run by default; `--yes` to delete) cleans disposable local `.research/`
+scratch before archiving/sharing the workspace.
 
 ## Documentation
 
@@ -83,16 +109,28 @@ Builds and releases are produced locally. The tree is `cargo fmt`-clean and
   coverage, verification results, known limitations.
 - [docs/research/audit-2026-12-19.md](docs/research/audit-2026-12-19.md) —
   hazard audit, fixes, and remaining known risks.
+- [docs/research/audit-2026-12-24.md](docs/research/audit-2026-12-24.md) —
+  second full scan (post-v2.1.1) plus the follow-up hardening rounds: findings,
+  working-tree fixes and remaining known risks.
 - [docs/research/engine-v3.md](docs/research/engine-v3.md) and
   [research/engine/](research/engine/) — Engine V3 formulas, WASM oracle and
   golden vectors.
 - [docs/research/xiaomi-feel.md](docs/research/xiaomi-feel.md) — why the
   default feel is `144 px / 260 ms / Physics / Fine / accel 4`.
 - [docs/evidence/platform-probe.log](docs/evidence/platform-probe.log) —
-  platform self-test output (54/54).
+  platform self-test output (54/54 full run on an unlocked desktop) and
+  [pacer-gate-probe.log](docs/evidence/pacer-gate-probe.log) (`--pacer-only`
+  5/5, live-safe).
 
 ## License
 
-FSL-1.1-Apache-2.0 (see [LICENSE](LICENSE)); bundled Noto Sans SC, Noto Sans
-Devanagari, Noto Sans Math and Noto Emoji subsets are SIL OFL 1.1 (see
-`assets/fonts/LICENSE-*.txt`).
+FSL-1.1-Apache-2.0 (see [LICENSE](LICENSE)); this repository's native Rust
+rewrite is Copyright 2026 Mr-ZeLong and contributors, derived from the
+original SmoothScroll by Nguyen Quang Truong — see [NOTICE](NOTICE) and
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). Bundled Noto Sans SC, Noto
+Sans Devanagari, Noto Sans Math and Noto Emoji subsets are SIL OFL 1.1 (see
+`assets/fonts/LICENSE-*.txt`). The executable also embeds egui's default fonts
+— Ubuntu-Light (Ubuntu Font Licence 1.0), Hack (MIT + Bitstream Vera) and
+egui-icons (MIT) — and links egui/eframe/winit (MIT OR Apache-2.0; winit
+Apache-2.0); see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for
+attributions and full licence texts.

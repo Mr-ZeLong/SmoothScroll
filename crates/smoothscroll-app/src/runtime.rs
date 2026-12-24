@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{self, AppPaths, SettingsSaveOutcome};
 use crate::engine_worker::{spawn_engine_worker, EngineMsg};
-use crate::shared::{RuntimeFile, Shared};
+use crate::shared::{RuntimeFile, SecondInstanceRequest, Shared, UiLaunchOptions};
 
 mod health;
 mod hook;
@@ -48,6 +48,8 @@ pub struct Args {
     pub topmost: bool,
     pub no_auto_close: bool,
     pub version: bool,
+    /// Print CLI usage and exit without touching the config dir.
+    pub help: bool,
     pub minimized: bool,
     /// Open a specific settings tab (used by screenshot tests).
     pub tab: Option<String>,
@@ -58,6 +60,10 @@ pub struct Args {
     /// Internal: runtime PID passed to the UI child so it can exit if the
     /// runtime is hard-killed instead of leaving an orphan settings window.
     pub parent_pid: Option<u32>,
+    /// Internal: file name of the runtime's parent-liveness lock sentinel
+    /// (`runtime-parent-<cookie>.lock`) when the runtime holds it; the UI child
+    /// watchdog uses the lock instead of the reused-PID-prone PID check.
+    pub parent_lock: Option<String>,
     pub cursor: (i32, i32),
     pub work: (i32, i32, i32, i32),
     pub dpi: u32,
@@ -107,8 +113,44 @@ const UI_LOOP_MAX_WAIT_MS: u32 = 300;
 const IDLE_LOOP_MAX_WAIT_MS: u32 = 1000;
 const MIN_LOOP_WAIT_MS: u32 = 1;
 const MAX_LOOP_WAIT_MS: u32 = 1000;
+/// Cooldown between tray-icon (re)install attempts when `NIM_ADD` failed
+/// (e.g. Explorer/taskbar not ready yet at logon).
+const TRAY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// Cooldown between pacer restart attempts when the pacer thread failed to
+/// start (or is no longer running), checked on the health tick.
+const PACER_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// Failed hotkey registration retry backoff: 5 s, 10 s, 20 s, 40 s, capped at
+/// 60 s; retried on the health tick (and immediately on any settings reload).
+const HOTKEY_RETRY_MIN: Duration = Duration::from_secs(5);
+const HOTKEY_RETRY_MAX: Duration = Duration::from_secs(60);
+/// Orphan atomic-write temp files (`.*.tmp-*`) and unheld parent-liveness lock
+/// sentinels older than this are swept from the config dir at runtime startup.
+const STALE_TMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// A second-launch request (`second-instance.json`) older than this is stale
+/// (its runtime quit/crashed before consuming it) and is discarded rather than
+/// opening the UI on a later startup. Fresh requests are consumed on the next
+/// main-loop iteration (≤1 s), so 10 s leaves ample margin without letting a
+/// leftover file from a previous session pop the window unexpectedly.
+const SECOND_INSTANCE_REQUEST_MAX_AGE: Duration = Duration::from_secs(10);
+/// Timeout for acquiring the runtime's parent-liveness lock sentinel.
+const PARENT_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub fn run(args: Args) -> i32 {
+    // An explicit but empty `--config-dir` (or a trailing `--config-dir` with
+    // no value) must not silently fall back to the production config dir,
+    // which would also re-enable autostart reconciliation.
+    if empty_config_dir_requested(&args) {
+        eprintln!("SmoothScroll: --config-dir requires a non-empty path");
+        return 2;
+    }
+    if let Some(dir) = args.config_dir.as_deref() {
+        if config::is_drive_relative_config_dir(dir) {
+            eprintln!(
+                "SmoothScroll: --config-dir must be an absolute path, not drive-relative: {dir}"
+            );
+            return 2;
+        }
+    }
     if args.ui_child {
         return run_ui_child(args);
     }
@@ -117,18 +159,37 @@ pub fn run(args: Args) -> i32 {
     }
     let paths = AppPaths::resolve(args.config_dir.as_deref());
     if let Err(err) = paths.ensure_dirs() {
-        eprintln!("SmoothScroll: cannot create config directory: {err}");
+        // In a windowless release build eprintln goes nowhere: also append the
+        // failure to `%TEMP%\SmoothScroll-startup-error.log` (std only) so an
+        // unusable config dir (`--config-dir` pointing at a file, unwritable
+        // `%APPDATA%`, read-only media, permissions) is diagnosable.
+        config::report_startup_error(&paths, &format!("cannot create config directory: {err}"));
         return 1;
     }
-
+    // Sweep orphan atomic-write temp files (and unheld parent-lock sentinels)
+    // left by a crash/kill in our own config dir.
+    let swept = config::sweep_stale_runtime_files(
+        &paths.config_dir,
+        std::time::SystemTime::now(),
+        STALE_TMP_MAX_AGE,
+    );
+    if !swept.is_empty() {
+        paths.log(&format!(
+            "config: swept {} stale runtime file(s)",
+            swept.len()
+        ));
+    }
     // Single instance: a second normal launch asks the running tray runtime
     // to open settings, then exits. UI children use `--ui-child` and bypass
-    // this mutex.
+    // this mutex. The default config dir keeps the historical mutex name; a
+    // custom `--config-dir` (scratch/portable run) gets its own mutex keyed by
+    // the config dir, so it can run alongside the installed app and activate
+    // its own tray host instead of silently exiting.
     let _instance = if !args.no_single_instance {
-        match platform::acquire_single_instance("SmoothScrollNative") {
+        match platform::acquire_single_instance(&single_instance_name(&paths.config_dir)) {
             Some(instance) => Some(instance),
             None => {
-                signal_existing_runtime(&paths);
+                signal_existing_runtime(&paths, &args);
                 return 0;
             }
         }
@@ -144,11 +205,50 @@ pub fn run(args: Args) -> i32 {
         Ok(()) => {}
         Err(err) => paths.log(&format!("runtime cookie: write failed: {err}")),
     }
+    // Parent-liveness lock held for the whole runtime lifetime: the UI child's
+    // watchdog detects a hard-killed runtime by acquiring this sentinel instead
+    // of trusting a (reusable) PID. Only the file name is passed to the child.
+    let parent_lock_name = config::parent_runtime_lock_name(runtime_cookie);
+    let parent_lock = match platform::acquire_file_lock(
+        &paths.config_dir.join(&parent_lock_name),
+        PARENT_LOCK_ACQUIRE_TIMEOUT,
+    ) {
+        Some(lock) => Some(lock),
+        None => {
+            // `acquire_file_lock` may have created the sentinel before its
+            // lock attempt failed: remove our per-launch file so a failed
+            // lock does not leave a stray `runtime-parent-*.lock` behind.
+            let _ = std::fs::remove_file(paths.config_dir.join(&parent_lock_name));
+            paths.log(
+                "parent liveness lock unavailable; UI child watchdog falls back to the PID check",
+            );
+            None
+        }
+    };
+    let parent_lock_file = parent_lock.as_ref().map(|_| parent_lock_name);
     // A snapshot/request left by a previous session is stale; the runtime
     // rewrites ui-runtime only while a UI child is alive and ui-request only
     // when forwarding to a live child.
     let _ = std::fs::remove_file(paths.config_dir.join("ui-runtime.json"));
     let _ = std::fs::remove_file(paths.config_dir.join("ui-request.json"));
+    // One-shot UI fallback quit marker: a stale file from a previous session
+    // must never quit the new runtime.
+    let _ = std::fs::remove_file(paths.config_dir.join("quit-request"));
+    // Leftover claimed-request copies from a crashed child/runtime: one-shot
+    // request files are atomically renamed to a processing name while read.
+    if let Ok(entries) = std::fs::read_dir(&paths.config_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with("ui-request.json.processing-")
+                || name.starts_with("second-instance.json.processing-")
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 
     let (shared, loaded) = load_shared(&paths, &args);
     paths.log(&format!(
@@ -176,16 +276,24 @@ pub fn run(args: Args) -> i32 {
         let want_autostart = loaded.settings.start_with_os;
         let targets_self = platform::autostart_enabled();
         let has_entry = platform::autostart_entry().is_some();
-        if want_autostart && !targets_self {
-            match platform::set_autostart(true) {
+        match autostart_action(
+            loaded.write_lock.is_some(),
+            want_autostart,
+            targets_self,
+            has_entry,
+        ) {
+            AutostartAction::SkipWriteLocked => paths.log(
+                "autostart: skipped HKCU Run reconciliation (settings write-locked or unreadable)",
+            ),
+            AutostartAction::Enable => match platform::set_autostart(true) {
                 Ok(()) => paths.log("autostart: enabled HKCU Run -> current exe"),
                 Err(err) => paths.log(&format!("autostart: enable failed: {err}")),
-            }
-        } else if !want_autostart && has_entry {
-            match platform::set_autostart(false) {
+            },
+            AutostartAction::Disable => match platform::set_autostart(false) {
                 Ok(()) => paths.log("autostart: removed stale HKCU Run entry"),
                 Err(err) => paths.log(&format!("autostart: disable failed: {err}")),
-            }
+            },
+            AutostartAction::Noop => {}
         }
     }
 
@@ -196,7 +304,7 @@ pub fn run(args: Args) -> i32 {
     // the on-demand UI is a separate process with the same exe name, so its PID
     // must be treated as "own window" just like the runtime's own PID.
     let ui_child_pid = Arc::new(AtomicU32::new(0));
-    let settings_mtime = file_mtime_opt(&paths.settings);
+    let settings_sig = config::file_signature(&paths.settings);
 
     let mut runtime = Runtime {
         args: args.clone(),
@@ -218,6 +326,8 @@ pub fn run(args: Args) -> i32 {
         hotkey: None,
         hotkey_rx: None,
         cookie: runtime_cookie,
+        parent_lock,
+        parent_lock_file,
         ui_child: None,
         ui_child_pid,
         dirty: false,
@@ -225,7 +335,10 @@ pub fn run(args: Args) -> i32 {
         save_failures: 0,
         dirty_since: None,
         hotkey_applied: None,
+        hotkey_retry_at: None,
+        hotkey_failures: 0,
         pacer_refresh_hz: 0,
+        pacer_last_retry: Instant::now(),
         last_health_check: Instant::now(),
         last_hook_event_count: platform::hook_event_count(),
         last_cursor_pos: platform::cursor_position(),
@@ -233,6 +346,7 @@ pub fn run(args: Args) -> i32 {
             platform::raw_mouse_activity_count(),
             platform::hook_event_count(),
         ),
+        hook_liveness_paused_prev: false,
         last_slow_hook_count: platform::hook_slow_callback_count(),
         last_hook_max_callback_ms: platform::hook_max_callback_ms(),
         hook_stall_checks: 0,
@@ -246,7 +360,8 @@ pub fn run(args: Args) -> i32 {
         foreground_locked: false,
         foreground_elevated: false,
         foreground_app: None,
-        settings_mtime,
+        settings_sig,
+        tray_last_retry: Instant::now(),
         last_file_poll: Instant::now(),
         last_runtime_write: Instant::now() - Duration::from_secs(10),
         last_runtime_file: None,
@@ -257,9 +372,19 @@ pub fn run(args: Args) -> i32 {
 }
 
 fn load_shared(paths: &AppPaths, args: &Args) -> (Arc<Shared>, config::LoadedSettings) {
-    let loaded = config::load_settings(&paths.settings, paths);
-    if !args.ui_only && !args.ui_child && config::drop_legacy_persisted_keys(paths, &loaded) {
-        paths.log("config: dropped legacy touchpad_acceleration_factor key and stats files");
+    // `--ui-only` is a read-only preview: never persist migration or corrupt
+    // backups into the config dir it is inspecting.
+    let read_only = args.ui_only && !args.ui_child;
+    let loaded = if read_only {
+        config::load_settings_read_only(&paths.settings, paths)
+    } else {
+        config::load_settings(&paths.settings, paths)
+    };
+    if !args.ui_only && !args.ui_child {
+        let cleanup = config::drop_legacy_persisted_keys(paths, &loaded);
+        if cleanup.changed() {
+            paths.log(&format!("config: {}", cleanup.summary()));
+        }
     }
     let shared = Shared::new(
         loaded.settings.clone(),
@@ -282,10 +407,6 @@ fn load_shared(paths: &AppPaths, args: &Args) -> (Arc<Shared>, config::LoadedSet
         }
     }
     (shared, loaded)
-}
-
-fn file_mtime_opt(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
 struct Runtime {
@@ -318,6 +439,13 @@ struct Runtime {
     /// Cookie passed to the tray host; second instances / UI quit messages must
     /// carry the same value (read from `runtime-cookie`).
     cookie: u64,
+    /// Exclusive parent-liveness lock sentinel held while this runtime runs
+    /// (dropped/released in `cleanup`). The UI child watchdog watches the same
+    /// file so PID reuse cannot keep an orphaned child alive.
+    parent_lock: Option<platform::FileLock>,
+    /// File name of the lock sentinel (`runtime-parent-<cookie>.lock`) passed
+    /// to UI children as `--parent-lock`; `None` when the lock is unavailable.
+    parent_lock_file: Option<String>,
     ui_child: Option<std::process::Child>,
     /// PID of the live UI child (0 when none). Shared with the hook callback
     /// and foreground poll so the child's windows count as own windows.
@@ -331,7 +459,14 @@ struct Runtime {
     /// Last `(enable_global_hotkey, hotkey_accelerator)` applied to the hotkey
     /// service, so unrelated settings reloads do not re-register it.
     hotkey_applied: Option<(bool, String)>,
+    /// Next health-tick retry for a failed hotkey registration (`None` when
+    /// the desired hotkey is applied or no retry is scheduled).
+    hotkey_retry_at: Option<Instant>,
+    /// Consecutive failed hotkey registration attempts (drives retry backoff).
+    hotkey_failures: u32,
     pacer_refresh_hz: u32,
+    /// Last pacer start/retry attempt (cooldown for health-tick retries).
+    pacer_last_retry: Instant,
     last_health_check: Instant,
     last_hook_event_count: u64,
     last_cursor_pos: (i32, i32),
@@ -340,6 +475,10 @@ struct Runtime {
     /// synthetic wheel/move probe is injected, so apps and the Windows idle
     /// timer are never touched while idle).
     raw_hook_liveness: health::RawHookTracker,
+    /// True when the previous health tick skipped liveness checks (elevated or
+    /// unresolved foreground). The first unblocked tick only re-baselines the
+    /// tracker instead of treating boundary raw input as a dead hook.
+    hook_liveness_paused_prev: bool,
     last_slow_hook_count: u64,
     last_hook_max_callback_ms: u32,
     hook_stall_checks: u8,
@@ -359,7 +498,12 @@ struct Runtime {
     /// Input and the cursor still move, so hook-health checks pause.
     foreground_elevated: bool,
     foreground_app: Option<AppTarget>,
-    settings_mtime: Option<SystemTime>,
+    /// Content signature (FNV-1a) of the settings file last loaded/applied.
+    /// Content-based rather than mtime-based so coarse-timestamp filesystems
+    /// and same-tick rewrites are still detected (see `config::file_signature`).
+    settings_sig: Option<u64>,
+    /// Last attempt to install the tray icon (startup and retry cooldown).
+    tray_last_retry: Instant,
     last_file_poll: Instant,
     last_runtime_write: Instant,
     last_runtime_file: Option<RuntimeFile>,
@@ -375,6 +519,7 @@ impl Runtime {
         // named event for its save/reset/quit signals.
         let main_wake = platform::WakeEvent::open_or_create(&config::main_wake_event_name(
             &self.paths.config_dir,
+            self.cookie,
         ));
         match &main_wake {
             Some(event) => {
@@ -390,6 +535,7 @@ impl Runtime {
         }
         let ui_wake = platform::WakeEvent::open_or_create(&config::ui_wake_event_name(
             &self.paths.config_dir,
+            self.cookie,
         ));
         if ui_wake.is_none() {
             self.paths
@@ -429,7 +575,18 @@ impl Runtime {
         self.apply_hotkey(&settings);
 
         // --- tray icon -----------------------------------------------------
-        let tooltip = tray_tooltip(&settings);
+        // A failure here (taskbar not ready at logon, shell restart) is
+        // retried from the health tick instead of leaving a tray-less runtime
+        // that cannot be reached by a second launch.
+        self.tray_last_retry = Instant::now();
+        let _ = self.try_spawn_tray();
+    }
+
+    /// Install the tray icon for the current cookie/instance with the current
+    /// tooltip. Returns true when the icon was added; on failure the caller
+    /// retries after [`TRAY_RETRY_INTERVAL`].
+    fn try_spawn_tray(&mut self) -> bool {
+        let tooltip = tray_tooltip(&self.shared.settings());
         let icon: &'static [u8] = include_bytes!("../../../assets/icons/icon-32.rgba");
         let instance = config::tray_instance_key(&self.paths.config_dir);
         match platform::spawn_tray_with_cookie_and_instance(
@@ -442,9 +599,11 @@ impl Runtime {
             Ok((tray, tray_rx)) => {
                 self.tray = Some(tray);
                 self.tray_rx = Some(tray_rx);
+                true
             }
             Err(err) => {
                 self.paths.log(&format!("tray icon failed: {err}"));
+                false
             }
         }
     }
@@ -480,6 +639,19 @@ impl Runtime {
             self.ui_child_pid.store(0, Ordering::Release);
             self.paths.log("ui child terminated");
         }
+        // A pending second-launch request targets this runtime, which is
+        // shutting down: clear it so the next startup does not open a window
+        // for it (a request written concurrently with shutdown is bounded by
+        // the poll's stale-age check).
+        let _ = std::fs::remove_file(&self.paths.second_instance_request);
+        // Release the parent-liveness lock only after the UI child is gone, so
+        // a child being killed can never observe the lock free and race us.
+        if let Some(lock) = self.parent_lock.take() {
+            drop(lock);
+        }
+        if let Some(file) = self.parent_lock_file.take() {
+            let _ = std::fs::remove_file(self.paths.config_dir.join(file));
+        }
         self.clear_runtime_snapshot();
         // Flush a pending runtime-owned `enabled` toggle by merging it onto the
         // latest disk settings (UI edits are never overwritten by the runtime).
@@ -509,21 +681,130 @@ impl Runtime {
 
 fn tray_tooltip(settings: &smoothscroll_core::settings::AppSettings) -> String {
     if settings.show_tray_icon_state {
-        if settings.enabled {
-            "SmoothScroll · ON".to_owned()
+        // Localized state text (`tray.status_on`/`tray.status_off`), e.g.
+        // "SmoothScroll · ON" in English, "SmoothScroll · 开" in Chinese; the
+        // product name stays untranslated and `"SmoothScroll"` remains the
+        // plain fallback when the state suffix is disabled.
+        let i18n = crate::i18n::I18n::new(&settings.language);
+        let state = if settings.enabled {
+            i18n.t_ref("tray.status_on")
         } else {
-            "SmoothScroll · OFF".to_owned()
-        }
+            i18n.t_ref("tray.status_off")
+        };
+        format!("SmoothScroll · {state}")
     } else {
         "SmoothScroll".to_owned()
     }
 }
 
-/// Signal the running runtime to open settings using the per-launch cookie and
-/// instance class from `runtime-cookie`.
-fn signal_existing_runtime(paths: &AppPaths) {
-    let instance = config::tray_instance_key(&paths.config_dir);
-    if let Some(cookie) = config::read_runtime_cookie(paths) {
-        let _ = platform::signal_existing_instance_with_cookie_and_instance(cookie, &instance);
+/// True when `--config-dir` was passed explicitly with an empty/whitespace
+/// value (including a trailing `--config-dir` with no following argument,
+/// represented as `Some("")` by the parser). `None` means "not passed" and
+/// still resolves to the default config dir.
+fn empty_config_dir_requested(args: &Args) -> bool {
+    args.config_dir
+        .as_deref()
+        .is_some_and(|dir| dir.trim().is_empty())
+}
+
+/// Single-instance mutex name: the default config dir keeps the historical
+/// `SmoothScrollNative` name, a custom `--config-dir` gets a per-config-dir
+/// suffix (same key as the tray window class / wake events / settings lock).
+fn single_instance_name(config_dir: &Path) -> String {
+    if config::is_custom_config_dir(config_dir) {
+        format!(
+            "SmoothScrollNative_{}",
+            config::tray_instance_key(config_dir)
+        )
+    } else {
+        "SmoothScrollNative".to_owned()
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutostartAction {
+    /// Settings were corrupt, unreadable or newer-schema: `start_with_os=false`
+    /// is only the fallback default, never evidence of the user's preference.
+    SkipWriteLocked,
+    Enable,
+    Disable,
+    Noop,
+}
+
+/// Decide what startup HKCU Run reconciliation should do. Never removes or
+/// rewrites the Run value from fallback defaults when the settings file is
+/// write-locked (corrupt/unreadable/newer schema).
+fn autostart_action(
+    write_locked: bool,
+    want_autostart: bool,
+    targets_self: bool,
+    has_entry: bool,
+) -> AutostartAction {
+    if write_locked {
+        return AutostartAction::SkipWriteLocked;
+    }
+    if want_autostart && !targets_self {
+        AutostartAction::Enable
+    } else if !want_autostart && has_entry {
+        AutostartAction::Disable
+    } else {
+        AutostartAction::Noop
+    }
+}
+
+/// Launch/navigation flags a second instance forwards to the running runtime.
+fn second_instance_options(args: &Args) -> UiLaunchOptions {
+    UiLaunchOptions {
+        tab: args.tab.clone(),
+        scroll: (args.scroll > 0.0).then_some(args.scroll),
+        topmost: args.topmost,
+        no_auto_close: args.no_auto_close,
+    }
+}
+
+/// Forward a second launch to the running runtime.
+///
+/// Writes the one-shot `second-instance.json` request carrying the second
+/// launch's `--tray-panel`/`--tab`/`--scroll`/`--topmost`/`--no-auto-close`
+/// flags (previously parsed and dropped) and signals the per-launch main wake
+/// event when `runtime-cookie` is readable. The runtime consumes the file on
+/// its next loop tick (≤1 s even if the wake event/cookie is not ready yet),
+/// then forwards the options to a live UI child via `ui-request.json` or
+/// passes them as spawn args to a new child. If the request file cannot be
+/// written, fall back to the legacy cookie/tray-message activation.
+///
+/// Exit 0 either way: a second launch must not start a competing runtime on the
+/// same config dir.
+fn signal_existing_runtime(paths: &AppPaths, args: &Args) {
+    let request =
+        SecondInstanceRequest::from_options(args.tray_panel, &second_instance_options(args));
+    if request.write(&paths.second_instance_request) {
+        paths.log("second launch: request forwarded to the running runtime");
+        if let Some(cookie) = config::read_runtime_cookie(paths) {
+            if let Some(wake) = platform::WakeEvent::open_or_create(&config::main_wake_event_name(
+                &paths.config_dir,
+                cookie,
+            )) {
+                wake.signal();
+            }
+        }
+        return;
+    }
+    paths.log("second launch: could not write request file; falling back to tray activation");
+    let instance = config::tray_instance_key(&paths.config_dir);
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        if let Some(cookie) = config::read_runtime_cookie(paths) {
+            if platform::signal_existing_instance_with_cookie_and_instance(cookie, &instance) {
+                return;
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    paths.log(
+        "second launch: running instance not reachable (runtime-cookie missing/stale or tray host window not found); exiting",
+    );
 }

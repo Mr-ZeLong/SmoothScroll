@@ -1,4 +1,4 @@
-//! SmoothScroll — native Rust smooth-scrolling for Windows.
+//! SmoothScroll — native Rust smooth scrolling for Windows.
 //!
 //! A small native tray runtime (Win32 hook + engine worker + pacer) with an
 //! eframe/egui settings and tray-panel window loaded on demand.
@@ -17,7 +17,24 @@ use runtime::Args;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() {
-    let args = parse_args();
+    let args = match parse_args() {
+        Ok(args) => args,
+        Err(err) => {
+            // CLI usage errors are reported to stderr and exit 2 without
+            // touching the config dir (no directory/log/cookie/registry side
+            // effects), before the panic hook is installed.
+            eprintln!("SmoothScroll: {err}");
+            eprintln!("Try 'SmoothScroll --help' for usage.");
+            std::process::exit(2);
+        }
+    };
+
+    if args.help {
+        // Pure help query: print to stdout and exit without touching the
+        // config dir (same no-side-effect contract as --version).
+        print!("{}", usage());
+        return;
+    }
 
     if args.version {
         // Pure version query: print to stdout and exit without touching the
@@ -43,38 +60,115 @@ fn main() {
     std::process::exit(code);
 }
 
+fn usage() -> &'static str {
+    "SmoothScroll — native Rust smooth scrolling for Windows
+
+Usage: SmoothScroll [options]
+
+Options:
+  -h, --help                 Show this help and exit (no config side effects)
+  -V, --version              Print the version and exit (no config side effects)
+  --show-settings            Open the settings window (second-launch default)
+  --tray-panel               Open the compact tray quick panel instead of settings
+  --minimized                Start minimized to the tray (overrides start_minimized=false)
+  --tab <id>                 Open settings on a tab: scroll, advanced, apps, devices,
+                             game_mode (or gamemode), behavior, about
+  --scroll <px>              Initial settings scroll offset (validation/screenshot aid)
+  --topmost                  Keep the window topmost (validation/screenshot aid)
+  --no-auto-close            Keep the tray panel open on focus loss (validation aid)
+  --config-dir <path>        Scratch/portable config directory (absolute path;
+                             autostart reconciliation is skipped for custom dirs)
+  --allow-injected           Accept injected wheel events (testing)
+  --no-single-instance       Do not activate a running instance (testing)
+  --ui-only                  Run the settings UI in-process as a read-only preview
+                             (never migrates or backs up config files)
+  --ui-child                 Internal: run as the on-demand UI child process
+  --parent-pid <pid>         Internal: runtime PID for the UI child watchdog
+  --parent-lock <file>       Internal: parent-liveness lock sentinel file name
+
+A second launch while a runtime is already running forwards these options
+(`--tab`, `--tray-panel`, `--topmost`, `--no-auto-close`, `--scroll`) to the
+running runtime / already-open settings window.
+"
+}
+
 fn install_panic_hook(config_dir_override: Option<&str>) {
     let log_dir = config::AppPaths::resolve(config_dir_override).logs_dir;
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let msg = format!("panic: {info}\n");
         if !log_dir.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(&log_dir);
-            let _ = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log_dir.join("panic.log"))
-                .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
+            // Reuse the rotating append helper so a repeated panic loop cannot
+            // grow panic.log without bound (4 MiB x 3 generations, synchronous
+            // so the line is on disk before the process ends).
+            let _ = config::append_log_line(&log_dir.join("panic.log"), &msg);
         }
         default_hook(info);
     }));
 }
 
-fn parse_ints<const N: usize>(value: &str) -> [i32; N] {
+fn parse_ints<const N: usize>(value: &str, flag: &str) -> Result<[i32; N], String> {
     let mut out = [0i32; N];
     for (i, part) in value.split(',').take(N).enumerate() {
-        out[i] = part.trim().parse().unwrap_or(0);
+        let part = part.trim();
+        out[i] = part.parse::<i32>().map_err(|_| {
+            format!("invalid value '{value}' for {flag} (expected comma-separated integers)")
+        })?;
     }
-    out
+    Ok(out)
 }
 
-fn parse_args() -> Args {
-    let mut args = Args::default();
+/// Take the value following a value-taking option. A missing next token (or
+/// one that starts with `--`, i.e. the next option) is a usage error instead of
+/// silently falling back to a default (e.g. a trailing `--config-dir` must not
+/// fall back to the production config dir). Negative numbers like `-20,10` are
+/// accepted as values; only `--`-prefixed tokens are treated as options.
+fn take_value<'a>(raw: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    match raw.get(*i + 1) {
+        Some(value) if !value.starts_with("--") => {
+            *i += 1;
+            Ok(value.as_str())
+        }
+        _ => Err(format!("option '{flag}' requires a value")),
+    }
+}
+
+fn parse_tab(value: &str, flag: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        Err(format!("option '{flag}' requires a non-empty value"))
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
+fn parse_scroll(value: &str, flag: &str) -> Result<f32, String> {
+    let scroll = value
+        .parse::<f32>()
+        .map_err(|_| format!("invalid value '{value}' for {flag} (expected a number)"))?;
+    if !scroll.is_finite() {
+        return Err(format!(
+            "invalid value '{value}' for {flag} (expected a finite number)"
+        ));
+    }
+    Ok(scroll)
+}
+
+fn parse_args() -> Result<Args, String> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    parse_args_from(&raw)
+}
+
+/// Parse CLI arguments (pure; unit-tested). Returns a usage error for unknown
+/// flags/arguments, missing option values and unparsable numeric values; no
+/// side effects happen here so `main` can exit 2 before touching the config dir.
+fn parse_args_from(raw: &[String]) -> Result<Args, String> {
+    let mut args = Args::default();
     let mut i = 0;
     while i < raw.len() {
         let arg = raw[i].as_str();
         match arg {
+            "--help" | "-h" => args.help = true,
+            "--version" | "-V" => args.version = true,
             "--ui-only" => args.ui_only = true,
             "--show-settings" => args.show_settings = true,
             "--tray-panel" => args.tray_panel = true,
@@ -83,64 +177,272 @@ fn parse_args() -> Args {
             "--topmost" => args.topmost = true,
             "--no-auto-close" => args.no_auto_close = true,
             "--ui-child" => args.ui_child = true,
+            // Explicitly request starting in the tray (overrides a config with
+            // start_minimized=false).
+            "--minimized" => args.minimized = true,
             "--parent-pid" => {
-                if let Some(v) = raw.get(i + 1) {
-                    args.parent_pid = v.parse().ok();
-                    i += 1;
+                let value = take_value(raw, &mut i, "--parent-pid")?;
+                args.parent_pid = Some(value.parse::<u32>().map_err(|_| {
+                    format!("invalid value '{value}' for --parent-pid (expected a PID)")
+                })?);
+            }
+            "--parent-lock" => {
+                let value = take_value(raw, &mut i, "--parent-lock")?;
+                if value.trim().is_empty() {
+                    return Err("option '--parent-lock' requires a non-empty value".to_owned());
                 }
+                args.parent_lock = Some(value.to_owned());
             }
             "--cursor" => {
-                if let Some(v) = raw.get(i + 1) {
-                    let a = parse_ints::<2>(v);
-                    args.cursor = (a[0], a[1]);
-                    i += 1;
-                }
+                let value = take_value(raw, &mut i, "--cursor")?;
+                let a = parse_ints::<2>(value, "--cursor")?;
+                args.cursor = (a[0], a[1]);
             }
             "--work" => {
-                if let Some(v) = raw.get(i + 1) {
-                    let a = parse_ints::<4>(v);
-                    args.work = (a[0], a[1], a[2], a[3]);
-                    i += 1;
-                }
+                let value = take_value(raw, &mut i, "--work")?;
+                let a = parse_ints::<4>(value, "--work")?;
+                args.work = (a[0], a[1], a[2], a[3]);
             }
             "--dpi" => {
-                if let Some(v) = raw.get(i + 1) {
-                    args.dpi = v.parse().unwrap_or(96);
-                    i += 1;
-                }
+                let value = take_value(raw, &mut i, "--dpi")?;
+                args.dpi = value.parse::<u32>().map_err(|_| {
+                    format!("invalid value '{value}' for --dpi (expected an integer)")
+                })?;
             }
-            "--version" | "-V" => args.version = true,
             "--config-dir" => {
-                if let Some(value) = raw.get(i + 1) {
-                    args.config_dir = Some(value.clone());
-                    i += 1;
-                }
+                // A missing value is a usage error; an explicit empty value
+                // (`""`) is passed through so `run` rejects it explicitly.
+                let value = take_value(raw, &mut i, "--config-dir")?;
+                args.config_dir = Some(value.to_owned());
             }
             "--tab" => {
-                if let Some(value) = raw.get(i + 1) {
-                    args.tab = Some(value.clone());
-                    i += 1;
-                }
+                let value = take_value(raw, &mut i, "--tab")?;
+                args.tab = Some(parse_tab(value, "--tab")?);
             }
             "--scroll" => {
-                if let Some(value) = raw.get(i + 1) {
-                    args.scroll = value.parse().unwrap_or(0.0);
-                    i += 1;
+                let value = take_value(raw, &mut i, "--scroll")?;
+                args.scroll = parse_scroll(value, "--scroll")?;
+            }
+            other if other.starts_with("--config-dir=") => {
+                let value = &other["--config-dir=".len()..];
+                // Empty `--config-dir=` is kept for `run` to reject (same exit
+                // code/message as an explicit empty value).
+                args.config_dir = Some(value.to_owned());
+            }
+            other if other.starts_with("--tab=") => {
+                args.tab = Some(parse_tab(&other["--tab=".len()..], "--tab")?);
+            }
+            other if other.starts_with("--scroll=") => {
+                args.scroll = parse_scroll(&other["--scroll=".len()..], "--scroll")?;
+            }
+            other if other.starts_with("--dpi=") => {
+                let value = &other["--dpi=".len()..];
+                args.dpi = value.parse::<u32>().map_err(|_| {
+                    format!("invalid value '{value}' for --dpi (expected an integer)")
+                })?;
+            }
+            other if other.starts_with("--cursor=") => {
+                let value = &other["--cursor=".len()..];
+                let a = parse_ints::<2>(value, "--cursor")?;
+                args.cursor = (a[0], a[1]);
+            }
+            other if other.starts_with("--work=") => {
+                let value = &other["--work=".len()..];
+                let a = parse_ints::<4>(value, "--work")?;
+                args.work = (a[0], a[1], a[2], a[3]);
+            }
+            other if other.starts_with("--parent-pid=") => {
+                let value = &other["--parent-pid=".len()..];
+                args.parent_pid = Some(value.parse::<u32>().map_err(|_| {
+                    format!("invalid value '{value}' for --parent-pid (expected a PID)")
+                })?);
+            }
+            other if other.starts_with("--parent-lock=") => {
+                let value = &other["--parent-lock=".len()..];
+                if value.trim().is_empty() {
+                    return Err("option '--parent-lock' requires a non-empty value".to_owned());
                 }
+                args.parent_lock = Some(value.to_owned());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
             }
             other => {
-                if let Some(value) = other.strip_prefix("--config-dir=") {
-                    args.config_dir = Some(value.to_owned());
-                } else if let Some(value) = other.strip_prefix("--tab=") {
-                    args.tab = Some(value.to_owned());
-                } else if other == "--minimized" {
-                    // Explicitly request starting in the tray (overrides a
-                    // config with start_minimized=false).
-                    args.minimized = true;
-                }
+                return Err(format!("unexpected argument '{other}'"));
             }
         }
         i += 1;
     }
-    args
+    Ok(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, String> {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        parse_args_from(&owned)
+    }
+
+    #[test]
+    fn help_and_version_flags_are_recognized_and_documented() {
+        assert!(parse(&["--help"]).unwrap().help);
+        assert!(parse(&["-h"]).unwrap().help);
+        assert!(parse(&["--version"]).unwrap().version);
+        assert!(parse(&["-V"]).unwrap().version);
+        let usage = usage();
+        for flag in [
+            "--help",
+            "--version",
+            "--show-settings",
+            "--tray-panel",
+            "--minimized",
+            "--tab",
+            "--scroll",
+            "--topmost",
+            "--no-auto-close",
+            "--config-dir",
+            "--allow-injected",
+            "--no-single-instance",
+            "--ui-only",
+        ] {
+            assert!(usage.contains(flag), "usage text must mention {flag}");
+        }
+    }
+
+    #[test]
+    fn missing_option_values_are_usage_errors() {
+        for flag in [
+            "--config-dir",
+            "--tab",
+            "--scroll",
+            "--dpi",
+            "--cursor",
+            "--work",
+            "--parent-pid",
+            "--parent-lock",
+        ] {
+            let err = parse(&[flag]).unwrap_err();
+            assert!(err.contains("requires a value"), "trailing {flag}: {err}");
+            // A following option is not swallowed as the value.
+            let err = parse(&[flag, "--topmost"]).unwrap_err();
+            assert!(
+                err.contains("requires a value"),
+                "{flag} followed by --topmost: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_flags_and_unexpected_positionals_are_usage_errors() {
+        let err = parse(&["--bogus"]).unwrap_err();
+        assert!(err.contains("unknown option '--bogus'"), "{err}");
+        let err = parse(&["-x"]).unwrap_err();
+        assert!(err.contains("unknown option '-x'"), "{err}");
+        let err = parse(&["extra"]).unwrap_err();
+        assert!(err.contains("unexpected argument 'extra'"), "{err}");
+    }
+
+    #[test]
+    fn all_flags_and_values_parse() {
+        let a = parse(&[
+            "--ui-only",
+            "--show-settings",
+            "--tray-panel",
+            "--minimized",
+            "--topmost",
+            "--no-auto-close",
+            "--allow-injected",
+            "--no-single-instance",
+            "--config-dir",
+            "E:\\scratch",
+            "--tab",
+            "apps",
+            "--scroll",
+            "120.5",
+            "--dpi",
+            "144",
+            "--cursor",
+            "10,-20",
+            "--work",
+            "0,0,1920,1080",
+            "--ui-child",
+            "--parent-pid",
+            "42",
+            "--parent-lock",
+            "runtime-parent-abc.lock",
+        ])
+        .unwrap();
+        assert!(a.ui_only && a.show_settings && a.tray_panel && a.minimized);
+        assert!(a.topmost && a.no_auto_close && a.allow_injected && a.no_single_instance);
+        assert_eq!(a.config_dir.as_deref(), Some("E:\\scratch"));
+        assert_eq!(a.tab.as_deref(), Some("apps"));
+        assert_eq!(a.scroll, 120.5);
+        assert_eq!(a.dpi, 144);
+        assert_eq!(a.cursor, (10, -20));
+        assert_eq!(a.work, (0, 0, 1920, 1080));
+        assert!(a.ui_child);
+        assert_eq!(a.parent_pid, Some(42));
+        assert_eq!(a.parent_lock.as_deref(), Some("runtime-parent-abc.lock"));
+        assert!(!a.help && !a.version);
+    }
+
+    #[test]
+    fn equals_forms_parse_and_empty_values_are_handled() {
+        let a = parse(&[
+            "--config-dir=E:\\scratch",
+            "--tab=behavior",
+            "--scroll=50",
+            "--dpi=120",
+            "--cursor=-1,2",
+            "--work=1,2,3,4",
+            "--parent-pid=7",
+            "--parent-lock=lock-name",
+        ])
+        .unwrap();
+        assert_eq!(a.config_dir.as_deref(), Some("E:\\scratch"));
+        assert_eq!(a.tab.as_deref(), Some("behavior"));
+        assert_eq!(a.scroll, 50.0);
+        assert_eq!(a.dpi, 120);
+        assert_eq!(a.cursor, (-1, 2));
+        assert_eq!(a.work, (1, 2, 3, 4));
+        assert_eq!(a.parent_pid, Some(7));
+        assert_eq!(a.parent_lock.as_deref(), Some("lock-name"));
+
+        // `--config-dir ""` / `--config-dir=` keep the explicit-empty marker so
+        // `runtime::run` rejects it (with exit 2) instead of falling back to the
+        // production config dir.
+        assert_eq!(
+            parse(&["--config-dir", ""]).unwrap().config_dir.as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            parse(&["--config-dir="]).unwrap().config_dir.as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn invalid_numeric_or_empty_option_values_are_usage_errors() {
+        for args in [
+            vec!["--scroll", "abc"],
+            vec!["--scroll=NaN"],
+            vec!["--scroll"],
+            vec!["--scroll="],
+            vec!["--dpi", "abc"],
+            vec!["--dpi="],
+            vec!["--cursor", "1,x"],
+            vec!["--cursor="],
+            vec!["--work", "1,2,x,4"],
+            vec!["--work="],
+            vec!["--parent-pid", "-1"],
+            vec!["--parent-pid=abc"],
+            vec!["--tab", ""],
+            vec!["--tab="],
+            vec!["--parent-lock="],
+        ] {
+            assert!(parse(&args).is_err(), "expected error for {args:?}");
+        }
+    }
 }

@@ -5,40 +5,70 @@
 #      runtime and its on-demand UI child share the same exe path). Processes
 #      are matched ONLY by exact executable path (-ExePath or the path in the
 #      Run entry); the script never stops processes by name.
-#   2. Removes the HKCU\...\Run\SmoothScroll autostart value (unless
-#      -KeepAutostart, which is useful for isolated testing).
-#   3. Backs up the config directory (settings.json, logs/, backups/) to a
+#   2. Backs up the config directory (settings.json, logs/, backups/) to a
 #      sibling `uninstall-backup-<timestamp>` directory, then
 #      removes the config directory. Use -KeepConfig to skip both.
-#   4. Optionally removes the executable (-RemoveBinary).
+#   3. Removes the HKCU\...\Run\SmoothScroll autostart value (unless
+#      -KeepAutostart, which is useful for isolated testing).
+#   4. Optionally removes the executable (-RemoveBinary). Only a known
+#      SmoothScroll executable name (`smoothscroll-native.exe` or
+#      `smoothscroll-app.exe`) is deleted; any other file name needs the
+#      explicit -ForceRemoveBinary override.
 #
 # The script never touches other users, other installations (scratch deploy
 # dirs under E:\SmoothScrollTest), or the repository.
 #
 # Usage:
-#   pwsh -NoProfile -File scripts/uninstall.ps1 -WhatIf
-#   pwsh -NoProfile -File scripts/uninstall.ps1
-#   pwsh -NoProfile -File scripts/uninstall.ps1 -KeepConfig
-#   pwsh -NoProfile -File scripts/uninstall.ps1 -RemoveBinary
-#   pwsh -NoProfile -File scripts/uninstall.ps1 -KeepAutostart -ExePath 'E:\test\app.exe' -ConfigDir 'E:\test\config' -BackupRoot 'E:\test\backups'
-#   pwsh -NoProfile -File scripts/uninstall.ps1 -ConfigDir 'D:\portable\config' -ExePath 'D:\portable\smoothscroll-native.exe' -RemoveBinary
+#   PowerShell 5.1 (built into Windows) or PowerShell 7 (`pwsh`) works; the
+#   -ExecutionPolicy Bypass is required when invoking from a WSL/UNC path.
+#   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -WhatIf
+#   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1
+#   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -KeepConfig
+#   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -RemoveBinary
+#   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -KeepAutostart -ExePath 'D:\test\app.exe' -ConfigDir 'D:\test\config' -BackupRoot 'D:\test\backups'
+#   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -ConfigDir 'D:\portable\config' -ExePath 'D:\portable\smoothscroll-native.exe' -RemoveBinary
+#   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -ConfigDir 'D:\test\config' -ExePath 'D:\test\renamed-test.exe' -RemoveBinary -ForceRemoveBinary
 #
 # Parameters:
 #   -ConfigDir <path>    Config directory (default: %APPDATA%\SmoothScroll\SmoothScroll\config)
-#   -ExePath <path>      Installed exe (default: path parsed from the HKCU Run entry)
+#                        Must look like a SmoothScroll config directory: the default
+#                        path, a folder named `config`, or one containing settings.json/logs.
+#                        OS/system roots (%SystemRoot%, %ProgramData%), %USERPROFILE% and
+#                        the parent of %USERPROFILE% (e.g. C:\Users) are always refused.
+#   -ExePath <path>      Installed exe (default: path parsed from the HKCU Run entry).
+#                        Normalised before matching/removal (full path, quotes stripped,
+#                        forward slashes -> backslash).
 #   -BackupRoot <path>   Where to create the uninstall backup (default: sibling of ConfigDir)
+#                        Must resolve outside -ConfigDir (a backup inside the removed
+#                        tree is refused before any action).
 #   -RunValue <name>     HKCU Run value name (default: SmoothScroll; override only for
 #                        isolated tests so the production entry is never touched)
 #   -KeepConfig          Do not back up or remove the config directory
 #   -KeepAutostart       Do not remove the HKCU Run entry (process stop stays scoped
 #                        to -ExePath / the Run entry's exe path)
-#   -RemoveBinary        Also delete the installed executable (default: keep)
+#   -RemoveBinary        Also delete the installed executable (default: keep). The
+#                        resolved target must be a file named `smoothscroll-native.exe`
+#                        or `smoothscroll-app.exe` (known SmoothScroll executable names);
+#                        other names, directories and drive roots are refused.
+#   -ForceRemoveBinary   Explicit override for -RemoveBinary: allow a non-standard
+#                        executable file name (e.g. a renamed portable test build).
+#                        Directories and drive roots are still refused.
 #   -WhatIf              Preview every action without changing anything
 #   -Confirm:$false      Skip the confirmation prompt
 #
 # Backup example:
 #   %APPDATA%\SmoothScroll\SmoothScroll\config      -> removed
 #   %APPDATA%\SmoothScroll\SmoothScroll\uninstall-backup-20261219-193000\  -> kept
+#
+# Safety:
+#   * The config directory and backup location are validated before any action.
+#   * -RemoveBinary refuses an arbitrary path (known exe names only, unless
+#     -ForceRemoveBinary); a bad target aborts before processes are stopped,
+#     the config is touched, or the Run value is removed.
+#   * The backup is verified (same relative file list, sizes and SHA-256; plus
+#     settings.json / logs/ when the source had them) before the config is
+#     removed. The Run value is removed only after a verified backup, so a
+#     failed backup leaves config and autostart in place.
 #
 # This script is intentionally not run by the build/deploy scripts.
 
@@ -50,15 +80,24 @@ param(
     [string]$RunValue = 'SmoothScroll',
     [switch]$KeepConfig,
     [switch]$KeepAutostart,
-    [switch]$RemoveBinary
+    [switch]$RemoveBinary,
+    [switch]$ForceRemoveBinary
 )
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
-$PSStyle.OutputRendering = 'PlainText'
+# `$PSStyle` exists in PowerShell 7.2+ only; Windows PowerShell 5.1 (shipped
+# with Windows 10/11) must not fail at startup.
+if ($null -ne (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue)) {
+    $PSStyle.OutputRendering = 'PlainText'
+}
 
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+# Distribution exe name plus the cargo bin name (`smoothscroll-app.exe`, used by
+# dev/scratch builds). -RemoveBinary only deletes one of these unless the
+# caller explicitly passes -ForceRemoveBinary.
+$KnownExeNames = @('smoothscroll-native.exe', 'smoothscroll-app.exe')
 
 function Get-RunEntry {
     try {
@@ -70,9 +109,79 @@ function Get-RunEntry {
 
 function Get-ExeFromRunEntry([string]$entry) {
     if ([string]::IsNullOrWhiteSpace($entry)) { return '' }
-    $m = [regex]::Match($entry, '^\s*"([^"]+)"')
-    if ($m.Success) { return $m.Groups[1].Value }
-    return ($entry.Trim() -split '\s+')[0]
+    $trimmed = $entry.Trim()
+    $m = [regex]::Match($trimmed, '^"([^"]+)"')
+    if ($m.Success) { return $m.Groups[1].Value.Trim() }
+    # Unquoted entry (the app always writes a quoted path, but a hand-edited or
+    # legacy Run value may be an unquoted path with spaces followed by switches):
+    # pick the longest whitespace-separated prefix that exists as a file, then
+    # fall back to the last `...\.exe` prefix before whitespace/end, then the
+    # first token.
+    $tokens = @($trimmed -split '\s+')
+    for ($i = $tokens.Count; $i -ge 1; $i--) {
+        $candidate = ($tokens[0..($i - 1)] -join ' ')
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    $exeMatch = [regex]::Match($trimmed, '^(?<path>.+\.exe)(?=$|\s)', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if ($exeMatch.Success) { return $exeMatch.Groups['path'].Value.Trim() }
+    return $tokens[0]
+}
+
+function ConvertTo-NormalizedPath([string]$path) {
+    if ([string]::IsNullOrWhiteSpace($path)) { return '' }
+    $p = $path.Trim()
+    if ($p.Length -ge 2 -and $p.StartsWith('"') -and $p.EndsWith('"')) {
+        $p = $p.Substring(1, $p.Length - 2).Trim()
+    }
+    $p = $p -replace '/', '\'
+    try { return [System.IO.Path]::GetFullPath($p) } catch { return $p }
+}
+
+# Relative-path + size + SHA-256 manifest for a directory tree, used to prove a
+# backup is a complete copy of the config directory (not just "some entries").
+function Get-FileManifest([string]$root) {
+    $base = $root.TrimEnd('\')
+    $entries = @()
+    foreach ($f in @(Get-ChildItem -LiteralPath $base -Recurse -Force -File -ErrorAction SilentlyContinue)) {
+        $rel = $f.FullName.Substring($base.Length).TrimStart('\')
+        $hash = ''
+        try {
+            $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+        } catch {
+            $hash = 'UNREADABLE'
+        }
+        $entries += "$rel|$($f.Length)|$hash"
+    }
+    return @($entries | Sort-Object)
+}
+
+# Returns a list of problems (empty when the backup matches the source). The
+# explicit settings.json/logs checks make the failure message actionable; the
+# manifest comparison catches truncated/missing/extra files.
+function Test-BackupComplete([string]$sourceDir, [string]$backupDir) {
+    $problems = @()
+    $hadSettings = Test-Path -LiteralPath (Join-Path $sourceDir 'settings.json') -PathType Leaf
+    $hadLogs = Test-Path -LiteralPath (Join-Path $sourceDir 'logs') -PathType Container
+    if ($hadSettings -and -not (Test-Path -LiteralPath (Join-Path $backupDir 'settings.json') -PathType Leaf)) {
+        $problems += 'settings.json is missing from the backup'
+    }
+    if ($hadLogs -and -not (Test-Path -LiteralPath (Join-Path $backupDir 'logs') -PathType Container)) {
+        $problems += 'logs/ is missing from the backup'
+    }
+    $src = @(Get-FileManifest $sourceDir)
+    $dst = @(Get-FileManifest $backupDir)
+    if ($src.Count -ne $dst.Count) {
+        $problems += "file count differs (source $($src.Count), backup $($dst.Count))"
+    } else {
+        for ($i = 0; $i -lt $src.Count; $i++) {
+            if ($src[$i] -cne $dst[$i]) {
+                $rel = ($src[$i] -split '\|', 2)[0]
+                $problems += "file differs: $rel"
+                if ($problems.Count -ge 5) { break }
+            }
+        }
+    }
+    return $problems
 }
 
 function Get-TargetProcesses([string]$exe) {
@@ -80,7 +189,12 @@ function Get-TargetProcesses([string]$exe) {
     # do not guess by process name (that could kill a portable/scratch copy or
     # another installation).
     if ([string]::IsNullOrWhiteSpace($exe)) { return @() }
+    $exe = ConvertTo-NormalizedPath $exe
     $name = [System.IO.Path]::GetFileName($exe)
+    # Scope-local only: on Windows PowerShell 5.1 -WhatIf propagates into the
+    # CimCmdlets module import and prints "WhatIf: ... Set alias" noise for
+    # gcim/scim/...; the caller's ShouldProcess preview is unaffected.
+    $WhatIfPreference = $false
     $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
     return @($all | Where-Object { $_.Name -ieq $name -and $_.ExecutablePath -ieq $exe })
 }
@@ -89,10 +203,128 @@ function Get-TargetProcesses([string]$exe) {
 "config dir : $ConfigDir"
 
 $runEntry = Get-RunEntry
-$runExe = Get-ExeFromRunEntry ([string]$runEntry)
+$runRawExe = Get-ExeFromRunEntry ([string]$runEntry)
+$runExe = ConvertTo-NormalizedPath $runRawExe
 "autostart  : $(if ($runEntry) { "[$runEntry]" } else { '(none)' }) (value: $RunValue)"
-if (-not $ExePath -and $runExe) { $ExePath = $runExe }
-if ($ExePath) { "exe        : $ExePath" } else { "exe        : (not determined; pass -ExePath for binary removal)" }
+if ($runEntry) { "run exe    : $(if ($runExe) { $runExe } else { '(could not parse a path from the Run entry)' })" }
+$exeSource = ''
+if ($ExePath) {
+    $exeSource = '-ExePath'
+} elseif ($runExe) {
+    $ExePath = $runExe
+    $exeSource = "Run entry '$RunValue'"
+}
+if ($ExePath) {
+    $ExePath = ConvertTo-NormalizedPath $ExePath
+    "exe        : $ExePath (from $exeSource)"
+} else {
+    "exe        : (not determined; pass -ExePath for binary removal)"
+}
+
+# --- validate the config directory and backup location BEFORE any action -------------
+# Refuse suspicious / non-config targets and backups inside the removed tree
+# up front, so a bad option aborts before processes are stopped or the Run
+# value is removed.
+$resolvedCfg = [System.IO.Path]::GetFullPath($ConfigDir)
+$cfgTrim = $resolvedCfg.TrimEnd('\')
+$driveRoot = [System.IO.Path]::GetPathRoot($resolvedCfg)
+if ([string]::IsNullOrWhiteSpace($resolvedCfg) -or $resolvedCfg.Length -lt 8 -or $cfgTrim -ieq $driveRoot.TrimEnd('\')) {
+    throw "Refusing to operate on suspicious config directory: '$resolvedCfg'"
+}
+$defaultCfg = ''
+if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
+    $defaultCfg = [System.IO.Path]::GetFullPath((Join-Path $env:APPDATA 'SmoothScroll\SmoothScroll\config')).TrimEnd('\')
+}
+# Explicitly refuse OS/system and user-profile roots: heuristics like "contains
+# a logs directory" would otherwise accept `C:\Windows` (it has `C:\Windows\Logs`)
+# or a user profile that happens to contain `logs`/`settings.json`.
+$denyTrees = @()
+$denyExact = @()
+foreach ($varName in @('SystemRoot', 'windir', 'ProgramData')) {
+    $val = [Environment]::GetEnvironmentVariable($varName)
+    if (-not [string]::IsNullOrWhiteSpace($val)) {
+        $denyTrees += ([System.IO.Path]::GetFullPath($val)).TrimEnd('\')
+    }
+}
+foreach ($varName in @('ProgramFiles', 'ProgramFiles(x86)', 'SystemDrive')) {
+    $val = [Environment]::GetEnvironmentVariable($varName)
+    if (-not [string]::IsNullOrWhiteSpace($val)) {
+        $denyExact += ([System.IO.Path]::GetFullPath($val)).TrimEnd('\')
+    }
+}
+if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+    $profileTrim = ([System.IO.Path]::GetFullPath($env:USERPROFILE)).TrimEnd('\')
+    $denyExact += $profileTrim
+    $denyExact += (Split-Path -Parent $profileTrim)
+}
+$isDeniedSystemPath = $false
+foreach ($denyRoot in $denyTrees) {
+    if ($denyRoot -and ($cfgTrim -ieq $denyRoot -or $cfgTrim.StartsWith($denyRoot + '\', [System.StringComparison]::OrdinalIgnoreCase))) {
+        $isDeniedSystemPath = $true
+        break
+    }
+}
+if (-not $isDeniedSystemPath) {
+    foreach ($denyRoot in $denyExact) {
+        if ($denyRoot -and $cfgTrim -ieq $denyRoot) { $isDeniedSystemPath = $true; break }
+    }
+}
+if ($isDeniedSystemPath) {
+    throw "Refusing to operate on system/user-profile directory '$resolvedCfg' (not a SmoothScroll config directory); pass the app's config directory, e.g. '$defaultCfg'"
+}
+$cfgLeaf = [System.IO.Path]::GetFileName($cfgTrim)
+$cfgLooksLikeConfig =
+    ($defaultCfg -ne '' -and $cfgTrim -ieq $defaultCfg) -or
+    ($cfgLeaf -ieq 'config') -or
+    (Test-Path -LiteralPath (Join-Path $cfgTrim 'settings.json')) -or
+    (Test-Path -LiteralPath (Join-Path $cfgTrim 'logs') -PathType Container)
+if (-not $cfgLooksLikeConfig) {
+    throw "Refusing: '$resolvedCfg' does not look like a SmoothScroll config directory (expected '$defaultCfg', a folder named 'config', or one containing settings.json/logs)"
+}
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$backupDir = ''
+if (-not $KeepConfig) {
+    $backupParent = ''
+    if ($BackupRoot) {
+        $backupParent = [System.IO.Path]::GetFullPath($BackupRoot)
+    } else {
+        $backupParent = Split-Path -Parent $cfgTrim
+    }
+    $backupDir = Join-Path $backupParent "uninstall-backup-$stamp"
+    # Never reuse a pre-existing directory: Copy-Item into an old backup would
+    # blend files from two runs and weaken the verification below.
+    $n = 1
+    while (Test-Path -LiteralPath $backupDir) {
+        $backupDir = Join-Path $backupParent "uninstall-backup-$stamp-$n"
+        $n++
+    }
+    $cfgPrefix = $cfgTrim + '\'
+    $backupTrim = ([System.IO.Path]::GetFullPath($backupDir)).TrimEnd('\')
+    if ($backupTrim -ieq $cfgTrim -or $backupTrim.StartsWith($cfgPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing: backup directory '$backupDir' would be inside the config directory '$cfgTrim'; pass a -BackupRoot outside the config directory"
+    }
+}
+
+# --- validate the executable target BEFORE any action --------------------------------
+# A bad -RemoveBinary/-ExePath target must not stop processes or touch config/Run
+# first. Known SmoothScroll executable names only, unless -ForceRemoveBinary;
+# directories and drive roots are always refused.
+if ($ExePath) {
+    $exeTrim = $ExePath.TrimEnd('\')
+    $exeRoot = [System.IO.Path]::GetPathRoot($ExePath)
+    $exeRootTrim = ''
+    if ($exeRoot) { $exeRootTrim = $exeRoot.TrimEnd('\') }
+    $exeLeaf = [System.IO.Path]::GetFileName($exeTrim)
+    if ([string]::IsNullOrWhiteSpace($exeLeaf) -or ($exeRootTrim -ne '' -and $exeTrim -ieq $exeRootTrim)) {
+        throw "Refusing: exe path '$ExePath' resolves to a drive root, not an executable file"
+    }
+    if (Test-Path -LiteralPath $ExePath -PathType Container) {
+        throw "Refusing: exe path '$ExePath' is a directory, not an executable file"
+    }
+    if ($RemoveBinary -and -not $ForceRemoveBinary -and ($KnownExeNames -notcontains $exeLeaf)) {
+        throw "Refusing to delete '$ExePath' (from $exeSource): '$exeLeaf' is not a known SmoothScroll executable name ($($KnownExeNames -join ', ')). Pass -ForceRemoveBinary only if you really intend to remove that file; run without -RemoveBinary to remove only config/autostart."
+    }
+}
 
 # --- 1. stop the runtime and its UI child ---------------------------------------------
 $targets = @(Get-TargetProcesses $ExePath)
@@ -128,7 +360,44 @@ if (-not $ExePath) {
     }
 }
 
-# --- 2. remove the HKCU Run autostart value (unless -KeepAutostart) -------------------
+# --- 2. backup + remove config dir (settings, logs, backups) --------------------------
+if ($KeepConfig) {
+    "config     : kept (-KeepConfig); no backup, nothing removed"
+} elseif (-not (Test-Path -LiteralPath $resolvedCfg)) {
+    "config     : not present ($resolvedCfg)"
+} else {
+    if ($PSCmdlet.ShouldProcess($resolvedCfg, "Back up to $backupDir and remove")) {
+        New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+        Get-ChildItem -LiteralPath $resolvedCfg -Force | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $backupDir -Recurse -Force
+        }
+        $copied = @(Get-ChildItem -LiteralPath $backupDir -Force)
+        "backup     : $backupDir ($($copied.Count) top-level item(s))"
+        # Defence in depth: never remove the config dir if the backup ended up
+        # inside it (the location was already validated before any action).
+        $cfgPrefix = $cfgTrim + '\'
+        $backupTrim = ([System.IO.Path]::GetFullPath($backupDir)).TrimEnd('\')
+        if ($backupTrim -ieq $cfgTrim -or $backupTrim.StartsWith($cfgPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to remove '$resolvedCfg': backup '$backupDir' is inside it"
+        }
+        # Stronger than "some entries exist": require the same relative file
+        # list/sizes/SHA-256 and settings.json/logs when the source had them.
+        $backupProblems = @(Test-BackupComplete $resolvedCfg $backupDir)
+        if ($backupProblems.Count -gt 0) {
+            throw "Backup verification failed for '$resolvedCfg' -> '$backupDir': $($backupProblems -join '; '). The config directory was NOT removed and the autostart entry was NOT changed."
+        }
+        Remove-Item -LiteralPath $resolvedCfg -Recurse -Force
+        "config     : removed"
+        "backup     : verified (relative file list, sizes and SHA-256 match the source; settings.json/logs preserved when present)"
+    } else {
+        "config     : would back up to $backupDir and remove (preview only)"
+    }
+}
+
+# --- 3. remove the HKCU Run autostart value (unless -KeepAutostart) -------------------
+# After the config backup/removal: if the backup fails, autostart still points
+# at the exe so the user can retry instead of being left with a half-removed
+# state.
 if ($KeepAutostart) {
     "autostart  : kept (-KeepAutostart); Run value '$RunValue' left untouched"
 } elseif ($null -ne $runEntry) {
@@ -140,55 +409,16 @@ if ($KeepAutostart) {
     "autostart  : nothing to remove ($RunValue)"
 }
 
-# --- 3. backup + remove config dir (settings, logs, backups) --------------------------
-$resolvedCfg = [System.IO.Path]::GetFullPath($ConfigDir)
-$driveRoot = [System.IO.Path]::GetPathRoot($resolvedCfg)
-if ([string]::IsNullOrWhiteSpace($resolvedCfg) -or $resolvedCfg.Length -lt 8 -or $resolvedCfg.TrimEnd('\') -ieq $driveRoot.TrimEnd('\')) {
-    throw "Refusing to operate on suspicious config directory: '$resolvedCfg'"
-}
-
-if ($KeepConfig) {
-    "config     : kept (-KeepConfig); no backup, nothing removed"
-} elseif (-not (Test-Path -LiteralPath $resolvedCfg)) {
-    "config     : not present ($resolvedCfg)"
-} else {
-    $backupDir = ''
-    if ($BackupRoot) {
-        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-        $backupDir = Join-Path ([System.IO.Path]::GetFullPath($BackupRoot)) "uninstall-backup-$stamp"
-    } else {
-        $parent = Split-Path -Parent $resolvedCfg
-        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-        $backupDir = Join-Path $parent "uninstall-backup-$stamp"
-    }
-    if ($PSCmdlet.ShouldProcess($resolvedCfg, "Back up to $backupDir and remove")) {
-        New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
-        Get-ChildItem -LiteralPath $resolvedCfg -Force | ForEach-Object {
-            Copy-Item -LiteralPath $_.FullName -Destination $backupDir -Recurse -Force
-        }
-        $copied = @(Get-ChildItem -LiteralPath $backupDir -Force)
-        "backup     : $backupDir ($($copied.Count) item(s))"
-        # Only remove the config dir once the backup exists and is non-empty
-        # (an empty config dir is fine to remove without backup content).
-        $hadFiles = @(Get-ChildItem -LiteralPath $resolvedCfg -Force).Count -gt 0
-        if (-not $hadFiles -or $copied.Count -gt 0) {
-            Remove-Item -LiteralPath $resolvedCfg -Recurse -Force
-            "config     : removed"
-        } else {
-            "config     : backup looked empty; left in place for safety"
-        }
-    } else {
-        "config     : would back up to $backupDir and remove (preview only)"
-    }
-}
-
 # --- 4. optional binary removal --------------------------------------------------------
 if ($RemoveBinary) {
     if (-not $ExePath) {
         "binary     : skipped (exe path unknown; pass -ExePath)"
-    } elseif (-not (Test-Path -LiteralPath $ExePath)) {
+    } elseif (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
         "binary     : not found ($ExePath)"
     } else {
+        if ($ForceRemoveBinary -and ($KnownExeNames -notcontains $exeLeaf)) {
+            "binary     : -ForceRemoveBinary override for non-standard name '$exeLeaf'"
+        }
         $stillRunning = @(Get-TargetProcesses $ExePath)
         if ($stillRunning.Count -gt 0 -and -not $WhatIfPreference) {
             "binary     : skipped (still running: $($stillRunning.ProcessId -join ','))"

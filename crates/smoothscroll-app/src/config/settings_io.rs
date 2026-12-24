@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use smoothscroll_core::settings::{AppSettings, CURRENT_SCHEMA_VERSION};
+use smoothscroll_platform as platform;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use super::lock::SettingsLock;
 use super::paths::AppPaths;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,22 +39,64 @@ pub struct LoadedSettings {
 /// locked; a file written by a newer schema is read (unknown fields preserved)
 /// but never overwritten until the user explicitly unlocks or resets.
 pub fn load_settings(path: &Path, log_paths: &AppPaths) -> LoadedSettings {
+    load_settings_inner(path, log_paths, true)
+}
+
+/// Read-only variant of [`load_settings`] for the `--ui-only` preview:
+/// sanitization, in-memory default-style migration and corrupt/newer-schema
+/// write-lock detection behave exactly the same, but nothing is ever written
+/// into the config dir — no migration save and no corrupt/unreadable backup.
+/// The preview therefore never mutates a config dir it is only inspecting.
+pub fn load_settings_read_only(path: &Path, log_paths: &AppPaths) -> LoadedSettings {
+    load_settings_inner(path, log_paths, false)
+}
+
+fn load_settings_inner(path: &Path, log_paths: &AppPaths, persist: bool) -> LoadedSettings {
     let now = unix_now();
     match read_settings_text(path) {
-        Ok(Some(text)) => interpret_settings_text(path, &text, log_paths, now),
+        Ok(Some(text)) => interpret_settings_text(path, &text, log_paths, now, persist),
         Ok(None) => LoadedSettings {
             settings: initial_settings(),
             write_lock: None,
             loaded_from_disk: false,
         },
+        // A non-UTF8 payload is not a transient read race and was never
+        // retried: tag it `corrupt` like the poll path (not `unreadable`) and
+        // do not claim "after retries".
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => corrupt_result(
+            path,
+            log_paths,
+            now,
+            "corrupt",
+            &format!("settings file is not valid UTF-8: {err}"),
+            persist,
+        ),
         Err(err) => corrupt_result(
             path,
             log_paths,
             now,
             "unreadable",
             &format!("failed to read {} after retries: {err}", path.display()),
+            persist,
         ),
     }
+}
+
+/// Stable content signature (FNV-1a 64) for small config files. Polling paths
+/// compare this instead of the modification time alone: FAT/exFAT (2 s /
+/// 10 ms), SMB shares and same-tick rewrites can keep the mtime unchanged
+/// while the contents changed.
+pub fn file_signature(path: &Path) -> Option<u64> {
+    fs::read(path).ok().map(|bytes| fnv1a64(&bytes))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// Identity of a settings file that last failed to load, used to confirm
@@ -96,6 +140,44 @@ fn clear_poll_failure(path: &Path) {
         .remove(path);
 }
 
+/// Paths observed missing while the caller held a write lock (one entry = one
+/// confirmation tick). Keyed by settings path so the runtime poll and the UI
+/// child poll each confirm independently in their own process.
+static MISSING_LOCKED_POLLS: LazyLock<Mutex<HashMap<PathBuf, ()>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Two-tick confirmation that a write-locked settings file was deleted by the
+/// user (the recovery path for a corrupt/unreadable/newer-schema file that
+/// refuses writes): a single missing observation could be a transient
+/// replace/antivirus window, so the second consecutive poll with no file at
+/// `path` confirms it and the write lock may be cleared. Seeing the file
+/// present again (or calling [`reset_missing_write_locked_confirmation`])
+/// resets the tracker so a later deletion needs two fresh ticks.
+pub fn missing_write_locked_confirmed(path: &Path) -> bool {
+    if path.exists() {
+        reset_missing_write_locked_confirmation(path);
+        return false;
+    }
+    let mut pending = MISSING_LOCKED_POLLS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if pending.remove(path).is_some() {
+        true
+    } else {
+        pending.insert(path.to_path_buf(), ());
+        false
+    }
+}
+
+/// Reset the missing-while-write-locked confirmation state for `path` (called
+/// whenever a poll sees the file present/loadable again).
+pub fn reset_missing_write_locked_confirmation(path: &Path) {
+    MISSING_LOCKED_POLLS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(path);
+}
+
 /// Reload settings while the runtime/UI is polling the file.
 ///
 /// This path never sleeps, retries reads, or writes a backup on the first bad
@@ -116,13 +198,27 @@ pub fn load_settings_for_poll(path: &Path, log_paths: &AppPaths) -> Option<Loade
         Ok(Some(text)) => match serde_json::from_str::<AppSettings>(&text) {
             Ok(settings) => {
                 clear_poll_failure(path);
-                Some(interpret_parsed(path, Ok(settings), log_paths, now))
+                Some(interpret_parsed(
+                    path,
+                    Ok(settings),
+                    log_paths,
+                    now,
+                    Some(&text),
+                    true,
+                ))
             }
             Err(err) => {
                 if !poll_failure_confirmed(path) {
                     return None;
                 }
-                Some(interpret_parsed(path, Err(err), log_paths, now))
+                Some(interpret_parsed(
+                    path,
+                    Err(err),
+                    log_paths,
+                    now,
+                    Some(&text),
+                    true,
+                ))
             }
         },
         Ok(None) => {
@@ -139,6 +235,7 @@ pub fn load_settings_for_poll(path: &Path, log_paths: &AppPaths) -> Option<Loade
                 now,
                 "corrupt",
                 &format!("settings parse failed: {err}"),
+                true,
             ))
         }
         // Transient sharing/access race: keep current state, retry next poll.
@@ -188,12 +285,15 @@ fn interpret_settings_text(
     text: &str,
     log_paths: &AppPaths,
     now: u64,
+    persist: bool,
 ) -> LoadedSettings {
     interpret_parsed(
         path,
         serde_json::from_str::<AppSettings>(text),
         log_paths,
         now,
+        Some(text),
+        persist,
     )
 }
 
@@ -202,6 +302,8 @@ fn interpret_parsed(
     parsed: Result<AppSettings, serde_json::Error>,
     log_paths: &AppPaths,
     now: u64,
+    original_text: Option<&str>,
+    persist: bool,
 ) -> LoadedSettings {
     match parsed {
         Ok(mut settings) => {
@@ -227,10 +329,48 @@ fn interpret_parsed(
                         None => log_paths
                             .log("default style migration: custom style kept, marker updated"),
                     }
-                    if let Err(err) = save_settings(path, &settings) {
-                        log_paths.log(&format!(
-                            "default style migration could not be persisted: {err}"
-                        ));
+                    // Persist under the cross-process settings lock and only
+                    // if the file is still byte-identical to what we parsed:
+                    // a concurrent runtime toggle or UI save must never be
+                    // overwritten by a migration write. If the lock is busy or
+                    // the file changed, the migration stays in memory only and
+                    // is re-derived on the next load/save.
+                    // `--ui-only` (read-only preview) keeps the migration in
+                    // memory only and never writes the file.
+                    if !persist {
+                        log_paths.log(
+                            "default style migration: applied in memory only (read-only preview; not persisted)",
+                        );
+                    } else {
+                        let persisted = match SettingsLock::acquire_timeout(
+                            &log_paths.config_dir,
+                            Duration::from_millis(500),
+                        ) {
+                            Some(_guard) => {
+                                let unchanged = original_text.is_some_and(|text| {
+                                    fs::read_to_string(path).ok().as_deref() == Some(text)
+                                });
+                                if unchanged {
+                                    match save_settings(path, &settings) {
+                                        Ok(()) => true,
+                                        Err(err) => {
+                                            log_paths.log(&format!(
+                                                "default style migration could not be persisted: {err}"
+                                            ));
+                                            false
+                                        }
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            None => false,
+                        };
+                        if !persisted && migration.changed {
+                            log_paths.log(
+                                "default style migration: not persisted now (settings lock busy or file changed concurrently); will retry on the next load",
+                            );
+                        }
                     }
                 }
             }
@@ -260,52 +400,227 @@ fn interpret_parsed(
             now,
             "corrupt",
             &format!("settings parse failed: {err}"),
+            persist,
         ),
     }
 }
 
-/// Backup the unreadable/corrupt file (best effort) and return the
-/// defaults-plus-write-lock result shared by load and poll paths.
+/// Keep at most this many corrupt/unreadable backups per tag in the config dir
+/// (`settings.corrupt-*.json`, `settings.unreadable-*.json`).
+pub(crate) const CORRUPT_BACKUP_KEEP: usize = 5;
+
+/// Backup the unreadable/corrupt file and return the defaults-plus-write-lock
+/// result shared by load and poll paths. Only logs "backed up to ..." when a
+/// backup copy actually exists (a failed copy is logged as "could not back
+/// up", and the write-lock's `backup` stays `None`). In read-only preview mode
+/// no copy is made and the log says so.
 fn corrupt_result(
     path: &Path,
     log_paths: &AppPaths,
     now: u64,
     tag: &str,
     detail: &str,
+    persist: bool,
 ) -> LoadedSettings {
-    let backup = backup_path(path, tag, now);
-    let copied = fs::copy(path, &backup).is_ok();
-    log_paths.log(&format!("{detail}; backed up to {}", backup.display()));
+    let (backup, message) = if persist {
+        match backup_corrupt_file(path, tag, now) {
+            Ok(backup) => {
+                let message = format!("{detail}; backed up to {}", backup.display());
+                (Some(backup), message)
+            }
+            Err(err) => (None, format!("{detail}; could not back up a copy: {err}")),
+        }
+    } else {
+        (
+            None,
+            format!("{detail}; read-only preview: write lock applied in memory, no backup written"),
+        )
+    };
+    log_paths.log(&message);
     LoadedSettings {
         settings: AppSettings::default(),
         write_lock: Some(WriteLockInfo {
             kind: WriteLockKind::Corrupt,
-            backup: if copied { Some(backup) } else { None },
+            backup,
             disk_version: None,
         }),
         loaded_from_disk: false,
     }
 }
 
-fn initial_settings() -> AppSettings {
-    let mut settings = AppSettings::default();
-    // Fresh install: pick a sane language from the OS locale if it is one we
-    // ship; otherwise English.
-    if let Ok(lang) = std::env::var("LANG") {
-        if lang.to_ascii_lowercase().starts_with("zh") {
-            settings.language = "zh".to_owned();
-        }
-    }
-    settings
-}
-
-fn backup_path(path: &Path, tag: &str, unix: u64) -> PathBuf {
+/// Backup one corrupt/unreadable settings file into the config dir as
+/// `settings.<tag>-<unix>.json`:
+///
+/// * an identical existing backup (same length + content) is reused instead of
+///   copying the same payload again — every UI-child startup re-runs
+///   `load_settings`, and a persistently corrupt file must not accumulate one
+///   copy per UI open;
+/// * a different payload gets a fresh timestamped file (bumping the stamp if
+///   a same-second backup already holds different content);
+/// * only the newest [`CORRUPT_BACKUP_KEEP`] backups per tag are retained;
+/// * failures are returned as `Err` so the caller logs "could not back up".
+fn backup_corrupt_file(path: &Path, tag: &str, now: u64) -> Result<PathBuf, String> {
+    let bytes = fs::read(path).map_err(|err| format!("cannot read source: {err}"))?;
+    let hash = fnv1a64(&bytes);
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("settings");
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("json");
-    path.with_file_name(format!("{stem}.{tag}-{unix}.{ext}"))
+    let prefix = format!("{stem}.{tag}-");
+    let suffix = format!(".{ext}");
+    let existing = corrupt_backup_entries(dir, &prefix, &suffix);
+    if let Some(identical) = find_identical_backup(&existing, bytes.len() as u64, hash, &bytes) {
+        prune_corrupt_backups(dir, &prefix, &suffix, CORRUPT_BACKUP_KEEP, Some(&identical));
+        return Ok(identical);
+    }
+    // Stamp strictly after every existing backup for this tag (and never
+    // before `now`): same-second backups must sort newest, and a stamp freed
+    // by retention pruning must never be reused — reusing an older stamp would
+    // sort the new backup as the oldest and let pruning delete fresh backups.
+    let next_stamp = existing
+        .last()
+        .map(|(stamp, _)| stamp.saturating_add(1))
+        .unwrap_or(0);
+    let stamp = now.max(next_stamp);
+    let candidate = path.with_file_name(format!("{stem}.{tag}-{stamp}.{ext}"));
+    match fs::copy(path, &candidate) {
+        Ok(_) => {
+            prune_corrupt_backups(dir, &prefix, &suffix, CORRUPT_BACKUP_KEEP, Some(&candidate));
+            Ok(candidate)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&candidate);
+            Err(format!("copy failed: {err}"))
+        }
+    }
+}
+
+/// Existing backups for one tag in `dir`, sorted oldest → newest by the unix
+/// stamp in the file name.
+fn corrupt_backup_entries(dir: &Path, prefix: &str, suffix: &str) -> Vec<(u64, PathBuf)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(stamp) = name
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+        else {
+            continue;
+        };
+        let Ok(stamp) = stamp.parse::<u64>() else {
+            continue;
+        };
+        let path = entry.path();
+        if path.is_file() {
+            found.push((stamp, path));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    found
+}
+
+/// Newest existing backup in `entries` whose bytes equal the source (`len` +
+/// FNV-1a hash prefilter, then exact byte compare).
+fn find_identical_backup(
+    entries: &[(u64, PathBuf)],
+    len: u64,
+    hash: u64,
+    bytes: &[u8],
+) -> Option<PathBuf> {
+    for (_, path) in entries.iter().rev() {
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() != len {
+            continue;
+        }
+        let Ok(candidate) = fs::read(&path) else {
+            continue;
+        };
+        if candidate.len() as u64 == len && fnv1a64(&candidate) == hash && candidate == bytes {
+            return Some(path.clone());
+        }
+    }
+    None
+}
+
+/// Retain only the newest `keep` backups for one tag. `protect` is always kept
+/// (the backup just created/reused), so retention can never delete the path
+/// handed back to the caller.
+fn prune_corrupt_backups(
+    dir: &Path,
+    prefix: &str,
+    suffix: &str,
+    keep: usize,
+    protect: Option<&Path>,
+) {
+    let entries = corrupt_backup_entries(dir, prefix, suffix);
+    let mut keep_paths: Vec<PathBuf> = Vec::new();
+    if let Some(protect) = protect {
+        if entries.iter().any(|(_, path)| path == protect) {
+            keep_paths.push(protect.to_path_buf());
+        }
+    }
+    for (_, path) in entries.iter().rev() {
+        if keep_paths.len() >= keep {
+            break;
+        }
+        if !keep_paths.contains(path) {
+            keep_paths.push(path.clone());
+        }
+    }
+    for (_, path) in entries {
+        if !keep_paths.contains(&path) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn initial_settings() -> AppSettings {
+    let mut settings = AppSettings::default();
+    // Fresh install: pick a sane language from the OS UI language (Windows
+    // `GetUserDefaultUILanguage`, via the platform layer) if it is one we
+    // ship; `LANG` is only a secondary fallback for unusual environments, and
+    // unsupported locales fall back to English.
+    settings.language = initial_language(
+        platform::system_ui_language().as_deref(),
+        std::env::var("LANG").ok().as_deref(),
+    );
+    settings
+}
+
+/// Choose the fresh-install UI language from the OS UI language tag and a
+/// secondary `LANG` fallback: the first candidate that normalizes to a shipped
+/// locale wins (e.g. `zh-CN`/`zh-TW` → `zh`, `pt-BR`/`pt-PT` → `pt-BR`,
+/// `de-DE` → `de`); unsupported tags are skipped; English is the default.
+/// Pure helper (env values injected) so the selection is unit-testable.
+pub(crate) fn initial_language(platform_tag: Option<&str>, lang_env: Option<&str>) -> String {
+    for candidate in [platform_tag, lang_env].into_iter().flatten() {
+        let candidate = candidate.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        let locale = crate::i18n::normalize_locale(candidate);
+        if locale != "en" {
+            return locale;
+        }
+        // An explicit English OS language wins over a leftover `LANG`.
+        if candidate.to_ascii_lowercase().starts_with("en") {
+            return "en".to_owned();
+        }
+    }
+    "en".to_owned()
 }
 
 /// Backoff before retrying a failed settings save: 0.5 s, 1 s, 2 s, 4 s, then
@@ -350,7 +665,12 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             .create_new(true)
             .open(&tmp)?;
         file.write_all(bytes)?;
-        file.flush()
+        file.flush()?;
+        // Make the new contents durable before the atomic rename: otherwise a
+        // power loss / hard reset after the rename can leave the destination
+        // pointing at stale or zero-length data even though the old file was
+        // already replaced.
+        file.sync_all()
     })();
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);

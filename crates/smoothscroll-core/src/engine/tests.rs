@@ -71,6 +71,63 @@ fn run_eff(
     run_events(eff, events, dt, max_steps)
 }
 
+/// Run a scenario whose per-event effective config / input source can change
+/// mid-batch (per-app profile switches, reduce-motion flipping to instant,
+/// Adaptive Pulse -> HighRes follow-up).
+fn run_mixed_events(
+    effs: &[&EffectiveConfig],
+    sources: &[InputSource],
+    events: &[(f64, f64)],
+    dt: f64,
+    max_steps: usize,
+) -> (Vec<(f64, i32)>, i32, bool) {
+    let mut engine = ScrollEngine::new();
+    let mut emitted: Vec<(f64, i32)> = Vec::new();
+    let mut total = 0;
+    let mut ei = 0;
+    let mut now = 0.0;
+    for _ in 0..max_steps {
+        now += dt;
+        while ei < events.len() && events[ei].0 <= now + 1e-9 {
+            let eff = effs[ei.min(effs.len() - 1)];
+            let source = sources.get(ei).cloned().unwrap_or(InputSource::Wheel);
+            engine.on_wheel(Axis::Vertical, events[ei].1, events[ei].0, eff, source);
+            ei += 1;
+        }
+        let out = engine.step(dt, now);
+        for o in out {
+            total += o.delta;
+            emitted.push((now, o.delta));
+        }
+        if ei == events.len() && !engine.has_pending() {
+            break;
+        }
+    }
+    (emitted, total, engine.has_pending())
+}
+
+/// Same-direction, positive input must emit only positive rows, clear
+/// `has_pending`, and never emit past the final total (a peak above the total
+/// means output later retracted with negative rows).
+fn assert_no_overshoot_or_retract(rows: &[(f64, i32)], total: i32, pending: bool, label: &str) {
+    assert!(!pending, "{label}: pending should clear; rows={rows:?}");
+    let mut cum = 0i32;
+    let mut peak = 0i32;
+    for (t, d) in rows {
+        assert!(
+            *d >= 0,
+            "{label}: backward step {d} at {t:.1} ms; rows={rows:?}"
+        );
+        cum += *d;
+        peak = peak.max(cum);
+    }
+    assert_eq!(cum, total, "{label}: rows sum vs total");
+    assert_eq!(
+        peak, total,
+        "{label}: peak {peak} overshot final total {total} (later retraction); rows={rows:?}"
+    );
+}
+
 fn default_settings() -> AppSettings {
     let mut s = AppSettings::default();
     s.step_size_px = 144.0;
@@ -506,6 +563,156 @@ fn adaptive_gap_101_to_104_matches_oracle_without_backward_jump() {
         let ys: Vec<i32> = rows.iter().map(|r| r.1).collect();
         assert_eq!(ys, expected_ys, "gap={gap}");
     }
+}
+
+#[test]
+fn mixed_mode_switches_preserve_travel_without_retraction() {
+    // Per-app profiles may change the engine mode between wheel events while
+    // a batch is in flight. Every same-direction follow-up must keep the
+    // pending travel, stay monotonic and never retract.
+    let physics = effective(&AppSettings::default());
+    let mut pulse_s = default_settings();
+    pulse_s.motion_options.precision = Precision::Unit;
+    pulse_s.easing_mode = EasingMode::Pulse;
+    let pulse = effective(&pulse_s);
+    let legacy = effective(&default_settings());
+    let mut whole_s = default_settings();
+    whole_s.motion_options.precision = Precision::Unit;
+    whole_s.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+    let whole = effective(&whole_s);
+    let mut adaptive_s = default_settings();
+    adaptive_s.motion_options.precision = Precision::Unit;
+    adaptive_s.motion_options.adaptive = true;
+    adaptive_s.easing_mode = EasingMode::Pulse;
+    let adaptive = effective(&adaptive_s);
+    let mut instant = effective(&AppSettings::default());
+    instant.instant = true;
+
+    let dt = 1000.0 / 120.0;
+    let events = [(0.0, 120.0), (30.0, 120.0)];
+    let cases: Vec<(&str, Vec<&EffectiveConfig>, Vec<InputSource>, i32)> = vec![
+        (
+            "physics->pulse",
+            vec![&physics, &pulse],
+            vec![InputSource::Wheel, InputSource::Wheel],
+            250,
+        ),
+        (
+            "physics->legacy",
+            vec![&physics, &legacy],
+            vec![InputSource::Wheel, InputSource::Wheel],
+            250,
+        ),
+        (
+            "physics->whole-notch",
+            vec![&physics, &whole],
+            vec![InputSource::Wheel, InputSource::Wheel],
+            240,
+        ),
+        (
+            "physics->instant",
+            vec![&physics, &instant],
+            vec![InputSource::Wheel, InputSource::Wheel],
+            250,
+        ),
+        (
+            "legacy->physics",
+            vec![&legacy, &physics],
+            vec![InputSource::Wheel, InputSource::Wheel],
+            250,
+        ),
+        (
+            "adaptive wheel->highres",
+            vec![&adaptive, &adaptive],
+            vec![InputSource::Wheel, InputSource::HighResWheel],
+            250,
+        ),
+    ];
+    for (label, effs, sources, min_total) in cases {
+        let (rows, total, pending) = run_mixed_events(&effs, &sources, &events, dt, 600);
+        assert_no_overshoot_or_retract(&rows, total, pending, label);
+        assert!(
+            total >= min_total,
+            "{label}: pending travel was dropped; total={total}, rows={rows:?}"
+        );
+    }
+}
+
+#[test]
+fn ring_drain_follow_up_does_not_overshoot_or_retract() {
+    // A same-direction follow-up landing while a cap-limited ring batch is
+    // still draining used to reuse a stale `legacy_residual`: emitted peaked
+    // far above the final total and then stepped backward.
+    let dt = 1000.0 / 120.0;
+
+    // Legacy Fine, T=50 ms: 3600@0 + 120@50 ms (peak used to be +816 then a
+    // −816 rewind).
+    let mut s = default_settings();
+    s.motion_options.precision = Precision::Unit;
+    s.animation_time_ms = 50.0;
+    let eff = effective(&s);
+    let (rows, total, pending) = run_eff(&eff, &[(0.0, 3600.0), (50.0, 120.0)], dt, 600);
+    assert_no_overshoot_or_retract(&rows, total, pending, "legacy fine T=50 follow-up");
+
+    // Oracle-tested configuration (Linear, T=220, 12-unit): 12000@0 plus a
+    // follow-up just after the segment finishes (t=225 / 241.7 ms).
+    let mut s = default_settings();
+    s.motion_options.precision = Precision::Unit;
+    s.easing_mode = EasingMode::Linear;
+    let eff = effective(&s);
+    for at in [225.0, 241.7] {
+        let (rows, total, pending) = run_eff(&eff, &[(0.0, 12000.0), (at, 120.0)], dt, 2000);
+        assert_no_overshoot_or_retract(
+            &rows,
+            total,
+            pending,
+            &format!("linear T=220 follow-up at {at} ms"),
+        );
+    }
+}
+
+#[test]
+fn extreme_sanitized_settings_bound_queued_target_and_clear_pending() {
+    // Max sanitized multipliers (step 500, accel 20, speed 50, quick x10,
+    // device x5, screen span 1.35) used to queue millions of units: output
+    // finished in seconds while `has_pending()` stayed true for minutes and
+    // kept the DwmFlush pacer running. The per-axis pending limit now bounds
+    // the queued target for every input source, not only high-res rolling.
+    let mut s = AppSettings::default(); // Physics + Fine
+    s.step_size_px = 500.0;
+    s.acceleration_max = 20.0;
+    s.max_velocity = 50.0;
+    let mut eff = effective(&s);
+    eff.speed_scale = 50.0 * 1.35;
+    eff.screen_span_scale = true;
+    eff.screen_span_factor = 1.35;
+    let events: Vec<(f64, f64)> = (0..12).map(|i| (i as f64 * 20.0, 120.0)).collect();
+    let (rows, total, pending) = run_eff(&eff, &events, 1000.0 / 120.0, 1200);
+    assert!(
+        !pending,
+        "pending must clear within 10 s; total={total} rows={rows:?}"
+    );
+    assert!(
+        total <= 30_000,
+        "queued target was not bounded; total={total} rows={rows:?}"
+    );
+    assert!(rows.iter().all(|r| r.1 >= 0), "backward step in {rows:?}");
+}
+
+#[test]
+fn whole_notch_grace_drain_does_not_overshoot() {
+    // Whole-notch (q=120) high-res grace drain (300 units -> flush 240) could
+    // emit past the batch target and step backward. Same-direction high-res
+    // input must stay monotonic and clear pending.
+    let mut s = default_settings();
+    s.motion_options.precision = Precision::Unit;
+    s.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+    s.high_res_grab_grace_ms = 100.0;
+    let eff = effective(&s);
+    let events = [(0.0, 600.0)];
+    let sources = [InputSource::HighResWheel];
+    let (rows, total, pending) = run_mixed_events(&[&eff], &sources, &events, 1000.0 / 120.0, 2000);
+    assert_no_overshoot_or_retract(&rows, total, pending, "whole-notch grace drain");
 }
 
 #[test]
@@ -1794,7 +2001,6 @@ fn ring_pruning_preserves_pending_cap_and_residual_invariants() {
         now += dt;
         assert!(engine.step(dt, now).is_empty());
     }
-
     // Case B: whole-notch compatibility output (q=120) under the 600 px/s
     // floor cap. The rate budget banks whole 120-unit notches across frames
     // while the ring is open and during the finished drain: carry must stay
@@ -1933,4 +2139,219 @@ fn ring_pruning_preserves_pending_cap_and_residual_invariants() {
     assert_eq!(st.legacy_residual, 0.0);
     assert_eq!(st.cap_carry, 0.0);
     assert!(!engine.has_pending());
+}
+
+// -----------------------------------------------------------------------
+// Regression tests for the core-audit E-5 / S-2 / R-5 follow-ups.
+// -----------------------------------------------------------------------
+
+#[test]
+fn extreme_finite_delta_is_bounded_and_clears_pending() {
+    // E-5: `on_wheel` accepts arbitrary finite f64 deltas from the public API.
+    // Huge inputs used to saturate `final_magnitude` to i64::MAX and overflow
+    // `base + sign * magnitude` in debug builds / queue effectively-unbounded
+    // travel. Deltas are clamped to the platform i32 envelope and the queued
+    // target is bounded by the per-axis pending limit for every engine mode.
+    let dt = 1000.0 / 120.0;
+    let mut whole = default_settings();
+    whole.motion_options.precision = Precision::Unit;
+    whole.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+    let mut legacy_fine = default_settings();
+    legacy_fine.motion_options.precision = Precision::Unit;
+    let mut pulse = default_settings();
+    pulse.motion_options.precision = Precision::Unit;
+    pulse.easing_mode = EasingMode::Pulse;
+    let mut adaptive = default_settings();
+    adaptive.motion_options.precision = Precision::Unit;
+    adaptive.motion_options.adaptive = true;
+    adaptive.easing_mode = EasingMode::Pulse;
+
+    let cases: Vec<(&str, AppSettings, i64)> = vec![
+        ("physics", AppSettings::default(), 14_400),
+        ("adaptive", adaptive, 14_400),
+        ("legacy-12", default_settings(), 115_200),
+        ("legacy-fine", legacy_fine, 115_200),
+        ("pulse", pulse, 115_200),
+        ("whole-notch", whole, 115_200),
+    ];
+    for (label, s, limit) in cases {
+        let eff = effective(&s);
+        for delta in [f64::MAX, -f64::MAX, 1e300, -1e300, 1e12, -1e12] {
+            let (rows, total, pending) = run_eff(&eff, &[(0.0, delta)], dt, 600);
+            assert!(
+                !pending,
+                "{label} delta={delta}: pending must clear; total={total} rows={rows:?}"
+            );
+            assert!(
+                rows.iter().all(|r| r.1.abs() <= MAX_STEP_OUTPUT),
+                "{label} delta={delta}: step over ±{MAX_STEP_OUTPUT}: {rows:?}"
+            );
+            assert_eq!(
+                rows.iter().map(|r| r.1).sum::<i32>(),
+                total,
+                "{label} delta={delta}: row sum"
+            );
+            assert!(
+                i64::from(total.unsigned_abs()) <= limit + 240,
+                "{label} delta={delta}: total {total} exceeds bounded pending limit {limit}"
+            );
+        }
+    }
+    // The clamp is the platform envelope: i32-bounded deltas are untouched.
+    assert_eq!(MAX_WHEEL_DELTA, i32::MAX as f64);
+}
+
+#[test]
+fn extreme_delta_follow_up_with_nonzero_base_does_not_overflow_or_retract() {
+    // E-5: a second extreme event after the axis has already emitted travel
+    // (`base != 0`) must neither overflow the signed target arithmetic nor
+    // retract/misbehave. Same-direction follow-ups stay monotonic and bounded;
+    // opposite-direction huge events cancel/reverse cleanly.
+    let dt = 1000.0 / 120.0;
+    let eff = effective(&AppSettings::default()); // Physics Fine
+
+    // Same direction: 120 then f64::MAX at 50 ms.
+    let (rows, total, pending) = run_eff(&eff, &[(0.0, 120.0), (50.0, f64::MAX)], dt, 800);
+    assert!(!pending, "same-direction pending must clear; rows={rows:?}");
+    assert!(rows.iter().all(|r| r.1 >= 0), "backward step: {rows:?}");
+    assert!(
+        rows.iter().all(|r| r.1.abs() <= MAX_STEP_OUTPUT),
+        "step over ±{MAX_STEP_OUTPUT}: {rows:?}"
+    );
+    assert!(
+        i64::from(total) <= 14_400 + 480,
+        "total {total} not bounded by the pending limit"
+    );
+
+    // Opposite direction: 120 emitted, then -f64::MAX; reversal resets the
+    // batch and starts a bounded negative target from the emitted base.
+    let (rows, total, pending) = run_eff(&eff, &[(0.0, 120.0), (50.0, -f64::MAX)], dt, 800);
+    assert!(!pending, "reversal pending must clear; rows={rows:?}");
+    assert!(
+        rows.iter().all(|r| r.1.abs() <= MAX_STEP_OUTPUT),
+        "step over ±{MAX_STEP_OUTPUT}: {rows:?}"
+    );
+    assert!(
+        i64::from(total.unsigned_abs()) <= 14_400 + 480,
+        "total {total} not bounded by the pending limit"
+    );
+}
+
+#[test]
+fn extreme_highres_delta_with_subnormal_gap_stays_bounded() {
+    // E-5: two HighRes events with a clamped huge delta and a subnormal
+    // positive gap make the high-res velocity rate overflow to +∞. The
+    // soft-knee factor then became NaN (inf/inf), which used to bypass the
+    // ordered pending-limit check. Non-finite velocity estimates are treated
+    // as zero, and the pending bound still applies.
+    let dt = 1000.0 / 120.0;
+    let mut s = AppSettings::default();
+    s.high_res_soft_knee_boost = 4.0;
+    let eff = effective(&s);
+    let events = [(0.0, f64::MAX), (1e-300, f64::MAX)];
+    let sources = [InputSource::HighResWheel, InputSource::HighResWheel];
+    let (rows, total, pending) = run_mixed_events(&[&eff, &eff], &sources, &events, dt, 800);
+    assert!(!pending, "pending must clear; rows={rows:?}");
+    assert!(
+        rows.iter().all(|r| r.1.abs() <= MAX_STEP_OUTPUT),
+        "step over ±{MAX_STEP_OUTPUT}: {rows:?}"
+    );
+    assert!(
+        i64::from(total.unsigned_abs()) <= 14_400 + 480,
+        "total {total} not bounded"
+    );
+}
+
+#[test]
+fn non_finite_api_timestamps_are_ignored() {
+    // E-5: a NaN/∞ timestamp used to poison `accel.last_event_ms` for the rest
+    // of the session (every later gap non-finite, disabling acceleration and
+    // estimators). Invalid timestamps are ignored outright.
+    let eff = effective(&AppSettings::default());
+    let mut engine = ScrollEngine::new();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        engine.on_wheel(Axis::Vertical, 120.0, bad, &eff, InputSource::Wheel);
+        assert!(!engine.has_pending(), "at_ms={bad} must not enqueue motion");
+        assert!(engine.step(8.333, 8.333).is_empty());
+    }
+    // The axis still works normally afterwards and acceleration estimators
+    // were not poisoned by the ignored events.
+    engine.on_wheel(Axis::Vertical, 120.0, 0.0, &eff, InputSource::Wheel);
+    let mut total = 0;
+    let mut now = 0.0;
+    for _ in 0..400 {
+        now += 1000.0 / 120.0;
+        for o in engine.step(1000.0 / 120.0, now) {
+            assert!(o.delta.abs() <= MAX_STEP_OUTPUT);
+            total += o.delta;
+        }
+        if !engine.has_pending() {
+            break;
+        }
+    }
+    assert!(!engine.has_pending());
+    assert!(total > 0);
+}
+
+#[test]
+fn zero_or_negative_speed_cap_is_unlimited_in_engine_and_sanitize() {
+    // S-2: the engine treats zero, negative and non-finite `max_speed_px_s` as
+    // unlimited, and `sanitize` now normalises those to `None` instead of
+    // turning them into a 600 px/s cap.
+    let s = AppSettings::default();
+    let dt = 1000.0 / 120.0;
+    let events: Vec<(f64, f64)> = (0..12).map(|i| (i as f64 * 50.0, -120.0)).collect();
+    let (uncapped_rows, _) = run(&s, &events, dt, 800);
+    for cap in [
+        Some(0.0),
+        Some(-0.0),
+        Some(-100.0),
+        Some(f64::NAN),
+        Some(f64::INFINITY),
+    ] {
+        let mut e = effective(&s);
+        e.max_speed_px_s = cap;
+        let (rows, _, _) = run_events(&e, &events, dt, 800);
+        assert_eq!(rows, uncapped_rows, "cap {cap:?} must behave as unlimited");
+    }
+    assert_eq!(effective_speed_cap(Some(300.0)), Some(MIN_SPEED_CAP_PX_S));
+    assert_eq!(effective_speed_cap(Some(0.0)), None);
+    assert_eq!(effective_speed_cap(Some(-1.0)), None);
+    assert_eq!(effective_speed_cap(Some(f64::NAN)), None);
+    assert_eq!(effective_speed_cap(Some(1200.0)), Some(1200.0));
+
+    // `Some(0)` is the old config spelling for "unlimited"; after sanitize the
+    // stored value and the engine agree.
+    let mut stored = AppSettings::default();
+    stored.max_speed_px_s = Some(0.0);
+    stored.sanitize();
+    assert_eq!(stored.max_speed_px_s, None);
+    let (rows, _, _) = run_events(&effective(&stored), &events, dt, 800);
+    assert_eq!(rows, uncapped_rows);
+}
+
+#[test]
+fn whole_notch_zoom_quantises_sensitivity_to_whole_notches() {
+    // R-5: Ctrl+zoom in a discrete-wheel app (PreserveWholeNotches) is still
+    // zoom, but the engine may only emit whole 120-unit steps, so the
+    // zoom-sensitivity-scaled target rounds to whole notches. step 144 × zoom 2
+    // = 288 -> 240; step 120 × zoom 2 = 240 stays 240.
+    let mut s = default_settings();
+    s.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+    let mut eff = effective(&s);
+    eff.speed_scale = 2.0;
+    let (rows, total, pending) = run_eff(&eff, &[(0.0, 120.0)], 1000.0 / 120.0, 200);
+    assert!(!pending);
+    assert!(rows.iter().all(|r| r.1 % 120 == 0), "rows={rows:?}");
+    assert_eq!(total, 240, "288 rounds to 240 (two whole notches)");
+
+    let mut s = default_settings();
+    s.step_size_px = 120.0;
+    s.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+    let mut eff = effective(&s);
+    eff.speed_scale = 2.0;
+    let (rows, total, pending) = run_eff(&eff, &[(0.0, 120.0)], 1000.0 / 120.0, 200);
+    assert!(!pending);
+    assert!(rows.iter().all(|r| r.1 % 120 == 0), "rows={rows:?}");
+    assert_eq!(total, 240);
 }

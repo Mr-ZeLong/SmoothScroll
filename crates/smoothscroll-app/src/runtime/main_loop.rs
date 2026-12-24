@@ -31,6 +31,24 @@ impl Runtime {
             // Reap the UI child process when its window closes.
             self.poll_ui_child();
 
+            // Fallback quit channel from the UI child (written when the cookie
+            // or tray host is unavailable): a one-shot marker file. Checked on
+            // every iteration; the UI signals the main wake after writing it.
+            let quit_marker = self.paths.config_dir.join("quit-request");
+            if quit_marker.is_file() {
+                let _ = std::fs::remove_file(&quit_marker);
+                self.paths.log("tray quit requested (ui fallback marker)");
+                break;
+            }
+
+            // --- second-launch request ------------------------------------
+            // A second instance writes `second-instance.json` (with its
+            // `--tab`/`--tray-panel`/`--topmost`/`--no-auto-close`/`--scroll`
+            // flags) and signals the main wake when it can; polling here also
+            // covers a missing cookie/tray host and a request written just as
+            // the runtime starts. Consuming it opens/forwards the UI.
+            self.poll_second_instance_request();
+
             // --- tray clicks ----------------------------------------------
             let tray_events: Vec<TrayEvent> = self
                 .tray_rx
@@ -87,6 +105,16 @@ impl Runtime {
             if self.last_display_check.elapsed() >= DISPLAY_REFRESH_INTERVAL {
                 self.last_display_check = Instant::now();
                 self.check_display_refresh();
+            }
+            // Tray install failed at startup (taskbar not ready at logon,
+            // Explorer restart): retry with a cooldown so the runtime cannot
+            // stay invisible/unreachable for the rest of the session.
+            if self.tray.is_none() && self.tray_last_retry.elapsed() >= TRAY_RETRY_INTERVAL {
+                self.tray_last_retry = Instant::now();
+                if self.try_spawn_tray() {
+                    self.paths.log("tray icon installed (retry)");
+                    self.update_tray_tooltip();
+                }
             }
 
             // --- foreground/monitor polling --------------------------------

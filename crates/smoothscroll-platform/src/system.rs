@@ -12,6 +12,9 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
     HWND, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
+use windows::Win32::Globalization::{
+    GetUserDefaultLocaleName, GetUserDefaultUILanguage, LCIDToLocaleName,
+};
 use windows::Win32::Storage::FileSystem::{
     LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
 };
@@ -25,6 +28,9 @@ use windows::Win32::System::Threading::{
     CreateMutexW, OpenProcess, ReleaseMutex, WaitForSingleObject, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::System::IO::OVERLAPPED;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, FindWindowW, PostMessageW, SetForegroundWindow, SetWindowPos,
@@ -32,6 +38,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_GETCLIENTAREAANIMATION, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
+
+/// Current physical modifier state from `GetAsyncKeyState()`:
+/// `(ctrl, alt, shift, win)` where `win` covers either `VK_LWIN` or `VK_RWIN`.
+///
+/// The mouse hook uses the same source for routing modifiers. The settings UI
+/// uses this for the hotkey recorder because egui-winit 0.38.1 on Windows never
+/// reports the Super/Win key in `Modifiers` (`command` maps to Ctrl, `mac_cmd`
+/// is macOS-only).
+pub fn current_modifier_state() -> (bool, bool, bool, bool) {
+    let down = |vk: i32| {
+        // SAFETY: GetAsyncKeyState takes a virtual-key code and has no preconditions.
+        unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+    };
+    (
+        down(VK_CONTROL.0 as i32),
+        down(VK_MENU.0 as i32),
+        down(VK_SHIFT.0 as i32),
+        down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32),
+    )
+}
 
 use crate::text::{normalize_exe_path, strip_verbatim};
 use crate::util::{from_wide, last_error_text, wide, wide_os, win32_error_text};
@@ -69,6 +95,49 @@ pub fn local_date_string() -> String {
     // SAFETY: GetLocalTime writes a SYSTEMTIME; no pointers retained.
     let st = unsafe { GetLocalTime() };
     format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay)
+}
+
+/// User's Windows UI display language as a BCP-47 locale name (e.g. `"zh-CN"`,
+/// `"en-US"`), for fresh-install UI language selection.
+///
+/// Primary source: `GetUserDefaultUILanguage` (the user's display/UI language,
+/// falling back to the system UI language), converted with `LCIDToLocaleName`.
+/// `GetUserDefaultLocaleName` (regional format) is only a fallback when the UI
+/// language cannot be converted. Returns `None` when Windows reports no usable
+/// locale. Callers still normalize the tag to the locales they ship (e.g.
+/// `zh-CN` → `zh`, `pt-BR` → `pt-BR`); an unsupported locale falls back to the
+/// caller's default.
+pub fn system_ui_language() -> Option<String> {
+    // Windows documents `LOCALE_NAME_MAX_LENGTH` as 85 characters including NUL.
+    const LOCALE_NAME_MAX_LENGTH: usize = 85;
+    fn clean(raw: &[u16]) -> Option<String> {
+        let tag = from_wide(raw).trim().to_owned();
+        (!tag.is_empty()).then_some(tag)
+    }
+    let mut buf = [0u16; LOCALE_NAME_MAX_LENGTH];
+    // SAFETY: `buf` is a writable UTF-16 buffer of the documented maximum
+    // locale-name length; each API NUL-terminates on success and returns 0 on
+    // failure (or the required count if the buffer is too small, which the
+    // length checks below reject).
+    unsafe {
+        let langid = GetUserDefaultUILanguage();
+        if langid != 0 {
+            // LANGID is the low word of MAKELCID(langid, SORT_DEFAULT); the
+            // default sort order is 0, so the LCID is the LANGID itself.
+            let n = LCIDToLocaleName(langid as u32, Some(&mut buf), 0);
+            if n > 0 && n as usize <= buf.len() {
+                if let Some(tag) = clean(&buf) {
+                    return Some(tag);
+                }
+            }
+        }
+        let mut fallback = [0u16; LOCALE_NAME_MAX_LENGTH];
+        let n = GetUserDefaultLocaleName(&mut fallback);
+        if n > 0 && n as usize <= fallback.len() {
+            return clean(&fallback);
+        }
+    }
+    None
 }
 
 /// OS "reduce motion"/animation-disabled preference.
@@ -796,6 +865,53 @@ mod tests {
             !process_alive(u32::MAX),
             "an absent pid must not be reported alive"
         );
+    }
+
+    #[test]
+    fn system_ui_language_reports_a_bcp47_tag() {
+        let tag = system_ui_language().expect("Windows must report a user/system UI locale");
+        assert!(!tag.is_empty(), "locale tag must not be empty");
+        assert!(tag.len() <= 84, "locale tag too long: {tag:?}");
+        assert!(tag.is_ascii(), "BCP-47 tag must be ASCII: {tag:?}");
+        assert!(
+            !tag.chars().any(|c| c.is_whitespace() || c.is_control()),
+            "locale tag must not contain whitespace/control characters: {tag:?}"
+        );
+        let mut parts = tag.split('-');
+        let language = parts.next().expect("language subtag");
+        assert!(
+            (2..=3).contains(&language.len()) && language.chars().all(|c| c.is_ascii_alphabetic()),
+            "invalid language subtag in {tag:?}"
+        );
+        for part in parts {
+            assert!(
+                !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric()),
+                "invalid subtag in {tag:?}"
+            );
+        }
+        // The hook's language is a display language (e.g. zh-CN on Chinese
+        // Windows); sanity-check that the user-locale fallback API also yields
+        // a non-empty tag with a primary language subtag.
+        let mut fallback = [0u16; 85];
+        // SAFETY: valid writable buffer of LOCALE_NAME_MAX_LENGTH.
+        let n = unsafe { GetUserDefaultLocaleName(&mut fallback) };
+        if n > 0 {
+            let user_locale = from_wide(&fallback);
+            let primary = |s: &str| {
+                s.split(['-', '_'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+            };
+            assert!(
+                !user_locale.is_empty(),
+                "GetUserDefaultLocaleName returned an empty tag"
+            );
+            assert!(
+                !primary(&tag).is_empty() && !primary(&user_locale).is_empty(),
+                "locale tags must have a primary language: ui={tag:?} user={user_locale:?}"
+            );
+        }
     }
 
     #[test]

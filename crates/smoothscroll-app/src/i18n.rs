@@ -119,7 +119,7 @@ impl I18n {
     }
 }
 
-fn normalize_locale(locale: &str) -> String {
+pub(crate) fn normalize_locale(locale: &str) -> String {
     let lower = locale.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return "en".to_owned();
@@ -506,12 +506,25 @@ mod tests {
 
     #[test]
     fn missing_translations_fall_back_to_english_then_key() {
-        // `de` has no `motion_v3.legacy_desc` of its own; it must resolve to
-        // the English translation rather than the key.
+        // No longer assume a specific real key is missing from `de`: the
+        // translation set grows over time. A translated key must resolve to a
+        // real (non-key, non-English) string; unknown keys fall back to the
+        // key itself. Raw -> extra -> English fallback precedence is pinned
+        // independently by `fallback_chain_merges_raw_and_extra_in_original_precedence`.
+        let en = I18n::new("en");
         let de = I18n::new("de");
-        assert_eq!(
-            de.t("motion_v3.legacy_desc"),
-            "Classic easing curves (Cubic/Quintic/Exponential); output precision is chosen below."
+        let legacy_en = en.t("motion_v3.legacy_desc");
+        let legacy_de = de.t("motion_v3.legacy_desc");
+        assert!(!legacy_en.is_empty());
+        assert_ne!(legacy_en, "motion_v3.legacy_desc");
+        assert!(!legacy_de.is_empty());
+        assert_ne!(
+            legacy_de, "motion_v3.legacy_desc",
+            "a missing translation must fall back to English, never to the raw key"
+        );
+        assert_ne!(
+            legacy_de, legacy_en,
+            "de must carry its own translation of motion_v3.legacy_desc, not the English fallback"
         );
         assert_eq!(de.t("does.not.exist"), "does.not.exist");
         // Native-only strings live in the extra supplements: `zh` uses

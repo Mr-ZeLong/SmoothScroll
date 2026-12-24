@@ -42,10 +42,16 @@ impl SmoothApp {
                     }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(v) = w::toggle(ui, &p, settings.enabled, true) {
+                    if let Some(v) = w::toggle(
+                        ui,
+                        &p,
+                        settings.enabled,
+                        true,
+                        self.t_ref("tray.smooth_scrolling"),
+                    ) {
                         self.patch(|s| s.enabled = v);
                         if v {
-                            self.push_toast(self.t("native.saved"), ToastKind::Ok);
+                            self.toast_saved();
                         }
                     }
                 });
@@ -101,6 +107,7 @@ impl SmoothApp {
                         ui,
                         &p,
                         "global_easing",
+                        &self.t("settings.easing_curve.title"),
                         &settings.easing_mode,
                         &easing_opts,
                         200.0,
@@ -117,13 +124,24 @@ impl SmoothApp {
                 });
             });
             ui.add_space(6.0);
-            w::curve_preview(
+            let easing_name = easing_opts
+                .iter()
+                .find(|(m, _)| *m == settings.easing_mode)
+                .map(|(_, label)| label.as_str())
+                .unwrap_or("");
+            let tail = format!("{:.1}", settings.tail_to_head_ratio);
+            let curve_aria = self.tf(
+                "native.a11y_curve_preview",
+                &[("mode", easing_name), ("tail", tail.as_str())],
+            );
+            let _ = w::curve_preview(
                 ui,
                 &p,
                 settings.easing_mode,
                 settings.tail_to_head_ratio,
                 settings.animation_easing,
                 92.0,
+                &curve_aria,
             );
             w::tiny(ui, &p, self.t_ref("settings.easing_curve.preview"));
             if matches!(

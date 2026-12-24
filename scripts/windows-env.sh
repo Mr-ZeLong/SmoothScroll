@@ -12,8 +12,10 @@
 #
 # Toolchain root discovery order (override with SMOOTHSCROLL_TOOLCHAIN_ROOT):
 #   1. $SMOOTHSCROLL_TOOLCHAIN_ROOT
-#   2. <repo>/.research/env/toolchain        (current, workspace-local; nothing in $HOME)
+#   2. <repo>/.research/env/toolchain        (current, workspace-local)
 #   3. $HOME/.local/share/smoothscroll-rs    (durable alternative for non-sandboxed shells)
+# RUSTUP_HOME/CARGO_HOME are always exported to the chosen root, so any pre-existing
+# $HOME/.rustup or $HOME/.cargo from an earlier setup is ignored by this script.
 #
 # This file is safe to source multiple times and from any directory.
 # It does NOT install anything; run scripts/setup-windows-build.sh (once) for that.
@@ -82,7 +84,9 @@ export AR_x86_64_pc_windows_gnu="$SMOOTHSCROLL_MINGW_AR"
 export CARGO_BUILD_TARGET="${CARGO_BUILD_TARGET:-$SMOOTHSCROLL_WIN_TARGET}"
 
 # --- Windows-side scratch/deploy dir for run/test scripts (writable from Windows) ----
-# NOT inside E:\SmoothScroll (the installed app) and NOT its settings.
+# NOT inside the installed app folder (E:\SmoothScrollRust on the dev machine) and NOT
+# its settings. The default E:\SmoothScrollTest is machine-specific; override with
+# SMOOTHSCROLL_WIN_DEPLOY_DIR or `run-on-windows.sh --deploy-dir`.
 export SMOOTHSCROLL_WIN_DEPLOY_DIR="${SMOOTHSCROLL_WIN_DEPLOY_DIR:-E:\\SmoothScrollTest}"
 
 # --- friendly reminder of the two most useful commands --------------------------------

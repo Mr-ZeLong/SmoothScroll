@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use super::theme::{bold_font, regular_font};
 use super::widgets as w;
-use super::{file_mtime, SmoothApp, ToastKind};
+use super::{SmoothApp, ToastKind};
 use crate::shared::Tab;
 
 use super::logic::cached_running_apps;
@@ -154,6 +154,10 @@ pub struct AssignState {
     pub process_name: String,
     pub monitor: String,
     pub profile_id: String,
+    /// Original `(process, monitor)` when editing an existing binding; `None`
+    /// when creating a new one. Used to remove the old binding if the apply
+    /// moves it to another app/monitor scope.
+    pub original: Option<(String, String)>,
     pub query: String,
     pub manual: String,
     pub running: Arc<Vec<RunningApp>>,
@@ -166,6 +170,16 @@ impl AssignState {
         current_app: Option<&str>,
         editing: Option<(String, String)>,
     ) -> Self {
+        let original = editing.as_ref().map(|(process, monitor)| {
+            (
+                display_process_name(process),
+                if monitor == ALL_MONITORS {
+                    String::new()
+                } else {
+                    monitor.clone()
+                },
+            )
+        });
         let first_profile = settings
             .profiles
             .first()
@@ -214,6 +228,7 @@ impl AssignState {
             process_name,
             monitor,
             profile_id,
+            original,
             query: String::new(),
             manual: String::new(),
             // Seed from the background cache: an `Arc` clone when a snapshot is
@@ -267,6 +282,9 @@ pub struct BackupState {
     pub path_input: String,
     pub status: Option<(bool, String)>,
     pub import_path: String,
+    /// Last-seen `(path_input, import_path)` so a stale export/import status is
+    /// cleared as soon as the user edits either path.
+    seen_paths: (String, String),
 }
 
 impl BackupState {
@@ -275,10 +293,12 @@ impl BackupState {
         let export = config_dir
             .join("backups")
             .join(format!("smoothscroll-settings-{ts}.json"));
+        let path_input = export.to_string_lossy().into_owned();
         Self {
-            path_input: export.to_string_lossy().into_owned(),
+            path_input: path_input.clone(),
             status: None,
             import_path: String::new(),
+            seen_paths: (path_input, String::new()),
         }
     }
 }
@@ -302,13 +322,46 @@ impl SmoothApp {
         let Some(_guard) =
             crate::config::SettingsLock::acquire_timeout(&paths.config_dir, DIALOG_LOCK_TIMEOUT)
         else {
-            let msg = self.tf(
-                "native.unlock_fail",
-                &[("error", "settings lock is busy; try again")],
-            );
+            let busy = self.t("native.settings_lock_busy");
+            let msg = self.tf("native.unlock_fail", &[("error", busy.as_str())]);
             self.push_toast(msg, ToastKind::Error);
             return;
         };
+        // The write-lock banner can be stale by the time the user clicks "Keep
+        // current & unlock": an external edit may have fixed or deleted the
+        // file within the ~1 s poll window. Re-read the file under the settings
+        // lock and adopt a now-valid disk state instead of overwriting it with
+        // the stale in-memory snapshot; if the file is missing (deleted by the
+        // user) or still yields a write lock, keep the "keep current" behavior
+        // and persist the in-memory settings.
+        match classify_settings_for_unlock(&paths.settings) {
+            UnlockDiskState::Clean(disk) => {
+                let language = disk.language.clone();
+                let theme = disk.theme;
+                {
+                    let mut inner = self.shared.lock();
+                    inner.write_lock = None;
+                    inner.settings = disk.clone();
+                }
+                self.refresh_settings_cache();
+                self.language = language;
+                self.i18n.set_locale(&self.language);
+                self.theme_pref = theme;
+                self.client_base = Some(disk);
+                self.last_settings_sig = crate::config::file_signature(&paths.settings);
+                self.client_dirty = false;
+                self.client_save_failures = 0;
+                self.client_dirty_since = None;
+                self.client_retry_at = None;
+                self.pending_saved_toast = false;
+                self.push_toast(self.t("native.unlocked"), ToastKind::Ok);
+                // Let the tray runtime reload the fixed file / clear its lock
+                // state immediately instead of waiting for its poll.
+                platform::signal_main_wake();
+                return;
+            }
+            UnlockDiskState::Missing | UnlockDiskState::StillLocked => {}
+        }
         match crate::config::save_settings(&paths.settings, &settings) {
             Ok(()) => {
                 {
@@ -318,12 +371,16 @@ impl SmoothApp {
                 }
                 self.refresh_settings_cache();
                 self.client_base = Some(settings);
-                self.last_settings_mtime = file_mtime(&paths.settings);
+                self.last_settings_sig = crate::config::file_signature(&paths.settings);
                 self.client_dirty = false;
                 self.client_save_failures = 0;
                 self.client_dirty_since = None;
                 self.client_retry_at = None;
+                self.pending_saved_toast = false;
                 self.push_toast(self.t("native.unlocked"), ToastKind::Ok);
+                // The runtime polls the settings file; wake it so routing /
+                // hotkey / pacer and any lock state follow immediately.
+                platform::signal_main_wake();
             }
             Err(err) => {
                 let msg = self.tf("native.unlock_fail", &[("error", &err.to_string())]);
@@ -332,7 +389,14 @@ impl SmoothApp {
         }
     }
 
-    pub fn unlock_reset(&mut self) {
+    /// Reset to the built-in defaults and unlock saving: used by both the
+    /// write-lock dialog's "Reset and unlock" and the regular "Reset to
+    /// default" action (the shared confirmation text promises both). Keeps the
+    /// user's language and marks onboarding as completed so the wizard does not
+    /// pop up again; persists under the settings lock so concurrent edits are
+    /// not overwritten and a busy lock reports an error instead of pretending
+    /// the reset was saved.
+    pub fn reset_to_defaults(&mut self, toast_key: &str) {
         let config_dir = self.shared.lock().config_dir.clone();
         let paths = crate::config::AppPaths::resolve(Some(config_dir.to_string_lossy().as_ref()));
         let mut fresh = AppSettings::default();
@@ -342,10 +406,8 @@ impl SmoothApp {
         let Some(_guard) =
             crate::config::SettingsLock::acquire_timeout(&paths.config_dir, DIALOG_LOCK_TIMEOUT)
         else {
-            let msg = self.tf(
-                "native.unlock_fail",
-                &[("error", "settings lock is busy; try again")],
-            );
+            let busy = self.t("native.settings_lock_busy");
+            let msg = self.tf("native.unlock_fail", &[("error", busy.as_str())]);
             self.push_toast(msg, ToastKind::Error);
             return;
         };
@@ -357,19 +419,28 @@ impl SmoothApp {
                     inner.write_lock = None;
                 }
                 self.refresh_settings_cache();
+                self.theme_pref = fresh.theme;
                 self.client_base = Some(fresh);
-                self.last_settings_mtime = file_mtime(&paths.settings);
+                self.last_settings_sig = crate::config::file_signature(&paths.settings);
                 self.client_dirty = false;
                 self.client_save_failures = 0;
                 self.client_dirty_since = None;
                 self.client_retry_at = None;
-                self.push_toast(self.t("native.unlocked"), ToastKind::Ok);
+                self.pending_saved_toast = false;
+                self.push_toast(self.t(toast_key), ToastKind::Ok);
+                // Wake the tray runtime so it reloads routing/hotkey/pacer and
+                // reconciles HKCU Run for the reset `start_with_os` preference.
+                platform::signal_main_wake();
             }
             Err(err) => {
                 let msg = self.tf("native.unlock_fail", &[("error", &err.to_string())]);
                 self.push_toast(msg, ToastKind::Error);
             }
         }
+    }
+
+    pub fn unlock_reset(&mut self) {
+        self.reset_to_defaults("native.unlocked");
     }
 
     pub fn dismiss_onboarding(&mut self) {
@@ -390,9 +461,136 @@ impl SmoothApp {
     }
 }
 
+/// What [`SmoothApp::unlock_keep_current`] should do after re-reading
+/// `settings.json` under the cross-process settings lock.
+#[derive(Debug, PartialEq)]
+pub(crate) enum UnlockDiskState {
+    /// The file no longer exists (the user deleted the locked file): the lock
+    /// is cleared and the in-memory settings are written to recreate it.
+    Missing,
+    /// The file parses as a supported-schema settings file with no write lock:
+    /// adopt the on-disk state instead of overwriting it.
+    Clean(AppSettings),
+    /// The file still yields a write lock (corrupt, unreadable, or written by a
+    /// newer schema): keep the existing "keep current & unlock" overwrite.
+    StillLocked,
+}
+
+/// Classify the on-disk settings file for `unlock_keep_current` without any
+/// side effects (no backup write, no migration save, no lock re-entry).
+pub(crate) fn classify_settings_for_unlock(path: &std::path::Path) -> UnlockDiskState {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<AppSettings>(&text) {
+            Ok(mut settings) => {
+                if settings.settings_schema_version
+                    > smoothscroll_core::settings::CURRENT_SCHEMA_VERSION
+                {
+                    // A newer-schema file is still write-locked: do not adopt
+                    // it here; the user asked to keep the current settings.
+                    UnlockDiskState::StillLocked
+                } else {
+                    // Mirror the normal load path (clamp + one-time default
+                    // style migration). Persisting the migration is left to the
+                    // next load/save so "adopt" never rewrites the file.
+                    settings.sanitize();
+                    let _ = settings.migrate_default_style();
+                    UnlockDiskState::Clean(settings)
+                }
+            }
+            // Corrupt/unparsable file: still write-locked; keep current behavior.
+            Err(_) => UnlockDiskState::StillLocked,
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => UnlockDiskState::Missing,
+        // Unreadable (sharing/antivirus race): cannot verify it is clean; keep
+        // the current overwrite behavior and report a save error if it fails.
+        Err(_) => UnlockDiskState::StillLocked,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_settings_path(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "smoothscroll-ui-unlock-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir.join("settings.json")
+    }
+
+    fn cleanup(path: &std::path::Path) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn unlock_classifier_reports_missing_file_as_missing() {
+        let path = temp_settings_path("missing");
+        assert_eq!(
+            classify_settings_for_unlock(&path),
+            UnlockDiskState::Missing
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn unlock_classifier_adopts_valid_current_schema_file() {
+        let path = temp_settings_path("clean");
+        let mut disk = AppSettings::default();
+        disk.step_size_px = 111.0;
+        disk.language = "zh".to_owned();
+        // Include an unknown top-level field (S-1 forward compatibility): the
+        // adopted state must keep it in `AppSettings::extra`.
+        let mut value = serde_json::to_value(&disk).expect("serialize settings");
+        value["some_future_field"] = serde_json::json!({"nested": true});
+        let raw = serde_json::to_string(&value).expect("serialize settings");
+        std::fs::write(&path, &raw).expect("write settings");
+        match classify_settings_for_unlock(&path) {
+            UnlockDiskState::Clean(parsed) => {
+                assert_eq!(parsed.step_size_px, 111.0);
+                assert_eq!(parsed.language, "zh");
+                assert_eq!(
+                    parsed.extra.get("some_future_field"),
+                    Some(&serde_json::json!({"nested": true})),
+                    "unknown settings field must survive adopt + sanitize/migrate"
+                );
+            }
+            other => panic!("expected Clean, got {other:?}"),
+        }
+        // Classifying must not rewrite the file (adopt, don't overwrite).
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn unlock_classifier_keeps_still_locked_corrupt_file() {
+        let path = temp_settings_path("corrupt");
+        std::fs::write(&path, "{ this is not json").expect("write corrupt settings");
+        assert_eq!(
+            classify_settings_for_unlock(&path),
+            UnlockDiskState::StillLocked
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn unlock_classifier_keeps_still_locked_newer_schema_file() {
+        let path = temp_settings_path("newer");
+        let mut value =
+            serde_json::to_value(AppSettings::default()).expect("serialize default settings");
+        value["settings_schema_version"] =
+            serde_json::json!(smoothscroll_core::settings::CURRENT_SCHEMA_VERSION + 1);
+        std::fs::write(&path, serde_json::to_string(&value).unwrap()).expect("write newer");
+        assert_eq!(
+            classify_settings_for_unlock(&path),
+            UnlockDiskState::StillLocked
+        );
+        cleanup(&path);
+    }
 
     #[test]
     fn running_apps_picker_shows_loading_only_while_first_load_is_in_flight() {

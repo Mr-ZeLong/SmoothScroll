@@ -7,20 +7,31 @@ executable's Explorer/taskbar icon; this script builds a multi-size 32-bpp
 BMP-DIB ICO from those files (Vista+ icons are usually PNG-compressed, but
 BMP-DIB works on every Windows version and at these sizes is tiny).
 
-Usage: python3 scripts/gen-app-ico.py
-Output: assets/icons/app.ico (32x32, 64x64, 128x128)
+Usage:
+  python3 scripts/gen-app-ico.py                 # regenerate assets/icons/app.ico
+  python3 scripts/gen-app-ico.py --check         # verify it matches the RGBA assets (no writes)
+  python3 scripts/gen-app-ico.py --output PATH   # write/check another .ico path
+  python3 scripts/gen-app-ico.py --help
+
+`--check` builds the ICO in memory and compares it byte-for-byte with the
+existing file: exit 0 = up to date, 1 = missing/stale (or unreadable asset),
+2 = bad usage. It never writes. The default mode overwrites the target, as
+before (`assets/icons/app.ico` unless `--output` is given).
 """
 
+import argparse
 from pathlib import Path
 import struct
+import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 ICONS = ROOT / "assets" / "icons"
 SIZES = [32, 64, 128]
+DEFAULT_OUTPUT = ICONS / "app.ico"
 
 
 def bmp_dib(rgba: bytes, size: int) -> bytes:
-    assert len(rgba) == size * size * 4
+    assert len(rgba) == size * size * 4, f"expected {size * size * 4} RGBA bytes, got {len(rgba)}"
     # BITMAPINFOHEADER: height is doubled to cover XOR pixels + AND mask.
     header = struct.pack(
         "<IiiHHIIiiII",
@@ -50,7 +61,8 @@ def bmp_dib(rgba: bytes, size: int) -> bytes:
     return header + bytes(xor) + and_mask
 
 
-def main() -> None:
+def build_ico() -> bytes:
+    """Build the multi-size ICO bytes from ICONS/icon-{32,64,128}.rgba."""
     images = []
     for size in SIZES:
         rgba = (ICONS / f"icon-{size}.rgba").read_bytes()
@@ -74,10 +86,77 @@ def main() -> None:
         offset += len(data)
     for _, data in images:
         out += data
-    target = ICONS / "app.ico"
-    target.write_bytes(out)
-    print(f"wrote {target} ({len(out)} bytes, sizes={SIZES})")
+    return bytes(out)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Build assets/icons/app.ico (32, 64 and 128 px, 32-bpp BMP-DIB) "
+            "from assets/icons/icon-{32,64,128}.rgba."
+        ),
+        epilog=(
+            "Without arguments the target .ico is overwritten. "
+            "--check compares the in-memory build with the existing file and "
+            "exits 1 when it is missing or stale; it never writes."
+        ),
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="verify the existing .ico matches the RGBA assets instead of writing it (exit 1 if stale)",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=DEFAULT_OUTPUT,
+        metavar="PATH",
+        help=f".ico file to write or check (default: {DEFAULT_OUTPUT.relative_to(ROOT)})",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        data = build_ico()
+    except OSError as err:
+        print(f"gen-app-ico.py: error: cannot read RGBA icon assets: {err}", file=sys.stderr)
+        return 1
+    except AssertionError as err:
+        print(f"gen-app-ico.py: error: bad RGBA icon asset: {err}", file=sys.stderr)
+        return 1
+
+    target = args.output
+    if args.check:
+        try:
+            current = target.read_bytes()
+        except FileNotFoundError:
+            print(
+                f"gen-app-ico.py: {target} does not exist "
+                f"(run python3 scripts/gen-app-ico.py to generate it)",
+                file=sys.stderr,
+            )
+            return 1
+        except OSError as err:
+            print(f"gen-app-ico.py: error: cannot read {target}: {err}", file=sys.stderr)
+            return 1
+        if current != data:
+            print(
+                f"gen-app-ico.py: {target} is STALE "
+                f"(existing {len(current)} bytes, generated {len(data)} bytes); "
+                f"run python3 scripts/gen-app-ico.py",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"ok {target} matches the generated icon ({len(data)} bytes, sizes={SIZES})")
+        return 0
+
+    try:
+        target.write_bytes(data)
+    except OSError as err:
+        print(f"gen-app-ico.py: error: cannot write {target}: {err}", file=sys.stderr)
+        return 1
+    print(f"wrote {target} ({len(data)} bytes, sizes={SIZES})")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

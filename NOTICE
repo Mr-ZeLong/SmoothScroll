@@ -1,0 +1,19 @@
+SmoothScroll
+Copyright 2026 Mr-ZeLong and contributors
+
+This repository's native Windows rewrite (the Rust workspace under `crates/`,
+the `smoothscroll-native` executable and the supporting scripts) is a
+derivative work of the original SmoothScroll project by Nguyen Quang Truong
+(quangtruong2003), whose original copyright and license notice is preserved
+in `LICENSE`:
+
+    Copyright 2026 Quang Truong (quangtruong2003)
+
+The native rewrite is distributed under the Functional Source License,
+Version 1.1, Apache 2.0 Future License (FSL-1.1-Apache-2.0); see `LICENSE` for
+the complete terms, including the future Apache-2.0 conversion.
+
+Copyright in the original project, the bundled Noto fonts, egui's default
+fonts and the linked third-party crates remains with their respective authors.
+Third-party licenses, copyright lines and attribution links are listed in
+`THIRD-PARTY-NOTICES.md` and `assets/fonts/LICENSE-*.txt`.

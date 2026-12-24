@@ -127,7 +127,81 @@ pub(super) fn is_own_window_pid(target_pid: u32, own_pid: u32, ui_child_pid: u32
     target_pid == own_pid || (ui_child_pid != 0 && target_pid == ui_child_pid)
 }
 
+/// True when the engine worker thread has finished unexpectedly. The engine
+/// only exits on `EngineMsg::Stop` (sent by `cleanup`, which then joins the
+/// handle), so a finished handle observed on a health tick means the worker
+/// panicked or otherwise exited while the runtime is still running.
+pub(super) fn engine_thread_needs_restart(handle: Option<&JoinHandle<()>>) -> bool {
+    handle.is_some_and(|handle| handle.is_finished())
+}
+
 impl Runtime {
+    /// Detect a dead engine worker and restart it (plus reinstall the hook so
+    /// its captured sender points at the new channel). Without this a worker
+    /// panic closes the wheel channel: the hook then passes every wheel
+    /// through (no smoothing) until the app restarts.
+    pub(super) fn check_engine_thread_health(&mut self) {
+        if !engine_thread_needs_restart(self.engine_thread.as_ref()) {
+            return;
+        }
+        self.paths
+            .log("engine worker thread exited unexpectedly; restarting engine and hook");
+        if self.wheel_tx.is_none() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.active.store(false, Ordering::Release);
+        self.wheel_tx = Some(tx);
+        self.engine_thread = Some(spawn_engine_worker(
+            self.shared.clone(),
+            rx,
+            self.active.clone(),
+            self.wake.clone(),
+        ));
+        self.install_hook("engine restart");
+    }
+
+    /// Publish the pacer's actual state (compositor vs timer fallback, running
+    /// vs not) on every health tick and retry a dead/never-started pacer with
+    /// a cooldown. Without the retry, an initial pacer spawn failure (e.g.
+    /// event creation or thread spawn failure) left smoothing stalled until a
+    /// display change, unlock or settings toggle restarted it.
+    pub(super) fn check_pacer_health(&mut self) {
+        if self.wheel_tx.is_none() {
+            return;
+        }
+        let running = self.pacer.as_ref().is_some_and(|p| p.is_running());
+        let actual_compositor = self
+            .pacer
+            .as_ref()
+            .is_some_and(|p| p.is_compositor_active());
+        self.publish_pacer_status(running, actual_compositor);
+        if !running && self.pacer_last_retry.elapsed() >= PACER_RETRY_INTERVAL {
+            self.pacer_last_retry = Instant::now();
+            let compositor = self.pacer_compositor;
+            self.paths.log("pacer not running; retrying pacer start");
+            self.start_pacer(compositor);
+        }
+    }
+
+    /// Retry a failed global-hotkey registration on the health tick with
+    /// backoff (any settings reload also retries immediately, since a failed
+    /// desired tuple is no longer recorded as applied).
+    pub(super) fn check_hotkey_retry(&mut self) {
+        let Some(due) = self.hotkey_retry_at else {
+            return;
+        };
+        if self.hotkey.is_none() {
+            self.hotkey_retry_at = None;
+            return;
+        }
+        if Instant::now() < due {
+            return;
+        }
+        let settings = self.shared.settings();
+        self.apply_hotkey(&settings);
+    }
+
     /// Foreground/current-app poll cadence: 300 ms while a UI child is alive
     /// (its current-app row follows the foreground), 1 s tray-only (only the
     /// OS reduce-motion preference matters then). With no UI child the 1 s
@@ -179,6 +253,11 @@ impl Runtime {
     /// higher-integrity window while Raw Input and the cursor still move. On
     /// unlock both hook and pacer are refreshed.
     pub(super) fn check_hook_and_session_health(&mut self) {
+        // Engine/pacer/hotkey liveness and retries are independent of the hook
+        // and session-lock state, so run them before any liveness early return.
+        self.check_engine_thread_health();
+        self.check_pacer_health();
+        self.check_hotkey_retry();
         // Cached foreground resolution: reuses the last app while the
         // foreground HWND is unchanged, so tray-only does not pay the full
         // version/UWP resolution every second. A lock screen / secure desktop
@@ -214,6 +293,8 @@ impl Runtime {
         // clean.
         let liveness_blocked =
             hook_liveness_paused(self.foreground_elevated, self.foreground_app.is_some());
+        let was_paused = self.hook_liveness_paused_prev;
+        self.hook_liveness_paused_prev = liveness_blocked;
         if liveness_blocked {
             self.last_hook_event_count = count;
             self.last_cursor_pos = cursor;
@@ -245,15 +326,24 @@ impl Runtime {
             // and the hook callback for it are delivered independently;
             // reinstall only when the next tick still sees no hook callback.
             let raw = platform::raw_mouse_activity_count();
-            match self.raw_hook_liveness.observe(raw, count) {
-                RawHookStatus::Healthy | RawHookStatus::Suspect => {}
-                RawHookStatus::Reinstall => {
-                    if self.hook_last_reinstall.elapsed() >= HOOK_REINSTALL_COOLDOWN {
-                        self.paths.log(&format!(
-                            "hook health: physical mouse input was observed but hook_event_count stayed {count}; reinstalling hook"
-                        ));
-                        self.install_hook("stalled");
-                        return;
+            if was_paused {
+                // First tick after a paused period: raw input and hook
+                // callbacks around the pause/resume boundary were deliberately
+                // not compared (UIPI freezes the hook while elevated). Only
+                // re-baseline; requiring two unblocked ticks avoids a spurious
+                // reinstall when leaving an elevated window.
+                self.raw_hook_liveness.reset(raw, count);
+            } else {
+                match self.raw_hook_liveness.observe(raw, count) {
+                    RawHookStatus::Healthy | RawHookStatus::Suspect => {}
+                    RawHookStatus::Reinstall => {
+                        if self.hook_last_reinstall.elapsed() >= HOOK_REINSTALL_COOLDOWN {
+                            self.paths.log(&format!(
+                                "hook health: physical mouse input was observed but hook_event_count stayed {count}; reinstalling hook"
+                            ));
+                            self.install_hook("stalled");
+                            return;
+                        }
                     }
                 }
             }
@@ -293,6 +383,7 @@ impl Runtime {
             platform::raw_mouse_activity_count(),
             self.last_hook_event_count,
         );
+        self.hook_liveness_paused_prev = false;
         self.hook_stall_checks = 0;
         self.last_display_check = Instant::now();
     }

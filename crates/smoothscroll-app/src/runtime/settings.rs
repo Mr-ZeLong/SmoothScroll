@@ -9,18 +9,30 @@ impl Runtime {
             settings.enable_global_hotkey,
             settings.hotkey_accelerator.clone(),
         );
+        let effective =
+            hotkey_effective(settings.enable_global_hotkey, &settings.hotkey_accelerator);
         // Only re-register when enable/accelerator actually changed; unrelated
         // settings reloads (sliders, theme, ...) must not unregister the hotkey.
         if self.hotkey_applied.as_ref() == Some(&desired) {
+            // Already applied. If a previous change failed and the settings were
+            // reverted to the working accelerator, clear the failure/retry state
+            // so the status recovers and no retry keeps firing at the health tick.
+            if self.hotkey_retry_at.take().is_some() || self.hotkey_failures != 0 {
+                self.hotkey_failures = 0;
+                self.shared.set_runtime(|r| {
+                    r.hotkey_ok = effective;
+                    r.hotkey_error = None;
+                });
+            }
             return;
         }
         let Some(hotkey) = self.hotkey.as_ref() else {
             return;
         };
-        let result = if settings.enable_global_hotkey {
+        let result = if effective {
             hotkey.set(&settings.hotkey_accelerator)
         } else {
-            // Empty accelerator unregisters; older platform builds report an
+            // Empty accelerator unregisters; older platform builds reported an
             // invalid-accelerator error after unregistering, which is fine.
             match hotkey.set("") {
                 Ok(()) => Ok(()),
@@ -30,10 +42,12 @@ impl Runtime {
                 Err(err) => Err(err),
             }
         };
-        self.hotkey_applied = Some(desired);
         match result {
             Ok(()) => {
-                if settings.enable_global_hotkey && !settings.hotkey_accelerator.trim().is_empty() {
+                self.hotkey_applied = Some(desired);
+                self.hotkey_failures = 0;
+                self.hotkey_retry_at = None;
+                if effective {
                     self.paths.log(&format!(
                         "hotkey registered: {}",
                         settings.hotkey_accelerator.trim()
@@ -42,13 +56,24 @@ impl Runtime {
                     self.paths.log("hotkey disabled");
                 }
                 self.shared.set_runtime(|r| {
-                    r.hotkey_ok = settings.enable_global_hotkey;
+                    r.hotkey_ok = effective;
                     r.hotkey_error = None;
                 });
             }
             Err(err) => {
-                self.paths
-                    .log(&format!("hotkey registration failed: {err}"));
+                // Do NOT record the failed desired tuple as applied: that made
+                // unrelated settings reloads skip `apply_hotkey` forever after
+                // one failure (e.g. the accelerator was temporarily taken).
+                // Keep the previous applied tuple and retry on reload / health
+                // tick with backoff.
+                self.hotkey_failures = self.hotkey_failures.saturating_add(1);
+                let backoff = hotkey_retry_backoff(self.hotkey_failures);
+                self.hotkey_retry_at = Some(Instant::now() + backoff);
+                self.paths.log(&format!(
+                    "hotkey registration failed (attempt {}; retrying in {} ms): {err}",
+                    self.hotkey_failures,
+                    backoff.as_millis()
+                ));
                 self.shared.set_runtime(|r| {
                     r.hotkey_ok = false;
                     r.hotkey_error = Some(err);
@@ -67,13 +92,39 @@ impl Runtime {
     /// Reload settings when the UI child (or a manual edit) rewrites
     /// `settings.json`: routing, hotkey, tooltip and pacer follow immediately.
     pub(super) fn poll_settings_reload(&mut self) {
-        let Some(m) = file_mtime_opt(&self.paths.settings) else {
-            // File temporarily missing (e.g. another process replacing it):
-            // keep current state and retry on the next poll instead of
-            // adopting fresh defaults.
+        // Content signature, not mtime: FAT/exFAT (2 s / 10 ms), SMB shares and
+        // same-tick rewrites can keep the mtime unchanged while the contents
+        // changed (e.g. an `enabled` toggle or a same-width numeric edit).
+        let Some(sig) = config::file_signature(&self.paths.settings) else {
+            // File missing. Normally keep current state and retry on the next
+            // poll (another process may be replacing it). R24a: if we are
+            // write-locked and the user deleted settings.json to recover, two
+            // consecutive missing polls confirm the deletion: clear the write
+            // lock (keeping the in-memory settings, which for a corrupt lock
+            // are already defaults + in-memory toggles) so edits/toggles can
+            // recreate the file. A single transient gap never unlocks.
+            if self.shared.lock().write_lock.is_some() {
+                if config::missing_write_locked_confirmed(&self.paths.settings) {
+                    let cleared = {
+                        let mut inner = self.shared.lock();
+                        inner.write_lock.take().is_some()
+                    };
+                    if cleared {
+                        self.paths.log(
+                            "settings file deleted while write-locked; write lock cleared (in-memory settings kept)",
+                        );
+                        self.signal_ui_wake();
+                    }
+                }
+            } else {
+                config::reset_missing_write_locked_confirmation(&self.paths.settings);
+            }
             return;
         };
-        if Some(m) == self.settings_mtime {
+        // The file is back: any earlier missing observation no longer counts
+        // toward a deletion confirmation.
+        config::reset_missing_write_locked_confirmation(&self.paths.settings);
+        if Some(sig) == self.settings_sig {
             return;
         }
         // Skip transient read errors without advancing `settings_mtime` so the
@@ -81,10 +132,11 @@ impl Runtime {
         let Some(loaded) = config::load_settings_for_poll(&self.paths.settings, &self.paths) else {
             return;
         };
-        self.settings_mtime = Some(m);
+        self.settings_sig = Some(sig);
         let mut settings = loaded.settings;
         let write_lock = loaded.write_lock;
-        if write_lock.is_some() {
+        let locked = write_lock.is_some();
+        if locked {
             // A renderer/runtime reload found a corrupt/newer-schema file: drop
             // any pending toggle retry instead of fighting the write lock.
             self.pending_enabled = None;
@@ -94,12 +146,13 @@ impl Runtime {
             // Keep the optimistic runtime toggle visible until its retry lands.
             settings.enabled = pending;
         }
-        let changed = {
+        let (changed, prev_start_with_os) = {
             let mut inner = self.shared.lock();
+            let prev_start = inner.settings.start_with_os;
             let changed = inner.settings != settings || inner.write_lock != write_lock;
             inner.settings = settings.clone();
             inner.write_lock = write_lock;
-            changed
+            (changed, prev_start)
         };
         if !changed {
             return;
@@ -111,6 +164,28 @@ impl Runtime {
         if settings.compositor_pacing != self.pacer_compositor && self.wheel_tx.is_some() {
             self.start_pacer(settings.compositor_pacing);
         }
+        // Reset / Import / unlock-reset change `start_with_os` outside the UI's
+        // autostart toggle path; reconcile the HKCU Run value so the registry
+        // matches the saved preference immediately (custom config dirs never
+        // touch autostart).
+        if !locked
+            && prev_start_with_os != settings.start_with_os
+            && !config::is_custom_config_dir(&self.paths.config_dir)
+        {
+            match platform::set_autostart(settings.start_with_os) {
+                Ok(()) => self.paths.log(&format!(
+                    "autostart: reconciled HKCU Run -> {} (settings reload)",
+                    if settings.start_with_os {
+                        "enabled"
+                    } else {
+                        "removed"
+                    }
+                )),
+                Err(err) => self
+                    .paths
+                    .log(&format!("autostart: reconcile failed: {err}")),
+            }
+        }
         // Disk settings changed (UI child save merge or external edit): wake
         // the live UI child so it re-reads immediately instead of waiting for
         // its ~1 s fallback poll.
@@ -118,6 +193,11 @@ impl Runtime {
     }
 
     pub(super) fn toggle_smoothing(&mut self) {
+        // Apply any settings change that landed on disk since the last poll
+        // before deciding the new value: a UI save and a tray/hotkey event can
+        // be handled in the same loop iteration (tray/hotkey first), and
+        // flipping a stale cached `enabled` would swallow the toggle.
+        self.poll_settings_reload();
         let desired = !self.shared.settings().enabled;
         self.apply_runtime_enabled(desired);
     }
@@ -137,15 +217,24 @@ impl Runtime {
             },
             TOGGLE_SAVE_LOCK_TIMEOUT,
         ) {
-            Ok(SettingsSaveOutcome::Saved { settings, mtime }) => {
+            Ok(SettingsSaveOutcome::Saved { settings, .. }) => {
                 {
                     let mut inner = self.shared.lock();
                     inner.settings = settings.clone();
                     inner.write_lock = None;
                 }
-                self.publish_routing(settings);
+                self.publish_routing(settings.clone());
                 self.update_tray_tooltip();
-                self.settings_mtime = mtime;
+                // The merged save may also have picked up a concurrent
+                // UI/external change to the hotkey or pacing mode. Apply those
+                // now: `settings_sig` is advanced below, so the regular
+                // reload poll treats this file as already seen and would skip
+                // the hotkey/pacer side effects.
+                self.apply_hotkey(&settings);
+                if settings.compositor_pacing != self.pacer_compositor && self.wheel_tx.is_some() {
+                    self.start_pacer(settings.compositor_pacing);
+                }
+                self.settings_sig = config::file_signature(&self.paths.settings);
                 self.pending_enabled = None;
                 self.dirty = false;
                 self.dirty_since = None;
@@ -219,6 +308,28 @@ impl Runtime {
     pub(super) fn publish_routing(&self, settings: smoothscroll_core::settings::AppSettings) {
         publish_routing_snapshot(&self.routing, settings);
     }
+}
+
+/// Whether the global hotkey should actually be registered (and reported as
+/// active): `enable_global_hotkey` must be true **and** the accelerator must be
+/// non-empty. An empty/whitespace accelerator means "disabled" even when
+/// `enable_global_hotkey` is true (core S-3: sanitize keeps an intentional
+/// empty accelerator empty instead of resetting it to the default); that is an
+/// intentional disabled state, not a registration failure, so no retry is
+/// scheduled and `hotkey_ok` stays false.
+pub(super) fn hotkey_effective(enable_global_hotkey: bool, accelerator: &str) -> bool {
+    enable_global_hotkey && !accelerator.trim().is_empty()
+}
+
+/// Backoff before retrying a failed global-hotkey registration: 5 s, 10 s,
+/// 20 s, 40 s, then capped at 60 s (`HOTKEY_RETRY_MIN`/`HOTKEY_RETRY_MAX`).
+pub(super) fn hotkey_retry_backoff(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(4);
+    let secs = HOTKEY_RETRY_MIN
+        .as_secs()
+        .saturating_mul(1u64 << shift)
+        .min(HOTKEY_RETRY_MAX.as_secs());
+    Duration::from_secs(secs)
 }
 
 /// Replace the hot-path routing snapshot: build the new `Arc` before taking

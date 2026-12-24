@@ -10,7 +10,8 @@ impl SmoothApp {
         // Running apps are enumerated off the frame thread (TTL ~10 s); keep
         // asking for a short repaint until the first snapshot lands.
         let running_apps = cached_running_apps(Instant::now());
-        if running_apps_refreshing() {
+        let refreshing = running_apps_refreshing();
+        if refreshing {
             ui.ctx().request_repaint_after(BG_REFRESH_REPAINT);
         }
         let current = self
@@ -76,7 +77,10 @@ impl SmoothApp {
                                     .color(p.text),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if w::link_button(ui, &p, "×") {
+                                let name = display_process_name(game);
+                                let remove_aria =
+                                    self.tf("layout.remove_game_aria", &[("name", name.as_str())]);
+                                if w::icon_link_button(ui, &p, "×", &remove_aria) {
                                     remove = Some(game.clone());
                                 }
                             });
@@ -91,10 +95,16 @@ impl SmoothApp {
             w::hsep(ui, &p);
             ui.add_space(4.0);
             let game_hint = self.t("game_mode.search_placeholder");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.game_query)
-                    .hint_text(game_hint)
-                    .desired_width(ui.available_width() - 80.0),
+            let search_aria = self.t("native.a11y_search_games");
+            let width = ui.available_width() - 80.0;
+            w::text_input(
+                ui,
+                &mut self.game_query,
+                &game_hint,
+                &search_aria,
+                None,
+                width,
+                None,
             );
             ui.add_space(4.0);
             let q = self.game_query.trim().to_ascii_lowercase();
@@ -121,11 +131,15 @@ impl SmoothApp {
                 if w::secondary_button(ui, &p, &format!("+ {}", self.t_ref("common.add")), true) {
                     add = Some(self.game_query.clone());
                 }
+                if shown == 0 && running_apps.is_empty() && refreshing {
+                    w::tiny(ui, &p, self.t_ref("game_mode.loading"));
+                }
             }
             if let Some(app) = add {
-                let key = format!("{}.exe", canonical_process_key(&app));
+                let base = canonical_process_key(&app);
                 self.game_query.clear();
-                if canonical_process_key(&key) != ".exe" {
+                if !base.is_empty() {
+                    let key = format!("{base}.exe");
                     self.patch(|s| {
                         if !s
                             .game_mode_known_apps
@@ -138,7 +152,14 @@ impl SmoothApp {
                 }
             }
             if q.is_empty() {
-                w::tiny(ui, &p, self.t_ref("game_mode.empty_state"));
+                // On the first open the running-app list is still being
+                // enumerated off the frame thread; show the loading hint while
+                // nothing is published yet instead of the "no match" hint.
+                if running_apps.is_empty() && refreshing {
+                    w::tiny(ui, &p, self.t_ref("game_mode.loading"));
+                } else {
+                    w::tiny(ui, &p, self.t_ref("game_mode.empty_state"));
+                }
             }
         });
     }

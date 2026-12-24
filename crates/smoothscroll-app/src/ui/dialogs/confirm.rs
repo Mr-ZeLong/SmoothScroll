@@ -15,32 +15,25 @@ impl SmoothApp {
         let action = st.action.clone();
         let mut confirmed = false;
         let mut cancelled = false;
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width(440.0)
-            .show(ctx, |ui| {
-                ui.set_width(410.0);
-                ui.add_space(4.0);
-                ui.label(RichText::new(body).font(regular_font(13.0)).color(p.text));
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if w::secondary_button(ui, &p, self.t_ref("common.cancel"), true) {
-                        cancelled = true;
+        w::modal_dialog(ctx, &p, "smoothscroll_confirm_modal", &title, 410.0, |ui| {
+            ui.label(RichText::new(body).font(regular_font(13.0)).color(p.text));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if w::secondary_button(ui, &p, self.t_ref("common.cancel"), true) {
+                    cancelled = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let clicked = if danger {
+                        w::danger_button(ui, &p, &confirm_label, true)
+                    } else {
+                        w::primary_button(ui, &p, &confirm_label, true)
+                    };
+                    if clicked {
+                        confirmed = true;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let clicked = if danger {
-                            w::danger_button(ui, &p, &confirm_label, true)
-                        } else {
-                            w::primary_button(ui, &p, &confirm_label, true)
-                        };
-                        if clicked {
-                            confirmed = true;
-                        }
-                    });
                 });
             });
+        });
         if cancelled {
             self.confirm = None;
             return;
@@ -66,8 +59,14 @@ impl SmoothApp {
                 }
             }
             ConfirmAction::ResetAllSettings => {
-                self.patch(|s| *s = AppSettings::default());
-                self.push_toast(self.t("native.saved"), ToastKind::Ok);
+                // Same persisted reset/unlock path as the write-lock dialog:
+                // defaults (preserving language + onboarding), unlock saving,
+                // save under the settings lock, and wake the runtime to
+                // reconcile autostart. Replaces the old in-memory-only
+                // `patch(|s| *s = AppSettings::default())`, which could reset
+                // the UI language, re-open onboarding, and show "Saved" while
+                // write-locked or when the debounced save never landed.
+                self.reset_to_defaults("native.saved");
             }
             ConfirmAction::UnlockReset => {
                 self.unlock_reset();

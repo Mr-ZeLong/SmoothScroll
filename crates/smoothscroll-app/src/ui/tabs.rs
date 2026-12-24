@@ -2,8 +2,8 @@
 //! single root window owned by the on-demand UI thread.
 
 use eframe::egui::{
-    self, Align, Align2, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, ScrollArea,
-    Sense, Stroke, Ui, Vec2,
+    self, Align, Align2, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, RichText,
+    ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 use smoothscroll_core::routing;
 use smoothscroll_core::settings::{
@@ -40,7 +40,9 @@ impl SmoothApp {
         let settings = self.settings();
         ui.horizontal(|ui| {
             if let Some(tex) = &self.logo {
-                ui.add(egui::Image::new((tex.id(), Vec2::new(34.0, 34.0))));
+                ui.add(
+                    egui::Image::new((tex.id(), Vec2::new(34.0, 34.0))).alt_text("SmoothScroll"),
+                );
             }
             ui.vertical(|ui| {
                 ui.add_space(2.0);
@@ -85,10 +87,18 @@ impl SmoothApp {
                 .color(p.faint),
         );
         ui.add_space(4.0);
+        let mut nav_items: Vec<(Tab, egui::Id)> = Vec::new();
+        let mut focused_nav: Option<Tab> = None;
+        let mut activate: Option<Tab> = None;
         for tab in [Tab::Scroll, Tab::Devices, Tab::Advanced] {
-            if self.nav_item(ui, tab) {
-                self.tab = tab;
+            let (clicked, resp) = self.nav_item(ui, tab);
+            if clicked {
+                activate = Some(tab);
             }
+            if resp.has_focus() {
+                focused_nav = Some(tab);
+            }
+            nav_items.push((tab, resp.id));
         }
         ui.add_space(8.0);
         ui.label(
@@ -98,8 +108,63 @@ impl SmoothApp {
         );
         ui.add_space(4.0);
         for tab in [Tab::Apps, Tab::GameMode, Tab::Behavior, Tab::About] {
-            if self.nav_item(ui, tab) {
-                self.tab = tab;
+            let (clicked, resp) = self.nav_item(ui, tab);
+            if clicked {
+                activate = Some(tab);
+            }
+            if resp.has_focus() {
+                focused_nav = Some(tab);
+            }
+            nav_items.push((tab, resp.id));
+        }
+        if let Some(tab) = activate {
+            self.tab = tab;
+        }
+        // Roving arrow-key focus for the sidebar tab list: Up/Down move to the
+        // adjacent tab (wrapping), Home/End to the first/last; the active tab
+        // follows the focus (automatic activation). Tab/Shift+Tab still walk
+        // the nav items individually, and Space/Enter activate the focused one.
+        if let Some(cur) = focused_nav {
+            const NAV_ORDER: [Tab; 7] = [
+                Tab::Scroll,
+                Tab::Devices,
+                Tab::Advanced,
+                Tab::Apps,
+                Tab::GameMode,
+                Tab::Behavior,
+                Tab::About,
+            ];
+            let (up, down, home, end) = ui.input(|i| {
+                (
+                    i.key_pressed(Key::ArrowUp),
+                    i.key_pressed(Key::ArrowDown),
+                    i.key_pressed(Key::Home),
+                    i.key_pressed(Key::End),
+                )
+            });
+            if up || down || home || end {
+                let idx = NAV_ORDER.iter().position(|t| *t == cur).unwrap_or(0);
+                let target = if home {
+                    NAV_ORDER[0]
+                } else if end {
+                    NAV_ORDER[NAV_ORDER.len() - 1]
+                } else {
+                    let step = crate::ui::logic::roving_step(
+                        idx,
+                        NAV_ORDER.len(),
+                        if up { -1 } else { 1 },
+                        true,
+                    )
+                    .unwrap_or(idx);
+                    NAV_ORDER[step]
+                };
+                if let Some((_, id)) = nav_items.iter().find(|(t, _)| *t == target) {
+                    ui.ctx().memory_mut(|m| m.request_focus(*id));
+                }
+                if self.tab != target {
+                    self.tab = target;
+                }
+                ui.ctx().request_repaint();
             }
         }
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
@@ -116,28 +181,37 @@ impl SmoothApp {
             w::pill(ui, &self.t("native.badge"), p.muted, p.card_soft);
             ui.add_space(4.0);
             let runtime = self.shared.lock().runtime.clone();
-            let (on, label) = if runtime.hook_ok {
-                (true, self.t("native.hook_ok"))
+            // Mirror the About tab and tray panel: `(hook_ok=false,
+            // hook_error=None)` is the pre-snapshot/default state (runtime
+            // snapshot not yet applied), so show a neutral "unknown" row
+            // instead of optimistically claiming the hook is active.
+            let (dot, label) = if runtime.hook_ok {
+                (p.green, self.t("native.hook_ok"))
             } else if runtime.hook_error.is_some() {
-                (false, self.t("native.hook_error"))
+                (p.red, self.t("native.hook_error"))
             } else {
-                (true, self.t("native.hook_ok"))
+                (p.muted, self.t("native.hook_unknown"))
             };
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(rect.center(), 3.5, if on { p.green } else { p.red });
-                ui.label(RichText::new(label).font(regular_font(11.0)).color(p.muted));
+                ui.painter().circle_filled(rect.center(), 3.5, dot);
+                if let Some(err) = &runtime.hook_error {
+                    ui.label(RichText::new(label).font(regular_font(11.0)).color(p.muted))
+                        .on_hover_text(err);
+                } else {
+                    ui.label(RichText::new(label).font(regular_font(11.0)).color(p.muted));
+                }
             });
         });
     }
 
-    fn nav_item(&mut self, ui: &mut Ui, tab: Tab) -> bool {
+    fn nav_item(&mut self, ui: &mut Ui, tab: Tab) -> (bool, egui::Response) {
         let p = self.p;
         let active = self.tab == tab;
         let w = ui.available_width();
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
         let hovered = resp.hovered();
+        let focused = resp.has_focus();
         let painter = ui.painter_at(rect);
         if active {
             painter.rect_filled(rect, CornerRadius::same(9), p.accent_soft);
@@ -149,7 +223,32 @@ impl SmoothApp {
         } else if hovered {
             painter.rect_filled(rect, CornerRadius::same(9), p.hover);
         }
+        if focused {
+            // Visible keyboard-focus ring: `Sense::click()` already makes the
+            // row reachable with Tab and activates it on Space/Enter.
+            // Lock vertical arrows to this widget so egui's spatial focus
+            // navigation does not fight the roving tab-list handler below.
+            ui.ctx().memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    resp.id,
+                    egui::EventFilter {
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+            painter.rect_stroke(
+                rect.shrink(1.0),
+                CornerRadius::same(8),
+                Stroke::new(1.5, p.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
         let label = self.t(&format!("tabs.{}.label", tab.id()));
+        // Screen readers get the role, selected state and localized tab name.
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Tab, true, active, label.as_str())
+        });
         painter.text(
             egui::pos2(rect.left() + 16.0, rect.center().y),
             Align2::LEFT_CENTER,
@@ -171,7 +270,7 @@ impl SmoothApp {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         ui.add_space(2.0);
-        resp.clicked()
+        (resp.clicked(), resp)
     }
 
     pub(crate) fn settings_content_ui(&mut self, ui: &mut Ui) {
@@ -307,5 +406,95 @@ fn upsert_device(
         };
         f(&mut d);
         s.device_profiles.push(d);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::i18n::I18n;
+
+    /// Keys added for the UI/i18n P3 fixes (UI-16/17/19/23, I18N-5): every
+    /// key must resolve in English and Chinese (no key fallthrough) and the
+    /// placeholder-bearing ones must substitute, so no locale silently shows
+    /// a raw key or a literal `{{...}}`.
+    #[test]
+    fn new_ui_keys_resolve_in_en_and_zh() {
+        let en = I18n::new("en");
+        let zh = I18n::new("zh");
+        let plain = [
+            "native.autostart_default_only",
+            "native.settings_lock_busy",
+            "native.export_live_target",
+            "native.import_hint",
+            "native.reduce_motion",
+            "native.hook",
+            "native.hook_unknown",
+            "native.pacing",
+            "native.hotkey_status_ok",
+            "native.hotkey_status_off",
+            "native.read_only_note",
+            "native.preview_note",
+            "native.hotkey_note_modifier",
+            // UI-14 accessibility names/descriptions added for the remaining
+            // TextEdit/ComboBox, painted-preview and onboarding surfaces.
+            "native.a11y_search_games",
+            "native.a11y_search_running",
+            "native.a11y_filter_apps",
+            "native.a11y_export_path",
+            "native.a11y_import_path",
+            "native.a11y_try_preview",
+        ];
+        for key in plain {
+            for (locale, i18n) in [("en", &en), ("zh", &zh)] {
+                let text = i18n.t(key);
+                assert_ne!(text, key, "{locale}: {key} fell through to key");
+                assert!(!text.trim().is_empty(), "{locale}: {key} empty");
+            }
+            assert_ne!(en.t(key), zh.t(key), "{key}: zh not translated");
+        }
+        // Placeholder-bearing keys used by the About footer and the profile
+        // editor title (UI-16/UI-18).
+        for (locale, i18n) in [("en", &en), ("zh", &zh)] {
+            let footer = i18n.tf("native.footer", &[("version", "9.9.9")]);
+            assert!(footer.contains("9.9.9"), "{locale}: {footer}");
+            assert!(!footer.contains("{{"), "{locale}: {footer}");
+            let title = i18n.tf("profiles.edit_title", &[("name", "Fast")]);
+            assert!(title.contains("Fast"), "{locale}: {title}");
+            assert!(!title.contains("{{"), "{locale}: {title}");
+            let curve = i18n.tf(
+                "native.a11y_curve_preview",
+                &[("mode", "Quintic Out"), ("tail", "5.0")],
+            );
+            assert!(curve.contains("Quintic Out"), "{locale}: {curve}");
+            assert!(curve.contains("5.0"), "{locale}: {curve}");
+            assert!(!curve.contains("{{"), "{locale}: {curve}");
+            let bar = i18n.tf(
+                "native.a11y_ab_bar",
+                &[
+                    ("side", "A"),
+                    ("value", "-24"),
+                    ("t", "120"),
+                    ("settle", "725"),
+                ],
+            );
+            assert!(bar.contains("-24"), "{locale}: {bar}");
+            assert!(bar.contains("725"), "{locale}: {bar}");
+            assert!(!bar.contains("{{"), "{locale}: {bar}");
+        }
+        // The hotkey hint now includes Win: the recorder reads the physical
+        // modifier state (`platform::current_modifier_state()`), which covers
+        // the Win key that egui-winit does not report on Windows (UI-19).
+        assert!(en.t("native.hotkey_note_modifier").contains("Win"));
+        assert!(zh.t("native.hotkey_note_modifier").contains("Win"));
+        // Localized status tokens (not hardcoded "OK"/"OFF" in en-only form).
+        assert_eq!(en.t("native.hotkey_status_ok"), "OK");
+        assert_eq!(zh.t("native.hotkey_status_ok"), "正常");
+        assert_ne!(zh.t("native.hotkey_status_off"), "OFF");
+        // Backup import hint is its own string, not a trimmed export message.
+        assert!(en.t("native.import_hint").to_lowercase().contains("backup"));
+        assert_ne!(
+            en.t("native.import_hint"),
+            en.t("native.export_ok").split("{{").next().unwrap().trim()
+        );
     }
 }

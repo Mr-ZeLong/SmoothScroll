@@ -70,8 +70,12 @@ has_win_target() {
   return 1
 }
 
+# $CARGO_DIR/bin/{rustfmt,cargo-clippy} are rustup proxy symlinks created by
+# rustup-init, so `-x` is true even when the components are not installed.
+# Check the real toolchain binaries added by the rustfmt/clippy components.
 has_components() {
-  [ -x "$CARGO_DIR/bin/rustfmt" ] && [ -x "$CARGO_DIR/bin/cargo-clippy" ]
+  compgen -G "$RUSTUP_DIR/toolchains/*/bin/rustfmt" >/dev/null &&
+    compgen -G "$RUSTUP_DIR/toolchains/*/bin/cargo-clippy" >/dev/null
 }
 
 # Ubuntu 24.04 (noble) packages needed for a working Linux-hosted MinGW-w64 linker.

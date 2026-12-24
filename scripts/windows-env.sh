@@ -91,6 +91,6 @@ export SMOOTHSCROLL_WIN_DEPLOY_DIR="${SMOOTHSCROLL_WIN_DEPLOY_DIR:-E:\\SmoothScr
 # Hello validation app:       (cd .research/env/hello && cargo build --release)
 #   -> .research/env/hello/target/x86_64-pc-windows-gnu/release/hello.exe
 # Deploy + run + screenshot:  scripts/run-on-windows.sh <exe> [args...]
-#   (see scripts/run-hello-windows.sh and docs/research/windows-env.md)
+#   (real-app CLI; for hello see docs/research/windows-env.md §6.2)
 
 unset _ss_env_src _ss_script_dir _ss_cand

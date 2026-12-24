@@ -105,22 +105,32 @@ smoothscroll-app.exe --ui-child …  (on-demand UI, ~78–103 MB WS, exits on cl
 
 Tray icon uses the app's 32×32 RGBA asset; app/UI icons use 64/128 px copies in
 `assets/icons/`. Fonts are bundled Noto subsets, prepended to egui's default
-family tail: Noto Sans CJK SC Regular + Bold (~570–580 KB each, ~2,960 glyphs
-covering the 14 embedded locales + UI symbols), Noto Sans Devanagari Regular +
-Bold (~200–206 KB each; U+0900–097F, ZWJ/ZWNJ, dotted circle, and every
-`hi.json` codepoint present in the upstream Deva font, full GSUB/GPOS
-shaping), plus two tiny symbol/emoji subsets — Noto Sans Math (5.6 KB,
+family tail: Noto Sans CJK SC Regular + Bold (~570–580 KB each, 2,965 glyphs /
+1,599 cmap codepoints covering the 14 embedded locales + UI symbols), Noto Sans
+Devanagari Regular + Bold (~200–206 KB each; U+0900–097F, ZWJ/ZWNJ, dotted
+circle, and every `hi.json` codepoint present in the upstream Deva font, full
+GSUB/GPOS shaping), plus two tiny symbol/emoji subsets — Noto Sans Math (5.6 KB,
 U+21BB `↻` for the Devices refresh button) and Noto Emoji (1.8 KB, U+1F3AE
 `🎮` for Game Mode status). The symbol/emoji
 subsets exist because egui's default emoji fonts (`NotoEmoji`,
 `emoji-icon-font`) are gated behind `monochrome_emoji_fonts` (~740 KB), which
 the app does not enable; the default tail (Ubuntu-Light, egui-icons, and any
 compiled-in emoji fonts) still follows the bundled fonts in the Proportional,
-Bold and Monospace families. Font subsets are regenerated from
-`assets/i18n/*.json` and Rust UI strings; all bundled Noto fonts are SIL OFL
-1.1 (see `assets/fonts/LICENSE-*.txt`), and `scripts/check-font-coverage.py`
-verifies 0 uncovered non-ASCII codepoints across `assets/i18n/*.json` and
-`crates/smoothscroll-app/src/**/*.rs` string literals.
+Bold and Monospace families. The Noto Sans SC subsets are regenerated from
+`.research/fonts/NotoSansCJKsc-{Regular,Bold}.otf` and the sorted
+`.research/fonts/glyphs.txt` (append any new scanned codepoints there first):
+
+```bash
+python3 -m fontTools.subset .research/fonts/NotoSansCJKsc-Regular.otf \
+  --text-file=.research/fonts/glyphs.txt --output-file=assets/fonts/NotoSansSC-Regular.ttf \
+  --layout-features='*' --name-IDs='*' --name-languages='*'
+# repeat with NotoSansCJKsc-Bold.otf -> assets/fonts/NotoSansSC-Bold.ttf
+```
+
+All bundled Noto fonts are SIL OFL 1.1 (see `assets/fonts/LICENSE-*.txt`), and
+`scripts/check-font-coverage.py` verifies 0 uncovered non-ASCII codepoints
+across `assets/i18n/*.json` and `crates/smoothscroll-app/src/**/*.rs` string
+literals.
 
 ---
 
@@ -739,6 +749,16 @@ reproducible fat-LTO builds; deployed to `E:\SmoothScrollRust\smoothscroll-nativ
 PID **12364**; `--version` → `SmoothScroll 2.1.0 (native Rust)`; app
 **111/111**, core **98** + 174/174 vectors, platform **24** Windows / 9
 host-pure.
+
+Re-issue 2026-12-24 (same `v2.1.0` tag): bundled Noto Sans SC subsets now cover
+`占` U+5360 / `闲` U+95F2 (`check-font-coverage.py` 0 missing; 2,965 glyphs /
+1,599 cmap codepoints); the bundled toolchain now includes rustfmt/clippy and
+`setup-windows-build.sh` detects them from real toolchain binaries; docs were
+refreshed for the cleaned toolchain. Release build **9,649,664 B**, SHA-256
+`ab661c0af5911a8edb37bc252a1da4fc49fee86624f96a3c6760f0473f0585c8`,
+redeployed to `E:\SmoothScrollRust\smoothscroll-native.exe`, PID **7464**;
+`--version` → `SmoothScroll 2.1.0 (native Rust)`; the GitHub `v2.1.0` release
+asset was replaced and its tag moved to include this fix.
 
 The app crate has no `windows` dependency or raw Win32 FFI: settings lock,
 `process_alive`, `allow_any_foreground` and window activation call the

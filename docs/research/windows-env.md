@@ -6,6 +6,12 @@ Owner: `env-smith` (shared task `task-3`). Write scope: `.research/env/`, `scrip
 `docs/research/windows-env.md`. The repo-root `Cargo.toml`, `crates/*` and the
 installed SmoothScroll app at `E:\SmoothScroll` were **not** modified.
 
+> **2026-12-24 update:** regenerable caches and scratch artifacts were cleaned
+> (cargo `registry/src` is now extracted on demand from the `.crate` cache; Rust
+> docs/share, old screenshots, wabt and raw WAT were removed) and `rustfmt`/`clippy`
+> were added to the bundled toolchain. Figures marked "current" reflect this state;
+> the 2026-12-18 verification results below are otherwise unchanged.
+
 ---
 
 ## 1. TL;DR — build the real app now
@@ -60,7 +66,8 @@ cargo build --release                  # cross-compiles x86_64-pc-windows-gnu (n
 
 ## 3. Toolchain layout
 
-Root: **`$ROOT = /home/zelon/projects/SmoothScroll/.research/env/toolchain`** (3.0 GB).
+Root: **`$ROOT = /home/zelon/projects/SmoothScroll/.research/env/toolchain`**
+(≈1.4 GB current, cold; cargo `registry/src` is extracted on demand by builds).
 Override with `SMOOTHSCROLL_TOOLCHAIN_ROOT` if you copy it elsewhere.
 
 ```
@@ -70,21 +77,22 @@ Override with `SMOOTHSCROLL_TOOLCHAIN_ROOT` if you copy it elsewhere.
 │       └── lib/rustlib/{x86_64-unknown-linux-gnu,x86_64-pc-windows-gnu}/   # host + Windows std
 ├── cargo/                               # CARGO_HOME (shared crate cache + rustup proxies)
 │   ├── bin/{cargo,rustc,rustup,rustfmt,clippy,...}
-│   └── registry/                        # cached crates (eframe 0.38.1, windows 0.101, wgpu 30, ...)
+│   └── registry/                        # crate cache (69 MB .crate + index); src/ extracted on demand
 ├── mingw-linux/                         # Linux ELF MinGW-w64 cross toolchain (the linker)
 │   └── usr/bin/x86_64-w64-mingw32-gcc-posix   # GCC 13.2.0-posix  (also -ld, -ar, -dlltool, -windres, -objdump, -nm)
 │       usr/bin/x86_64-w64-mingw32-ld          # GNU ld 2.41.90
 │       usr/x86_64-w64-mingw32/{include,lib}/  # mingw-w64 11.0.1 headers + CRT + import libs
 │       usr/lib/gcc/x86_64-w64-mingw32/13-posix/
-├── winlibs/mingw64/                     # OPTIONAL Windows-native WinLibs GCC 14.2.0 UCRT (fallback only, not used)
-├── downloads/                           # rustup-init.sh, debs/*.deb (6 packages), winlibs.zip (+ verified sha256)
+├── winlibs/mingw64/                     # OPTIONAL Windows-native WinLibs GCC 14.2.0 UCRT (only with --with-winlibs)
+├── downloads/                           # debs/*.deb (6 packages, ~65 MB, kept for MinGW re-extraction); rustup-init.sh / winlibs.zip fetched on demand
 └── README not present; this file is the reference.
 ```
 
-Derived artifact sizes: toolchain 3.0 GB; `.research/env/hello` ~1.4 GB across two
-target dirs (`target/` glow 509 MB, `target-wgpu/` 860 MB; the temporary
-`target-glow-timing/` used for the clean-build timing was deleted); root `target/` is
-the real app's build dir.
+Current artifact sizes (2026-12-24): toolchain ≈1.4 GB cold (~1.8–1.9 GB after a full
+root build re-extracts `cargo/registry/src`, ~0.47 GB, from the `.crate` cache);
+`.research/env/hello` source only (~150 KB; the `target/` glow 509 MB and
+`target-wgpu/` 860 MB dirs from 2026-12-18 were cleaned and rebuild on demand); root
+`target/` is created by the real app's build and is absent in a clean tree.
 
 **Why the Ubuntu packages are relocatable:** `apt-get download` + `dpkg-deb -x` into
 `$ROOT/mingw-linux` preserves the `usr/` prefix; GCC computes its include/libexec/lib
@@ -218,14 +226,20 @@ Features: `glow-renderer` (default; `eframe/glow` + `eframe/default_fonts`) vs
 Use separate target dirs for the two feature sets; toggling features in one target dir
 rebuilds the whole graph.
 
-Run on the Windows desktop (deploy, launch, verify, screenshot, memory, stop):
+Run on the Windows desktop: build the exe, copy it to `E:\SmoothScrollTest\hello\`,
+launch it from Windows with `--topmost --auto-exit 40`, then use
+`scripts/win-capture.ps1` (§9.4) for screenshots and `Get-Process` (§7.2) for memory:
 
 ```bash
 cd /home/zelon/projects/SmoothScroll
-scripts/run-hello-windows.sh glow     # or: wgpu
-# does: build -> copy to E:\SmoothScrollTest\hello\hello.exe -> launch with --topmost --auto-exit 40
-#       -> wait for window -> sample memory -> capture -> stop exact PID -> print + save hello.log
+source scripts/windows-env.sh
+(cd .research/env/hello && cargo build --release --bin hello)     # glow
+# wgpu: (cd .research/env/hello && CARGO_TARGET_DIR=$PWD/target-wgpu cargo build --release --bin hello --no-default-features --features wgpu-renderer)
 ```
+
+The one-off `scripts/run-hello-windows.sh` wrapper used for the 2026-12-18 validation
+was scratch-only and is not part of the repo; `scripts/run-on-windows.sh` targets the
+real app's CLI, not `hello`.
 
 Console validator (stdout comes back to WSL directly, all 5 checks pass):
 
@@ -456,7 +470,7 @@ desktop screenshot until raised. Solutions used/validated:
   `SetWindowPos(HWND_TOPMOST)` then clear topmost (`HWND_NOTOPMOST`) after activation.
   `hello`'s `winapi::activate_window(hwnd, topmost)` is a tested starting point.
 * `hello` also supports `--auto-exit <secs>` so test windows self-close even if a script
-  dies; `run-hello-windows.sh` always passes `--topmost --auto-exit 40`.
+  dies; the 2026-12-18 validation runs always passed `--topmost --auto-exit 40`.
 
 ### 9.4 Screenshot capture (`scripts/win-capture.ps1`)
 
@@ -567,11 +581,13 @@ can be called from Rust too if you need it before winit initializes.
   different target dirs/worktrees/CI jobs. With a shared persistent target dir the
   built-in incremental cache already makes rebuilds ~1 s, so sccache is not needed here;
   note it does not cache the final link step and adds hashing overhead on a 8-core box.
-* **Disk:** toolchain 3.0 GB + hello targets ~1.4 GB + root target (real app, grows with
-  wgpu/deps). If space matters, delete `.research/env/hello/target-wgpu` (rebuildable in
-  ~1m41s), the WinLibs tree under `toolchain/winlibs` (0.86 GB, unused by the cross build;
-  optional fallback) and the WinLibs zip in `downloads/` (247 MB). The MinGW debs under
-  `downloads/debs` (~65 MB) are small and useful for re-extraction.
+* **Disk (current, 2026-12-24):** toolchain ≈1.4 GB cold (cargo `registry/src` not
+  extracted; a full root build re-extracts ~0.47 GB from the 69 MB `.crate` cache,
+  taking it to ~1.8–1.9 GB), hello source ~150 KB (target dirs cleaned; rebuilding
+  both glow+wgpu targets ~1.4 GB), root `target/` when built. Kept on purpose for
+  offline rebuilds: MinGW debs under `downloads/debs` (~65 MB), cargo `.crate` cache
+  + index (~93 MB). WinLibs is not installed (0.86 GB tree + 247 MB zip only with
+  `--with-winlibs`).
 * **Parallelism:** 8 cores; wgpu build used ~690 % CPU, glow ~600–700 %. Don't run
   multiple cargo builds in the same target dir (Cargo lock) and avoid `cargo clean`
   during teammates' builds.
@@ -606,18 +622,17 @@ can be called from Rust too if you need it before winit initializes.
 
 ```bash
 cd /home/zelon/projects/SmoothScroll
-scripts/setup-windows-build.sh          # rustup + windows-gnu std + Ubuntu mingw debs (idempotent)
+scripts/setup-windows-build.sh          # rustup + windows-gnu std + rustfmt/clippy + Ubuntu mingw debs (idempotent)
 scripts/setup-windows-build.sh --check  # verify
 source scripts/windows-env.sh
 cargo build --release                   # real app -> target/x86_64-pc-windows-gnu/release/
-# validation app:
-scripts/run-hello-windows.sh glow       # build, deploy, launch, screenshot, memory, log
-scripts/run-hello-windows.sh wgpu
+# validation app (source only; run manually per §6.2):
+(cd .research/env/hello && cargo build --release --bin hello)
 ```
 
 Manual from-scratch summary (what the script does):
 
-1. `RUSTUP_HOME=$ROOT/rustup CARGO_HOME=$ROOT/cargo sh <rustup-init.sh> -y --no-modify-path --profile minimal --default-toolchain stable --target x86_64-pc-windows-gnu`
+1. `RUSTUP_HOME=$ROOT/rustup CARGO_HOME=$ROOT/cargo sh <rustup-init.sh> -y --no-modify-path --profile minimal --default-toolchain stable --component rustfmt clippy --target x86_64-pc-windows-gnu`
 2. `cd $ROOT/downloads/debs && apt-get download gcc-mingw-w64-x86-64-posix gcc-mingw-w64-x86-64-posix-runtime gcc-mingw-w64-base binutils-mingw-w64-x86-64 mingw-w64-x86-64-dev mingw-w64-common`
 3. `for f in *.deb; do dpkg-deb -x "$f" $ROOT/mingw-linux; done`
 4. `export PATH=$ROOT/cargo/bin:$ROOT/mingw-linux/usr/bin:$PATH`
@@ -636,14 +651,13 @@ Optional WinLibs fallback: `SMOOTHSCROLL_WITH_WINLIBS=1 scripts/setup-windows-bu
 |---|---|
 | Screenshots (glow: full desktop + window; wgpu; wgpu system-font-only) | `.research/env/screenshots/hello-glow-{full,window}.png`, `hello-wgpu-{full,window}.png`, `hello-wgpu-sysfont-{full,window}.png` |
 | Win32 check logs | `.research/env/logs/winapi-check.log`, `hello-glow-hello.log`, `hello-wgpu-sysfont.log` (also `E:\SmoothScrollTest\hello\*.log`) |
-| Validation app source + binaries | `.research/env/hello/` (sources, README); exes under `target/`, `target-wgpu/` |
+| Validation app source | `.research/env/hello/` (sources + README; target dirs cleaned — rebuild per §6.2) |
 | Env script | `scripts/windows-env.sh` |
 | Installer / check / config writer | `scripts/setup-windows-build.sh` |
 | Build wrapper | `scripts/build-windows.sh` |
 | Deploy+launch+verify+screenshot+memory | `scripts/run-on-windows.sh` |
-| Hello wrapper | `scripts/run-hello-windows.sh` |
 | Windows screenshot helper | `scripts/win-capture.ps1` |
-| Toolchain | `.research/env/toolchain/` (rustup/, cargo/, mingw-linux/, winlibs/ optional, downloads/) |
+| Toolchain | `.research/env/toolchain/` (`rustup/`, `cargo/`, `mingw-linux/`, `downloads/`; `winlibs/` optional) |
 
 ## 15. Not done / limits of this validation
 

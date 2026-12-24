@@ -9,6 +9,31 @@ Versioning: [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 
 ## [2.1.0] - 2026-12-20
 
+**Re-issued 2026-12-24 (same tag `v2.1.0`):** the bundled Noto Sans SC
+Regular/Bold subsets now include `占` (U+5360) and `闲` (U+95F2), the two glyphs
+missing from `assets/i18n/extra-zh.json` ("空闲内存占用很低");
+`scripts/check-font-coverage.py` passes with 0 missing (1,458 unique non-ASCII
+codepoints; 2,965 glyphs / 1,599 cmap codepoints per Noto SC subset). The
+subsets are reproducible from `.research/fonts/NotoSansCJKsc-{Regular,Bold}.otf`
+and `glyphs.txt` with the command in `docs/NATIVE_REWRITE.md`.
+
+`scripts/setup-windows-build.sh` now detects installed `rustfmt`/`clippy`
+components from the toolchain binaries instead of rustup proxy symlinks in
+`cargo/bin`; the bundled toolchain now includes both components (`rustfmt
+1.11.0`, `clippy 0.1.100`), so `cargo fmt --all -- --check` and `cargo clippy
+-p smoothscroll-core --all-targets -- -D warnings` are clean, and
+`docs/research/windows-env.md` was refreshed for the cleaned ~1.4 GB cold
+toolchain, on-demand `registry/src`, cleaned hello target dirs and removed
+scratch `run-hello-windows.sh` references. Release build **9,649,664 B**,
+SHA-256 `ab661c0af5911a8edb37bc252a1da4fc49fee86624f96a3c6760f0473f0585c8`
+was redeployed to `E:\SmoothScrollRust\smoothscroll-native.exe` (PID **7464**;
+`--version` → `SmoothScroll 2.1.0 (native Rust)`; live startup log shows
+schema=3 loaded, mouse hook installed, hotkey `Ctrl+Alt+S` registered); the
+previous 9,649,152 B build (`fea5885a…fe7d95`) is superseded and backed up at
+`E:\SmoothScrollTest\smoothscroll-native-v2.1.0-before-font-fix.exe`. The
+GitHub `v2.1.0` release asset was replaced and its tag moved to include this
+fix.
+
 Version-stamped release for the native Rust app. The 2.0.0 tag was re-issued
 in place after the native-Rust copy cleanup, UIPI hook-liveness fix and
 scroll-statistics removal; 2.1.0 is the first release whose binary, About page,

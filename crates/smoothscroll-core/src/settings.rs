@@ -928,9 +928,10 @@ impl AppSettings {
         // Hotkey accelerator: an empty value intentionally disables the global
         // hotkey (the platform treats empty as "unregister"; the UI Clear
         // button writes an empty string). Any non-empty value must parse,
-        // must not be the Windows-reserved Ctrl+Alt+Del chord, and is stored
-        // in canonical order/spelling; otherwise fall back to the default so
-        // settings never persist an accelerator the platform cannot register.
+        // must not be a Windows-reserved chord (Ctrl+Alt+Del, bare F12 or
+        // Shift+F12), and is stored in canonical order/spelling; otherwise
+        // fall back to the default so settings never persist an accelerator
+        // the platform cannot register.
         let hotkey = self.hotkey_accelerator.trim();
         if hotkey.is_empty() {
             self.hotkey_accelerator.clear();
@@ -1236,14 +1237,17 @@ pub fn display_process_name(name: &str) -> String {
 
 /// Parse a hotkey accelerator such as `Ctrl+Alt+S` into a virtual key and
 /// modifier flags. Supports Ctrl, Alt, Shift, Win and A-Z, 0-9, F1-F24. At
-/// least one modifier is required, except for bare F1-F24 function keys.
+/// least one modifier is required, except for bare F1-F11 and F13-F24
+/// function keys (`F12` is Windows-reserved when unmodified or only shifted).
 ///
 /// Parsing is case-insensitive, tolerates spaces around `+`, and rejects
 /// malformed input: empty tokens (`Ctrl++S`, a trailing `+`), two keys, unknown
-/// names, leading-zero function keys (`f01`), and the Windows-reserved
-/// `Ctrl+Alt+Del` secure-attention chord. [`ParsedHotkey::to_accelerator`]
-/// returns the canonical spelling (`Ctrl+Alt+Shift+Win` order, canonical key
-/// names such as `Delete`/`PageUp`), which `sanitize` stores.
+/// names, leading-zero function keys (`f01`), and Windows-reserved chords: the
+/// `Ctrl+Alt+Del` secure-attention chord and `F12` without Ctrl, Alt or Win
+/// (bare `F12` / `Shift+F12`; `Ctrl/Alt/Win+F12` are valid).
+/// [`ParsedHotkey::to_accelerator`] returns the canonical spelling
+/// (`Ctrl+Alt+Shift+Win` order, canonical key names such as
+/// `Delete`/`PageUp`), which `sanitize` stores.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedHotkey {
     pub ctrl: bool,
@@ -1313,6 +1317,14 @@ pub fn parse_hotkey(accelerator: &str) -> Option<ParsedHotkey> {
     // `RegisterHotKey` cannot register it; reject it here so the platform
     // reports an invalid accelerator instead of a registration failure.
     if ctrl && alt && !shift && !win && vk == 0x2E {
+        return None;
+    }
+    // F12 is reserved by Windows for the debugger. `RegisterHotKey` fails for
+    // F12 unless Ctrl, Alt or Win is also held (Shift+F12 is reserved too);
+    // reject bare `F12` / `Shift+F12` here so the platform reports an invalid
+    // accelerator instead of a registration failure, while
+    // `Ctrl/Alt/Win+F12` and `F1-F11`/`F13-F24` keep working.
+    if vk == 0x7B && !ctrl && !alt && !win {
         return None;
     }
     Some(ParsedHotkey {

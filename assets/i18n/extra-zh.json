@@ -123,7 +123,7 @@
     "read_only_note": "更改会自动保存。",
     "preview_note": "预览模式：更改不会保存。",
     "show_tray_state": "托盘图标显示开关状态",
-    "hotkey_note_modifier": "请包含 Ctrl、Alt、Shift 或 Win，或使用功能键（F1–F24）。",
+    "hotkey_note_modifier": "请包含 Ctrl、Alt、Shift 或 Win，或使用功能键（F1–F11、F13–F24；F12 需配合 Ctrl、Alt 或 Win）。",
     "hotkey_status_ok": "正常",
     "hotkey_status_off": "未生效",
     "hook": "鼠标钩子",

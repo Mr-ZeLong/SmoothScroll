@@ -5,6 +5,82 @@ All notable changes to SmoothScroll documented here.
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 Versioning: [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 
+## [2.1.4] - 2027-01-01
+
+Round-2 audit fixes (see `docs/research/audit-2027-01-01.md`), applied on top
+of v2.1.3, rebuilt, deployed and published. Workspace/crates `2.1.4`;
+manifest `2.1.4.0`; VERSIONINFO/About/`--version` `2.1.4`.
+`dist/smoothscroll-native.exe` **10,186,752 B**, SHA-256
+`38bc12ae833ec633291c6729b56afc8025f842e70fbf133efa82c56b789c7993`.
+Full `platform_probe` **57/57** (0 skipped) and `--pacer-only` **8/8** on an
+unlocked desktop with the production runtime stopped; deployed to
+`E:\SmoothScrollRust\smoothscroll-native.exe` (same hash; previous v2.1.3 exe
+backed up under `.research/release-2.1.4/`); production tray restarted
+`--minimized`; scratch-config smoke exercised startup + hook/pacer/hotkey +
+second-launch forwarding + UI child + graceful parent-lock shutdown with no
+leftover process. No configuration schema change (schema v3).
+
+### Fixed
+- **UI save merge (P1)**: a save result whose merge pulled runtime toggles or
+  a repaired settings file from disk is now adopted (or local edits replayed
+  onto it) instead of being discarded — the follow-up save no longer reverts
+  a concurrent `enabled` toggle or overwrites a recovered config.
+- **Engine correctness (P1/P2)**: Physics/Adaptive zero-target done state no
+  longer keeps the old direction (same-tick tiny + reverse event); mid-batch
+  precision (q) change, cap-saturated reversal, ring negative overshoot,
+  HighRes+speed-cap overflow and large-dt done+cap no longer stick pending,
+  truncate the first reverse notch, retract a quantum, drop queued travel or
+  overshoot. 174/174 oracle rows remain exact; 4,000+4,000 fuzz cases report
+  0 direction failures and 0 stuck cases.
+- **UI (P2)**: Engine V3 mode cards size to their wrapped description; rerunning
+  the onboarding wizard no longer applies/persists defaults before Finish;
+  tray "current app" smoothing status follows the real routing decision;
+  profile-delete toast no longer shows literal `{{name}}`; long-locale rows
+  wrap/stack at 900×600; language picker normalizes `zh-CN`/`en-US`/empty;
+  Runtime→Profile is localized; Game mode Enter works and maps display names
+  to process names; segmented controls / V3 cards expose group names; queued
+  success toasts are keyed and rendered in the commit-time language.
+- **Platform / probe / hotkey (P2)**: F12 / Shift+F12 are rejected (Windows
+  reserves F12; Ctrl/Alt/Win+F12 stay valid) and invalid accelerators are
+  terminal instead of retrying forever; tray double-click delay follows the
+  Windows DCT ceiling (200–6000 ms); probe pacer gate is ±3% at
+  60/120/160/240 Hz over 2 s with compositor-availability/`is_compositor_active`
+  assertions, bounded `DwmFlush` sampling, `SendInput`-failure skips and a
+  `hook_swallowed_count` swallow assertion; probe exit codes 0/1/2/3; unlock/
+  resume refresh is coalesced; UWP stale cache is ≤800 ms on the hook path
+  (empty titles no longer wildcard); monitor cache fills are generation
+  checked and display invalidation clears target caches; a pre-created
+  manual-reset wake event is rejected in favour of a private unnamed event;
+  pacer resync threshold is 2 periods; tray ready uses an ack handshake and
+  hotkey ready has a 1.5 s timeout.
+- **Runtime (P2)**: shutdown wait is the bounded 12 s budget (pacer 2 + tray
+  1.5 + toggle 1 + graceful UI close 5 + flush 1.5 + margin 1); cleanup waits
+  for a graceful UI-child close before killing it; startup settings signature
+  is read from the same bytes and legacy-key cleanup revalidates under the
+  lock; engine worker spawn is fallible/retried and the runtime loop is wrapped
+  in `catch_unwind` with emergency cleanup; watchdog re-sends Close; relative
+  `--config-dir` is rejected; the second-instance fallback claim keeps the
+  file for the next rename attempt.
+- **Ops / docs (P2)**: `uninstall.ps1` keeps a Run value that points at a
+  different exe (`-ForceRunValue` overrides), adds `-Yes` for non-interactive
+  use (Windows PowerShell 5.1 can't bind `-Confirm:$false` through `-File`;
+  README updated); deploy targets are checked against the production config
+  tree and system/user directories; `run-on-windows.sh --version/--help`
+  exits cleanly; `build-windows.sh --help` no longer deletes the artifact and
+  verifies PE version; `NATIVE_REWRITE` §9 / `windows-env` §9 / audit docs /
+  evidence logs updated.
+- **i18n (P2)**: the 138 `native.*` / `settings.*` keys are translated into
+  the other 12 locales (all 14 locales now carry 671 keys); the stale
+  `monitor_profiles.description` is retranslated; `language.id` is
+  “Bahasa Indonesia”; zh punctuation / missing clause fixed; key-coverage test
+  added. Font coverage stays 1,500 / 0 missing.
+
+### Known remaining (P3)
+- `cancel_on_reversal` is still inert while the Advanced tab shows it as an
+  enabled toggle; hotkey-thread liveness notification after `GetMessageW`
+  failure; hotkey swap double-id rollback; real GUI/DPI/DCT>2 s/RDP/lock-screen/
+  touchpad verification; MSRV 1.95 re-check; screenshots not recaptured.
+
 ## [2.1.3] - 2026-12-31
 
 Released 2026-12-31: all findings of `docs/research/audit-2026-12-31.md`

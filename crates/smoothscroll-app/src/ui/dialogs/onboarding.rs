@@ -63,11 +63,14 @@ impl SmoothApp {
         });
 
         if start {
-            // Apply the single built-in feel before showing the try-it card so
-            // the preview is truthful even when re-running the wizard from
-            // custom settings. Finishing keeps it; skipping keeps it too.
-            self.patch(|s| s.apply_default_style());
-            state.applied = true;
+            // Advance to the try-it card without touching or persisting
+            // settings. The try-it card paints its sample lines from wheel
+            // input, so it does not depend on the applied feel; applying the
+            // built-in defaults is deferred to "finish" so re-running the
+            // wizard (About / Behavior "Re-run setup wizard"), Back → Skip, or
+            // closing the window can never overwrite the user's tuned settings
+            // (audit P2-2). Skipping keeps the current tuning; finishing
+            // applies the single built-in default feel.
             state.step = 1;
         }
         let mut restore = true;
@@ -75,14 +78,14 @@ impl SmoothApp {
             state.step = 0;
         }
         if finish {
-            let applied = state.applied;
             restore = false;
             self.onboarding = None;
             let ts = SmoothApp::now_unix_ms();
+            // Only the explicit "finish" action applies the built-in default
+            // feel (plus the onboarding timestamp); Back → Skip and closing the
+            // window leave the current settings untouched.
             self.patch(|s| {
-                if !applied {
-                    s.apply_default_style();
-                }
+                s.apply_default_style();
                 s.onboarding_completed_at = Some(ts);
             });
             self.toast_saved();

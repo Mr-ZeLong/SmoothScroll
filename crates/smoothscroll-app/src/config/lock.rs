@@ -47,6 +47,7 @@ impl SettingsLock {
     /// Acquire the settings lock for `config_dir` with the default bounded
     /// wait (5 s): named mutex first, falling back to the exclusive
     /// `settings.lock` file lock if the mutex cannot be created.
+    #[allow(dead_code)] // kept for tests/compat; production paths use bounded timeouts
     pub fn acquire(config_dir: &Path) -> Option<Self> {
         Self::acquire_timeout(config_dir, SETTINGS_LOCK_TIMEOUT)
     }

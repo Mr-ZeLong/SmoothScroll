@@ -206,13 +206,23 @@ fn relative_due_100ns(remaining: Duration) -> i64 {
     -units
 }
 
+/// How many frame periods late a timer wake may be before the deadline is
+/// re-anchored to `fired_at + period` instead of catching up.
+///
+/// Keeping the previous phase for up to two periods lets [`deadline_before_arm`]
+/// absorb a single >1-period scheduling hiccup with at most one immediate
+/// catch-up tick (then the cadence resumes), instead of permanently dropping a
+/// frame whenever a wake lands just past one period. Beyond two periods the
+/// missed phase is skipped rather than bursting.
+const RESYNC_AFTER_PERIODS: u32 = 2;
+
 /// Next timer deadline after a wake at `fired_at`: keep the cadence anchored
 /// to the previous deadline (`deadline + period`) so wake latency does not
-/// accumulate, unless the wake is more than one period late; then skip the
-/// missed phase and resync to `fired_at + period` instead of emitting a
-/// catch-up burst.
+/// accumulate, unless the wake is more than [`RESYNC_AFTER_PERIODS`] periods
+/// late; then skip the missed phase and resync to `fired_at + period` instead
+/// of emitting a catch-up burst.
 fn next_deadline_after_wake(deadline: Instant, fired_at: Instant, period: Duration) -> Instant {
-    if fired_at.saturating_duration_since(deadline) > period {
+    if fired_at.saturating_duration_since(deadline) > period.saturating_mul(RESYNC_AFTER_PERIODS) {
         fired_at + period
     } else {
         deadline + period
@@ -296,8 +306,9 @@ fn compositor_flush(fail_before: Option<Instant>) -> bool {
 /// Pacing is deadline-based: the high-resolution waitable timer is armed for
 /// `next_deadline - now` and each wake advances the deadline by one `period`
 /// (anchored to the previous deadline), so wake/arming latency does not
-/// accumulate into a systematically slow cadence. A wake more than one period
-/// late resyncs instead of bursting; waking from the idle gate re-anchors to
+/// accumulate into a systematically slow cadence. A wake up to two periods late
+/// is caught up with at most one immediate tick; a wake more than two periods
+/// late resyncs instead of bursting. Waking from the idle gate re-anchors to
 /// `now + period`.
 ///
 /// The compositor probe runs only after the idle gate (never while inactive)
@@ -742,7 +753,7 @@ mod tests {
         assert_eq!(relative_due_100ns(Duration::from_secs(u64::MAX)), -i64::MAX);
 
         // Next deadline after a wake: anchored to the old deadline unless the
-        // wake is more than one full period late.
+        // wake is more than RESYNC_AFTER_PERIODS (2) periods late.
         let base = Instant::now();
         let period = Duration::from_millis(4);
         let deadline = base + Duration::from_millis(100);
@@ -756,14 +767,36 @@ mod tests {
             next_deadline_after_wake(deadline, base + Duration::from_millis(104), period),
             base + Duration::from_millis(104)
         );
-        // More than one period late: skip the missed phase and resync.
+        // Just past one period (and up to two periods) late stays anchored:
+        // the pre-arm guard turns this into at most one immediate catch-up
+        // tick instead of permanently dropping a frame.
+        let anchored = base + Duration::from_millis(104);
         assert_eq!(
             next_deadline_after_wake(
                 deadline,
                 base + Duration::from_millis(104) + Duration::from_nanos(1),
                 period
             ),
-            base + Duration::from_millis(108) + Duration::from_nanos(1)
+            anchored
+        );
+        assert_eq!(
+            next_deadline_after_wake(deadline, base + Duration::from_millis(106), period),
+            anchored
+        );
+        // Exactly two periods late is still anchored (pre-arm then skips the
+        // missed phase because `now >= next + period`); more than two periods
+        // late resyncs to `fired_at + period` instead of bursting.
+        assert_eq!(
+            next_deadline_after_wake(deadline, base + Duration::from_millis(108), period),
+            anchored
+        );
+        assert_eq!(
+            next_deadline_after_wake(
+                deadline,
+                base + Duration::from_millis(108) + Duration::from_nanos(1),
+                period
+            ),
+            base + Duration::from_millis(112) + Duration::from_nanos(1)
         );
         // Virtual clock slightly before the deadline (timer fired early):
         // harmless, keeps the cadence anchored.

@@ -97,7 +97,7 @@ impl SmoothApp {
             let game_hint = self.t("game_mode.search_placeholder");
             let search_aria = self.t("native.a11y_search_games");
             let width = ui.available_width() - 80.0;
-            w::text_input(
+            let search_resp = w::text_input(
                 ui,
                 &mut self.game_query,
                 &game_hint,
@@ -106,6 +106,10 @@ impl SmoothApp {
                 width,
                 None,
             );
+            // The empty-state hint says "Type the .exe name and press Enter":
+            // single-line `TextEdit` surrenders focus on Enter, so act on that
+            // frame exactly like the explicit "+ Add" button (UI-9).
+            let enter_pressed = search_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             ui.add_space(4.0);
             let q = self.game_query.trim().to_ascii_lowercase();
             let mut add: Option<String> = None;
@@ -129,11 +133,17 @@ impl SmoothApp {
                     }
                 }
                 if w::secondary_button(ui, &p, &format!("+ {}", self.t_ref("common.add")), true) {
-                    add = Some(self.game_query.clone());
+                    // Resolve a running app's display name to its real
+                    // `process_name`; otherwise normalize the typed name to a
+                    // lowercase `.exe` key (UI-9).
+                    add = resolve_game_query(&self.game_query, &running_apps);
                 }
                 if shown == 0 && running_apps.is_empty() && refreshing {
                     w::tiny(ui, &p, self.t_ref("game_mode.loading"));
                 }
+            }
+            if add.is_none() && enter_pressed {
+                add = resolve_game_query(&self.game_query, &running_apps);
             }
             if let Some(app) = add {
                 let base = canonical_process_key(&app);
@@ -162,5 +172,239 @@ impl SmoothApp {
                 }
             }
         });
+    }
+}
+
+/// Resolve the Game mode search-box text into the process key to add to the
+/// known-games list.
+///
+/// * A query that names a running app — exact display name / process name, or
+///   a substring matching exactly one distinct executable — maps to that
+///   app's real `process_name`, so typing a display name such as
+///   "Hollow Knight" adds `hollowknight.exe` instead of an unmatchable
+///   `hollow knight.exe`.
+/// * Anything else is treated as an executable name: trimmed, lowercased,
+///   basename only, with `.exe` appended when missing. Interior spaces are
+///   kept because Windows executable names may legally contain them.
+/// * Empty / whitespace-only queries resolve to `None`; ambiguous substring
+///   matches (several different running executables) fall back to the literal
+///   normalized query instead of guessing.
+fn resolve_game_query(query: &str, running: &[platform::RunningApp]) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let key = canonical_process_key(trimmed);
+    if key.is_empty() {
+        return None;
+    }
+    let needle = trimmed.to_lowercase();
+    let exact = running.iter().find(|app| {
+        let display = app.display_name.trim().to_lowercase();
+        let proc = app.process_name.trim().to_lowercase();
+        let proc_key = canonical_process_key(&app.process_name);
+        proc_key == key || proc == needle || (!display.is_empty() && display == key)
+    });
+    if let Some(app) = exact {
+        return Some(display_process_name(&app.process_name));
+    }
+    let mut unique: Option<&str> = None;
+    for app in running {
+        let display = app.display_name.trim().to_lowercase();
+        let proc = app.process_name.trim().to_lowercase();
+        if display.contains(&needle) || proc.contains(&needle) {
+            let proc_key = canonical_process_key(&app.process_name);
+            if proc_key.is_empty() {
+                continue;
+            }
+            match unique {
+                None => unique = Some(app.process_name.as_str()),
+                Some(prev) if canonical_process_key(prev) != proc_key => {
+                    // Ambiguous: several different executables match.
+                    return Some(format!("{key}.exe"));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    match unique {
+        Some(proc) => Some(display_process_name(proc)),
+        None => Some(format!("{key}.exe")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn running(process: &str, display: &str) -> platform::RunningApp {
+        platform::RunningApp {
+            pid: 1,
+            process_name: process.to_owned(),
+            display_name: display.to_owned(),
+            exe_path: String::new(),
+            title: String::new(),
+        }
+    }
+
+    /// UI-9: typing a running app's display name must add its real executable
+    /// name instead of a space-containing name that can never match.
+    #[test]
+    fn game_query_resolves_running_display_name_to_process_name() {
+        let apps = vec![
+            running("hollowknight.exe", "Hollow Knight"),
+            running("notepad.exe", "Notepad"),
+        ];
+        assert_eq!(
+            resolve_game_query("Hollow Knight", &apps).as_deref(),
+            Some("hollowknight.exe")
+        );
+        // With or without `.exe`, any case.
+        assert_eq!(
+            resolve_game_query("hollow knight.exe", &apps).as_deref(),
+            Some("hollowknight.exe")
+        );
+        assert_eq!(
+            resolve_game_query("  HOLLOWKNIGHT.EXE ", &apps).as_deref(),
+            Some("hollowknight.exe")
+        );
+        assert_eq!(
+            resolve_game_query("Notepad", &apps).as_deref(),
+            Some("notepad.exe")
+        );
+        // A unique substring match also maps to the running app.
+        assert_eq!(
+            resolve_game_query("hollow", &apps).as_deref(),
+            Some("hollowknight.exe")
+        );
+        assert_eq!(
+            resolve_game_query("notep", &apps).as_deref(),
+            Some("notepad.exe")
+        );
+    }
+
+    /// UI-9: names with no running match are normalized like executable names
+    /// (trim, lowercase, basename, `.exe` appended, interior spaces kept).
+    #[test]
+    fn game_query_normalizes_unknown_names_to_exe_keys() {
+        let apps = vec![running("hollowknight.exe", "Hollow Knight")];
+        assert_eq!(
+            resolve_game_query("Hollow Knight", &[]).as_deref(),
+            Some("hollow knight.exe"),
+            "no running match: the literal exe name keeps its spaces"
+        );
+        assert_eq!(
+            resolve_game_query("  Hades.EXE ", &apps).as_deref(),
+            Some("hades.exe")
+        );
+        assert_eq!(
+            resolve_game_query("Hades", &apps).as_deref(),
+            Some("hades.exe")
+        );
+        assert_eq!(
+            resolve_game_query(r"C:\Games\My Game.exe", &[]).as_deref(),
+            Some("my game.exe")
+        );
+        assert_eq!(
+            resolve_game_query("C:\\Games\\", &[]),
+            None,
+            "a bare directory has no executable name"
+        );
+        assert_eq!(resolve_game_query("", &apps), None);
+        assert_eq!(resolve_game_query("   ", &apps), None);
+    }
+
+    /// UI-9: an ambiguous substring must not silently pick one of several
+    /// different executables; duplicate entries of the same process are not
+    /// ambiguous.
+    #[test]
+    fn game_query_ambiguous_match_falls_back_to_literal() {
+        let apps = vec![
+            running("hollowknight.exe", "Hollow Knight"),
+            running("hollowzero.exe", "Hollow Zero"),
+        ];
+        assert_eq!(
+            resolve_game_query("hollow", &apps).as_deref(),
+            Some("hollow.exe")
+        );
+        let same_process_twice = vec![
+            running("notepad.exe", "Notepad"),
+            running("notepad.exe", "Notepad"),
+        ];
+        assert_eq!(
+            resolve_game_query("notep", &same_process_twice).as_deref(),
+            Some("notepad.exe")
+        );
+    }
+
+    /// UI-9: single-line `TextEdit` reports `lost_focus()` + `Key::Enter` on
+    /// the Enter frame, which is the condition the Game mode search box uses.
+    #[test]
+    fn enter_on_search_text_input_triggers_add_condition() {
+        use eframe::egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(360.0, 120.0));
+        let mut text = String::from("Hades");
+        let mut id = None;
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let resp = w::text_input(ui, &mut text, "hint", "aria", None, 240.0, None);
+                    id = Some(resp.id);
+                });
+            },
+        );
+        out.drop_without_applying_deltas();
+        let id = id.expect("text input id");
+        ctx.memory_mut(|m| m.request_focus(id));
+        // Focus pass: the field is focused and no Enter is pressed.
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let resp = w::text_input(ui, &mut text, "hint", "aria", None, 240.0, None);
+                    assert_eq!(resp.id, id);
+                    assert!(!resp.lost_focus(), "focus pass must not report lost focus");
+                });
+            },
+        );
+        out.drop_without_applying_deltas();
+        assert_eq!(ctx.memory(|m| m.focused()), Some(id));
+        // Enter pass: `lost_focus() && key_pressed(Enter)` holds.
+        let mut triggered = false;
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let resp = w::text_input(ui, &mut text, "hint", "aria", None, 240.0, None);
+                    assert_eq!(resp.id, id);
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        triggered = true;
+                    }
+                });
+            },
+        );
+        out.drop_without_applying_deltas();
+        assert!(
+            triggered,
+            "Enter on the focused search field must add the game"
+        );
     }
 }

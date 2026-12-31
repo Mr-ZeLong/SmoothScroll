@@ -24,7 +24,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE,
+    WAIT_OBJECT_0,
+};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 
 use crate::util::{lock, wide};
@@ -146,11 +149,46 @@ impl WakeEvent {
     /// `name` should be session-local (`Local\\...`) so two processes in the
     /// same session share the event. Returns `None` on failure (invalid name,
     /// access denied, etc.).
+    ///
+    /// A pre-created named object is **not trusted** (F-03 root cause): a
+    /// same-user process can create the name as a manual-reset event (or keep
+    /// it permanently signaled); `CreateEventW` would silently open it while
+    /// ignoring our auto-reset flag, and every wait would return immediately.
+    /// When the object already existed (`ERROR_ALREADY_EXISTS`), the opened
+    /// handle is probed for auto-reset behaviour and a hostile object is
+    /// discarded in favour of a **private unnamed auto-reset event**:
+    /// * in-process signalers (`set_main_wake`/`signal_main_wake`) keep working
+    ///   because they signal this returned handle;
+    /// * cross-process openers (UI child / second launch) open the pre-existing
+    ///   name instead and therefore degrade to their polling fallbacks (300 ms
+    ///   / 1 s file poll) — and a hostile `ui-wake` name also cannot spin the
+    ///   UI child's wake waiter, since opening it there yields a private event
+    ///   that nobody signals.
+    ///
+    /// A legitimate pre-existing auto-reset event is trusted and a pending
+    /// signal on it is preserved across the probe.
     pub fn open_or_create(name: &str) -> Option<Self> {
         let wname = wide(name);
+        // Clear this thread's last error so `ERROR_ALREADY_EXISTS` below is
+        // attributable to this call.
+        // SAFETY: SetLastError has no preconditions.
+        unsafe { SetLastError(ERROR_SUCCESS) };
         // SAFETY: `wname` is NUL-terminated and outlives the call; auto-reset,
         // initially unsignaled.
         let handle = unsafe { CreateEventW(None, false, false, PCWSTR(wname.as_ptr())) }.ok()?;
+        if handle.0.is_null() {
+            return None;
+        }
+        // SAFETY: GetLastError immediately after the successful call.
+        let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if existed && unsafe { opened_event_behaves_manual_reset(handle) } {
+            // F-03: the name was pre-created as a manual-reset / pinned-signaled
+            // object. Drop our handle to it and use a private auto-reset event so
+            // the waiter cannot spin and in-process signals still work.
+            // SAFETY: `handle` is owned by this call and not used afterwards.
+            let _ = unsafe { CloseHandle(handle) };
+            return Self::new();
+        }
         Self::from_handle(handle)
     }
 
@@ -195,6 +233,44 @@ impl WakeEvent {
             std::thread::sleep(delay);
         }
         signaled
+    }
+}
+
+/// Behavioural probe for a named event handle that already existed when we
+/// opened it: `true` when the object behaves like a manual-reset (or externally
+/// kept-signaled) event rather than a plain auto-reset event.
+///
+/// A genuine auto-reset event is left as it was found: a pending signal is
+/// consumed by the first probe wait and restored with `SetEvent`, while an
+/// unsignaled event is left unsignaled. Races with a concurrent legitimate
+/// signaler can only cause a false "untrusted" verdict (wake delivery degrades
+/// to polling, which is safe); a manual-reset object can never pass.
+///
+/// # Safety
+/// `handle` must be a live event handle.
+unsafe fn opened_event_behaves_manual_reset(handle: HANDLE) -> bool {
+    // SAFETY: caller guarantees a live event handle; zero-timeout polls only.
+    unsafe {
+        let first = WaitForSingleObject(handle, 0);
+        if first == WAIT_OBJECT_0 {
+            // Auto-reset: this wait consumed the pending signal, so the second
+            // poll must time out. Manual-reset (or a concurrent re-signal):
+            // still signaled -> untrusted.
+            if WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 {
+                return true;
+            }
+            // Restore the pending signal consumed above so a startup signal is
+            // not lost.
+            let _ = SetEvent(handle);
+            return false;
+        }
+        // Unsignaled: set it and check whether it stays set across two waits.
+        // An auto-reset event is consumed by the first wait, so the second one
+        // times out; a manual-reset event stays signaled.
+        let _ = SetEvent(handle);
+        let first = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+        let second = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+        first && second
     }
 }
 
@@ -405,15 +481,14 @@ mod tests {
         assert_eq!((state.instant_wakes, state.backoff_shift), (0, 0));
     }
 
-    /// F-03 root cause (Windows integration): a pre-created, permanently
-    /// signaled **manual-reset** event with the same name is opened by
-    /// `open_or_create` (its auto-reset flag is ignored for an existing event).
-    /// Without the spin guard every wait returns instantly and a main loop would
-    /// spin at 100 %; with the guard, repeated waits are bounded while still
-    /// reporting the signaled state.
+    /// F-03 defence in depth (Windows integration): if an event that does spin
+    /// is wrapped directly (e.g. a pre-existing auto-reset event kept signaled
+    /// by a peer, or a manual-reset handle opened by other means), repeated
+    /// waits are still bounded while reporting the signaled state. The
+    /// `open_or_create` rejection of pre-created manual-reset objects is covered
+    /// by the tests below.
     #[test]
     fn manual_reset_forever_signaled_event_is_backed_off_not_spun() {
-        use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 
         let name = unique_event_name("manual-reset-spin");
@@ -424,7 +499,9 @@ mod tests {
         // SAFETY: valid event handle.
         unsafe { SetEvent(raw) }.expect("set manual-reset event");
 
-        let wake = WakeEvent::open_or_create(&name).expect("opens existing event");
+        // Wrap the hostile handle directly (bypassing `open_or_create`'s
+        // rejection) so the spin guard itself is exercised.
+        let wake = WakeEvent::from_handle(raw).expect("wrap raw handle");
         // First wait returns immediately (already signaled) and counts as one
         // immediate wake; then 40 more waits contain five full bursts, so the
         // guard inserts 1+2+4+8+16 = 31 ms of backoff sleeps.
@@ -444,7 +521,112 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "spin guard must keep repeated waits bounded, took {elapsed:?}"
         );
-        // Cleanup: closing both handles destroys the unique named event.
+        // Cleanup: dropping the wrapped event closes the raw handle and the
+        // unique name is destroyed.
+        drop(wake);
+    }
+
+    /// PS-9: a pre-created **manual-reset** named event (signaled or not) is
+    /// rejected by `open_or_create`; the caller gets a private auto-reset event
+    /// instead, so signals to the hostile name cannot wake or spin it, while
+    /// in-process signalling on the returned handle still works.
+    #[test]
+    fn preexisting_manual_reset_event_is_rejected_and_private_event_returned() {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+
+        for presignaled in [false, true] {
+            let tag = if presignaled {
+                "signaled"
+            } else {
+                "unsignaled"
+            };
+            let name = unique_event_name(&format!("hostile-manual-{tag}"));
+            let wname = wide(&name);
+            // SAFETY: valid name/attributes; handle closed below.
+            let hostile = unsafe { CreateEventW(None, true, false, PCWSTR(wname.as_ptr())) }
+                .expect("manual-reset event");
+            if presignaled {
+                // SAFETY: valid event handle.
+                unsafe { SetEvent(hostile) }.expect("set manual-reset event");
+            }
+            let wake = WakeEvent::open_or_create(&name)
+                .unwrap_or_else(|| panic!("{tag}: fallback event must be created"));
+            // Returned event behaves as a private auto-reset event.
+            wake.signal();
+            assert!(
+                wake.wait(1_000),
+                "{tag}: the private fallback must deliver its own signal"
+            );
+            assert!(
+                !wake.wait(0),
+                "{tag}: the fallback must auto-reset after one wait"
+            );
+
+            // Signals to the hostile named object never reach the fallback.
+            // SAFETY: valid name; opens the existing manual-reset object.
+            let hostile2 = unsafe { CreateEventW(None, false, false, PCWSTR(wname.as_ptr())) }
+                .expect("second handle to hostile event");
+            // SAFETY: valid event handle.
+            unsafe { SetEvent(hostile2) }.expect("re-signal hostile event");
+            assert!(
+                !wake.wait(40),
+                "{tag}: a signal on the hostile named event must not wake the private fallback"
+            );
+            // The hostile manual-reset object itself is still signaled: we
+            // never consumed or reset it while probing.
+            // SAFETY: non-blocking poll on a valid handle.
+            assert_eq!(
+                unsafe { WaitForSingleObject(hostile2, 0) },
+                WAIT_OBJECT_0,
+                "{tag}: probe must not reset the hostile object"
+            );
+            // SAFETY: both handles owned by this test.
+            unsafe {
+                let _ = CloseHandle(hostile);
+                let _ = CloseHandle(hostile2);
+            }
+            drop(wake);
+        }
+    }
+
+    /// PS-9: a legitimate pre-existing **auto-reset** named event is still
+    /// shared, and the open probe preserves a startup signal that was pending
+    /// before the second opener attached (consume + restore).
+    #[test]
+    fn preexisting_auto_reset_event_is_trusted_and_pending_signal_preserved() {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+
+        let name = unique_event_name("preexisting-auto-reset");
+        let wname = wide(&name);
+        // SAFETY: valid name/attributes; handle closed below.
+        let raw = unsafe { CreateEventW(None, false, false, PCWSTR(wname.as_ptr())) }
+            .expect("auto-reset event");
+        // A startup signal is already pending when the second opener attaches.
+        // SAFETY: valid event handle.
+        unsafe { SetEvent(raw) }.expect("set auto-reset event");
+
+        let wake = WakeEvent::open_or_create(&name).expect("existing auto-reset must be trusted");
+        // The probe consumed and restored the pending signal: it still wakes
+        // exactly once.
+        assert!(
+            wake.wait(1_000),
+            "pending startup signal must survive the open probe"
+        );
+        assert!(!wake.wait(0), "auto-reset must clear after the wait");
+        // The returned handle is the shared named event: signals cross both
+        // handles.
+        // SAFETY: valid event handle.
+        unsafe { SetEvent(raw) }.expect("signal via raw handle");
+        assert!(wake.wait(1_000), "raw handle must wake the opened event");
+        wake.signal();
+        // SAFETY: valid handle and bounded wait.
+        assert_eq!(
+            unsafe { WaitForSingleObject(raw, 1_000) },
+            WAIT_OBJECT_0,
+            "opened event must wake the raw handle"
+        );
         drop(wake);
         // SAFETY: `raw` is owned by this test and not used afterwards.
         unsafe {

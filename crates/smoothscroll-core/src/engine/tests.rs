@@ -3208,3 +3208,663 @@ fn non_finite_animation_time_does_not_stick_pending_and_matches_fallback() {
     assert!(!ring_pending_3000);
     assert_eq!(ring_3000, ring_2000, "ring T=3000 must clamp to T=2000");
 }
+
+// -----------------------------------------------------------------------
+// Audit r2 fixes (2026-12-31): zero-target physics state, mid-batch quantum
+// change, saturated-cap reversal, negative ring retraction, HighRes+cap,
+// large-dt cap drain.
+// -----------------------------------------------------------------------
+
+#[test]
+fn zero_target_physics_state_does_not_flip_same_tick_follow_up() {
+    let dt = 1000.0 / 120.0;
+
+    // Physics q=12 (profile default precision Legacy + Physics). A HighRes
+    // / Touchpad delta whose target rounds to zero (< 6 units) leaves a done
+    // PhysState; a same-tick opposite event must start a fresh batch in its
+    // own direction (audit r2 C1) instead of retargeting the stale sign.
+    let mut s12 = AppSettings::default();
+    s12.step_size_px = 144.0;
+    s12.animation_time_ms = 220.0;
+    s12.acceleration_max = 1.0;
+    s12.max_velocity = 20.0;
+    s12.motion_options = MotionOptions {
+        precision: Precision::Legacy,
+        physics: true,
+        ..MotionOptions::default()
+    };
+    let q12 = effective(&s12);
+    assert_eq!(q12.engine_mode, EngineMode::Physics);
+    assert_eq!(q12.quantum, 12);
+
+    // -1 HighRes (D=1.2 -> q12 target 0) then +120 Wheel in the same tick.
+    let (rows, total, pending) = run_mixed_events(
+        &[&q12, &q12],
+        &[InputSource::HighResWheel, InputSource::Wheel],
+        &[(0.0, -1.0), (0.0, 120.0)],
+        dt,
+        100,
+    );
+    assert!(!pending, "rows={rows:?}");
+    assert_eq!(
+        total, 144,
+        "same-tick follow-up must scroll +144; rows={rows:?}"
+    );
+    assert!(rows.iter().all(|r| r.1 > 0), "rows={rows:?}");
+
+    // Symmetric: +1 HighRes then -120 Wheel.
+    let (rows, total, pending) = run_mixed_events(
+        &[&q12, &q12],
+        &[InputSource::HighResWheel, InputSource::Wheel],
+        &[(0.0, 1.0), (0.0, -120.0)],
+        dt,
+        100,
+    );
+    assert!(!pending, "rows={rows:?}");
+    assert_eq!(total, -144, "rows={rows:?}");
+    assert!(rows.iter().all(|r| r.1 < 0), "rows={rows:?}");
+
+    // Control: the same events one tick apart were already handled correctly.
+    let (_, total, pending) = run_mixed_events(
+        &[&q12, &q12],
+        &[InputSource::HighResWheel, InputSource::Wheel],
+        &[(0.0, -1.0), (10.0, 120.0)],
+        dt,
+        100,
+    );
+    assert!(!pending);
+    assert_eq!(total, 144);
+
+    // Touchpad small delta (-4 -> D=4.8 -> target 0) then wheel notch.
+    let (rows, total, pending) = run_mixed_events(
+        &[&q12, &q12],
+        &[InputSource::Touchpad, InputSource::Wheel],
+        &[(0.0, -4.0), (0.0, 120.0)],
+        dt,
+        100,
+    );
+    assert!(!pending, "rows={rows:?}");
+    assert_eq!(total, 144, "rows={rows:?}");
+    assert!(rows.iter().all(|r| r.1 > 0), "rows={rows:?}");
+
+    // Adaptive q=12: HighRes tiny event promotes to Physics; the same-tick
+    // Wheel follow-up must still go in its own (positive) direction.
+    let mut sad = s12.clone();
+    sad.motion_options.physics = false;
+    sad.motion_options.adaptive = true;
+    let adaptive = effective(&sad);
+    assert_eq!(adaptive.engine_mode, EngineMode::Adaptive);
+    assert_eq!(adaptive.quantum, 12);
+    let (rows, total, pending) = run_mixed_events(
+        &[&adaptive, &adaptive],
+        &[InputSource::HighResWheel, InputSource::Wheel],
+        &[(0.0, -1.0), (0.0, 120.0)],
+        dt,
+        100,
+    );
+    assert!(!pending, "rows={rows:?}");
+    assert_eq!(total, 144, "rows={rows:?}");
+    assert!(rows.iter().all(|r| r.1 > 0), "rows={rows:?}");
+
+    // Physics q=1: +1 HighRes at step 50 gives D=0.4167 (< 0.5 -> target 0);
+    // a same-tick -120 wheel notch must scroll -50, not +50.
+    let mut s1 = AppSettings::default();
+    s1.step_size_px = 50.0;
+    s1.animation_time_ms = 50.0;
+    s1.acceleration_max = 4.0;
+    s1.max_velocity = 20.0;
+    s1.motion_options = MotionOptions {
+        precision: Precision::Unit,
+        physics: true,
+        ..MotionOptions::default()
+    };
+    let q1 = effective(&s1);
+    assert_eq!(q1.engine_mode, EngineMode::Physics);
+    assert_eq!(q1.quantum, 1);
+    let (rows, total, pending) = run_mixed_events(
+        &[&q1, &q1],
+        &[InputSource::HighResWheel, InputSource::Wheel],
+        &[(0.0, 1.0), (0.0, -120.0)],
+        50.0,
+        100,
+    );
+    assert!(!pending, "rows={rows:?}");
+    assert_eq!(total, -50, "rows={rows:?}");
+    assert!(rows.iter().all(|r| r.1 < 0), "rows={rows:?}");
+
+    // Adaptive q=1: same tiny-then-opposite sequence (first event goes to the
+    // Physics path, the Wheel follow-up defers to the ring path).
+    let mut s1a = s1.clone();
+    s1a.motion_options.physics = false;
+    s1a.motion_options.adaptive = true;
+    let a1 = effective(&s1a);
+    assert_eq!(a1.engine_mode, EngineMode::Adaptive);
+    assert_eq!(a1.quantum, 1);
+    let (rows, total, pending) = run_mixed_events(
+        &[&a1, &a1],
+        &[InputSource::HighResWheel, InputSource::Wheel],
+        &[(0.0, 1.0), (0.0, -120.0)],
+        50.0,
+        100,
+    );
+    assert!(!pending, "rows={rows:?}");
+    assert_eq!(total, -50, "rows={rows:?}");
+    assert!(rows.iter().all(|r| r.1 < 0), "rows={rows:?}");
+}
+
+#[test]
+fn quantum_change_mid_physics_batch_does_not_stick_pending() {
+    // q 1 -> 12: a Physics batch started under Fine precision is followed by a
+    // tiny Legacy/Twelve-precision event in its pre-done window. The new
+    // 12-unit rounding would put `final_magnitude` (144) below the already
+    // emitted amount (147); the committed target must be raised to the next
+    // quantum multiple so `has_pending()` can clear (audit r2 C2).
+    let mut q1s = AppSettings::default();
+    q1s.step_size_px = 144.0;
+    q1s.animation_time_ms = 260.0;
+    q1s.acceleration_max = 4.0;
+    q1s.max_velocity = 20.0;
+    q1s.motion_options = MotionOptions {
+        precision: Precision::Unit,
+        physics: true,
+        ..MotionOptions::default()
+    };
+    let mut q12s = q1s.clone();
+    q12s.motion_options.precision = Precision::Twelve;
+    let q1 = effective(&q1s);
+    let q12 = effective(&q12s);
+    assert_eq!((q1.engine_mode, q1.quantum), (EngineMode::Physics, 1));
+    assert_eq!((q12.engine_mode, q12.quantum), (EngineMode::Physics, 12));
+
+    let dt = 4.0;
+    let mut eng = ScrollEngine::new();
+    let mut now = 0.0;
+    let mut total = 0i32;
+    let mut sent_at = None;
+    let mut rows: Vec<(f64, i32)> = Vec::new();
+    eng.on_wheel(Axis::Vertical, 123.0, 0.0, &q1, InputSource::Wheel);
+    for _ in 0..200 {
+        now += dt;
+        if sent_at.is_none() && total >= 147 && eng.has_pending() {
+            eng.on_wheel(Axis::Vertical, 1.0, now, &q12, InputSource::HighResWheel);
+            sent_at = Some(now);
+        }
+        for o in eng.step(dt, now) {
+            total += o.delta;
+            rows.push((now, o.delta));
+        }
+        if sent_at.is_some() && !eng.has_pending() {
+            break;
+        }
+    }
+    assert!(sent_at.is_some(), "test must hit the pre-done window");
+    assert!(
+        !eng.has_pending(),
+        "q 1->12 left pending stuck; rows={rows:?}"
+    );
+    assert_eq!(
+        total, 156,
+        "committed target rounds up to a 12-unit multiple"
+    );
+    assert!(rows.iter().all(|r| r.1 > 0), "rows={rows:?}");
+
+    // Same transition with am=1: +124 -> target 148.8, q1 final 149; emitted
+    // reaches 148 while still active; q12 follow-up D=1.2 -> raw target 150
+    // rounds to 144 < 148, so the committed target is raised to 156.
+    let mut r1s = AppSettings::default();
+    r1s.step_size_px = 144.0;
+    r1s.animation_time_ms = 220.0;
+    r1s.acceleration_max = 1.0;
+    r1s.max_velocity = 20.0;
+    r1s.motion_options = MotionOptions {
+        precision: Precision::Unit,
+        physics: true,
+        ..MotionOptions::default()
+    };
+    let mut r12s = r1s.clone();
+    r12s.motion_options.precision = Precision::Twelve;
+    let e1 = effective(&r1s);
+    let e12 = effective(&r12s);
+    assert_eq!((e1.engine_mode, e1.quantum), (EngineMode::Physics, 1));
+    assert_eq!((e12.engine_mode, e12.quantum), (EngineMode::Physics, 12));
+
+    let dt = 4.0;
+    let mut eng = ScrollEngine::new();
+    let mut total = 0i32;
+    let mut sent = false;
+    let mut rows: Vec<(f64, i32)> = Vec::new();
+    eng.on_wheel(Axis::Vertical, 124.0, 0.0, &e1, InputSource::Wheel);
+    for i in 0..400 {
+        let now = (i as f64 + 1.0) * dt;
+        if !sent && total == 148 && eng.has_pending() {
+            eng.on_wheel(Axis::Vertical, 1.0, now, &e12, InputSource::HighResWheel);
+            sent = true;
+        }
+        for o in eng.step(dt, now) {
+            total += o.delta;
+            rows.push((now, o.delta));
+        }
+        if sent && !eng.has_pending() {
+            break;
+        }
+    }
+    assert!(sent, "am=1 q=1 batch must emit 148 while still active");
+    assert!(
+        !eng.has_pending(),
+        "q 1->12 (am=1) left pending stuck; rows={rows:?}"
+    );
+    assert_eq!(
+        total, 156,
+        "committed target rounds up to a 12-unit multiple"
+    );
+    assert!(rows.iter().all(|r| r.1 > 0), "rows={rows:?}");
+}
+
+#[test]
+fn reversal_at_cap_saturation_keeps_full_reverse_travel() {
+    let dt = 1000.0 / 120.0;
+
+    // Ring Pulse Fine, cap 600 (pending bound 600 * 32 = 19 200): 500 forward
+    // notches saturate the bound; the first reverse notch must still travel
+    // its full -144 after cancelling the backlog (audit r2 C3).
+    let mut pulse = AppSettings::default();
+    pulse.animation_time_ms = 220.0;
+    pulse.acceleration_max = 1.0;
+    pulse.max_speed_px_s = Some(600.0);
+    pulse.motion_options = MotionOptions {
+        precision: Precision::Unit,
+        physics: false,
+        adaptive: false,
+        ..MotionOptions::default()
+    };
+    pulse.easing_mode = EasingMode::Pulse;
+    let pulse_eff = effective(&pulse);
+    assert_eq!(pulse_eff.engine_mode, EngineMode::Pulse);
+    assert_eq!(pulse_eff.quantum, 1);
+
+    let mut ring_events: Vec<(f64, f64)> = (0..500).map(|i| (i as f64 * 10.0, 120.0)).collect();
+    ring_events.push((5000.0, -120.0));
+    let (rows, total, pending) = run_eff(&pulse_eff, &ring_events, dt, 2000);
+    assert!(!pending, "ring cap-drain reversal pending");
+    let first_neg = rows
+        .iter()
+        .position(|r| r.1 < 0)
+        .expect("reverse notch emits");
+    let after: i32 = rows[first_neg..].iter().map(|r| r.1).sum();
+    let before: i32 = rows[..first_neg].iter().map(|r| r.1).sum();
+    assert_eq!(after, -144, "reverse notch after saturated ring cap drain");
+    assert!(rows[first_neg..].iter().all(|r| r.1 < 0));
+    assert!(rows[..first_neg].iter().all(|r| r.1 > 0));
+    assert_eq!(total, before + after);
+
+    // Same-tick variant: the reverse event is processed in the same step as
+    // the last forward notch (no drain between them).
+    let mut same_tick_events: Vec<(f64, f64)> =
+        (0..500).map(|i| (i as f64 * 10.0, 120.0)).collect();
+    same_tick_events.push((4991.0, -120.0));
+    let (rows, _, pending) = run_eff(&pulse_eff, &same_tick_events, dt, 2000);
+    assert!(!pending);
+    let first_neg = rows
+        .iter()
+        .position(|r| r.1 < 0)
+        .expect("same-tick reverse emits");
+    let after: i32 = rows[first_neg..].iter().map(|r| r.1).sum();
+    assert_eq!(
+        after, -144,
+        "same-tick reverse after saturated ring cap drain"
+    );
+    assert!(rows[first_neg..].iter().all(|r| r.1 < 0));
+
+    // Physics default, cap 600 (pending bound 600 * 13 = 7800): 200 forward
+    // notches saturate; the reverse -120 (unaccelerated after reset_burst)
+    // must emit its full -144.
+    let mut phys = AppSettings::default();
+    phys.max_speed_px_s = Some(600.0);
+    let phys_eff = effective(&phys);
+    assert_eq!(phys_eff.engine_mode, EngineMode::Physics);
+    let mut phys_events: Vec<(f64, f64)> = (0..200).map(|i| (i as f64 * 20.0, 120.0)).collect();
+    phys_events.push((4000.0, -120.0));
+    let (rows, _, pending) = run_eff(&phys_eff, &phys_events, dt, 2000);
+    assert!(!pending, "physics cap-drain reversal pending");
+    let first_neg = rows
+        .iter()
+        .position(|r| r.1 < 0)
+        .expect("reverse notch emits");
+    let after: i32 = rows[first_neg..].iter().map(|r| r.1).sum();
+    assert_eq!(
+        after, -144,
+        "reverse notch after saturated physics cap drain"
+    );
+    assert!(rows[first_neg..].iter().all(|r| r.1 < 0));
+    assert!(rows[..first_neg].iter().all(|r| r.1 > 0));
+}
+
+#[test]
+fn negative_ring_batches_do_not_overshoot_and_retract() {
+    let dt = 1000.0 / 120.0;
+
+    // q=1 ring batch whose total target rounds to zero (D=0.42): the old
+    // `remaining >= 0` clamp let `n=-1` through, emitting -1 and retracting +1
+    // at the end of the animation (audit r2 C4). It must emit nothing.
+    let mut s = AppSettings::default();
+    s.animation_time_ms = 220.0;
+    s.acceleration_max = 1.0;
+    s.motion_options = MotionOptions {
+        precision: Precision::Unit,
+        physics: false,
+        adaptive: false,
+        ..MotionOptions::default()
+    };
+    let mut eff = effective(&s);
+    assert_eq!(eff.engine_mode, EngineMode::Legacy);
+    assert_eq!(eff.quantum, 1);
+    eff.speed_scale = 0.35; // Alt precision multiplier (routing folds it here)
+    let (rows, total, pending) = run_mixed_events(
+        &[&eff],
+        &[InputSource::HighResWheel],
+        &[(0.0, -1.0)],
+        dt,
+        100,
+    );
+    assert!(!pending);
+    assert!(
+        rows.is_empty(),
+        "tiny negative q=1 batch must not emit; rows={rows:?}"
+    );
+    assert_eq!(total, 0);
+    // Positive control stays empty as well.
+    let (rows, total, pending) = run_mixed_events(
+        &[&eff],
+        &[InputSource::HighResWheel],
+        &[(0.0, 1.0)],
+        dt,
+        100,
+    );
+    assert!(!pending && rows.is_empty() && total == 0);
+
+    // Pulse q=1, step 10: D=0.083 -> target 0; must not emit -1 then +1.
+    let mut p = AppSettings::default();
+    p.step_size_px = 10.0;
+    p.animation_time_ms = 100.0;
+    p.acceleration_max = 1.0;
+    p.motion_options = MotionOptions {
+        precision: Precision::Unit,
+        physics: false,
+        adaptive: false,
+        ..MotionOptions::default()
+    };
+    p.easing_mode = EasingMode::Pulse;
+    let peff = effective(&p);
+    assert_eq!((peff.engine_mode, peff.quantum), (EngineMode::Pulse, 1));
+    let (rows, total, pending) = run_mixed_events(
+        &[&peff],
+        &[InputSource::HighResWheel],
+        &[(0.0, -1.0)],
+        dt,
+        100,
+    );
+    assert!(!pending);
+    assert!(
+        rows.is_empty(),
+        "tiny negative Pulse batch must not emit; rows={rows:?}"
+    );
+    assert_eq!(total, 0);
+
+    // WholeNotch + high-res grab grace drain in the negative direction: the
+    // 300-unit grace segment rounds to a 240-unit target (q=120), so the old
+    // clamp emitted an extra -120 past the target and retracted +120 at the
+    // end (audit r2 C4). Every row after the last positive input must stay
+    // non-positive and the total must match the negative rows.
+    let mut w = AppSettings::default();
+    w.step_size_px = 500.0;
+    w.animation_time_ms = 1500.0;
+    w.acceleration_max = 4.0;
+    w.max_velocity = 20.0;
+    w.tail_to_head_ratio = 1.0;
+    w.easing_mode = EasingMode::QuinticOut;
+    w.animation_easing = true;
+    w.motion_options = MotionOptions {
+        precision: Precision::Legacy,
+        ..MotionOptions::default()
+    };
+    w.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+    w.coast_brake_on_reversal = true;
+    w.high_res_soft_knee_boost = 4.0;
+    w.high_res_grab_grace_ms = 10.0;
+    w.screen_span_scale = true;
+    let weff = effective(&w);
+    assert_eq!(weff.engine_mode, EngineMode::WholeNotch);
+    assert_eq!(weff.quantum, 120);
+    let sources = [
+        InputSource::HighResWheel,
+        InputSource::Wheel,
+        InputSource::Wheel,
+        InputSource::Wheel,
+        InputSource::Wheel,
+        InputSource::HighResWheel,
+        InputSource::Wheel,
+        InputSource::Touchpad,
+        InputSource::HighResWheel,
+        InputSource::HighResWheel,
+        InputSource::HighResWheel,
+        InputSource::HighResWheel,
+    ];
+    let events = [
+        (0.0, 30.0),
+        (25.0, 30.0),
+        (50.0, 120.0),
+        (100.0, -120.0),
+        (100.0, 120.0),
+        (110.0, 5000.0),
+        (113.0, -120.0),
+        (113.0, -10.0),
+        (138.0, -360.0),
+        (163.0, -120.0),
+        (188.0, -60.0),
+        (204.0, -5.0),
+    ];
+    let (rows, total, pending) = run_mixed_events(&[&weff], &sources, &events, dt, 1200);
+    assert!(!pending, "whole-notch grace drain pending; rows={rows:?}");
+    assert_eq!(
+        total, -720,
+        "negative whole-notch grace total; rows={rows:?}"
+    );
+    assert!(
+        rows.iter().filter(|r| r.0 > 100.0 + 1e-9).all(|r| r.1 <= 0),
+        "no positive retraction after the negative batch: rows={rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.0 > 100.0 + 1e-9),
+        "negative tail must emit; rows={rows:?}"
+    );
+    // Control without the grab grace: the full negative target drains with no
+    // positive rows either.
+    let mut w0 = w.clone();
+    w0.high_res_grab_grace_ms = 0.0;
+    let w0eff = effective(&w0);
+    let (rows, total, pending) = run_mixed_events(&[&w0eff], &sources, &events, dt, 1200);
+    assert!(!pending);
+    assert_eq!(total, -5280);
+    assert!(
+        rows.iter().filter(|r| r.0 > 100.0 + 1e-9).all(|r| r.1 < 0),
+        "grace=0 control must stay negative: rows={rows:?}"
+    );
+}
+
+#[test]
+fn high_res_stream_under_cap_keeps_queued_travel() {
+    // 300 HighRes events (delta 60 every 10 ms) under cap 600: the cap-derived
+    // pending bound (19 200 = 32 s) must be applied by clamping like Wheel
+    // input, not by the oracle overflow guard resetting the axis and dropping
+    // the queued travel (audit r2 C5). Before the fix this emitted only 2 383
+    // units and stopped at ~4.1 s; now it keeps the full capped backlog like
+    // the equivalent Wheel stream (20 990 units, last output ~35.1 s).
+    let mut s = AppSettings::default();
+    s.animation_time_ms = 220.0;
+    s.acceleration_max = 1.0;
+    s.max_speed_px_s = Some(600.0);
+    s.motion_options = MotionOptions {
+        precision: Precision::Unit,
+        physics: false,
+        adaptive: false,
+        ..MotionOptions::default()
+    };
+    s.easing_mode = EasingMode::Pulse;
+    let eff = effective(&s);
+    assert_eq!((eff.engine_mode, eff.quantum), (EngineMode::Pulse, 1));
+
+    let dt = 1000.0 / 120.0;
+    let events: Vec<(f64, f64)> = (0..300).map(|i| (i as f64 * 10.0, 60.0)).collect();
+    let sources: Vec<InputSource> = vec![InputSource::HighResWheel; events.len()];
+    let (rows, total, pending) = run_mixed_events(&[&eff], &sources, &events, dt, 6000);
+    assert!(!pending, "high-res capped stream pending");
+    assert_eq!(
+        total as i64, 20_990,
+        "capped high-res stream must keep queued travel"
+    );
+    let last = rows.last().expect("stream emits").0;
+    assert!(
+        (34_000.0..36_000.0).contains(&last),
+        "last output must be in the ~35.1 s capped tail, got {last}"
+    );
+    assert!(
+        rows.iter().all(|r| r.1 > 0 && r.1 <= 5),
+        "capped ring output stays within 5 units/frame: rows={:?}",
+        &rows[..rows.len().min(8)]
+    );
+
+    // The oracle unit-bound overflow reset remains for streams exceeding the
+    // 115 200-unit legacy limit: this smoke case with no cap never resets and
+    // simply drains its raw demand.
+    let mut s_nocap = s.clone();
+    s_nocap.max_speed_px_s = None;
+    let nocap = effective(&s_nocap);
+    let small: Vec<(f64, f64)> = (0..20).map(|i| (i as f64 * 10.0, 60.0)).collect();
+    let small_sources: Vec<InputSource> = vec![InputSource::HighResWheel; small.len()];
+    let (_, total, pending) = run_mixed_events(&[&nocap], &small_sources, &small, dt, 2000);
+    assert!(!pending);
+    assert_eq!(
+        total,
+        20 * 72,
+        "uncapped high-res demand is preserved exactly"
+    );
+}
+
+#[test]
+fn large_dt_cap_drain_does_not_overshoot_or_stick_pending() {
+    // Adaptive q=12 batch reaching a done + speed-cap drain with dt=200 ms:
+    // the cap step (120/frame) used to overshoot `final_magnitude` by one unit
+    // and then stall forever with done=true and emitted != final (audit r2 C6).
+    let mut s = AppSettings::default();
+    s.step_size_px = 60.0;
+    s.animation_time_ms = 50.0;
+    s.acceleration_max = 1.0;
+    s.max_velocity = 20.0;
+    s.tail_to_head_ratio = 1.0;
+    s.animation_easing = false;
+    s.easing_mode = EasingMode::Pulse;
+    s.motion_options = MotionOptions {
+        precision: Precision::Legacy,
+        physics: false,
+        adaptive: true,
+        detent_cadence: true,
+        flick_momentum: false,
+        ..MotionOptions::default()
+    };
+    s.max_speed_px_s = Some(600.0);
+    s.high_res_soft_knee_boost = 2.0;
+    s.high_res_grab_grace_ms = 500.0;
+    s.screen_span_scale = true;
+    let eff = effective(&s);
+    assert_eq!(eff.engine_mode, EngineMode::Adaptive);
+    assert_eq!(eff.quantum, 12);
+
+    let events = [
+        (0.0, -240.0, InputSource::HighResWheel),
+        (220.0, -60.0, InputSource::Wheel),
+        (242.0, -1200.0, InputSource::HighResWheel),
+        (245.0, -5000.0, InputSource::Touchpad),
+        (246.0, -120.0, InputSource::Wheel),
+        (346.0, -600.0, InputSource::HighResWheel),
+        (566.0, -2.0, InputSource::Wheel),
+        (569.0, -5000.0, InputSource::Wheel),
+    ];
+    let times: Vec<(f64, f64)> = events.iter().map(|e| (e.0, e.1)).collect();
+    let sources: Vec<InputSource> = events.iter().map(|e| e.2).collect();
+    let (rows, total, pending) = run_mixed_events(&[&eff], &sources, &times, 200.0, 200);
+    assert!(
+        !pending,
+        "large-dt capped drain must clear pending; rows={rows:?}"
+    );
+    assert_eq!(total, -6108, "large-dt capped drain total (q=12 multiple)");
+    assert!(rows.iter().all(|r| r.1 < 0), "rows={rows:?}");
+}
+
+#[test]
+fn mixed_cap_follow_up_bounds_pending_by_batch_cap() {
+    // A ring batch opened under cap 1000 keeps `max_speed_cap = 1000`; a later
+    // event from a cap-4000 config must be bounded by the *batch's* cap
+    // (1000 * 32 = 32 000 units = 32 s), not by the newer event's cap (which
+    // allowed 115 200 units = 115 s). Audit r2 C3/C5 mixed-cap follow-up.
+    let mut a = AppSettings::default();
+    a.step_size_px = 200.0;
+    a.animation_time_ms = 50.0;
+    a.acceleration_max = 4.0;
+    a.max_velocity = 50.0;
+    a.easing_mode = EasingMode::CubicOut;
+    a.motion_options = MotionOptions {
+        precision: Precision::Legacy,
+        physics: false,
+        detent_cadence: true,
+        ..MotionOptions::default()
+    };
+    a.max_speed_px_s = Some(1000.0);
+    a.coast_brake_on_reversal = true;
+    a.high_res_soft_knee_boost = 2.0;
+    a.high_res_grab_grace_ms = 500.0;
+    a.screen_span_scale = true;
+    let mut b = AppSettings::default();
+    b.step_size_px = 200.0;
+    b.animation_time_ms = 2000.0;
+    b.acceleration_max = 10.0;
+    b.max_velocity = 5.0;
+    b.easing_mode = EasingMode::QuinticOut;
+    b.motion_options = MotionOptions {
+        precision: Precision::Legacy,
+        physics: false,
+        ..MotionOptions::default()
+    };
+    b.max_speed_px_s = Some(4000.0);
+    b.high_res_grab_grace_ms = 100.0;
+    b.screen_span_scale = true;
+    let ca = effective(&a);
+    let cb = effective(&b);
+    assert_eq!(ca.engine_mode, EngineMode::Legacy);
+    assert_eq!(cb.engine_mode, EngineMode::Legacy);
+
+    let effs = [&ca, &cb, &ca, &cb];
+    let sources = [
+        InputSource::Wheel,
+        InputSource::HighResWheel,
+        InputSource::Wheel,
+        InputSource::Wheel,
+    ];
+    let events = [(0.0, -120.0), (1.0, -2.0), (51.0, -5.0), (76.0, -5000.0)];
+    // 17 000 steps * 2 ms = 34 s: the 32 s capped backlog drains, the old
+    // 115 s tail would not.
+    let (rows, total, pending) = run_mixed_events(&effs, &sources, &events, 2.0, 17_000);
+    assert!(
+        !pending,
+        "mixed-cap backlog must drain within the batch cap tail"
+    );
+    assert_eq!(
+        total, -32_064,
+        "pending clamped to 32 000 units at cap 1000"
+    );
+    assert!(rows.iter().all(|r| r.1 < 0), "rows={rows:?}");
+    let last = rows.last().expect("drain emits").0;
+    assert!(
+        (31_000.0..33_000.0).contains(&last),
+        "drain tail should be ~32 s at cap 1000, got {last}"
+    );
+}

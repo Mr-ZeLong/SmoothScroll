@@ -28,10 +28,11 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -108,6 +109,14 @@ fn chord_modifiers(parsed: &ParsedHotkey) -> (HOT_KEY_MODIFIERS, u32) {
 const HOTKEY_SET_MESSAGE: u32 = WM_APP + 0x61;
 /// Timeout for the synchronous hotkey update round-trip.
 const HOTKEY_SET_TIMEOUT_MS: u32 = 2000;
+/// How long `spawn_hotkey` waits for the host thread to report its control
+/// window. The pre-ready work is local (`GetModuleHandleW` / class registration
+/// / `CreateWindowExW(HWND_MESSAGE)`), so this is generous; it only stops a
+/// wedged window creation from blocking runtime startup forever. On timeout the
+/// thread is detached with its stop event already signaled: if it later reaches
+/// its ready send, the send fails (the receiver was dropped) and it unregisters/
+/// destroys its window on the way out (PS-10, mirrors the tray handshake).
+const HOTKEY_READY_TIMEOUT: Duration = Duration::from_millis(1500);
 
 struct HotkeyState {
     /// Hidden message-only control window (random per-launch class; not found
@@ -194,6 +203,12 @@ thread_local! {
     /// posted `WM_NCDESTROY` is ignored.
     static HOTKEY_HOST_TEARDOWN: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Test seam: delay the host thread's readiness report so the bounded
+/// `spawn_hotkey` handshake (PS-10) can be exercised without a wedged window
+/// creation. Never compiled into non-test builds.
+#[cfg(test)]
+static FORCE_SLOW_READY_MS: AtomicU64 = AtomicU64::new(0);
 
 /// In-flight `HotkeyService::set` request. `set_hotkey` stores it, sends only
 /// the cookie in `wParam`, and reads the result back after the message returns.
@@ -424,7 +439,13 @@ fn run_hotkey_thread(
     ready_tx: mpsc::Sender<Result<(u32, isize), String>>,
     stop_event: Arc<StopEvent>,
     hotkey_id: i32,
+    thread_id_slot: Arc<AtomicU32>,
 ) {
+    // SAFETY: GetCurrentThreadId has no preconditions.
+    let thread_id = unsafe { GetCurrentThreadId() };
+    // Published before any window work so a ready-timeout detach can wake a
+    // thread that already entered its message loop (see `spawn_hotkey`).
+    thread_id_slot.store(thread_id, Ordering::Release);
     init_dpi_awareness();
     // SAFETY: all resources are released on every exit path.
     unsafe {
@@ -500,7 +521,6 @@ fn run_hotkey_thread(
             }
         };
 
-        let thread_id = GetCurrentThreadId();
         HOTKEY_STATE.with(|cell| {
             *cell.borrow_mut() = Some(HotkeyState {
                 hwnd,
@@ -511,6 +531,16 @@ fn run_hotkey_thread(
                 current: None,
             });
         });
+
+        #[cfg(test)]
+        {
+            let slow_ms = FORCE_SLOW_READY_MS.load(Ordering::SeqCst);
+            if slow_ms > 0 {
+                // Simulate a slow/wedged pre-ready phase (window creation) so the
+                // ready timeout in `spawn_hotkey` can be exercised.
+                thread::sleep(Duration::from_millis(slow_ms));
+            }
+        }
 
         if ready_tx.send(Ok((thread_id, hwnd.0 as isize))).is_err() {
             let state = HOTKEY_STATE.with(|cell| cell.borrow_mut().take());
@@ -575,8 +605,9 @@ fn unavailable_hotkey() -> HotkeyService {
 }
 
 /// Start the global hotkey thread. `spawn_hotkey` never fails; if the thread or
-/// its hidden control window could not be created, `HotkeyService::set`
-/// returns an error and no hotkey is registered.
+/// its hidden control window could not be created (or was not reported within
+/// [`HOTKEY_READY_TIMEOUT`]), an unavailable service is returned and
+/// `HotkeyService::set` returns an error; no hotkey is registered.
 pub fn spawn_hotkey() -> (HotkeyService, Receiver<()>) {
     let (events_tx, events_rx) = mpsc::channel::<()>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, isize), String>>();
@@ -586,12 +617,22 @@ pub fn spawn_hotkey() -> (HotkeyService, Receiver<()>) {
     };
     let thread_stop = Arc::clone(&stop_event);
     let hotkey_id = random_hotkey_id();
+    // Thread id published by the hotkey thread before its window work; lets a
+    // ready-timeout detach wake a thread that already entered `GetMessageW`.
+    let thread_id_slot = Arc::new(AtomicU32::new(0));
+    let thread_id_slot_thread = Arc::clone(&thread_id_slot);
     match thread::Builder::new()
         .name("smoothscroll-hotkey".to_owned())
         .spawn(move || {
-            run_hotkey_thread(events_tx, ready_tx, thread_stop, hotkey_id);
+            run_hotkey_thread(
+                events_tx,
+                ready_tx,
+                thread_stop,
+                hotkey_id,
+                thread_id_slot_thread,
+            );
         }) {
-        Ok(join) => match ready_rx.recv() {
+        Ok(join) => match ready_rx.recv_timeout(HOTKEY_READY_TIMEOUT) {
             Ok(Ok((thread_id, hwnd))) => (
                 HotkeyService {
                     hwnd,
@@ -602,8 +643,29 @@ pub fn spawn_hotkey() -> (HotkeyService, Receiver<()>) {
                 },
                 events_rx,
             ),
-            _ => {
+            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // The thread reported an error or exited before reporting:
+                // it cleans up its own window on every pre-ready error path.
                 let _ = join.join();
+                (unavailable_hotkey(), events_rx)
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Detach: never join a thread that may be stuck in window
+                // creation. The stop event is already signaled so the loop
+                // exits immediately if it gets that far; if it reaches its
+                // ready send, the dropped receiver makes the send fail and the
+                // existing receiver-gone path unregisters/destroys the window.
+                stop_event.signal();
+                let tid = thread_id_slot.load(Ordering::Acquire);
+                if tid != 0 {
+                    // The thread may have sent ready in the microsecond window
+                    // before the receiver was dropped and already be blocked in
+                    // `GetMessageW`: a benign thread-queue wake-up makes it
+                    // re-check the stop event and clean up.
+                    let _ = unsafe { PostThreadMessageW(tid, WM_NULL, WPARAM(0), LPARAM(0)) };
+                }
+                drop(ready_rx);
+                drop(join);
                 (unavailable_hotkey(), events_rx)
             }
         },
@@ -685,6 +747,12 @@ mod tests {
         EnumWindows, FindWindowW, GetClassNameW, GetWindowThreadProcessId, IsWindow, PostMessageW,
     };
 
+    /// Serializes the tests that spawn hotkey hosts while the process-global
+    /// `FORCE_SLOW_READY_MS` seam is set: any concurrent `spawn_hotkey` would
+    /// otherwise time out too and see an unavailable service. Follows the tray
+    /// slow-ready test seam pattern.
+    static SPAWN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     /// `WM_HOTKEY` `lParam`: low word = modifier bits, high word = virtual key.
     fn window_hotkey_lparam(vk: u32, low_word_mods: u32) -> LPARAM {
         LPARAM(((((vk & 0xFFFF) << 16) | (low_word_mods & 0xFFFF)) as usize) as isize)
@@ -755,6 +823,53 @@ mod tests {
         service.stop();
     }
 
+    /// PS-10: a wedged pre-ready host must not block runtime startup forever.
+    /// `spawn_hotkey` waits at most `HOTKEY_READY_TIMEOUT`, returns an
+    /// unavailable service, and the detached thread cleans itself up when its
+    /// late ready send finds the receiver gone / the stop event set.
+    #[test]
+    fn spawn_hotkey_ready_timeout_is_bounded_and_returns_unavailable() {
+        // The slow-ready seam is process-global: keep other hotkey-spawning
+        // tests out while it is armed.
+        let _spawn_lock = SPAWN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetSlowReady;
+        impl Drop for ResetSlowReady {
+            fn drop(&mut self) {
+                FORCE_SLOW_READY_MS.store(0, Ordering::SeqCst);
+            }
+        }
+        let _reset = ResetSlowReady;
+        FORCE_SLOW_READY_MS.store(2300, Ordering::SeqCst);
+        let t0 = Instant::now();
+        let (service, _rx) = spawn_hotkey();
+        let elapsed = t0.elapsed();
+        assert!(
+            !service.is_available(),
+            "a ready timeout must return the unavailable service"
+        );
+        assert!(
+            service.set("Ctrl+Alt+S").is_err(),
+            "an unavailable service must reject set()"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(1300) && elapsed < Duration::from_millis(2700),
+            "ready wait must be bounded near {HOTKEY_READY_TIMEOUT:?}, took {elapsed:?}"
+        );
+        // Let the detached thread wake from its simulated slow pre-ready phase
+        // (2.3 s after spawn): it must see the failed ready send / stop event,
+        // unregister (nothing registered) and destroy its window without
+        // panicking; the process stays healthy and a fresh service starts.
+        thread::sleep(Duration::from_millis(1200));
+        FORCE_SLOW_READY_MS.store(0, Ordering::SeqCst);
+        let (fresh, _rx2) = spawn_hotkey();
+        assert!(
+            fresh.is_available(),
+            "a fresh hotkey host must start after a timed-out one cleaned up"
+        );
+        fresh.stop();
+        service.stop();
+    }
+
     #[test]
     fn physical_chord_held_requires_registered_modifiers_or_bare_key() {
         // Ctrl+Alt chord: both required modifiers down; extras allowed; the
@@ -819,6 +934,9 @@ mod tests {
 
     #[test]
     fn window_scoped_hotkey_validates_id_vk_mods_and_ignores_thread_queue_and_forged_lifecycle() {
+        // Hold the spawn lock so the slow-ready timeout test cannot make this
+        // test's `spawn_hotkey` calls time out.
+        let _spawn_lock = SPAWN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (service, rx) = spawn_hotkey();
         assert!(
             service.is_available(),

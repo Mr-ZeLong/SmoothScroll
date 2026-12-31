@@ -108,6 +108,7 @@ pub enum SettingsSaveOutcome {
 /// `fallback` (fresh install); a busy settings lock or a transiently unreadable
 /// existing file returns `WouldBlock` so the caller retries instead of
 /// clobbering it. Uses the default 5 s lock wait for startup/cleanup paths.
+#[allow(dead_code)] // kept for tests/compat; runtime paths use explicit bounded timeouts
 pub fn update_settings<F>(
     paths: &AppPaths,
     fallback: &AppSettings,

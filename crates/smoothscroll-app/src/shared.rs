@@ -8,9 +8,10 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use smoothscroll_core::settings::AppSettings;
 use smoothscroll_platform::AppTarget;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::config::WriteLockInfo;
 
@@ -99,9 +100,50 @@ impl RuntimeFile {
 /// per-process processing name (atomic on NTFS), then read and remove the
 /// claimed copy. A newer request written to the original path after the rename
 /// is left untouched for the next poll. Filesystems without rename support
-/// fall back to read-then-remove.
+/// fall back to a read-only claim (see [`claim_json_file_with_mtime_using`]).
 fn claim_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     claim_json_file_with_mtime(path).map(|(value, _)| value)
+}
+
+/// Fingerprint of a request file that was delivered through the rename-failure
+/// fallback (read-only: the original path is kept for a concurrent rewrite or
+/// a later rename retry). Keyed by path, process-local.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FallbackClaimKey {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    hash: u64,
+}
+
+impl FallbackClaimKey {
+    /// Same delivered request: content and length must match, and the mtime
+    /// must match when both observations have one (a transient metadata failure
+    /// on one side must not turn the same request into a "new" one).
+    fn matches(self, other: Self) -> bool {
+        self.len == other.len
+            && self.hash == other.hash
+            && match (self.modified, other.modified) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
+}
+
+/// Requests already delivered from the fallback path, so the retained file is
+/// not processed twice by the next poll (`ui-request`/`second-instance` are
+/// polled repeatedly). A rewritten request (different content/mtime) carries a
+/// different key and is delivered once; the entry is dropped when the path is
+/// claimed through the normal rename path or observed missing.
+static FALLBACK_CLAIMS: LazyLock<Mutex<HashMap<PathBuf, FallbackClaimKey>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn claim_content_hash(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// Like [`claim_json_file`], but also returns the claimed copy's modification
@@ -114,31 +156,102 @@ fn claim_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
 fn claim_json_file_with_mtime<T: serde::de::DeserializeOwned>(
     path: &Path,
 ) -> Option<(T, Option<std::time::SystemTime>)> {
+    claim_json_file_with_mtime_using(path, |from: &Path, to: &Path| std::fs::rename(from, to))
+}
+
+/// Implementation of [`claim_json_file_with_mtime`] with an injectable rename
+/// operation (tests force the rename-failure fallback).
+///
+/// The fallback (rename failed with a non-`NotFound` error: antivirus /
+/// redirector sharing locks, filesystems without rename support) only **reads**
+/// the request and leaves the original path in place. Deleting it there raced
+/// with a fresh request atomically replacing the path between the read and the
+/// remove, losing that new request (audit R-9). Because the file stays on disk:
+/// * a request already delivered by the fallback is remembered by
+///   `(mtime, len, content hash)` and is not delivered again on the next poll;
+/// * if a later poll's rename succeeds on that same retained file, the
+///   fingerprint is compared too, so the fallback-delivered request is neither
+///   delivered twice nor left behind;
+/// * a rewritten request (new content/mtime) has a different fingerprint and
+///   is delivered once.
+fn claim_json_file_with_mtime_using<T, R>(
+    path: &Path,
+    rename: R,
+) -> Option<(T, Option<std::time::SystemTime>)>
+where
+    T: serde::de::DeserializeOwned,
+    R: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
     let processing = processing_path(path);
-    let modified = match std::fs::rename(path, &processing) {
+    let modified = match rename(path, &processing) {
         // Rename preserves the file's mtime; record it on the claimed copy
         // while it still exists (before the read/remove below).
         Ok(()) => std::fs::metadata(&processing)
             .and_then(|meta| meta.modified())
             .ok(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Nothing to claim right now; forget any fallback fingerprint so a
+            // later identical request (e.g. after cleanup removed the file) is
+            // delivered again.
+            FALLBACK_CLAIMS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(path);
+            return None;
+        }
         Err(_) => {
-            // Filesystems without rename support: record the mtime before the
-            // read/remove fallback so staleness can still be judged.
+            // Rename failed transiently or is unsupported: read the request
+            // WITHOUT deleting the original path (audit R-9). Record the mtime
+            // so callers can still judge staleness.
             let modified = std::fs::metadata(path)
                 .and_then(|meta| meta.modified())
                 .ok();
-            let text = std::fs::read_to_string(path).ok()?;
-            let _ = std::fs::remove_file(path);
+            let Ok(text) = std::fs::read_to_string(path) else {
+                // The file vanished/raced with us: forget any remembered
+                // fingerprint so a later identical request is delivered.
+                FALLBACK_CLAIMS
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(path);
+                return None;
+            };
             let parsed = serde_json::from_str::<T>(&text).ok()?;
+            let key = FallbackClaimKey {
+                modified,
+                len: text.len() as u64,
+                hash: claim_content_hash(text.as_bytes()),
+            };
+            {
+                let mut claims = FALLBACK_CLAIMS.lock().unwrap_or_else(|p| p.into_inner());
+                if claims.get(path).is_some_and(|prev| prev.matches(key)) {
+                    return None;
+                }
+                claims.insert(path.to_path_buf(), key);
+            }
             return Some((parsed, modified));
         }
     };
-    let parsed = std::fs::read_to_string(&processing)
-        .ok()
-        .and_then(|text| serde_json::from_str::<T>(&text).ok());
+    let text = std::fs::read_to_string(&processing).ok();
     let _ = std::fs::remove_file(&processing);
-    parsed.map(|value| (value, modified))
+    let text = text?;
+    // A retained file that the fallback already delivered must not be delivered
+    // a second time when a later rename retry claims it.
+    let key = FallbackClaimKey {
+        modified,
+        len: text.len() as u64,
+        hash: claim_content_hash(text.as_bytes()),
+    };
+    let already_delivered = FALLBACK_CLAIMS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(path)
+        .is_some_and(|prev| prev.matches(key));
+    if already_delivered {
+        return None;
+    }
+    serde_json::from_str::<T>(&text)
+        .ok()
+        .map(|value| (value, modified))
 }
 
 fn processing_path(path: &Path) -> PathBuf {
@@ -995,6 +1108,116 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".processing-"))
             .collect();
         assert!(leftovers.is_empty(), "processing leftovers: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R-9: when `rename` fails (non-NotFound: antivirus/redirector lock or a
+    /// filesystem without rename support), the fallback reads the request
+    /// WITHOUT deleting the original path, and the retained file is never
+    /// delivered twice:
+    /// * the same file is deduplicated by its (mtime, len, content hash);
+    /// * a later successful rename of that same retained file is also
+    ///   recognised as already delivered (and removes it);
+    /// * a rewritten request (different content) is delivered once;
+    /// * after the path is observed missing, an identical request written again
+    ///   is delivered again (no stale dedup entry).
+    #[test]
+    fn fallback_claim_keeps_the_original_file_and_never_delivers_twice() {
+        use std::io;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "smoothscroll-fallback-claim-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("second-instance.json");
+        let forced_failure = |_from: &Path, _to: &Path| -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "forced rename failure (test)",
+            ))
+        };
+        let claim_fallback =
+            |path: &Path| -> Option<(SecondInstanceRequest, Option<std::time::SystemTime>)> {
+                claim_json_file_with_mtime_using::<SecondInstanceRequest, _>(path, forced_failure)
+            };
+        let first = SecondInstanceRequest {
+            tray_panel: false,
+            tab: Some("apps".to_owned()),
+            scroll: Some(120.0),
+            topmost: false,
+            no_auto_close: false,
+        };
+        assert!(first.write(&path));
+        let (claimed, modified) = claim_fallback(&path).expect("fallback delivers the request");
+        assert_eq!(claimed, first);
+        assert!(modified.is_some(), "fallback still exposes the mtime");
+        assert!(
+            path.is_file(),
+            "fallback must keep the original file (a concurrent rewrite/rename retry relies on it)"
+        );
+        // The file is retained: the next poll sees the same fingerprint and must
+        // not deliver the same request again.
+        assert!(
+            claim_fallback(&path).is_none(),
+            "retained fallback request must not be processed twice"
+        );
+        assert!(path.is_file());
+
+        // A concurrently rewritten request (different content) is delivered
+        // once, even if the timestamp granularity has not advanced.
+        let second = SecondInstanceRequest {
+            tray_panel: true,
+            tab: Some("advanced".to_owned()),
+            scroll: Some(200.0),
+            topmost: true,
+            no_auto_close: true,
+        };
+        assert!(second.write(&path));
+        let (claimed_second, _) = claim_fallback(&path).expect("rewritten request delivered");
+        assert_eq!(claimed_second, second);
+        assert!(claim_fallback(&path).is_none());
+
+        // A later normal rename of the retained file (rename lock released)
+        // must not deliver the same request a second time; it consumes the
+        // file and drops the dedup entry.
+        assert!(
+            claim_json_file_with_mtime::<SecondInstanceRequest>(&path).is_none(),
+            "rename-claiming the fallback-delivered file must be a dedup no-op"
+        );
+        assert!(!path.exists(), "the rename claim still consumes the file");
+
+        // A genuinely new request is delivered through the normal rename path.
+        std::thread::sleep(Duration::from_millis(20));
+        let third = SecondInstanceRequest {
+            tray_panel: false,
+            tab: Some("behavior".to_owned()),
+            scroll: None,
+            topmost: false,
+            no_auto_close: false,
+        };
+        assert!(third.write(&path));
+        let (claimed_third, _) =
+            claim_json_file_with_mtime::<SecondInstanceRequest>(&path).expect("new request");
+        assert_eq!(claimed_third, third);
+
+        // Missing file clears any fallback fingerprint: writing the exact same
+        // request again afterwards is delivered again rather than suppressed.
+        assert!(claim_json_file_with_mtime::<SecondInstanceRequest>(&path).is_none());
+        let (fourth, _) = {
+            // Fallback-deliver `third` again while the path is absent first.
+            assert!(third.write(&path));
+            claim_fallback(&path).expect("fallback delivery")
+        };
+        assert_eq!(fourth, third);
+        let _ = std::fs::remove_file(&path);
+        assert!(claim_fallback(&path).is_none(), "missing file is a no-op");
+        assert!(third.write(&path));
+        let (fifth, _) =
+            claim_fallback(&path).expect("identical request after missing is delivered");
+        assert_eq!(fifth, third);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

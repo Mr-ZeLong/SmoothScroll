@@ -149,7 +149,10 @@ impl SmoothApp {
                     self.t_ref("device_profiles.mode_enabled"),
                     self.t_ref("device_profiles.mode_disabled"),
                 ];
-                if let Some(i) = w::segmented(ui, &p, &mode_labels, cur_mode, true) {
+                // Group name includes the device so screen readers announce
+                // "Smoothing mode for <device>: ..." instead of a bare option.
+                let mode_group = self.tf("device_profiles.mode_aria", &[("name", &dev.name)]);
+                if let Some(i) = w::segmented(ui, &p, &mode_group, &mode_labels, cur_mode, true) {
                     let enabled = match i {
                         0 => None,
                         1 => Some(true),

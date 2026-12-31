@@ -494,7 +494,13 @@ fn empty_accelerator_is_an_intentional_disabled_hotkey() {
 #[test]
 fn engine_thread_liveness_detects_finished_worker() {
     use super::health::engine_thread_needs_restart;
-    assert!(!engine_thread_needs_restart(None));
+    // A missing handle means the worker never started (startup thread-spawn
+    // failure) or the last restart attempt failed: the health tick must retry
+    // starting it (audit R-5), never panic or stay permanently dead.
+    assert!(
+        engine_thread_needs_restart(None),
+        "a missing/never-started engine worker must be (re)started by the health tick"
+    );
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let live = std::thread::spawn(move || {
         let _ = rx.recv();
@@ -666,7 +672,9 @@ fn startup_launch_options_are_consumed_by_the_first_open() {
 
 #[test]
 fn parent_gone_watchdog_waits_for_close_save_then_forces_failure_exit() {
-    use super::ui_child::{parent_gone_watchdog_step, WatchdogDecision, WATCHDOG_GRACE_MAX};
+    use super::ui_child::{
+        parent_gone_watchdog_step, WatchdogDecision, WATCHDOG_GRACE_MAX, WATCHDOG_PARENT_POLL,
+    };
     // UI still closing/flushing: keep waiting inside the grace budget; never
     // force-exit mid-save (audit P2-12).
     assert_eq!(
@@ -707,6 +715,23 @@ fn parent_gone_watchdog_waits_for_close_save_then_forces_failure_exit() {
     );
     // The grace must comfortably cover the bounded close-time save + log flush.
     assert!(WATCHDOG_GRACE_MAX >= Duration::from_secs(5));
+    // R-6/R-7: the parent-liveness poll is short so the child notices the
+    // released parent lock promptly and starts its close/save path well inside
+    // cleanup's bounded `UI_GRACEFUL_CLOSE_WAIT`; the cleanup wait in turn stays
+    // below the watchdog's own hard grace (so a stuck child is force-exited on
+    // the child side even if the parent were gone without killing it).
+    assert!(
+        WATCHDOG_PARENT_POLL <= Duration::from_millis(300),
+        "parent-liveness polling must be prompt for graceful shutdown"
+    );
+    assert!(
+        WATCHDOG_PARENT_POLL * 4 < UI_GRACEFUL_CLOSE_WAIT,
+        "cleanup's graceful wait must leave the watchdog several poll cycles to react"
+    );
+    assert!(
+        UI_GRACEFUL_CLOSE_WAIT < WATCHDOG_GRACE_MAX,
+        "cleanup should kill a stuck child before the watchdog's own 8 s grace"
+    );
 }
 
 #[test]
@@ -838,6 +863,23 @@ fn hotkey_attempt_outcome_treats_unavailable_service_as_terminal() {
             "transient failure must stay retryable: {retryable}"
         );
     }
+    // F12 (bare/Shift+F12) and other syntactically invalid or reserved
+    // accelerators are a deterministic failure: the platform's
+    // "invalid hotkey accelerator ..." error must not enter the 5..60 s backoff
+    // retry loop (audit F12). The platform parses before touching the current
+    // registration, so an existing registration keeps working; runtime records
+    // hotkey_ok=false + the error and does not retry until the setting changes.
+    for invalid in [
+        "invalid hotkey accelerator 'F12' (expected e.g. Ctrl+Alt+S; use an empty value to disable)",
+        "invalid hotkey accelerator 'Shift+F12' (expected e.g. Ctrl+Alt+S; use an empty value to disable)",
+        "invalid hotkey accelerator 'Ctrl+Alt+Del' (expected e.g. Ctrl+Alt+S; use an empty value to disable)",
+    ] {
+        assert_eq!(
+            hotkey_attempt_outcome(true, &Err(invalid.to_owned())),
+            HotkeyAttemptOutcome::InvalidAccelerator,
+            "invalid/reserved accelerator must be terminal (no backoff retry): {invalid}"
+        );
+    }
 }
 
 #[test]
@@ -960,4 +1002,246 @@ fn ui_only_preview_hotkey_status_uses_the_runtime_effective_rule() {
     assert!(!preview_hotkey_status(true, "   "));
     assert!(!preview_hotkey_status(false, "Ctrl+Alt+S"));
     assert!(!preview_hotkey_status(false, ""));
+}
+
+#[test]
+fn relative_config_dir_is_rejected_while_absolute_and_unc_are_kept() {
+    // R-8: the help text promises an absolute path; a relative path depends on
+    // the process cwd (a second launch from another cwd would resolve a
+    // different config dir/instance key). Empty and drive-relative values keep
+    // their own dedicated rejection messages.
+    let mut args = Args::default();
+    assert!(
+        !relative_config_dir_requested(&args),
+        "absent dir is default"
+    );
+    for owned in ["", "   ", "C:scratch", "C:"] {
+        args.config_dir = Some(owned.into());
+        assert!(
+            !relative_config_dir_requested(&args),
+            "{owned:?} must be handled by the empty/drive-relative checks, not this one"
+        );
+    }
+    for relative in ["scratch", "./scratch", "..\\scratch", "scratch\\config"] {
+        args.config_dir = Some(relative.into());
+        assert!(
+            relative_config_dir_requested(&args),
+            "relative --config-dir {relative:?} must be rejected"
+        );
+    }
+    #[cfg(windows)]
+    {
+        // Root-relative (no drive) is not absolute on Windows either.
+        args.config_dir = Some("\\scratch".into());
+        assert!(relative_config_dir_requested(&args));
+        for absolute in [
+            "C:\\scratch",
+            "D:/scratch",
+            "\\\\server\\share\\config",
+            "\\\\?\\C:\\scratch",
+        ] {
+            args.config_dir = Some(absolute.into());
+            assert!(
+                !relative_config_dir_requested(&args),
+                "absolute/UNC --config-dir {absolute:?} must stay allowed"
+            );
+        }
+    }
+}
+
+#[test]
+fn shutdown_wait_covers_bounded_cleanup_steps_and_request_deletion_is_marker_scoped() {
+    // R-2: SHUTDOWN_WAIT_MAX must cover every bounded cleanup step (pacer stop,
+    // tray stop, bounded pending-toggle save, graceful UI child close, log
+    // flush) plus a margin; the hand-written 6 s missed slow-but-bounded
+    // shutdowns and swallowed second launches.
+    let bounded_steps = PACER_STOP_BOUND_MS
+        + TRAY_STOP_BOUND_MS
+        + CLEANUP_TOGGLE_SAVE_TIMEOUT_MS
+        + UI_GRACEFUL_CLOSE_WAIT_MS
+        + LOG_FLUSH_BOUND_MS;
+    assert_eq!(
+        SHUTDOWN_WAIT_MAX_MS,
+        bounded_steps + SHUTDOWN_WAIT_MARGIN_MS
+    );
+    assert!(
+        SHUTDOWN_WAIT_MAX_MS >= bounded_steps + SHUTDOWN_WAIT_MARGIN_MS,
+        "the second-launch wait must cover all bounded cleanup steps"
+    );
+    assert!(
+        SHUTDOWN_WAIT_MAX >= Duration::from_secs(11),
+        "worst bounded shutdown is ~11 s with the graceful UI close; got {SHUTDOWN_WAIT_MAX:?}"
+    );
+    assert!(
+        CLEANUP_TOGGLE_SAVE_TIMEOUT <= Duration::from_secs(1),
+        "the shutdown toggle flush must use a short bounded lock wait, not the 5 s default"
+    );
+    assert!(
+        UI_GRACEFUL_CLOSE_WAIT >= Duration::from_secs(3)
+            && UI_GRACEFUL_CLOSE_WAIT <= Duration::from_secs(6),
+        "graceful UI close wait must cover watchdog+close-save+flush but stay bounded"
+    );
+
+    // R-3: cleanup clears only second-launch requests written BEFORE the
+    // shutting-down marker; a request at/after the marker (or with unknown
+    // mtimes) belongs to a next-generation launch and must be kept.
+    let marker = SystemTime::now();
+    assert!(cleanup_should_remove_second_instance_request(
+        Some(marker - Duration::from_millis(50)),
+        Some(marker)
+    ));
+    assert!(!cleanup_should_remove_second_instance_request(
+        Some(marker + Duration::from_millis(50)),
+        Some(marker)
+    ));
+    assert!(
+        !cleanup_should_remove_second_instance_request(Some(marker), Some(marker)),
+        "equal mtimes are kept for coarse-timestamp filesystems"
+    );
+    assert!(!cleanup_should_remove_second_instance_request(
+        Some(marker),
+        None
+    ));
+    assert!(!cleanup_should_remove_second_instance_request(
+        None,
+        Some(marker)
+    ));
+}
+
+#[test]
+fn resume_refresh_coalesces_and_unlock_event_dedupes_against_the_tick() {
+    use super::health::{resume_refresh_needed, unlock_event_needs_refresh};
+    // PS-6: SessionUnlocked refreshes when the lock is still marked active;
+    // when the tick already cleared it and refreshed within the coalescing
+    // window the event is merged into that refresh; when no refresh happened
+    // recently (lock never detected) the event is the recovery signal.
+    let coalesce = RESUME_REFRESH_COALESCE;
+    assert!(unlock_event_needs_refresh(true, Duration::ZERO, coalesce));
+    assert!(!unlock_event_needs_refresh(
+        false,
+        Duration::from_millis(100),
+        coalesce
+    ));
+    assert!(!unlock_event_needs_refresh(
+        false,
+        coalesce - Duration::from_millis(1),
+        coalesce
+    ));
+    assert!(unlock_event_needs_refresh(false, coalesce, coalesce));
+    assert!(unlock_event_needs_refresh(
+        false,
+        Duration::from_secs(10),
+        coalesce
+    ));
+    // SystemResume within the coalescing window of the last hook/pacer refresh
+    // is merged into it; at/after the window it refreshes.
+    assert!(!resume_refresh_needed(
+        Duration::ZERO,
+        RESUME_REFRESH_COALESCE
+    ));
+    assert!(!resume_refresh_needed(
+        RESUME_REFRESH_COALESCE - Duration::from_millis(1),
+        RESUME_REFRESH_COALESCE
+    ));
+    assert!(resume_refresh_needed(
+        RESUME_REFRESH_COALESCE,
+        RESUME_REFRESH_COALESCE
+    ));
+    assert!(resume_refresh_needed(
+        Duration::from_secs(10),
+        RESUME_REFRESH_COALESCE
+    ));
+    assert_eq!(RESUME_REFRESH_COALESCE, Duration::from_secs(2));
+}
+
+#[test]
+fn display_change_restarts_pacer_only_on_refresh_or_topology_change() {
+    use super::pacer::{
+        display_change_needs_pacer_restart, display_topology_signature, DisplayRefreshState,
+    };
+    let monitor = |name: &str, x: i32, refresh_hz: u32, primary: bool| platform::MonitorInfo {
+        device_name: name.to_owned(),
+        friendly_name: name.to_owned(),
+        x,
+        y: 0,
+        width_px: 1920,
+        height_px: 1080,
+        work_x: x,
+        work_y: 0,
+        work_width_px: 1920,
+        work_height_px: 1040,
+        is_primary: primary,
+        refresh_hz,
+        dpi: 96,
+    };
+    let two = [
+        monitor("\\\\.\\DISPLAY1", 0, 60, true),
+        monitor("\\\\.\\DISPLAY2", 1920, 144, false),
+    ];
+    let base = display_topology_signature(&two);
+    // Order-independent: enumeration order must not change the signature.
+    assert_eq!(
+        base,
+        display_topology_signature(&[two[1].clone(), two[0].clone()])
+    );
+    let moved = display_topology_signature(&[
+        monitor("\\\\.\\DISPLAY1", 0, 60, true),
+        monitor("\\\\.\\DISPLAY2", 2560, 144, false),
+    ]);
+    assert_ne!(base, moved, "geometry/monitor-placement change");
+    let reordered = display_topology_signature(&[
+        monitor("\\\\.\\DISPLAY1", 0, 60, false),
+        monitor("\\\\.\\DISPLAY2", 1920, 144, true),
+    ]);
+    assert_ne!(base, reordered, "primary-monitor change");
+    let refresh = display_topology_signature(&[
+        monitor("\\\\.\\DISPLAY1", 0, 120, true),
+        monitor("\\\\.\\DISPLAY2", 1920, 144, false),
+    ]);
+    assert_ne!(base, refresh, "per-monitor refresh change");
+    let removed = display_topology_signature(&[two[0].clone()]);
+    assert_ne!(base, removed, "monitor removed");
+
+    let state = DisplayRefreshState {
+        refresh_hz: 60,
+        topology: base,
+    };
+    let same = state;
+    assert!(
+        display_change_needs_pacer_restart(None, &state, true),
+        "first observation restarts once to re-read the mode"
+    );
+    assert!(
+        !display_change_needs_pacer_restart(Some(&state), &same, true),
+        "unchanged refresh rate and topology must keep the running pacer"
+    );
+    assert!(
+        display_change_needs_pacer_restart(Some(&state), &same, false),
+        "a pacer that is not running always restarts"
+    );
+    assert!(display_change_needs_pacer_restart(
+        Some(&state),
+        &DisplayRefreshState {
+            refresh_hz: 120,
+            topology: base,
+        },
+        true
+    ));
+    assert!(display_change_needs_pacer_restart(
+        Some(&state),
+        &DisplayRefreshState {
+            refresh_hz: 60,
+            topology: moved,
+        },
+        true
+    ));
+}
+
+#[test]
+fn panic_message_extracts_str_and_string_payloads() {
+    let static_str: &'static str = "kaboom";
+    assert_eq!(panic_message(&static_str), "kaboom");
+    let owned = "owned message".to_owned();
+    assert_eq!(panic_message(&owned), "owned message");
+    assert_eq!(panic_message(&7u8), "unknown panic payload");
 }

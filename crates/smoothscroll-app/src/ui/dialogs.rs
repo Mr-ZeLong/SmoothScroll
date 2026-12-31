@@ -46,8 +46,6 @@ pub(crate) const DIALOG_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub struct OnboardingState {
     pub step: u8,
-    /// The single built-in default feel has been applied for the try-it step.
-    pub applied: bool,
     pub scroll_px: f32,
     pub scroll_anim: f32,
 }
@@ -56,7 +54,6 @@ impl OnboardingState {
     pub fn new() -> Self {
         Self {
             step: 0,
-            applied: false,
             scroll_px: 0.0,
             scroll_anim: 0.0,
         }
@@ -505,7 +502,7 @@ impl SmoothApp {
                 self.last_settings_sig = signature;
                 // Persisting the pending edits commits their queued success
                 // toasts; release them before "unlocked".
-                let pending = self.pending_success_toasts.settle(true);
+                let pending = self.pending_success_toasts.settle(true, &self.i18n);
                 self.reset_client_save_state();
                 for toast in pending {
                     self.push_toast(toast, ToastKind::Ok);

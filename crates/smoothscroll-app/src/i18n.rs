@@ -200,6 +200,9 @@ fn flat_for(locale: &str) -> Arc<FlatMap> {
             let (_, raw) = LOCALE_RAW[index];
             // `zh` is the only locale with a localized extra supplement; every
             // other locale shares `extra-en.json` (as the old `parse_extra` did).
+            // The 12 translated locales also carry these 138 keys in their raw
+            // JSON (raw wins), so the shared English supplement now only fills
+            // gaps for `en` and acts as a safety net for the others.
             let extra = if locale == "zh" { EXTRA_ZH } else { EXTRA_EN };
             Arc::new(flatten_merged(raw, extra))
         }));
@@ -311,14 +314,20 @@ fn lookup<'a>(value: &'a Value, key: &str) -> Option<String> {
 }
 
 /// Flat key -> string map, useful for tests and for collecting glyphs for the
-/// bundled CJK font subset.
+/// bundled CJK font subset. Raw entries win over the extra supplement, matching
+/// [`flat_for`] / [`flatten_merged`]: the 12 translated locales carry the native
+/// strings themselves while `en`/`zh` rely on their extra supplements.
 #[cfg(test)]
 pub fn flatten_locale(locale: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let raw = parse_raw(locale);
     let extra = parse_extra(locale);
     collect(&raw, "", &mut map);
-    collect(&extra, "", &mut map);
+    let mut supplements = BTreeMap::new();
+    collect(&extra, "", &mut supplements);
+    for (key, value) in supplements {
+        map.entry(key).or_insert(value);
+    }
     map
 }
 
@@ -459,8 +468,8 @@ mod tests {
     }
 
     /// Flat maps hold every key `flatten_locale` collects, with the same value
-    /// (the two differ only in precedence when raw and extra collide, which
-    /// the current embedded data does not do).
+    /// (both merge raw before extra with raw winning, so the 12 locales that
+    /// embed the native strings in their raw JSON agree with `flat_for`).
     #[test]
     fn flat_maps_contain_every_flattened_key() {
         let english = flat_for("en");
@@ -479,6 +488,189 @@ mod tests {
                 assert!(
                     flat.contains_key(key) || english.contains_key(key),
                     "locale {locale} is missing English fallback key {key}"
+                );
+            }
+        }
+    }
+
+    /// Collect only the raw locale entries, without the extra supplement.
+    fn raw_locale_map(locale: &str) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        collect(&parse_raw(locale), "", &mut map);
+        map
+    }
+
+    /// Sorted `{{name}}` placeholder names in a template (multiset).
+    fn placeholder_names(template: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut rest = template;
+        while let Some(open) = rest.find("{{") {
+            let after_open = &rest[open + 2..];
+            let Some(close) = after_open.find("}}") else {
+                break;
+            };
+            names.push(after_open[..close].to_owned());
+            rest = &after_open[close + 2..];
+        }
+        names.sort();
+        names
+    }
+
+    /// The 138 native-only strings from `extra-en.json`, flattened.
+    fn extra_en_flat() -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        collect(&parse_extra("en"), "", &mut map);
+        map
+    }
+
+    /// Every locale's flattened map covers the full extra-en key set and has
+    /// the same key count as the merged English dictionary (533 base + 138
+    /// extra = 671). The 12 non-en/zh locales embed those translations in
+    /// their own raw JSON, so the shared English supplement is not what
+    /// satisfies their native lookups.
+    #[test]
+    fn flat_maps_cover_extra_en_keys_for_every_locale() {
+        let en_extra = extra_en_flat();
+        assert_eq!(en_extra.len(), 138, "extra-en.json key count");
+        let expected_keys: BTreeSet<String> = flatten_locale("en").into_keys().collect();
+        assert_eq!(expected_keys.len(), 671, "en base + extra key count");
+        let english = flat_for("en");
+        for (key, value) in &en_extra {
+            assert_eq!(
+                english.get(key).map(String::as_str),
+                Some(value.as_str()),
+                "en extra key {key}"
+            );
+        }
+        for &locale in LOCALES {
+            let flat = flat_for(locale);
+            assert_eq!(
+                flat.len(),
+                expected_keys.len(),
+                "locale {locale}: flattened key count differs from the merged en set"
+            );
+            for key in &expected_keys {
+                assert!(flat.contains_key(key), "locale {locale}: missing key {key}");
+            }
+            for key in en_extra.keys() {
+                let value = flat.get(key).expect("extra key present");
+                assert!(!value.is_empty(), "locale {locale}: empty value for {key}");
+                assert_ne!(
+                    value, key,
+                    "locale {locale}: {key} fell back to the raw key"
+                );
+            }
+            if locale == "en" || locale == "zh" {
+                // `en` uses `extra-en.json`, `zh` uses `extra-zh.json`.
+                continue;
+            }
+            // The 12 translated locales must carry the keys in their raw JSON.
+            let raw = raw_locale_map(locale);
+            assert_eq!(
+                raw.len(),
+                expected_keys.len(),
+                "locale {locale}: raw key count (native keys not merged?)"
+            );
+            let mut translated = 0usize;
+            for (key, en_value) in &en_extra {
+                let value = raw
+                    .get(key)
+                    .unwrap_or_else(|| panic!("locale {locale}: raw JSON lacks {key}"));
+                assert!(
+                    !value.is_empty(),
+                    "locale {locale}: empty raw value for {key}"
+                );
+                if value != en_value {
+                    translated += 1;
+                }
+            }
+            assert!(
+                translated >= 120,
+                "locale {locale}: only {translated}/138 extra keys differ from English"
+            );
+            for key in ["native.quit", "native.open_settings", "native.saved"] {
+                assert_ne!(
+                    flat.get(key).map(String::as_str),
+                    en_extra.get(key).map(String::as_str),
+                    "locale {locale}: {key} still shows the English fallback"
+                );
+            }
+        }
+    }
+
+    /// `monitor_profiles.description` carries the per-monitor auto-switch
+    /// semantics in every locale; the old "application profiles always take
+    /// precedence" meaning is gone.
+    #[test]
+    fn monitor_profile_description_uses_auto_switch_semantics() {
+        let en = I18n::new("en");
+        let en_desc = en.t("monitor_profiles.description");
+        assert!(
+            en_desc.contains("switches automatically"),
+            "en monitor description: {en_desc}"
+        );
+        // Old priority wording per locale (plus the English phrasing).
+        let old_wording = [
+            ("de", "immer Vorrang"),
+            ("es", "siempre tienen prioridad"),
+            ("fr", "toujours la priorité"),
+            ("hi", "हमेशा प्राथमिकता"),
+            ("id", "selalu diutamakan"),
+            ("it", "sempre la priorità"),
+            ("ja", "常に優先"),
+            ("ko", "항상 우선"),
+            ("pt-BR", "sempre têm prioridade"),
+            ("ru", "всегда имеют приоритет"),
+            ("tr", "her zaman önceliklidir"),
+            ("zh", "始终优先"),
+        ];
+        for &locale in LOCALES {
+            let i18n = I18n::new(locale);
+            let desc = i18n.t("monitor_profiles.description");
+            assert_ne!(desc, "monitor_profiles.description", "locale {locale}");
+            assert!(!desc.is_empty(), "locale {locale}");
+            assert!(desc.contains("SmoothScroll"), "locale {locale}: {desc}");
+            assert!(
+                !desc.contains("always take precedence") && !desc.contains("always have priority"),
+                "locale {locale} still carries old English priority wording: {desc}"
+            );
+            assert!(
+                !old_wording
+                    .iter()
+                    .any(|(loc, old)| *loc == locale && desc.contains(old)),
+                "locale {locale} still carries old priority wording: {desc}"
+            );
+            if locale != "en" {
+                assert_ne!(
+                    desc, en_desc,
+                    "locale {locale} reuses the English description"
+                );
+            }
+            if locale == "zh" {
+                assert!(desc.contains("显示器"), "zh monitor description: {desc}");
+                assert!(desc.contains("自动切换"), "zh monitor description: {desc}");
+            }
+        }
+    }
+
+    /// Every locale's translation of the 138 extra keys keeps the same
+    /// `{{placeholder}}` set as the English template (`zh`'s pre-existing extra
+    /// supplement places `{{t}}` before `{{value}}`, so compare as multisets).
+    #[test]
+    fn extra_key_placeholders_match_english_in_every_locale() {
+        let english = flat_for("en");
+        let en_extra = extra_en_flat();
+        for &locale in LOCALES {
+            let flat = flat_for(locale);
+            for key in en_extra.keys() {
+                let en_template = english.get(key).expect("en extra key");
+                let local = flat
+                    .get(key)
+                    .unwrap_or_else(|| panic!("locale {locale}: missing {key}"));
+                assert_eq!(
+                    placeholder_names(local),
+                    placeholder_names(en_template),
+                    "locale {locale} key {key}: placeholders differ ({local:?} vs {en_template:?})"
                 );
             }
         }
@@ -581,13 +773,17 @@ mod tests {
             "de must carry its own translation of motion_v3.legacy_desc, not the English fallback"
         );
         assert_eq!(de.t("does.not.exist"), "does.not.exist");
-        // Native-only strings live in the extra supplements: `zh` uses
-        // `extra-zh.json`, every other locale falls back through `extra-en.json`.
+        // Native-only strings live in the extra supplements for `en` and `zh`
+        // (`extra-en.json` / `extra-zh.json`). The other 12 locales carry their
+        // own translations of the 138 keys in their raw JSON now, so they no
+        // longer fall back to English; `de` is pinned as a representative.
         let zh = I18n::new("zh");
         assert_eq!(zh.t("native.badge"), "原生 Rust · 单文件");
         assert_eq!(zh.t("native.open_settings"), "打开设置");
-        assert_eq!(de.t("native.badge"), "Native Rust · Single exe");
-        assert_eq!(de.t("native.open_settings"), "Open Settings");
+        assert_eq!(en.t("native.badge"), "Native Rust · Single exe");
+        assert_eq!(en.t("native.open_settings"), "Open Settings");
+        assert_eq!(de.t("native.badge"), "Natives Rust · Einzelne EXE");
+        assert_eq!(de.t("native.open_settings"), "Einstellungen öffnen");
         // Non-leaf paths are objects, not strings: no match anywhere.
         assert_eq!(de.t("settings.step_size"), "settings.step_size");
     }
@@ -622,7 +818,8 @@ mod tests {
         i18n.set_locale("de");
         assert_eq!(i18n.locale(), "de");
         assert_eq!(i18n.t("settings.step_size.title"), "Schrittgröße");
-        assert_eq!(i18n.t("native.badge"), "Native Rust · Single exe");
+        assert_eq!(i18n.t("native.badge"), "Natives Rust · Einzelne EXE");
+        assert_eq!(i18n.t("native.open_settings"), "Einstellungen öffnen");
         i18n.set_locale("nonsense");
         assert_eq!(i18n.locale(), "en");
         assert_eq!(i18n.t("settings.step_size.title"), "Step size");

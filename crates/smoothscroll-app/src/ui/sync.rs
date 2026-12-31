@@ -124,9 +124,9 @@ impl SmoothApp {
 
     fn apply_persist_event(&mut self, event: PersistEvent) {
         match event {
-            PersistEvent::Save(outcome) => {
+            PersistEvent::Save { edited, result } => {
                 self.save_in_flight = false;
-                self.apply_save_outcome(outcome);
+                self.apply_save_outcome(&edited, result);
             }
             PersistEvent::Export { path, result } => {
                 self.export_busy = false;
@@ -213,8 +213,16 @@ impl SmoothApp {
 
     /// Apply a save outcome on the frame thread (shared by the background worker
     /// result and the synchronous close/fallback path).
+    ///
+    /// `edited_snapshot` is the shared-settings snapshot the save was built
+    /// from. The worker's merged `saved` snapshot may contain fields the UI did
+    /// not edit (a concurrent runtime `enabled` toggle, a repaired settings
+    /// file); [`logic::save_commit_plan`] tells apart "only merged non-UI
+    /// fields changed" (adopt `saved` verbatim, so those fields are kept) from
+    /// "newer local edits arrived" (replay only their diff onto `saved`).
     fn apply_save_outcome(
         &mut self,
+        edited_snapshot: &AppSettings,
         outcome: Result<crate::config::SettingsSaveOutcome, std::io::Error>,
     ) {
         match outcome {
@@ -224,47 +232,68 @@ impl SmoothApp {
             }) => {
                 // P2-9: the signature was computed under the settings lock for
                 // the exact bytes written; never re-hash outside the lock.
-                let saved_matches_current = self.shared.lock().settings == settings;
                 self.last_settings_sig = Some(signature);
-                match logic::save_commit_plan(saved_matches_current) {
-                    logic::SaveCommitPlan::Commit => {
-                        let language = settings.language.clone();
-                        let theme = settings.theme;
-                        let committed_toasts = self.pending_success_toasts.settle(true);
+                let current = self.shared.lock().settings.clone();
+                match logic::save_commit_plan(edited_snapshot, &settings, &current) {
+                    logic::SaveCommitPlan::Adopt { settings: adopted } => {
+                        let enabled = adopted.enabled;
+                        let language = adopted.language.clone();
+                        let theme = adopted.theme;
                         {
                             let mut inner = self.shared.lock();
-                            inner.settings = settings.clone();
+                            inner.settings = adopted.clone();
                             inner.write_lock = None;
                         }
+                        // Apply the adopted locale before releasing the queued
+                        // success toasts so they render in the dictionary now on
+                        // screen (the merge may have pulled a language change).
                         self.sync_locale(&language);
                         self.theme_pref = theme;
-                        self.client_base = Some(settings.clone());
+                        let committed_toasts = self.pending_success_toasts.settle(true, &self.i18n);
+                        self.client_base = Some(adopted);
                         self.reset_client_save_state();
                         for toast in committed_toasts {
                             self.push_toast(toast, ToastKind::Ok);
                         }
                         self.shared.log(&format!(
                             "ui child saved settings enabled={} (merged)",
-                            settings.enabled
+                            enabled
                         ));
                         // Wake the tray runtime immediately so it reloads routing
                         // from the settings file we just wrote; the 300 ms file
                         // poll stays as a fallback if the event is unavailable.
                         platform::signal_main_wake();
                     }
-                    logic::SaveCommitPlan::KeepDirtyForResave => {
-                        // Newer edits arrived while the worker was saving. The
-                        // saved snapshot becomes the new merge base; keep the
-                        // dirty flag and queued success toasts so the follow-up
-                        // save persists the newer edits and only then confirms
-                        // them (never claim "saved" for an edit in flight).
+                    logic::SaveCommitPlan::Replay { settings: replayed } => {
+                        // Newer local edits arrived while the worker was saving.
+                        // Replay only their diff onto the saved snapshot so the
+                        // non-UI fields the merge pulled from disk (runtime
+                        // toggle / repaired file) are kept in memory too; the
+                        // saved snapshot becomes the new merge base and the
+                        // replayed state stays dirty until the follow-up save
+                        // commits (queued toasts keep waiting for that commit).
+                        let language = replayed.language.clone();
+                        let theme = replayed.theme;
+                        {
+                            let mut inner = self.shared.lock();
+                            inner.settings = replayed;
+                            inner.write_lock = None;
+                        }
+                        self.sync_locale(&language);
+                        self.theme_pref = theme;
                         self.client_base = Some(settings);
+                        // The save itself succeeded: clear the failure streak so
+                        // the follow-up save is not delayed by a stale backoff.
+                        self.client_save_failures = 0;
+                        self.client_retry_at = None;
+                        self.locked_edit_notified = false;
                         self.client_dirty = true;
                         if self.client_dirty_since.is_none() {
                             self.client_dirty_since = Some(Instant::now());
                         }
-                        self.shared
-                            .log("ui child: settings changed while saving; saving again");
+                        self.shared.log(
+                            "ui child: settings changed while saving; replayed local edits onto saved snapshot",
+                        );
                     }
                 }
             }
@@ -324,7 +353,7 @@ impl SmoothApp {
             },
             CLIENT_SAVE_LOCK_TIMEOUT,
         );
-        self.apply_save_outcome(outcome);
+        self.apply_save_outcome(&edited, outcome);
     }
 
     /// Finish background persistence jobs before the window closes / quits,

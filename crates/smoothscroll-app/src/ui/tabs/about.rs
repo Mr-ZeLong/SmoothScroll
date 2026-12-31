@@ -85,6 +85,7 @@ impl SmoothApp {
         w::section_label(ui, &p, self.t_ref("native.runtime"));
         w::card(ui, &p, |ui| {
             let rt = self.shared.lock().runtime.clone();
+            let current_app = self.shared.lock().current_app.clone();
             let settings = self.settings();
             let os_reduce_motion = self.shared.lock().os_reduce_motion;
             let acc = settings.hotkey_accelerator.trim();
@@ -127,7 +128,10 @@ impl SmoothApp {
                 ),
                 (
                     self.t("tray.profile_label"),
-                    routing::profile_label(&settings, "", ""),
+                    // Localized effective profile for the current app (or the
+                    // localized global default) instead of the core's
+                    // hard-coded English label (UI-6).
+                    effective_profile_label(&self.i18n, &settings, current_app.as_ref()),
                 ),
                 (
                     self.t("native.reduce_motion"),

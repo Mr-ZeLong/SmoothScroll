@@ -98,11 +98,13 @@ pub fn spawn_engine_worker(
     rx: Receiver<EngineMsg>,
     active: Arc<AtomicBool>,
     wake: Option<platform::PacerWake>,
-) -> std::thread::JoinHandle<()> {
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    // Fallible on purpose (audit R-5): the health tick restarts a dead worker,
+    // and a thread-spawn failure there must be logged and retried on the next
+    // tick instead of panicking the runtime main loop.
     std::thread::Builder::new()
         .name("smoothscroll-engine".to_owned())
         .spawn(move || run(shared, rx, active, wake))
-        .expect("failed to spawn engine worker")
 }
 
 fn run(
@@ -498,7 +500,8 @@ mod tests {
 
         let (tx, rx) = std::sync::mpsc::channel();
         let active = Arc::new(AtomicBool::new(false));
-        let handle = spawn_engine_worker(shared.clone(), rx, active.clone(), None);
+        let handle = spawn_engine_worker(shared.clone(), rx, active.clone(), None)
+            .expect("spawn test engine worker");
         let wheel = |at_ms: f64| {
             EngineMsg::Wheel(WheelJob {
                 decision: decision.clone(),

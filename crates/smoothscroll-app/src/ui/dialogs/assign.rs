@@ -301,14 +301,14 @@ impl SmoothApp {
                         .map(|p| p.name.clone())
                         .unwrap_or_else(|| profile_id.clone())
                 };
-                let msg = self.tf(
-                    "app_profiles.assigned",
-                    &[("name", name.as_str()), ("profile", profile_name.as_str())],
-                );
                 // Deferred until the debounced save commits (or immediately in
                 // `--ui-only` previews); a write-locked/failed save never shows
                 // "assigned" (P2-11).
-                self.toast_after_save(msg);
+                // Keyed so a delayed toast uses the language active at commit.
+                self.toast_after_save_tf(
+                    "app_profiles.assigned",
+                    &[("name", name.as_str()), ("profile", profile_name.as_str())],
+                );
             }
         } else {
             self.assign = Some(st);

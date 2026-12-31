@@ -26,9 +26,11 @@
 #   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -KeepConfig
 #   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -RemoveBinary
 #   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -KeepAutostart -ExePath 'D:\test\app.exe' -ConfigDir 'D:\test\config' -BackupRoot 'D:\test\backups'
-#   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -ConfigDir 'D:\portable\config' -ExePath 'D:\portable\smoothscroll-native.exe' -RemoveBinary
+#   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -ConfigDir 'D:\portable\config' -ExePath 'D:\portable\smoothscroll-native.exe' -RemoveBinary -KeepAutostart
 #   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -ConfigDir 'D:\test\config' -ExePath 'D:\test\renamed-test.exe' -RemoveBinary -ForceRemoveBinary
 #   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -ConfigDir 'D:\test\stash' -ForceConfigDir -WhatIf
+#   # non-interactive (Windows PowerShell 5.1 too; -Yes suppresses the confirmation prompt):
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -Yes
 #
 # Parameters:
 #   -ConfigDir <path>    Config directory (default: %APPDATA%\SmoothScroll\SmoothScroll\config)
@@ -56,7 +58,10 @@
 #                        -ForceRunValue) before it is stopped/removed.
 #   -KeepConfig          Do not back up or remove the config directory
 #   -KeepAutostart       Do not remove the HKCU Run entry (process stop stays scoped
-#                        to -ExePath / the Run entry's exe path)
+#                        to -ExePath / the Run entry's exe path). The Run value is
+#                        also kept by default when it points at a different exe
+#                        than this uninstall target (e.g. a portable copy removed
+#                        with -ExePath); pass -ForceRunValue to remove it anyway.
 #   -RemoveBinary        Also delete the installed executable (default: keep). The
 #                        resolved target must be a file named `smoothscroll-native.exe`
 #                        or `smoothscroll-app.exe` (known SmoothScroll executable names);
@@ -71,8 +76,14 @@
 #   -ForceRunValue       Explicit override for -RunValue: allow a non-SmoothScroll Run
 #                        value name and skip the matched-exe name check. Only for
 #                        isolated tests on an entry you verified yourself.
+#   -Yes                 Skip the confirmation prompt (non-interactive). Unlike
+#                        `-Confirm:$false`, this binds through `-File` in both
+#                        Windows PowerShell 5.1 and PowerShell 7. -WhatIf still
+#                        wins and only previews.
 #   -WhatIf              Preview every action without changing anything
-#   -Confirm:$false      Skip the confirmation prompt
+#   -Confirm:$false      Skip the confirmation prompt (PowerShell 7 `-File`; on
+#                        Windows PowerShell 5.1 `-File` cannot bind it - use -Yes
+#                        or `-Command "& '<script>' -Confirm:$false"`).
 #
 # Backup example:
 #   %APPDATA%\SmoothScroll\SmoothScroll\config      -> removed
@@ -95,6 +106,12 @@
 #     settings.json / logs/ when the source had them) before the config is
 #     removed. The Run value is removed only after a verified backup, so a
 #     failed backup leaves config and autostart in place.
+#   * Run-value ownership: the HKCU Run value is only removed when its exe is
+#     the same file this invocation targets (derived from the Run entry itself,
+#     or an explicit -ExePath that matches it). With an explicit -ExePath for a
+#     portable/scratch install, the installed app's Run value is kept by default
+#     (pass -ForceRunValue to remove it anyway), so a portable uninstall never
+#     edits another installation's autostart.
 #
 # This script is intentionally not run by the build/deploy scripts.
 
@@ -109,7 +126,8 @@ param(
     [switch]$RemoveBinary,
     [switch]$ForceRemoveBinary,
     [switch]$ForceConfigDir,
-    [switch]$ForceRunValue
+    [switch]$ForceRunValue,
+    [switch]$Yes
 )
 
 $ErrorActionPreference = 'Stop'
@@ -119,6 +137,12 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 # with Windows 10/11) must not fail at startup.
 if ($null -ne (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue)) {
     $PSStyle.OutputRendering = 'PlainText'
+}
+# -Yes is the shell-agnostic non-interactive switch: it must work through
+# `-File` in Windows PowerShell 5.1, where `-Confirm:$false` cannot be bound
+# (the string '$false' is not a SwitchParameter). -WhatIf still previews.
+if ($Yes) {
+    $ConfirmPreference = 'None'
 }
 
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -273,6 +297,18 @@ if ($ExePath) {
     "exe        : $ExePath (from $exeSource)"
 } else {
     "exe        : (not determined; pass -ExePath for binary removal)"
+}
+# Run-value ownership: only remove the autostart value when it points at the
+# same exe this invocation targets (or the caller explicitly overrides with
+# -ForceRunValue). An explicit -ExePath for a portable/scratch copy must not
+# delete the installed app's autostart entry.
+$runValueMatchesTarget = $false
+if ($runEntry -and $runExe -and $ExePath) {
+    $runValueMatchesTarget = ($runExe -ieq $ExePath)
+}
+$keepRunForOtherInstall = $runEntry -and (-not $KeepAutostart) -and (-not $ForceRunValue) -and (-not $runValueMatchesTarget)
+if ($runEntry -and $keepRunForOtherInstall) {
+    "run value  : points to '$runExe' (not this target); keeping it (pass -ForceRunValue to remove it anyway)"
 }
 
 # --- validate the config directory and backup location BEFORE any action -------------
@@ -486,6 +522,8 @@ if ($KeepConfig) {
 # state.
 if ($KeepAutostart) {
     "autostart  : kept (-KeepAutostart); Run value '$RunValue' left untouched"
+} elseif ($keepRunForOtherInstall) {
+    "autostart  : kept (Run value '$RunValue' points to '$runExe', not this target '$ExePath'); pass -ForceRunValue to remove it anyway"
 } elseif ($null -ne $runEntry) {
     if ($PSCmdlet.ShouldProcess("HKCU\Software\Microsoft\Windows\CurrentVersion\Run\$RunValue", 'Remove autostart entry')) {
         Remove-ItemProperty -Path $runKey -Name $RunValue -ErrorAction Stop

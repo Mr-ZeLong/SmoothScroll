@@ -11,9 +11,11 @@
 //!   * `emit_wheel_post` delivered to a probe-owned window (wparam/lparam)
 //!   * low-level hook: install, `emit_wheel` vertical (+120/-120) and horizontal
 //!     (-120), verify injected/extra_info/delta/axis and that our own marker
-//!     frames skip target/device resolution, swallow return path, stop latency
-//!     and re-install
-//!   * pacer: timer/compositor cadence, idle gating, and (via the pacer test
+//!     frames skip target/device resolution, swallow return path (asserted via
+//!     the hook's swallowed counter, both directions), stop latency and
+//!     re-install
+//!   * pacer: timer cadence at 60/120/160/240 Hz and compositor cadence
+//!     (>=2 s samples, |ratio-1| <= 0.03), idle gating, and (via the pacer test
 //!     seam) forced compositor-failure -> timer fallback -> compositor retry
 //!
 //! The full probe refuses (exit 2) while any SmoothScroll runtime is present —
@@ -25,7 +27,9 @@
 //!
 //! Output goes to stdout and, with `--log <path>`, to a UTF-8 file (avoids
 //! console-codepage issues when launched from WSL). Exit code 0 = all checks
-//! passed, 1 = at least one failed.
+//! passed, 1 = at least one failed, 2 = usage error / refused (live runtime),
+//! 3 = no failures but at least one check was skipped (DWM throttled, input
+//! blocked by UIPI, ...): the run was not fully evaluated and is not a pass.
 #![cfg(windows)]
 
 use std::fs::File;
@@ -558,18 +562,74 @@ fn tray_icon_rect(hwnd: HWND, icon_id: u32) -> String {
     }
 }
 
+/// Single-click delay the tray host uses for a system double-click time:
+/// `min(max(dct, 200), 6000) + 15 ms`. Mirrors `tray::left_click_delay_for` in
+/// `crates/smoothscroll-platform/src/tray.rs`; the 6000 ms cap is deliberately
+/// above Windows' 5000 ms DCT ceiling so a slow double-click never fires the
+/// tray's single-click timer first (PS-3). A unit test pins both tables.
+const MIN_LEFT_CLICK_DELAY_MS: u32 = 200;
+const MAX_LEFT_CLICK_DELAY_MS: u32 = 6000;
+const LEFT_CLICK_MARGIN_MS: u32 = 15;
+const DEFAULT_DOUBLE_CLICK_MS: u32 = 500;
+
+fn expected_click_delay_ms(dct_ms: u32) -> u32 {
+    let base = if dct_ms == 0 {
+        DEFAULT_DOUBLE_CLICK_MS
+    } else {
+        dct_ms.clamp(MIN_LEFT_CLICK_DELAY_MS, MAX_LEFT_CLICK_DELAY_MS)
+    };
+    base.saturating_add(LEFT_CLICK_MARGIN_MS)
+}
+
+/// When the "slow" second click of a double-click lands: inside the system
+/// double-click window, after the old hardcoded 250 ms single-click window
+/// where the DCT allows it, and at least 250 ms before the tray's single-click
+/// timer so the posted `WM_LBUTTONDBLCLK` is queued before any `LeftClick`.
+fn slow_double_click_delay_ms(dct_ms: u32) -> u32 {
+    let click_delay = expected_click_delay_ms(dct_ms);
+    let legacy = if dct_ms >= 320 {
+        dct_ms.saturating_sub(150)
+    } else {
+        (dct_ms / 2).max(60)
+    };
+    legacy.min(click_delay.saturating_sub(250).max(40))
+}
+
+/// Human-readable `SingleInstanceAcquire` variant (for the tri-state check).
+fn describe_single_instance_acquire(acquire: &platform::SingleInstanceAcquire) -> String {
+    match acquire {
+        platform::SingleInstanceAcquire::Acquired(_) => "Acquired".to_owned(),
+        platform::SingleInstanceAcquire::AlreadyRunning => "AlreadyRunning".to_owned(),
+        platform::SingleInstanceAcquire::Error(e) => format!("Error({e})"),
+    }
+}
+
 fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
     log.section("single instance + tray");
 
-    // --- single instance mutex -------------------------------------------------
+    // --- single instance mutex (tri-state) --------------------------------------
+    // v2.1.3 split `acquire_single_instance_status` into Acquired /
+    // AlreadyRunning / Error; the legacy `Option` wrapper conflated
+    // AlreadyRunning and Error, so a CreateMutexW failure looked exactly like
+    // "another instance is running". Exercise the real variants here instead of
+    // the legacy wrapper.
     let name = format!("platform-probe-{}", std::process::id());
-    let first = platform::acquire_single_instance(&name);
-    let second = platform::acquire_single_instance(&name);
+    let first = platform::acquire_single_instance_status(&name);
+    let second = platform::acquire_single_instance_status(&name);
+    let first_acquired = matches!(&first, platform::SingleInstanceAcquire::Acquired(_));
+    let second_already = matches!(&second, platform::SingleInstanceAcquire::AlreadyRunning);
+    let first_desc = describe_single_instance_acquire(&first);
+    let second_desc = describe_single_instance_acquire(&second);
+    drop(second);
+    let mut first_guard = match first {
+        platform::SingleInstanceAcquire::Acquired(guard) => Some(guard),
+        _ => None,
+    };
     checks.check(
         log,
-        "acquire_single_instance",
-        first.is_some() && second.is_none(),
-        format!("first={} second={}", first.is_some(), second.is_some()),
+        "acquire_single_instance_status (Acquired -> AlreadyRunning)",
+        first_acquired && second_already,
+        format!("first={first_desc} second={second_desc}"),
     );
     let before_signal = platform::signal_existing_instance_with_cookie_and_instance(0, "");
     checks.check(
@@ -599,7 +659,7 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
                 false,
                 format!("error: {e}"),
             );
-            let _ = first.map(|i| i.release());
+            drop(first_guard.take());
             return;
         }
     };
@@ -621,7 +681,7 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
     );
     let Some(hwnd) = hwnd else {
         tray.stop();
-        let _ = first.map(|i| i.release());
+        drop(first_guard.take());
         return;
     };
 
@@ -714,22 +774,34 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
         format!("icon_id=0x{icon_id:08X} wrong_id=0x{wrong_id:08X} event_after_450ms={wrong_ev:?}"),
     );
 
-    // Single click: expected only after the system double-click time (+margin),
-    // never before it.
+    // Single click: expected only after the system double-click time (+ the
+    // tray's 15 ms shell margin), never before it. The expected delay is
+    // derived from the live `GetDoubleClickTime()` so the check tracks the
+    // tray's policy for every DCT (including DCT > 2 s, where the old 2000 ms
+    // clamp fired too early and split a slow double-click).
     let dct_ms = unsafe { GetDoubleClickTime() };
+    let click_delay_ms = expected_click_delay_ms(dct_ms);
     post_cb(WM_LBUTTONDOWN);
     post_cb(WM_LBUTTONUP);
     let single_start = Instant::now();
-    let early = rx.recv_timeout(Duration::from_millis(120)).ok();
-    let click = rx.recv_timeout(Duration::from_millis(2600)).ok();
+    // Nothing may arrive in the first `click_delay - 80 ms` (timer precision /
+    // scheduler jitter margin); the click itself must then arrive.
+    let early_wait_ms = click_delay_ms.saturating_sub(80).max(40);
+    let early = rx
+        .recv_timeout(Duration::from_millis(early_wait_ms as u64))
+        .ok();
+    let click = rx.recv_timeout(Duration::from_millis(2500)).ok();
     let single_ms = single_start.elapsed().as_millis();
     checks.check(
         log,
         "tray left click delayed by system double-click time",
         early.is_none()
             && click == Some(platform::TrayEvent::LeftClick)
-            && (200..=2800).contains(&single_ms),
-        format!("dct={dct_ms}ms early={early:?} event={click:?} elapsed={single_ms}ms"),
+            && single_ms >= (click_delay_ms.saturating_sub(30) as u128)
+            && single_ms <= (click_delay_ms as u128 + 1500),
+        format!(
+            "dct={dct_ms}ms expected_delay={click_delay_ms}ms early_wait={early_wait_ms}ms early={early:?} event={click:?} elapsed={single_ms}ms"
+        ),
     );
 
     // Double click: WM_LBUTTONDBLCLK cancels the pending single click, trailing
@@ -748,26 +820,28 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
     );
 
     // Slow double click: the second click lands after the old hardcoded 250 ms
-    // window but still inside the system double-click time. Must emit only
-    // LeftDoubleClick (no stray LeftClick toggling smoothing first).
-    let second_delay_ms = if dct_ms >= 320 {
-        dct_ms.saturating_sub(150)
-    } else {
-        (dct_ms / 2).max(60)
-    };
+    // window but still inside the system double-click time and safely before
+    // the tray's single-click timer (`expected_click_delay_ms`), so the
+    // DBLCLK cancels the timer. Must emit only LeftDoubleClick (no stray
+    // LeftClick toggling smoothing first). DCT is clamped the same way in the
+    // delay formula (6000 > Windows' 5000 ms ceiling), so this stays
+    // self-consistent for DCT > 2 s.
+    let second_delay_ms = slow_double_click_delay_ms(dct_ms);
     post_cb(WM_LBUTTONDOWN);
     post_cb(WM_LBUTTONUP);
     thread::sleep(Duration::from_millis(second_delay_ms as u64));
     post_cb(WM_LBUTTONDBLCLK);
     post_cb(WM_LBUTTONUP);
-    let slow_first = rx.recv_timeout(Duration::from_millis(1500)).ok();
+    let slow_first = rx
+        .recv_timeout(Duration::from_millis(second_delay_ms as u64 + 1500))
+        .ok();
     let slow_stray = rx.recv_timeout(Duration::from_millis(450)).ok();
     checks.check(
         log,
         "tray slow double click (>250ms, within system DCT) no stray single click",
         slow_first == Some(platform::TrayEvent::LeftDoubleClick) && slow_stray.is_none(),
         format!(
-            "dct={dct_ms}ms second_click_at={second_delay_ms}ms first={slow_first:?} stray_after_450ms={slow_stray:?}"
+            "dct={dct_ms}ms expected_click_delay={click_delay_ms}ms second_click_at={second_delay_ms}ms first={slow_first:?} stray_after_450ms={slow_stray:?}"
         ),
     );
 
@@ -1029,13 +1103,16 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
         }
     }
 
-    let _ = first.map(|i| i.release());
-    let third = platform::acquire_single_instance(&name);
+    drop(first_guard.take());
+    let third = platform::acquire_single_instance_status(&name);
+    let third_acquired = matches!(&third, platform::SingleInstanceAcquire::Acquired(_));
+    let third_desc = describe_single_instance_acquire(&third);
+    drop(third);
     checks.check(
         log,
-        "SingleInstance release",
-        third.is_some(),
-        format!("re-acquired after release={}", third.is_some()),
+        "SingleInstance release (status Acquired again)",
+        third_acquired,
+        format!("re-acquired after release={third_acquired} ({third_desc})"),
     );
 }
 
@@ -1043,7 +1120,13 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
 // Hotkey
 // ---------------------------------------------------------------------------
 
-fn send_key(vk: VIRTUAL_KEY, up: bool) {
+/// Send one key event; returns true only when `SendInput` inserted it.
+///
+/// `SendInput` returns 0 (or fewer than requested) when input injection is
+/// blocked — notably by UIPI when the foreground window belongs to a
+/// higher-integrity process. Callers use this to SKIP injection-dependent
+/// checks with a clear reason instead of reporting a hotkey failure (PS-2).
+fn send_key(vk: VIRTUAL_KEY, up: bool) -> bool {
     let flags = if up {
         KEYEVENTF_KEYUP
     } else {
@@ -1062,9 +1145,7 @@ fn send_key(vk: VIRTUAL_KEY, up: bool) {
         },
     };
     // SAFETY: one fully initialised keyboard INPUT; SendInput only reads it.
-    unsafe {
-        SendInput(&[input], size_of::<INPUT>() as i32);
-    }
+    unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 }
 }
 
 fn mouse_move_input(dx: i32, dy: i32) -> INPUT {
@@ -1098,11 +1179,50 @@ fn jiggle_cursor_once() -> bool {
     sent == 2
 }
 
+/// Outcome of synthesizing an accelerator through `SendInput`.
+struct InjectionReport {
+    inserted: u32,
+    expected: u32,
+}
+
+impl InjectionReport {
+    /// True when every key event was inserted (the chord really reached the OS).
+    fn complete(&self) -> bool {
+        self.expected > 0 && self.inserted == self.expected
+    }
+    fn describe(&self) -> String {
+        format!("inserted {}/{} key events", self.inserted, self.expected)
+    }
+}
+
+/// True when a hotkey registration error is the documented "already
+/// registered" failure (Win32 1409 / HRESULT 0x80070581, or the localized
+/// message text) rather than just any error.
+fn is_hotkey_in_use_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    err.contains("0x80070581")
+        || err.contains("0x581")
+        || lower.contains("already")
+        || lower.contains("in use")
+        || err.contains("已注册")
+        || err.contains("占用")
+}
+
 /// Synthesize the accelerator through `SendInput` so the registered hotkey's
 /// `WM_HOTKEY` path is exercised end-to-end.
-fn trigger_accelerator(accel: &str) -> bool {
+///
+/// Returns how many of the expected key events `SendInput` actually inserted:
+/// fewer means input injection was blocked (UIPI / elevated foreground), which
+/// must not be reported as a hotkey failure. The trigger key is held for 80 ms
+/// (was 35 ms): the physical-key confirmation requires the registered
+/// modifiers to still be physically down when the hotkey thread handles
+/// `WM_HOTKEY`, so a longer hold keeps the check an honest signal under load.
+fn trigger_accelerator(accel: &str) -> InjectionReport {
     let Some(parsed) = parse_hotkey(accel) else {
-        return false;
+        return InjectionReport {
+            inserted: 0,
+            expected: 0,
+        };
     };
     let mut mods: Vec<VIRTUAL_KEY> = Vec::new();
     if parsed.ctrl {
@@ -1117,19 +1237,73 @@ fn trigger_accelerator(accel: &str) -> bool {
     if parsed.win {
         mods.push(VK_LWIN);
     }
+    let expected = (mods.len() * 2 + 2) as u32;
+    let mut inserted = 0u32;
+    fn send_counted(inserted: &mut u32, vk: VIRTUAL_KEY, up: bool) {
+        if send_key(vk, up) {
+            *inserted += 1;
+        }
+    }
     for m in &mods {
-        send_key(*m, false);
+        send_counted(&mut inserted, *m, false);
         thread::sleep(Duration::from_millis(15));
     }
     let key = VIRTUAL_KEY(parsed.vk as u16);
-    send_key(key, false);
-    thread::sleep(Duration::from_millis(35));
-    send_key(key, true);
+    send_counted(&mut inserted, key, false);
+    thread::sleep(Duration::from_millis(80));
+    send_counted(&mut inserted, key, true);
     for m in mods.iter().rev() {
         thread::sleep(Duration::from_millis(15));
-        send_key(*m, true);
+        send_counted(&mut inserted, *m, true);
     }
-    true
+    InjectionReport { inserted, expected }
+}
+
+/// Evaluate one injection-dependent hotkey check.
+///
+/// * registration/state half failed -> FAIL (an honest product failure);
+/// * registration okay but `SendInput` was blocked -> SKIP with the injected
+///   count and the UIPI/elevated-foreground hint (never a fake FAIL);
+/// * otherwise -> the real delivery assertion.
+fn hotkey_delivery_check(
+    log: &mut Logger,
+    checks: &mut Checks,
+    name: &str,
+    structural_ok: bool,
+    detail: &str,
+    report: &InjectionReport,
+    delivery_ok: bool,
+) {
+    if !structural_ok {
+        checks.check(
+            log,
+            name,
+            false,
+            format!(
+                "{detail}; injection={} delivery_ok={delivery_ok}",
+                report.describe()
+            ),
+        );
+    } else if !report.complete() {
+        checks.skip(
+            log,
+            name,
+            format!(
+                "{detail}; WM_HOTKEY delivery half skipped: SendInput {} (input injection blocked, e.g. UIPI with an elevated foreground window)",
+                report.describe()
+            ),
+        );
+    } else {
+        checks.check(
+            log,
+            name,
+            delivery_ok,
+            format!(
+                "{detail}; injection={} delivery_ok={delivery_ok}",
+                report.describe()
+            ),
+        );
+    }
 }
 
 fn probe_hotkey(log: &mut Logger, checks: &mut Checks) {
@@ -1170,21 +1344,27 @@ fn probe_hotkey(log: &mut Logger, checks: &mut Checks) {
     checks.check(
         log,
         "hotkey register",
-        true,
+        hk1.is_available(),
         format!(
-            "registered {accel_a} (window-scoped id; previous participant errors: {})",
+            "registered {accel_a} on an available window-scoped host (previous participant errors: {})",
             register_errors.len()
         ),
     );
 
-    // Second service tries to take the same accelerator -> "already in use".
+    // Second service tries to take the same accelerator -> the documented
+    // "already registered" error (Win32 1409 / HRESULT 0x80070581), not just
+    // any error string.
     let dup = hk2.set(accel_a);
+    let dup_is_in_use = dup
+        .as_ref()
+        .err()
+        .is_some_and(|e| is_hotkey_in_use_error(e));
     checks.check(
         log,
         "hotkey in-use error surfaced",
-        dup.is_err(),
+        dup_is_in_use,
         match &dup {
-            Err(e) => format!("{e}"),
+            Err(e) => format!("{e} (in_use_code_or_text={dup_is_in_use})"),
             Ok(()) => "unexpectedly succeeded".to_owned(),
         },
     );
@@ -1203,84 +1383,94 @@ fn probe_hotkey(log: &mut Logger, checks: &mut Checks) {
     );
 
     // Trigger the original accelerator: it must still be registered after the
-    // failed invalid-set and the failed duplicate attempt by hk2.
+    // failed invalid-set and the failed duplicate attempt by hk2. If SendInput
+    // is blocked (UIPI / elevated foreground) the delivery half is SKIPPED with
+    // the injected count instead of reporting a hotkey failure (PS-2).
     while rx1.try_recv().is_ok() {}
-    let injected = trigger_accelerator(accel_a);
+    let report_a = trigger_accelerator(accel_a);
     let fired = rx1.recv_timeout(Duration::from_millis(1500)).is_ok();
-    checks.check(
+    hotkey_delivery_check(
         log,
+        checks,
         "hotkey kept after invalid accelerator + WM_HOTKEY fires",
-        injected && fired,
-        format!("accelerator={accel_a} injected={injected} event_received={fired}"),
+        invalid.is_err(),
+        &format!("accelerator={accel_a} invalid_set_err={}", invalid.is_err()),
+        &report_a,
+        fired,
     );
 
     // Swap registration to the second accelerator and trigger it.
     let swapped = hk1.set(accel_b);
     while rx1.try_recv().is_ok() {}
-    let injected_b = trigger_accelerator(accel_b);
+    let report_b = trigger_accelerator(accel_b);
     let fired_b = rx1.recv_timeout(Duration::from_millis(1500)).is_ok();
-    checks.check(
+    hotkey_delivery_check(
         log,
+        checks,
         "hotkey swap + WM_HOTKEY fires",
-        swapped.is_ok() && injected_b && fired_b,
-        format!(
-            "sel={accel_b} set_ok={} injected={injected_b} event_received={fired_b}",
-            swapped.is_ok()
-        ),
+        swapped.is_ok(),
+        &format!("sel={accel_b} set_ok={}", swapped.is_ok()),
+        &report_b,
+        fired_b,
     );
 
     // Failed swap (target accelerator held by another service) must restore the
-    // previous working accelerator.
+    // previous working accelerator. The "kept previous" text and the restored
+    // registration are structural; the prior accelerator firing is the
+    // injection-dependent half.
     let (hk2b, _rx2b) = platform::spawn_hotkey();
     let hold_a = hk2b.set(accel_a);
     let failed_swap = hk1.set(accel_a);
     let kept_prev = matches!(&failed_swap, Err(e) if e.contains("kept previous"));
     while rx1.try_recv().is_ok() {}
-    let injected_restore = trigger_accelerator(accel_b);
+    let report_restore = trigger_accelerator(accel_b);
     let fired_restore = rx1.recv_timeout(Duration::from_millis(1500)).is_ok();
     hk2b.stop();
-    checks.check(
+    hotkey_delivery_check(
         log,
+        checks,
         "failed hotkey swap restores previous accelerator",
-        hold_a.is_ok() && failed_swap.is_err() && kept_prev && injected_restore && fired_restore,
-        format!(
-            "hold_other={} set_result={:?} kept_previous={kept_prev} previous_still_fires={fired_restore}",
+        hold_a.is_ok() && failed_swap.is_err() && kept_prev,
+        &format!(
+            "hold_other={} set_result={:?} kept_previous={kept_prev} previous={accel_b}",
             hold_a.is_ok(),
             failed_swap
         ),
+        &report_restore,
+        fired_restore,
     );
 
     // Empty/whitespace accelerator: disable, Ok(()), no WM_HOTKEY afterwards.
     let cleared = hk1.set("   ");
     while rx1.try_recv().is_ok() {}
-    let injected_clear = trigger_accelerator(accel_b);
+    let report_clear = trigger_accelerator(accel_b);
     let no_event = matches!(
         rx1.recv_timeout(Duration::from_millis(600)),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout)
     );
-    checks.check(
+    hotkey_delivery_check(
         log,
+        checks,
         "empty accelerator disables hotkey (Ok(()))",
-        cleared.is_ok() && injected_clear && no_event,
-        format!(
-            "set_result={:?} injected={injected_clear} no_event_after_600ms={no_event}",
-            cleared
-        ),
+        cleared.is_ok(),
+        &format!("set_result={cleared:?} no_event_after_600ms={no_event}"),
+        &report_clear,
+        no_event,
     );
 
     // Re-enable after disabling.
     let reenabled = hk1.set(accel_a);
     while rx1.try_recv().is_ok() {}
-    let injected_re = trigger_accelerator(accel_a);
+    let report_re = trigger_accelerator(accel_a);
     let fired_re = rx1.recv_timeout(Duration::from_millis(1500)).is_ok();
-    checks.check(
+    hotkey_delivery_check(
         log,
+        checks,
         "hotkey re-enable after disable + WM_HOTKEY fires",
-        reenabled.is_ok() && injected_re && fired_re,
-        format!(
-            "sel={accel_a} set_ok={} injected={injected_re} event_received={fired_re}",
-            reenabled.is_ok()
-        ),
+        reenabled.is_ok(),
+        &format!("sel={accel_a} set_ok={}", reenabled.is_ok()),
+        &report_re,
+        fired_re,
     );
 
     let t0 = Instant::now();
@@ -1293,83 +1483,189 @@ fn probe_hotkey(log: &mut Logger, checks: &mut Checks) {
 // Pacer
 // ---------------------------------------------------------------------------
 
+/// Sample window for each pacer cadence check. Two seconds keeps 60 Hz
+/// quantisation (one tick = 1.7%) well inside the ±3% gate, unlike the old
+/// 500 ms window where one tick was 3.3% and the `0.4..=1.6` tolerance accepted
+/// the old ~0.97 timer bias (PS-1).
+const PACER_SAMPLE_MS: u64 = 2000;
+/// Cadence gate: `|rate/hz - 1| <= 0.03` (ratio in 0.97..=1.03). The old
+/// 0.4..=1.6 window let 58 Hz (0.97), 40 Hz and even half-rate through.
+const PACER_RATIO_MIN: f64 = 0.97;
+const PACER_RATIO_MAX: f64 = 1.03;
+/// Timer check refresh rates: 60/120/160/240 covers common panels and the
+/// high-refresh rates where wake-up overhead used to show up as a 2–8% bias.
+const PACER_TIMER_HZ: [u32; 4] = [60, 120, 160, 240];
+
+/// `(ratio, expected_ticks)` for a sampled pacer: `ratio = (ticks/elapsed)/hz`;
+/// `expected = round(hz * elapsed)` from the real elapsed time.
+fn pacer_ratio(ticks: u32, elapsed: f64, hz: u32) -> (f64, u32) {
+    let rate = if elapsed > 0.0 {
+        ticks as f64 / elapsed
+    } else {
+        0.0
+    };
+    let ratio = if hz > 0 { rate / hz as f64 } else { 0.0 };
+    let expected = (hz as f64 * elapsed).round() as u32;
+    (ratio, expected)
+}
+
 fn probe_pacer(log: &mut Logger, checks: &mut Checks) {
     log.section("pacer");
     let primary_hz = platform::primary_refresh_hz();
     let dwm_avg_ms = dwm_flush_avg_ms();
-    let compositor_throttled = dwm_avg_ms.map(|ms| ms > 40.0).unwrap_or(false);
+    // A sampling timeout (DwmFlush blocked: locked/display-off/disconnected RDP)
+    // or a slow average means composition is not running at refresh cadence:
+    // treat it as throttled so the compositor checks skip instead of failing or
+    // hanging.
+    let compositor_throttled = dwm_avg_ms.map(|ms| ms > 40.0).unwrap_or(true);
+    let compositor_available = if compositor_throttled {
+        false
+    } else {
+        dwm_compositor_available()
+    };
+    let dwm_desc = dwm_avg_ms
+        .map(|ms| format!("{ms:.1}ms"))
+        .unwrap_or_else(|| "timeout/unknown".to_owned());
     log.line(format!(
-        "pacer: DwmFlush sample avg={:.1}ms compositor_throttled={compositor_throttled} (an active desktop composes at 1 frame; a locked/idle desktop throttles DwmFlush to hundreds of ms)",
-        dwm_avg_ms.unwrap_or(-1.0)
+        "pacer: DwmFlush sample avg={dwm_desc} compositor_throttled={compositor_throttled} compositor_available={compositor_available} (an active desktop composes at 1 frame; a locked/idle desktop throttles DwmFlush to hundreds of ms; a sampling timeout means composition is blocked)"
     ));
-    let cases: [(&str, platform::PacerMode, u32); 2] = [
-        ("timer", platform::PacerMode::Timer, 60),
-        ("compositor", platform::PacerMode::Compositor, primary_hz),
-    ];
-    for (label, mode, hz) in cases {
+
+    // Timer cadence at 60/120/160/240 Hz: each sampled for >=2 s and gated at
+    // |ratio-1| <= 0.03 (the old 0.4..=1.6 tolerance at a single 60 Hz / 500 ms
+    // sample accepted the 58 Hz bias the P2-1 fix was meant to remove).
+    for hz in PACER_TIMER_HZ {
         let ticks = Arc::new(AtomicU32::new(0));
         let ticks_cb = Arc::clone(&ticks);
-        let pacer = platform::spawn_pacer(mode, hz, None, None, move || {
+        let pacer = platform::spawn_pacer(platform::PacerMode::Timer, hz, None, None, move || {
             ticks_cb.fetch_add(1, Ordering::Relaxed);
         });
+        let started = pacer.is_running();
         let start = Instant::now();
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(PACER_SAMPLE_MS));
         let count = ticks.load(Ordering::Relaxed);
         let elapsed = start.elapsed().as_secs_f64();
         let stop_start = Instant::now();
         pacer.stop();
         let stop_ms = stop_start.elapsed().as_millis();
-        if mode == platform::PacerMode::Compositor && compositor_throttled {
-            checks.skip(
-                log,
-                &format!("pacer {label} mode"),
-                format!(
-                    "DWM composition throttled (DwmFlush avg {:.0}ms; desktop locked/idle/display off): cadence check skipped; observed ticks={count} in {:.0}ms, stop={stop_ms}ms",
-                    dwm_avg_ms.unwrap_or(0.0),
-                    elapsed * 1000.0
-                ),
-            );
-            continue;
-        }
-        let rate = if elapsed > 0.0 {
-            count as f64 / elapsed
-        } else {
-            0.0
-        };
-        let ratio = if hz > 0 { rate / hz as f64 } else { 0.0 };
-        let expected = (hz as f64 * elapsed).round() as u32;
+        let (ratio, expected) = pacer_ratio(count, elapsed, hz);
         checks.check(
             log,
-            &format!("pacer {label} mode"),
-            count >= 5 && (0.4..=1.6).contains(&ratio) && stop_ms < 100,
+            &format!("pacer timer mode ({hz} Hz)"),
+            started
+                && expected > 0
+                && (PACER_RATIO_MIN..=PACER_RATIO_MAX).contains(&ratio)
+                && stop_ms < 100,
             format!(
-                "hz={hz} ticks={count} expected≈{expected} elapsed={:.0}ms rate={rate:.1}Hz ratio={ratio:.2} stop={stop_ms}ms",
-                elapsed * 1000.0
+                "hz={hz} ticks={count} expected≈{expected} |diff|={} elapsed={:.0}ms rate={:.1}Hz ratio={ratio:.3} gate=[{PACER_RATIO_MIN:.2},{PACER_RATIO_MAX:.2}] stop={stop_ms}ms",
+                (count as i64 - expected as i64).abs(),
+                elapsed * 1000.0,
+                count as f64 / elapsed.max(0.0001),
             ),
         );
     }
+
+    // Compositor cadence: only meaningful when DWM is actually composing. When
+    // DwmFlush is unavailable the pacer falls back to its timer at the same
+    // configured hz, so a cadence-only assertion would PASS without ever
+    // composing (PS-5): skip that case, and require `is_compositor_active()`
+    // for the sampled window otherwise.
+    let comp_name = format!("pacer compositor mode ({primary_hz} Hz)");
+    if compositor_throttled || !compositor_available {
+        checks.skip(
+            log,
+            &comp_name,
+            format!(
+                "DWM composition unavailable/throttled (DwmFlush sample avg {dwm_desc}, available={compositor_available}); compositor cadence is not measurable and the pacer stays in timer fallback by design"
+            ),
+        );
+        return;
+    }
+    let ticks = Arc::new(AtomicU32::new(0));
+    let ticks_cb = Arc::clone(&ticks);
+    let pacer = platform::spawn_pacer(
+        platform::PacerMode::Compositor,
+        primary_hz,
+        None,
+        None,
+        move || {
+            ticks_cb.fetch_add(1, Ordering::Relaxed);
+        },
+    );
+    let started = pacer.is_running();
+    // Warm-up: a compositor pacer that immediately fell back to the timer
+    // reports is_compositor_active()=false; require it before and after the
+    // sample so timer-fallback ticks cannot pass as compositor pacing.
+    thread::sleep(Duration::from_millis(200));
+    let compositor_start = pacer.is_compositor_active();
+    let ticks_start = ticks.load(Ordering::Relaxed);
+    let start = Instant::now();
+    thread::sleep(Duration::from_millis(PACER_SAMPLE_MS));
+    let count = ticks.load(Ordering::Relaxed).saturating_sub(ticks_start);
+    let elapsed = start.elapsed().as_secs_f64();
+    let compositor_end = pacer.is_compositor_active();
+    let stop_start = Instant::now();
+    pacer.stop();
+    let stop_ms = stop_start.elapsed().as_millis();
+    let (ratio, expected) = pacer_ratio(count, elapsed, primary_hz);
+    checks.check(
+        log,
+        &comp_name,
+        started
+            && compositor_start
+            && compositor_end
+            && expected > 0
+            && (PACER_RATIO_MIN..=PACER_RATIO_MAX).contains(&ratio)
+            && stop_ms < 100,
+        format!(
+            "hz={primary_hz} ticks={count} expected≈{expected} |diff|={} elapsed={:.0}ms rate={:.1}Hz ratio={ratio:.3} gate=[{PACER_RATIO_MIN:.2},{PACER_RATIO_MAX:.2}] compositor_active={compositor_start}/{compositor_end} stop={stop_ms}ms",
+            (count as i64 - expected as i64).abs(),
+            elapsed * 1000.0,
+            count as f64 / elapsed.max(0.0001),
+        ),
+    );
 }
 
 fn probe_pacer_gate(log: &mut Logger, checks: &mut Checks) {
     log.section("pacer idle gate");
     let primary_hz = platform::primary_refresh_hz();
     let dwm_avg_ms = dwm_flush_avg_ms();
-    let compositor_throttled = dwm_avg_ms.map(|ms| ms > 40.0).unwrap_or(false);
+    let compositor_throttled = dwm_avg_ms.map(|ms| ms > 40.0).unwrap_or(true);
+    let compositor_available = if compositor_throttled {
+        false
+    } else {
+        dwm_compositor_available()
+    };
+    let dwm_desc = dwm_avg_ms
+        .map(|ms| format!("{ms:.1}ms"))
+        .unwrap_or_else(|| "timeout/unknown".to_owned());
     log.line(format!(
-        "pacer gate: DwmFlush sample avg={:.1}ms compositor_throttled={compositor_throttled}",
-        dwm_avg_ms.unwrap_or(-1.0)
+        "pacer gate: DwmFlush sample avg={dwm_desc} compositor_throttled={compositor_throttled} compositor_available={compositor_available}"
     ));
     let cases: [(&str, platform::PacerMode, u32); 2] = [
         ("compositor", platform::PacerMode::Compositor, primary_hz),
         ("timer", platform::PacerMode::Timer, 60),
     ];
     for (label, mode, hz) in cases {
+        let is_compositor = mode == platform::PacerMode::Compositor;
+        if is_compositor && !compositor_available {
+            // Without DWM composition the "compositor" pacer silently runs its
+            // timer fallback; the gate invariants would then be timer-mode
+            // results mislabelled as compositor (PS-5).
+            checks.skip(
+                log,
+                &format!("pacer gate {label}: idle quiet, wake runs, stops quiet"),
+                format!(
+                    "DwmFlush unavailable/throttled (sample avg {dwm_desc}, available=false); a compositor pacer would run on its timer fallback, so the compositor gate check is skipped"
+                ),
+            );
+            continue;
+        }
         // When DWM composition is throttled (locked/idle desktop), the
         // compositor pacer can only tick at DWM's throttled cadence. Still
         // verify the gate invariants (idle quiet, wake produces ticks, goes
         // quiet after active=false, stop is prompt/bounded), but allow a
         // longer active window and fewer ticks.
-        let throttled = mode == platform::PacerMode::Compositor && compositor_throttled;
+        let throttled = is_compositor && compositor_throttled;
         let active_wait_ms: u64 = if throttled { 1200 } else { 350 };
         let min_active_ticks: u32 = if throttled { 2 } else { 3 };
         let stop_limit_ms: u128 = if throttled { 2600 } else { 100 };
@@ -1395,14 +1691,19 @@ fn probe_pacer_gate(log: &mut Logger, checks: &mut Checks) {
             },
         );
         let started = pacer.is_running();
+        // Only a compositor pacer is expected to report compositor pacing; a
+        // timer pacer always reports false.
+        let compositor_start = !is_compositor || pacer.is_compositor_active();
         // Idle: nothing should tick (no DwmFlush / timer wakeups).
         thread::sleep(Duration::from_millis(350));
         let idle_ticks = ticks.load(Ordering::Relaxed);
+        let idle_compositor = !is_compositor || pacer.is_compositor_active();
         // Start motion: signal active + wake; the pacer should run at ~hz.
         active.store(true, Ordering::Release);
         wake.signal();
         thread::sleep(Duration::from_millis(active_wait_ms));
         let active_ticks = ticks.load(Ordering::Relaxed);
+        let active_compositor = !is_compositor || pacer.is_compositor_active();
         // Stop motion: the pacer should go quiet again after at most one frame.
         active.store(false, Ordering::Release);
         thread::sleep(Duration::from_millis(120));
@@ -1412,6 +1713,7 @@ fn probe_pacer_gate(log: &mut Logger, checks: &mut Checks) {
         let stop_start = Instant::now();
         pacer.stop();
         let stop_ms = stop_start.elapsed().as_millis();
+        let compositor_ok = compositor_start && idle_compositor && active_compositor;
         checks.check(
             log,
             &format!("pacer gate {label}: idle quiet, wake runs, stops quiet"),
@@ -1419,42 +1721,57 @@ fn probe_pacer_gate(log: &mut Logger, checks: &mut Checks) {
                 && idle_ticks == 0
                 && active_ticks >= min_active_ticks
                 && late == after_stop
-                && stop_ms < stop_limit_ms,
+                && stop_ms < stop_limit_ms
+                && compositor_ok,
             format!(
-                "hz={hz} started={started} throttled={throttled} idle_ticks={idle_ticks} active_ticks={active_ticks} (min {min_active_ticks}, active_wait={active_wait_ms}ms) after_stop={after_stop} late={late} stop={stop_ms}ms (limit {stop_limit_ms}ms)"
+                "hz={hz} started={started} throttled={throttled} idle_ticks={idle_ticks} active_ticks={active_ticks} (min {min_active_ticks}, active_wait={active_wait_ms}ms) after_stop={after_stop} late={late} stop={stop_ms}ms (limit {stop_limit_ms}ms) compositor_active={compositor_start}/{idle_compositor}/{active_compositor}"
             ),
         );
     }
 }
 
-/// Average `DwmFlush` latency over a few samples.
-///
-/// On an active/unlocked desktop DWM composes at the display refresh, so a call
-/// blocks for one frame (~6-17 ms). When the desktop is locked, the display is
-/// off or the session is idle/throttled, DWM may stop composing and each call
-/// can block for hundreds of milliseconds (measured ~264 ms on the lock screen).
-/// The compositor cadence checks are only meaningful in the former state; the
-/// idle-gate invariants are still checked in both (with relaxed tick counts).
+/// How long the probe waits for a full `DwmFlush` sampling pass before treating
+/// composition as throttled/unavailable. On a locked desktop each call took
+/// ~264 ms in earlier measurements (4 samples > 1 s), and a display-off /
+/// disconnected-RDP desktop can block indefinitely: the probe must skip, not
+/// hang (the pacer's own stop is bounded for the same reason, PS-5).
+const DWM_SAMPLE_TIMEOUT: Duration = Duration::from_millis(1000);
+/// Per-call bound for the one-shot availability probe.
+const DWM_AVAIL_TIMEOUT: Duration = Duration::from_millis(700);
+
+/// Average `DwmFlush` latency over a few samples, or `None` when the sampling
+/// pass did not finish within [`DWM_SAMPLE_TIMEOUT`] (locked/display-off/
+/// disconnected-RDP desktop or a hung DWM). Sampling runs on a detached worker
+/// so a stuck `DwmFlush` cannot block the probe; the worker is left to finish
+/// (or die with the process) exactly like the pacer's bounded stop.
 fn dwm_flush_avg_ms() -> Option<f64> {
-    const SAMPLES: u32 = 4;
-    let mut total_us = 0u128;
-    for _ in 0..SAMPLES {
-        let start = Instant::now();
-        // SAFETY: DwmFlush takes no arguments; a failure (DWM unavailable) is
-        // logged via the caller-visible average and handled by the pacer's own
-        // compositor -> timer fallback.
-        let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
-        total_us += start.elapsed().as_micros();
-    }
-    Some(total_us as f64 / SAMPLES as f64 / 1000.0)
+    let (tx, rx) = std::sync::mpsc::channel::<f64>();
+    thread::spawn(move || {
+        const SAMPLES: u32 = 4;
+        let mut total_us = 0u128;
+        for _ in 0..SAMPLES {
+            let start = Instant::now();
+            // SAFETY: DwmFlush takes no arguments; a failure (DWM unavailable)
+            // returns immediately and is reflected in the tiny average.
+            let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
+            total_us += start.elapsed().as_micros();
+        }
+        let _ = tx.send(total_us as f64 / SAMPLES as f64 / 1000.0);
+    });
+    rx.recv_timeout(DWM_SAMPLE_TIMEOUT).ok()
 }
 
-/// True when `DwmFlush` currently succeeds (DWM composition available). Cheap
-/// on an active desktop (one frame); on a locked/idle desktop it waits for the
-/// next throttled composition (~0.2-0.3 s).
+/// True when `DwmFlush` succeeds within [`DWM_AVAIL_TIMEOUT`]. Runs on a
+/// detached worker so a hung `DwmFlush` (display off / disconnected RDP) times
+/// out as "unavailable" instead of blocking the probe.
 fn dwm_compositor_available() -> bool {
-    // SAFETY: DwmFlush takes no arguments.
-    unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_ok()
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    thread::spawn(move || {
+        // SAFETY: DwmFlush takes no arguments.
+        let ok = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_ok();
+        let _ = tx.send(ok);
+    });
+    rx.recv_timeout(DWM_AVAIL_TIMEOUT).unwrap_or(false)
 }
 
 /// Compositor fallback -> timer -> compositor retry.
@@ -1823,11 +2140,13 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
 
     // --- pass-through phase: callback returns false ----------------------------
     swallow.store(false, Ordering::SeqCst);
+    let swallowed_before_up = platform::hook_swallowed_count();
     let activity_before_up = platform::hook_event_count();
     let t0 = Instant::now();
     let sent_v_up = platform::emit_wheel(Axis::Vertical, 120);
     let ev_v_up = poll_hook_marker(&seen, Duration::from_millis(2000), &mut foreign);
     let activity_after_up = platform::hook_event_count();
+    let swallowed_after_up = platform::hook_swallowed_count();
     let latency_ms = t0.elapsed().as_millis();
     match &ev_v_up {
         Some(rec) => log.line(format!("hook event: {}", describe_hook_event(rec))),
@@ -1849,6 +2168,10 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
                 // Health counter advances for every hook callback, including
                 // our own (fast-path) marker frames.
                 && activity_after_up > activity_before_up
+                // The swallow counter must NOT advance while the callback
+                // returns false: a hook that always swallows would otherwise
+                // pass the arrival check.
+                && swallowed_after_up == swallowed_before_up
         }
         None => false,
     };
@@ -1857,17 +2180,19 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
         "emit_wheel(Vertical,+120) -> hook sees injected marker, target skipped",
         sent_v_up && ok_v_up,
         format!(
-            "sendinput={sent_v_up} observed={} latency={latency_ms}ms hook_events={activity_before_up}->{activity_after_up} detail={}",
+            "sendinput={sent_v_up} observed={} latency={latency_ms}ms hook_events={activity_before_up}->{activity_after_up} swallowed={swallowed_before_up}->{swallowed_after_up} detail={}",
             ev_v_up.is_some(),
             ev_v_up.as_ref().map(describe_hook_event).unwrap_or_else(|| "<none>".to_owned())
         ),
     );
 
     // --- negative vertical delta -------------------------------------------------
+    let swallowed_before_down = platform::hook_swallowed_count();
     let activity_before_down = platform::hook_event_count();
     let sent_v_down = platform::emit_wheel(Axis::Vertical, -120);
     let ev_v_down = poll_hook_marker(&seen, Duration::from_millis(2000), &mut foreign);
     let activity_after_down = platform::hook_event_count();
+    let swallowed_after_down = platform::hook_swallowed_count();
     let ok_v_down = matches!(
         &ev_v_down,
         Some(rec) if rec.injected
@@ -1876,23 +2201,26 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
             && rec.delta == -120
             && rec.target_pid.is_none()
             && activity_after_down > activity_before_down
+            && swallowed_after_down == swallowed_before_down
     );
     checks.check(
         log,
         "emit_wheel(Vertical,-120) sign preserved",
         sent_v_down && ok_v_down,
         format!(
-            "sendinput={sent_v_down} hook_events={activity_before_down}->{activity_after_down} detail={}",
+            "sendinput={sent_v_down} hook_events={activity_before_down}->{activity_after_down} swallowed={swallowed_before_down}->{swallowed_after_down} detail={}",
             ev_v_down.as_ref().map(describe_hook_event).unwrap_or_else(|| "<none>".to_owned())
         ),
     );
 
     // --- swallow phase: callback returns true for our marker --------------------
     swallow.store(true, Ordering::SeqCst);
+    let swallowed_before_h = platform::hook_swallowed_count();
     let activity_before_h = platform::hook_event_count();
     let sent_h = platform::emit_wheel(Axis::Horizontal, -120);
     let ev_h = poll_hook_marker(&seen, Duration::from_millis(2000), &mut foreign);
     let activity_after_h = platform::hook_event_count();
+    let swallowed_after_h = platform::hook_swallowed_count();
     let ok_h = matches!(
         &ev_h,
         Some(rec) if rec.injected
@@ -1901,13 +2229,19 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
             && rec.delta == -120
             && rec.target_pid.is_none()
             && activity_after_h > activity_before_h
+            // The hook callback's `true` return must actually be honoured: the
+            // platform's swallowed counter advances only when the hook returns
+            // LRESULT(1) (so Windows does not deliver the original wheel to the
+            // target). Without this assertion a hook that stopped swallowing
+            // would still "observe" the marker and pass (PS-5).
+            && swallowed_after_h > swallowed_before_h
     );
     checks.check(
         log,
         "emit_wheel(Horizontal,-120) + swallow return path",
         ok_h,
         format!(
-            "sendinput={sent_h} event_seen={} hook_events={activity_before_h}->{activity_after_h} detail={}",
+            "sendinput={sent_h} event_seen={} hook_events={activity_before_h}->{activity_after_h} swallowed={swallowed_before_h}->{swallowed_after_h} (must increase) detail={}",
             ev_h.is_some(),
             ev_h.as_ref().map(describe_hook_event).unwrap_or_else(|| "<none>".to_owned())
         ),
@@ -2060,6 +2394,19 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
 // main
 // ---------------------------------------------------------------------------
 
+/// Exit code for a completed run: a failure always wins; otherwise skipped
+/// checks make the run a non-pass (3) instead of a false green 0, because a
+/// skipped check was not evaluated (DWM throttled, input blocked by UIPI, ...).
+fn outcome(checks: &Checks) -> i32 {
+    if checks.failed > 0 {
+        1
+    } else if checks.skipped > 0 {
+        3
+    } else {
+        0
+    }
+}
+
 fn run(log: &mut Logger, pacer_only: bool) -> i32 {
     let mut checks = Checks::new();
     log.line(format!(
@@ -2077,7 +2424,7 @@ fn run(log: &mut Logger, pacer_only: bool) -> i32 {
             "checks: {} passed, {} failed, {} skipped",
             checks.passed, checks.failed, checks.skipped
         ));
-        return if checks.failed == 0 { 0 } else { 1 };
+        return outcome(&checks);
     }
 
     // The full probe registers a tray host / global hotkeys and injects real
@@ -2117,11 +2464,7 @@ fn run(log: &mut Logger, pacer_only: bool) -> i32 {
         "checks: {} passed, {} failed, {} skipped",
         checks.passed, checks.failed, checks.skipped
     ));
-    if checks.failed == 0 {
-        0
-    } else {
-        1
-    }
+    outcome(&checks)
 }
 
 const USAGE: &str = "\
@@ -2133,12 +2476,19 @@ registers a tray host and global hotkeys and injects input, so it refuses
 
 Options:
   --log <path>   also write the UTF-8 log to <path>
-  --pacer-only   run only the pacer checks (timer/compositor/idle-gate/fallback)
+  --pacer-only   run only the pacer checks (timer 60/120/160/240 Hz, compositor,
+                 idle-gate, fallback/retry)
   --help         show this help and exit
 
-An option value that starts with '--' is rejected as a missing value (pass a
-path that does not start with '--'). An invalid/missing --log value or an
-unwritable --log file exits with code 2 before any checks run.
+An option value that starts with '-' is rejected as a missing value (pass a
+path that does not start with '-'; --log=<path> is also accepted for such
+paths). An invalid/missing --log value or an unwritable --log file exits with
+code 2 before any checks run; --help wins over malformed options.
+
+Exit codes: 0 = every check passed; 1 = at least one check failed; 2 = usage
+error, unwritable --log, or refused because a SmoothScroll runtime is running;
+3 = no failures but at least one check was skipped (e.g. DWM throttled, input
+blocked by UIPI), so the run was not fully evaluated.
 ";
 
 struct ProbeArgs {
@@ -2148,10 +2498,13 @@ struct ProbeArgs {
 }
 
 /// Parse the probe CLI. `--log` requires a non-empty value that is not another
-/// `--option` (`--log=<path>` is also accepted); missing/empty values are
-/// usage errors so a following mode flag can never be swallowed as a path.
-/// Unknown arguments keep their historical warning-only behavior so wrappers
-/// can pass extra flags.
+/// option: any value starting with `-` (including single-dash options such as
+/// `-h` and `-`) is rejected as a missing value; `--log=<path>` is also
+/// accepted and is the way to pass a path that starts with `-`. Missing/empty
+/// values are usage errors so a following mode flag can never be swallowed as
+/// a path. Unknown arguments keep their historical warning-only behavior so
+/// wrappers can pass extra flags. (`main` checks for `--help`/`-h` before
+/// parsing so help always wins over a malformed option.)
 fn parse_probe_args(args: &[String]) -> Result<ProbeArgs, String> {
     let mut parsed = ProbeArgs {
         log_path: None,
@@ -2171,9 +2524,9 @@ fn parse_probe_args(args: &[String]) -> Result<ProbeArgs, String> {
                 if value.is_empty() {
                     return Err("option '--log' requires a non-empty value".to_owned());
                 }
-                if value.starts_with("--") {
+                if value.starts_with('-') {
                     return Err(format!(
-                        "option '--log' requires a value, got option '{value}' (use --log=<path> if the path starts with '--')"
+                        "option '--log' requires a value, got option '{value}' (use --log=<path> if the path starts with '-')"
                     ));
                 }
                 parsed.log_path = Some(std::path::PathBuf::from(value));
@@ -2208,6 +2561,12 @@ fn parse_probe_args(args: &[String]) -> Result<ProbeArgs, String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `--help` always wins, even next to malformed options: a user asking for
+    // help must not get a usage error (or have `-h` swallowed as a --log value).
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return;
+    }
     let parsed = match parse_probe_args(&args) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -2236,10 +2595,14 @@ fn main() {
     };
     let mut log = Logger { file };
     let code = run(&mut log, parsed.pacer_only);
-    log.line(format!(
-        "RESULT: {}",
-        if code == 0 { "PASS" } else { "FAIL" }
-    ));
+    // 0 = every check passed, 1 = failure, 3 = no failures but skipped checks
+    // (partial evaluation, not a pass); 2 is only returned by run()'s refusal.
+    let result = match code {
+        0 => "PASS",
+        3 => "PARTIAL (skipped checks; not a full pass)",
+        _ => "FAIL",
+    };
+    log.line(format!("RESULT: {result}"));
 
     // Give the OS a beat to release any just-posted messages/handles before exit.
     thread::sleep(Duration::from_millis(80));
@@ -2380,5 +2743,233 @@ mod tests {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(10_000);
         thread::sleep(Duration::from_millis(ms));
+    }
+
+    #[test]
+    fn parse_probe_args_is_strict_about_log_values_and_help() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // `--log` missing / empty / option-like values — including the
+        // single-dash `-h` and `-` — are usage errors, never a filename and
+        // never a swallowed mode flag.
+        for bad in [
+            vec!["--log"],
+            vec!["--log", ""],
+            vec!["--log", "--pacer-only"],
+            vec!["--log", "--help"],
+            vec!["--log", "-h"],
+            vec!["--log", "-"],
+            vec!["--log="],
+        ] {
+            assert!(
+                parse_probe_args(&args(&bad)).is_err(),
+                "{bad:?} must be rejected as a usage error"
+            );
+        }
+        // `--log=<path>` is the explicit form and keeps a leading `-`.
+        let parsed =
+            parse_probe_args(&args(&["--log=-weird.log", "--pacer-only"])).expect("--log= form");
+        assert_eq!(
+            parsed.log_path,
+            Some(std::path::PathBuf::from("-weird.log"))
+        );
+        assert!(parsed.pacer_only);
+        // Plain path, flags and unknown arguments (warning-only).
+        let parsed = parse_probe_args(&args(&["--log", "probe.log"])).expect("plain path");
+        assert_eq!(parsed.log_path, Some(std::path::PathBuf::from("probe.log")));
+        assert!(!parsed.pacer_only && !parsed.show_help);
+        let parsed =
+            parse_probe_args(&args(&["--pacer-only", "--bogus", "--help"])).expect("flags");
+        assert!(parsed.pacer_only && parsed.show_help);
+    }
+
+    #[test]
+    fn pacer_cadence_gate_tracks_the_p2_1_bias() {
+        let gate = |ratio: f64| (PACER_RATIO_MIN..=PACER_RATIO_MAX).contains(&ratio);
+        // |ratio-1| <= 0.03 exactly.
+        assert!(gate(0.97) && gate(1.0) && gate(1.03));
+        assert!(!gate(0.969) && !gate(0.96) && !gate(1.031));
+        // The old gate accepted 29 ticks in 500 ms at 60 Hz (58.0 Hz, ratio
+        // 0.97) and even 40 Hz; a 2 s sample at 59.5 Hz (119/2 s = 0.992) is
+        // inside the new gate, 58 Hz over 2 s (116 ticks = 0.967) is not.
+        let (old_ratio, _) = pacer_ratio(29, 0.501, 60);
+        assert!(
+            old_ratio < PACER_RATIO_MIN,
+            "old 29/501 ms sample ratio {old_ratio} must fail the tightened gate"
+        );
+        let (boundary_ratio, expected) = pacer_ratio(116, 2.0, 60);
+        assert!(!gate(boundary_ratio) && expected == 120);
+        let (new_ratio, expected) = pacer_ratio(119, 2.0, 60);
+        assert!(gate(new_ratio) && expected == 120);
+        // 160 Hz over 2 s: 320 ticks accepted; 300 ticks (150 Hz) rejected.
+        assert!(gate(pacer_ratio(320, 2.0, 160).0));
+        assert!(!gate(pacer_ratio(300, 2.0, 160).0));
+    }
+
+    #[test]
+    fn hotkey_in_use_error_requires_the_already_registered_failure() {
+        assert!(is_hotkey_in_use_error(
+            "failed to register hotkey 'X': 热键已注册。 (0x80070581)"
+        ));
+        assert!(is_hotkey_in_use_error(
+            "failed to register hotkey 'X': hotkey already registered"
+        ));
+        assert!(!is_hotkey_in_use_error(
+            "failed to register hotkey 'X': 参数错误。 (0x80070057)"
+        ));
+        assert!(!is_hotkey_in_use_error(
+            "invalid hotkey accelerator 'NotAKey'"
+        ));
+    }
+
+    #[test]
+    fn click_delay_and_slow_double_click_formulas_match_tray_policy() {
+        // Mirrors tray::left_click_delay_for (PS-3): DCT <= 5000 must stay below
+        // the single-click timer; the old 2000 ms clamp broke this for DCT>1985.
+        assert_eq!(expected_click_delay_ms(500), 515);
+        assert_eq!(expected_click_delay_ms(900), 915);
+        assert_eq!(expected_click_delay_ms(2500), 2515);
+        assert_eq!(expected_click_delay_ms(5000), 5015);
+        assert_eq!(expected_click_delay_ms(6500), 6015);
+        assert_eq!(expected_click_delay_ms(0), 515);
+        assert_eq!(expected_click_delay_ms(100), 215);
+        for dct in [500u32, 900, 1985, 2000, 2165, 2500, 3000, 5000] {
+            let click_delay = expected_click_delay_ms(dct);
+            let second = slow_double_click_delay_ms(dct);
+            assert!(
+                click_delay > dct,
+                "dct={dct}: click delay {click_delay} must exceed the system DCT"
+            );
+            assert!(
+                second < click_delay,
+                "dct={dct}: second click at {second} would not precede the timer at {click_delay}"
+            );
+            assert!(
+                click_delay - second >= 250,
+                "dct={dct}: second click at {second} needs >=250 ms margin before the timer at {click_delay}"
+            );
+            assert!(
+                second <= dct,
+                "dct={dct}: second click at {second} must stay inside the double-click window"
+            );
+            // The second click is after the old hardcoded 250 ms window.
+            assert!(
+                second >= 250,
+                "dct={dct}: second click at {second} must be >250 ms"
+            );
+        }
+        // Small DCTs cannot host a >250 ms second click before the timer; only
+        // the ordering invariants matter there.
+        for dct in [320u32, 350] {
+            let click_delay = expected_click_delay_ms(dct);
+            let second = slow_double_click_delay_ms(dct);
+            assert!(click_delay > dct && second < click_delay && click_delay - second >= 250);
+            assert!(second <= dct);
+        }
+    }
+
+    #[test]
+    fn exit_code_distinguishes_pass_partial_and_fail() {
+        let mut checks = Checks::new();
+        assert_eq!(outcome(&checks), 0, "no failures and no skips -> 0");
+        checks.passed = 56;
+        assert_eq!(outcome(&checks), 0);
+        checks.skipped = 1;
+        assert_eq!(outcome(&checks), 3, "a skipped check is not a full pass");
+        checks.failed = 1;
+        assert_eq!(outcome(&checks), 1, "a failure wins over skips");
+    }
+
+    #[test]
+    fn hotkey_delivery_check_skips_blocked_sendinput_and_fails_structurally() {
+        let mut log = Logger { file: None };
+        let blocked = InjectionReport {
+            inserted: 0,
+            expected: 8,
+        };
+        // Registration half failed -> honest FAIL, even when input was blocked.
+        let mut checks = Checks::new();
+        hotkey_delivery_check(
+            &mut log,
+            &mut checks,
+            "structural fail",
+            false,
+            "reg failed",
+            &blocked,
+            false,
+        );
+        assert_eq!((checks.passed, checks.failed, checks.skipped), (0, 1, 0));
+        // Registration ok but SendInput blocked (UIPI / elevated foreground) ->
+        // SKIP with the injected count, never a fake hotkey FAIL (PS-2).
+        let mut checks = Checks::new();
+        hotkey_delivery_check(
+            &mut log,
+            &mut checks,
+            "blocked injection",
+            true,
+            "reg ok",
+            &blocked,
+            false,
+        );
+        assert_eq!((checks.passed, checks.failed, checks.skipped), (0, 0, 1));
+        // Partially inserted chord is also "blocked", not a hotkey failure.
+        let partial = InjectionReport {
+            inserted: 3,
+            expected: 8,
+        };
+        let mut checks = Checks::new();
+        hotkey_delivery_check(
+            &mut log,
+            &mut checks,
+            "partial injection",
+            true,
+            "reg ok",
+            &partial,
+            false,
+        );
+        assert_eq!((checks.passed, checks.failed, checks.skipped), (0, 0, 1));
+        // All events inserted -> the real delivery assertion decides.
+        let complete = InjectionReport {
+            inserted: 8,
+            expected: 8,
+        };
+        let mut checks = Checks::new();
+        hotkey_delivery_check(
+            &mut log,
+            &mut checks,
+            "delivered",
+            true,
+            "reg ok",
+            &complete,
+            true,
+        );
+        assert_eq!((checks.passed, checks.failed, checks.skipped), (1, 0, 0));
+        let mut checks = Checks::new();
+        hotkey_delivery_check(
+            &mut log,
+            &mut checks,
+            "missed",
+            true,
+            "reg ok",
+            &complete,
+            false,
+        );
+        assert_eq!((checks.passed, checks.failed, checks.skipped), (0, 1, 0));
+        // An unknown/empty accelerator report (0/0) is not "complete" -> skip.
+        let empty = InjectionReport {
+            inserted: 0,
+            expected: 0,
+        };
+        assert!(!empty.complete());
+        let mut checks = Checks::new();
+        hotkey_delivery_check(
+            &mut log,
+            &mut checks,
+            "empty accel",
+            true,
+            "reg ok",
+            &empty,
+            false,
+        );
+        assert_eq!((checks.passed, checks.failed, checks.skipped), (0, 0, 1));
     }
 }

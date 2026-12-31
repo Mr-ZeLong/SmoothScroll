@@ -88,6 +88,31 @@ impl Runtime {
                     r.hotkey_error = effective.then(|| HOTKEY_SERVICE_UNAVAILABLE_ERROR.to_owned());
                 });
             }
+            HotkeyAttemptOutcome::InvalidAccelerator => {
+                // Deterministic failure: the accelerator is rejected by
+                // `parse_hotkey` (e.g. bare F12/Shift+F12, which Windows reserves
+                // for the debugger, or Ctrl+Alt+Del) or otherwise cannot be
+                // parsed. Retrying the same setting can never succeed, so do not
+                // schedule a backoff retry or re-attempt on every unrelated
+                // settings reload: record the desired tuple as attempted (the
+                // early-return branch skips it until the setting changes), clear
+                // retry state, and surface the error (hotkey_ok=false).
+                // The platform parses before touching the current registration,
+                // so a previously registered hotkey stays active ("keep old
+                // registration" semantics); the status reports the requested
+                // accelerator as failed.
+                let err = result.err().unwrap_or_default();
+                self.hotkey_applied = Some(desired);
+                self.hotkey_failures = 0;
+                self.hotkey_retry_at = None;
+                self.paths.log(&format!(
+                    "hotkey accelerator rejected (deterministic; not retrying): {err}"
+                ));
+                self.shared.set_runtime(|r| {
+                    r.hotkey_ok = false;
+                    r.hotkey_error = Some(err);
+                });
+            }
             HotkeyAttemptOutcome::RetryWithBackoff => {
                 // Do NOT record the failed desired tuple as applied: that made
                 // unrelated settings reloads skip `apply_hotkey` forever after
@@ -155,17 +180,14 @@ impl Runtime {
     /// Reload settings when the UI child (or a manual edit) rewrites
     /// `settings.json`: routing, hotkey, tooltip and pacer follow immediately.
     pub(super) fn poll_settings_reload(&mut self) {
-        // Content signature, not mtime: FAT/exFAT (2 s / 10 ms), SMB shares and
-        // same-tick rewrites can keep the mtime unchanged while the contents
-        // changed (e.g. an `enabled` toggle or a same-width numeric edit).
-        let Some(sig) = config::file_signature(&self.paths.settings) else {
-            // File missing. Normally keep current state and retry on the next
-            // poll (another process may be replacing it). R24a: if we are
-            // write-locked and the user deleted settings.json to recover, two
-            // consecutive missing polls confirm the deletion: clear the write
-            // lock (keeping the in-memory settings, which for a corrupt lock
-            // are already defaults + in-memory toggles) so edits/toggles can
-            // recreate the file. A single transient gap never unlocks.
+        // Missing file. Normally keep current state and retry on the next poll
+        // (another process may be replacing it). R24a: if we are write-locked
+        // and the user deleted settings.json to recover, two consecutive
+        // missing polls confirm the deletion: clear the write lock (keeping the
+        // in-memory settings, which for a corrupt lock are already defaults +
+        // in-memory toggles) so edits/toggles can recreate the file. A single
+        // transient gap never unlocks.
+        if !self.paths.settings.is_file() {
             if self.shared.lock().write_lock.is_some() {
                 if config::missing_write_locked_confirmed(&self.paths.settings) {
                     let cleared = {
@@ -183,19 +205,36 @@ impl Runtime {
                 config::reset_missing_write_locked_confirmation(&self.paths.settings);
             }
             return;
-        };
+        }
         // The file is back: any earlier missing observation no longer counts
         // toward a deletion confirmation.
         config::reset_missing_write_locked_confirmation(&self.paths.settings);
+        // Fast content-signature check first (not mtime: FAT/exFAT 2 s / 10 ms,
+        // SMB shares and same-tick rewrites can keep the mtime unchanged while
+        // the contents changed). Unchanged polls only hash the file; the JSON
+        // is parsed only when the signature changed.
+        let Some(sig) = config::file_signature(&self.paths.settings) else {
+            return;
+        };
         if Some(sig) == self.settings_sig {
             return;
         }
-        // Skip transient read errors without advancing `settings_mtime` so the
-        // next poll retries; a real parse error still yields the corrupt lock.
+        // Load the changed file. `load_settings_for_poll` returns None for
+        // transient read errors and for an unconfirmed first parse/non-UTF8
+        // failure (the next poll retries without advancing `settings_sig`); a
+        // confirmed corrupt file carries the write lock and the signature of
+        // its bytes.
         let Some(loaded) = config::load_settings_for_poll(&self.paths.settings, &self.paths) else {
             return;
         };
-        self.settings_sig = Some(sig);
+        // Prefer the signature of the exact text the load read (same-source,
+        // audit R-4): if a writer replaced the file between the hash above and
+        // the load, the in-memory settings correspond to `loaded.signature`,
+        // not to `sig`; caching `sig` would only cause one harmless extra
+        // reload on the next poll, whereas a newer signature must never be
+        // paired with older settings. `sig` is the fallback if the load
+        // reports none.
+        self.settings_sig = loaded.signature.or(Some(sig));
         let mut settings = loaded.settings;
         let write_lock = loaded.write_lock;
         let locked = write_lock.is_some();
@@ -397,6 +436,12 @@ const HOTKEY_SERVICE_UNAVAILABLE_ERROR: &str = "hotkey service unavailable";
 pub(super) enum HotkeyAttemptOutcome {
     /// Registration/unregistration succeeded.
     Applied,
+    /// The accelerator itself is invalid/reserved (deterministic: retrying the
+    /// same value cannot succeed; e.g. bare F12/Shift+F12 rejected by
+    /// `parse_hotkey`, or the Windows-reserved Ctrl+Alt+Del). The platform
+    /// parses before touching the current registration, so an existing
+    /// registration is kept; no retry is scheduled.
+    InvalidAccelerator,
     /// Transient registration failure (e.g. the chord is held by another app):
     /// retry with 5..60 s backoff on reload / health ticks.
     RetryWithBackoff,
@@ -406,8 +451,11 @@ pub(super) enum HotkeyAttemptOutcome {
 }
 
 /// Classify a hotkey attempt. Pure so the terminal-vs-retry policy is
-/// testable: only an unavailable service (or platform's "not available" error
-/// text) is terminal; "taken"/invalid/timeout failures stay retryable because
+/// testable: an unavailable service (or platform's "not available" error text)
+/// is terminal, and an invalid/reserved accelerator (platform's "invalid hotkey
+/// accelerator ..." text, e.g. bare F12/Shift+F12 after `parse_hotkey` rejects
+/// them) is a deterministic failure that is not retried. Only transient
+/// failures ("taken"/timeout/other registration errors) stay retryable because
 /// the competing registration may disappear later.
 pub(super) fn hotkey_attempt_outcome(
     service_available: bool,
@@ -420,6 +468,9 @@ pub(super) fn hotkey_attempt_outcome(
         Ok(()) => HotkeyAttemptOutcome::Applied,
         Err(err) if err.contains("hotkey service is not available") => {
             HotkeyAttemptOutcome::ServiceUnavailable
+        }
+        Err(err) if err.contains("invalid hotkey accelerator") || err.contains("expected e.g.") => {
+            HotkeyAttemptOutcome::InvalidAccelerator
         }
         Err(_) => HotkeyAttemptOutcome::RetryWithBackoff,
     }

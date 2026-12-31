@@ -723,17 +723,64 @@ fn hotkey_roundtrip() {
 #[test]
 fn hotkey_requires_modifier_except_function_keys() {
     // Bare keys would swallow that key system-wide, so reject them; bare
-    // function keys remain allowed (matching the UI recorder).
+    // function keys remain allowed (matching the UI recorder), except F12:
+    // Windows reserves bare F12 and Shift+F12, so those need Ctrl/Alt/Win.
     assert!(parse_hotkey("S").is_none());
     assert!(parse_hotkey("1").is_none());
     assert!(parse_hotkey("Space").is_none());
     assert!(parse_hotkey("Tab").is_none());
-    assert!(parse_hotkey("F12").is_some());
-    assert_eq!(parse_hotkey("F12").unwrap().to_accelerator(), "F12");
+    assert!(parse_hotkey("F11").is_some());
+    assert_eq!(parse_hotkey("F11").unwrap().to_accelerator(), "F11");
+    assert!(parse_hotkey("F24").is_some());
     assert!(parse_hotkey("Ctrl+S").is_some());
     assert!(parse_hotkey("Shift+Space").is_some());
     assert!(parse_hotkey("Win+F12").is_some());
     assert!(parse_hotkey("Ctrl+Alt").is_none());
+}
+
+#[test]
+fn hotkey_parser_rejects_reserved_f12_without_strong_modifier() {
+    // Windows reserves bare F12 (debugger) and Shift+F12; `RegisterHotKey`
+    // cannot register them, so the parser must reject them without Ctrl, Alt
+    // or Win while keeping the other function keys and the F12 chords valid.
+    for bad in [
+        "F12",
+        "f12",
+        "  F12  ",
+        "Shift+F12",
+        "shift+f12",
+        "Shift + F12",
+    ] {
+        assert!(
+            parse_hotkey(bad).is_none(),
+            "should reject reserved {bad:?}"
+        );
+    }
+    for (input, canonical) in [
+        ("F1", "F1"),
+        ("F11", "F11"),
+        ("F13", "F13"),
+        ("F24", "F24"),
+        ("Ctrl+F12", "Ctrl+F12"),
+        ("Alt+F12", "Alt+F12"),
+        ("Win+F12", "Win+F12"),
+        ("Ctrl+Shift+F12", "Ctrl+Shift+F12"),
+        ("Ctrl+Alt+Win+Shift+F12", "Ctrl+Alt+Shift+Win+F12"),
+    ] {
+        let parsed = parse_hotkey(input).unwrap_or_else(|| panic!("should accept {input:?}"));
+        assert_eq!(parsed.to_accelerator(), canonical, "input {input:?}");
+    }
+    // Persisted reserved values are repaired to the default accelerator so
+    // the platform never receives an unregistrable chord.
+    for bad in ["F12", "Shift+F12"] {
+        let mut s = AppSettings::default();
+        s.hotkey_accelerator = bad.to_owned();
+        s.sanitize();
+        assert_eq!(
+            s.hotkey_accelerator, DEFAULT_HOTKEY_ACCELERATOR,
+            "input {bad:?}"
+        );
+    }
 }
 
 /// Reference implementation of the old list matching: canonicalise both the
@@ -1334,7 +1381,9 @@ fn hotkey_sanitize_canonicalises_and_repairs_invalid_values() {
         ("super+shift+delete", "Shift+Win+Delete"),
         ("alt+ctrl+pgup", "Ctrl+Alt+PageUp"),
         ("Ctrl+Alt+Space", "Ctrl+Alt+Space"),
-        ("F12", "F12"),
+        ("F11", "F11"),
+        ("Ctrl+F12", "Ctrl+F12"),
+        ("Win+F12", "Win+F12"),
         ("Ctrl+S", "Ctrl+S"),
     ] {
         let mut s = AppSettings::default();
@@ -1355,6 +1404,10 @@ fn hotkey_sanitize_canonicalises_and_repairs_invalid_values() {
     for bad in [
         "Ctrl+Alt+Del",
         "Ctrl+Alt+Delete",
+        "F12",
+        "f12",
+        "Shift+F12",
+        "  shift + f12  ",
         "Ctrl+",
         "Ctrl+Alt+S+",
         "Ctrl++S",
@@ -1410,6 +1463,11 @@ fn hotkey_parser_rejects_malformed_and_reserved_chords() {
         "Ctrl+Alt+Del",
         "Ctrl+Alt+Delete",
         "ctrl+alt+del",
+        "F12",
+        "f12",
+        "Shift+F12",
+        "shift+f12",
+        "Shift + F12",
         "Ctrl+F0",
         "Ctrl+F01",
         "Ctrl+F25",
@@ -1425,6 +1483,29 @@ fn hotkey_parser_rejects_malformed_and_reserved_chords() {
     assert!(parse_hotkey("Ctrl+Alt+Shift+Del").is_some());
     assert!(parse_hotkey("Ctrl+Shift+Del").is_some());
     assert!(parse_hotkey("Win+Ctrl+Alt+Del").is_some());
+
+    // F12 is Windows-reserved unless Ctrl, Alt or Win is held: bare F12 and
+    // Shift+F12 are rejected; the modifier chords and the other function keys
+    // remain valid (F1-F11, F13-F24).
+    for bad_f12 in ["F12", "f12", "Shift+F12", "shift + f12", "  F12  "] {
+        assert!(
+            parse_hotkey(bad_f12).is_none(),
+            "should reject reserved {bad_f12:?}"
+        );
+    }
+    for (input, canonical) in [
+        ("Ctrl+F12", "Ctrl+F12"),
+        ("Alt+F12", "Alt+F12"),
+        ("Win+F12", "Win+F12"),
+        ("Shift+Ctrl+F12", "Ctrl+Shift+F12"),
+        ("Ctrl+Alt+Win+Shift+F12", "Ctrl+Alt+Shift+Win+F12"),
+        ("F11", "F11"),
+        ("F13", "F13"),
+        ("F24", "F24"),
+    ] {
+        let parsed = parse_hotkey(input).unwrap_or_else(|| panic!("should accept {input:?}"));
+        assert_eq!(parsed.to_accelerator(), canonical, "input {input:?}");
+    }
 
     // Valid edges: spaces around '+', case-insensitivity, modifier aliases,
     // canonical key names and canonical modifier order.

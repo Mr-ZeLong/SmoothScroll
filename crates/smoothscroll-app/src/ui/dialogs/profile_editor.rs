@@ -412,8 +412,9 @@ impl SmoothApp {
             // Saving an unchanged profile is a valid no-op, not a failure. The
             // toast is deferred until the debounced save commits, so a save that
             // is write-locked or later fails never claims success (P2-11).
-            let msg = self.tf("profiles.saved", &[("name", name.as_str())]);
-            self.toast_after_save(msg);
+            // Keyed so a write-locked edit released after a language switch
+            // renders "saved" in the language active at commit time (UI-11).
+            self.toast_after_save_tf("profiles.saved", &[("name", name.as_str())]);
         } else {
             self.profile_editor = Some(st);
         }

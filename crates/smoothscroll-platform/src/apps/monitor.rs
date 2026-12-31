@@ -1,6 +1,7 @@
 //! Monitor enumeration and per-monitor cached metadata (device name, friendly
 //! name, geometry, refresh rate, DPI).
 
+use super::{bump_display_cache_generation, display_cache_generation, fill_generation_current};
 use crate::util::{from_wide, init_dpi_awareness, lock, wide};
 use crate::MonitorInfo;
 use std::{collections::HashMap, mem::size_of, sync::Mutex};
@@ -33,9 +34,26 @@ static PRIMARY_REFRESH_CACHE: Mutex<Option<(u64, u32)>> = Mutex::new(None);
 ///
 /// Call on `WM_DISPLAYCHANGE` / session unlock / system resume (before
 /// restarting the pacer) and anywhere a stale 3 s cache entry would be wrong.
+/// Also drops the hook-path target caches ([`super::window_process`]), which
+/// embed monitor identity/height, so the next wheel event re-resolves against
+/// the new topology instead of serving an 800 ms stale target, and advances the
+/// shared display-cache generation.
+///
+/// The caches are cleared and the generation advanced while **all** cache locks
+/// are held: a reader always observes either `(pre-change entry, old
+/// generation)` or `(empty cache, new generation)`, and an in-flight fill that
+/// captured the old generation is rejected when it tries to publish (so it can
+/// neither resurrect stale data nor overwrite a fresher entry).
 pub fn invalidate_monitor_cache() {
-    *lock(&MONITOR_CACHE) = None;
-    *lock(&PRIMARY_REFRESH_CACHE) = None;
+    // Lock order (also used by no reader in reverse): monitor -> primary ->
+    // target -> uwp. No code path takes a later lock and then an earlier one.
+    let mut monitor = lock(&MONITOR_CACHE);
+    let mut primary = lock(&PRIMARY_REFRESH_CACHE);
+    let mut target = super::window_process::lock_target_caches();
+    *monitor = None;
+    *primary = None;
+    bump_display_cache_generation();
+    target.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -174,37 +192,111 @@ fn monitor_info_from_hm(hmon: HMONITOR, index: usize, full: bool) -> Option<Moni
     })
 }
 
+/// Publish `m` into the monitor cache for `key`.
+///
+/// Returns `true` when the entry was published and `false` when an
+/// invalidation raced the fill (`fill_generation != current_generation`): in
+/// that case the cache is left untouched — no pre-change entry is restored and
+/// no fresher (possibly full-resolution) entry is overwritten — and the caller
+/// retries against the new topology (or returns the value uncached).
+///
+/// A core-only fill (`full == false`) never downgrades a fresh
+/// full-resolution entry for the same monitor: the hook path and a full caller
+/// can resolve the same monitor concurrently, and the upgraded entry (friendly
+/// name, refresh rate, DPI) must survive the hook fill. Only a full fill may
+/// replace a core entry.
+///
+/// `now` is the time the fill started; a map older than [`MONITOR_CACHE_TTL_MS`]
+/// is replaced first so stale keys cannot survive across TTL expiry.
+fn publish_monitor_entry(
+    cache: &mut Option<(u64, HashMap<isize, (MonitorInfo, bool)>)>,
+    key: isize,
+    m: &MonitorInfo,
+    full: bool,
+    now: u64,
+    fill_generation: u64,
+    current_generation: u64,
+) -> bool {
+    if !fill_generation_current(fill_generation, current_generation) {
+        return false;
+    }
+    let stale = match cache.as_ref() {
+        Some((at, _)) => now.saturating_sub(*at) >= MONITOR_CACHE_TTL_MS,
+        None => true,
+    };
+    if stale {
+        *cache = Some((now, HashMap::new()));
+    }
+    if let Some((_, map)) = cache.as_mut() {
+        let keep_full = !full && map.get(&key).is_some_and(|(_, entry_full)| *entry_full);
+        if !keep_full {
+            map.insert(key, (m.clone(), full));
+        }
+    }
+    true
+}
+
 pub(super) fn monitor_for_hm(hmon: HMONITOR, full: bool) -> Option<MonitorInfo> {
     if hmon.0.is_null() {
         return None;
     }
     let key = hmon.0 as isize;
     let now = crate::monotonic_ms();
-    {
+    // Read a cache hit together with the generation, both under the cache
+    // lock the invalidator takes (so a pre-change entry can never be paired
+    // with the post-invalidation generation). `hit_generation` is `None` when
+    // there was no hit; otherwise the generation observed with the entry.
+    let hit: Option<(MonitorInfo, u64)> = {
         let guard = lock(&MONITOR_CACHE);
-        if let Some((at, map)) = guard.as_ref() {
-            if now.saturating_sub(*at) < MONITOR_CACHE_TTL_MS {
-                if let Some((m, entry_full)) = map.get(&key) {
+        let generation = display_cache_generation();
+        guard
+            .as_ref()
+            .filter(|(at, _)| now.saturating_sub(*at) < MONITOR_CACHE_TTL_MS)
+            .and_then(|(_, map)| {
+                map.get(&key).and_then(|(m, entry_full)| {
                     if !full || *entry_full {
-                        return Some(m.clone());
+                        Some((m.clone(), generation))
+                    } else {
+                        None
                     }
-                }
-            }
+                })
+            })
+    };
+    if let Some((m, hit_generation)) = hit {
+        if fill_generation_current(hit_generation, display_cache_generation()) {
+            return Some(m);
         }
     }
-    let m = monitor_info_from_hm(hmon, 0, full)?;
-    let mut guard = lock(&MONITOR_CACHE);
-    let stale = match guard.as_ref() {
-        Some((at, _)) => now.saturating_sub(*at) >= MONITOR_CACHE_TTL_MS,
-        None => true,
-    };
-    if stale {
-        *guard = Some((now, HashMap::new()));
+    // Compute outside the lock, but remember the generation the display state
+    // was read under. If an invalidation (display change / unlock / resume)
+    // lands while we are reading, the computed value may be pre-change: it is
+    // never published; retry once against the new topology instead.
+    let mut last = None;
+    for attempt in 0..2 {
+        let fill_generation = display_cache_generation();
+        let now = if attempt == 0 {
+            now
+        } else {
+            crate::monotonic_ms()
+        };
+        let m = monitor_info_from_hm(hmon, 0, full)?;
+        let mut guard = lock(&MONITOR_CACHE);
+        if publish_monitor_entry(
+            &mut guard,
+            key,
+            &m,
+            full,
+            now,
+            fill_generation,
+            display_cache_generation(),
+        ) {
+            return Some(m);
+        }
+        last = Some(m);
     }
-    if let Some((_, map)) = guard.as_mut() {
-        map.insert(key, (m.clone(), full));
-    }
-    Some(m)
+    // The topology kept changing under us (or `hmon` went stale): hand back
+    // the last value without caching it so the next call re-resolves.
+    last
 }
 
 pub(super) fn monitor_for_point(x: i32, y: i32, full: bool) -> Option<MonitorInfo> {
@@ -354,17 +446,33 @@ fn query_primary_refresh_hz() -> u32 {
 /// mode immediately.
 pub fn primary_refresh_hz() -> u32 {
     let now = crate::monotonic_ms();
-    {
+    let hit = {
         let guard = lock(&PRIMARY_REFRESH_CACHE);
-        if let Some((at, hz)) = *guard {
-            if now.saturating_sub(at) < MONITOR_CACHE_TTL_MS && hz > 1 {
-                return hz;
+        let generation = display_cache_generation();
+        match guard.as_ref() {
+            Some((at, hz)) if now.saturating_sub(*at) < MONITOR_CACHE_TTL_MS && *hz > 1 => {
+                Some((*hz, generation))
             }
+            _ => None,
+        }
+    };
+    if let Some((hz, hit_generation)) = hit {
+        if fill_generation_current(hit_generation, display_cache_generation()) {
+            return hz;
         }
     }
-    let hz = query_primary_refresh_hz();
-    *lock(&PRIMARY_REFRESH_CACHE) = Some((now, hz));
-    hz
+    let mut last = 0;
+    for _ in 0..2 {
+        let fill_generation = display_cache_generation();
+        let hz = query_primary_refresh_hz();
+        let mut guard = lock(&PRIMARY_REFRESH_CACHE);
+        if fill_generation_current(fill_generation, display_cache_generation()) {
+            *guard = Some((crate::monotonic_ms(), hz));
+            return hz;
+        }
+        last = hz;
+    }
+    last
 }
 
 #[cfg(test)]
@@ -373,6 +481,7 @@ mod tests {
 
     #[test]
     fn primary_refresh_hz_is_sane_cached_and_invalidatable() {
+        let _serial = super::super::cache_test_lock();
         invalidate_monitor_cache();
         let first = primary_refresh_hz();
         assert!(
@@ -394,5 +503,103 @@ mod tests {
         let m = monitor_for_point(0, 0, true).expect("primary/nearest monitor must resolve");
         assert!(m.width_px >= 0 && m.height_px >= 0);
         assert!(m.refresh_hz > 1);
+    }
+
+    fn monitor_fixture(name: &str, hz: u32, height_px: i32) -> MonitorInfo {
+        MonitorInfo {
+            device_name: r"\\.\DISPLAY1".to_owned(),
+            friendly_name: name.to_owned(),
+            x: 0,
+            y: 0,
+            width_px: 1920,
+            height_px,
+            work_x: 0,
+            work_y: 0,
+            work_width_px: 1920,
+            work_height_px: height_px - 40,
+            is_primary: true,
+            refresh_hz: hz,
+            dpi: 96,
+        }
+    }
+
+    /// PS-8: a monitor fill computed while the display state was changing must
+    /// never be published. `publish_monitor_entry` rejects a fill whose
+    /// generation was superseded (leaving the cache untouched, so it neither
+    /// restores pre-change data nor overwrites a fresher full entry), resets
+    /// the map on TTL expiry, and keeps the core/full flag for matching
+    /// generations.
+    #[test]
+    fn monitor_cache_fill_is_dropped_when_invalidation_races_it() {
+        let _serial = super::super::cache_test_lock();
+        let core = monitor_fixture("Display 1", 0, 1080);
+        let full = monitor_fixture("Generic PnP Monitor", 160, 2160);
+        let mut cache: Option<(u64, HashMap<isize, (MonitorInfo, bool)>)> = None;
+
+        // Fill started at generation 5, but generation is now 6 (invalidation
+        // landed while the old topology was being read): not published.
+        assert!(!publish_monitor_entry(
+            &mut cache, 0x10, &full, true, 1_000, 5, 6
+        ));
+        assert!(cache.is_none(), "rejected fill must not install a cache");
+
+        // A fresh full entry installed at generation 6.
+        assert!(publish_monitor_entry(
+            &mut cache, 0x20, &full, true, 2_000, 6, 6
+        ));
+        // A stale core fill (captured at generation 5) must neither overwrite
+        // nor downgrade the fresh full entry for the same key.
+        assert!(!publish_monitor_entry(
+            &mut cache, 0x20, &core, false, 2_100, 5, 6
+        ));
+        {
+            let (at, map) = cache.as_ref().unwrap();
+            assert_eq!(*at, 2_000);
+            assert_eq!(map.len(), 1);
+            let (entry, entry_full) = map.get(&0x20).unwrap();
+            assert_eq!(entry.friendly_name, "Generic PnP Monitor");
+            assert_eq!(entry.height_px, 2160);
+            assert!(*entry_full, "fresh full entry must keep its full flag");
+        }
+
+        // Even with a *matching* generation a core-only fill must not downgrade
+        // the fresh full entry for the same monitor (the hook path and a full
+        // caller can resolve the same monitor concurrently).
+        assert!(publish_monitor_entry(
+            &mut cache, 0x20, &core, false, 2_200, 6, 6
+        ));
+        {
+            let (at, map) = cache.as_ref().unwrap();
+            assert_eq!(*at, 2_000);
+            let (entry, entry_full) = map.get(&0x20).unwrap();
+            assert_eq!(entry.friendly_name, "Generic PnP Monitor");
+            assert_eq!(entry.height_px, 2160);
+            assert!(
+                *entry_full,
+                "a core fill must not downgrade a full-resolution entry"
+            );
+        }
+
+        // Matching generation publishes a core entry and keeps the flag.
+        assert!(publish_monitor_entry(
+            &mut cache, 0x10, &core, false, 2_500, 6, 6
+        ));
+        {
+            let (_, map) = cache.as_ref().unwrap();
+            assert_eq!(map.len(), 2);
+            assert!(!map.get(&0x10).unwrap().1);
+            assert_eq!(map.get(&0x10).unwrap().0.height_px, 1080);
+            assert!(map.get(&0x20).unwrap().1);
+        }
+
+        // TTL expiry replaces the whole map before inserting the fresh entry,
+        // so keys from the previous topology cannot survive.
+        assert!(publish_monitor_entry(
+            &mut cache, 0x30, &core, false, 6_000, 6, 6
+        ));
+        let (at, map) = cache.as_ref().unwrap();
+        assert_eq!(*at, 6_000);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key(&0x30));
     }
 }

@@ -169,7 +169,10 @@ pub fn record_click_toggles(clicked: bool, recording_ended_this_frame: bool) -> 
 /// Build a canonical accelerator string from a captured key name and the
 /// physical modifier state, in the same modifier order the core parser emits
 /// (`Ctrl+Alt+Shift+Win+Key`). A bare non-function key is rejected so the UI
-/// can show the modifier hint; function keys (F1–F24) work on their own.
+/// can show the modifier hint. Function keys work on their own, except `F12`:
+/// `F12` and `Shift+F12` are reserved system/Steam overlay shortcuts (Steam's
+/// screenshot key and overlay key), so F12 requires Ctrl, Alt or Win —
+/// matching the core `parse_hotkey` contract (audit F12).
 ///
 /// `win` is passed explicitly because egui-winit on Windows does not report
 /// the Super/Win key; the recorder reads it from
@@ -200,6 +203,11 @@ pub fn recorded_accelerator(
         .and_then(|n| n.parse::<u8>().ok())
         .is_some_and(|n| (1..=24).contains(&n));
     if !has_mod && !is_fn {
+        return Err(());
+    }
+    // F12 / Shift+F12 are reserved (Steam overlay); only a strong modifier
+    // makes F12 bindable. Ctrl+Shift+F12 etc. are fine because Ctrl is present.
+    if key_name == "F12" && !(ctrl || alt || win) {
         return Err(());
     }
     parts.push(key_name);
@@ -347,22 +355,63 @@ pub fn client_save_driver(
 }
 
 /// What the frame thread should do when a background save reports `Saved`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// A save job is built from `edited` (the shared-settings snapshot at the
+/// moment the job was queued), and the worker writes `saved` =
+/// merge(`base` → `edited`) onto the latest disk state under the settings lock.
+/// `saved` can therefore legitimately differ from `edited` in fields the *UI
+/// did not touch*: a concurrent runtime `enabled` toggle, a repaired/restored
+/// `settings.json` picked up while the UI was dirty, or any external edit the
+/// merge preserved.
+///
+/// The decision must compare `current` against the `edited` snapshot that was
+/// saved — not against `saved`. Comparing `current == saved` conflated "newer
+/// local edits arrived" with "the merge pulled in non-UI fields"; treating the
+/// stale in-memory snapshot as the newer edit made the follow-up save diff
+/// `saved → stale` and write the non-UI fields back to their old values
+/// (runtime toggle reverted / restored file overwritten; audit P1-A).
+#[derive(Clone, Debug, PartialEq)]
 pub enum SaveCommitPlan {
-    /// The shared settings still equal the saved snapshot: commit it, clear the
-    /// dirty flag, release queued success toasts and wake the runtime.
-    Commit,
-    /// Newer edits arrived while the save was in flight: the saved snapshot is
-    /// now the merge base, but the dirty flag/queued toasts must stay so the
-    /// newer edits are saved too (and their toasts only claim success then).
-    KeepDirtyForResave,
+    /// No local edit arrived while the save was in flight (`current == edited`),
+    /// or the local diff replayed onto `saved` is already exactly `saved`:
+    /// adopt the saved snapshot verbatim (keeping the merged non-UI fields),
+    /// clear dirty, release queued success toasts and wake the runtime.
+    Adopt { settings: AppSettings },
+    /// Newer local edits exist: replay only their diff (`edited → current`)
+    /// onto the saved snapshot. The result becomes the new in-memory state and
+    /// merge base; the dirty flag/queued toasts must stay so the replayed edits
+    /// are saved too (and their toasts only claim success then).
+    Replay { settings: AppSettings },
 }
 
-pub fn save_commit_plan(saved_matches_current: bool) -> SaveCommitPlan {
-    if saved_matches_current {
-        SaveCommitPlan::Commit
+/// Decide how a committed `Saved` outcome applies, given the snapshot that was
+/// saved (`edited`), the merged snapshot the worker wrote (`saved`) and the
+/// current in-memory settings (`current`).
+pub fn save_commit_plan(
+    edited: &AppSettings,
+    saved: &AppSettings,
+    current: &AppSettings,
+) -> SaveCommitPlan {
+    if current == edited {
+        // Nothing local changed since the snapshot: any difference between
+        // `saved` and `current` was merged from disk and must be kept.
+        return SaveCommitPlan::Adopt {
+            settings: saved.clone(),
+        };
+    }
+    // Newer local edits exist: replay only the fields that changed since the
+    // save snapshot onto `saved`, so non-UI fields the merge pulled in survive
+    // the follow-up save.
+    let replayed = crate::config::merge_settings_diff(edited, current, saved);
+    if replayed == *saved {
+        // The newer local edits already match the saved snapshot (e.g. an edit
+        // changed a field to the value the merge picked up anyway): no extra
+        // save is needed.
+        SaveCommitPlan::Adopt {
+            settings: saved.clone(),
+        }
     } else {
-        SaveCommitPlan::KeepDirtyForResave
+        SaveCommitPlan::Replay { settings: replayed }
     }
 }
 
@@ -465,6 +514,40 @@ pub fn plan_success_toast(direct_save: bool, dirty: bool, locked: bool) -> Succe
     SuccessToastPlan::ShowNow
 }
 
+/// One queued success toast, stored as a translation key + placeholder
+/// arguments and rendered against the live dictionary when it is released, so
+/// a language switch while the edit was pending (write-lock episode, retry
+/// backoff) does not release a toast in the old language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QueuedToast {
+    /// Already-rendered text. Only used by tests to exercise the generic
+    /// queue mechanics; production callers queue translation keys so a delayed
+    /// toast follows a language switch (see [`PendingSuccessToasts::push_key`]).
+    #[cfg(test)]
+    Text(String),
+    Key {
+        key: &'static str,
+        args: Vec<(String, String)>,
+    },
+}
+
+impl QueuedToast {
+    fn render(&self, i18n: &crate::i18n::I18n) -> String {
+        match self {
+            #[cfg(test)]
+            Self::Text(text) => text.clone(),
+            Self::Key { key, args } if args.is_empty() => i18n.t(key),
+            Self::Key { key, args } => {
+                let refs: Vec<(&str, &str)> = args
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .collect();
+                i18n.tf(key, &refs)
+            }
+        }
+    }
+}
+
 /// Queue of success toasts in the UI child. A persisted action queues its
 /// success message here; the message is released only when `flush_client_save`
 /// reports `Saved`. In preview mode (`--ui-only`, no persistence) messages are
@@ -472,38 +555,74 @@ pub fn plan_success_toast(direct_save: bool, dirty: bool, locked: bool) -> Succe
 ///
 /// Consecutive duplicates collapse (e.g. two generic "Saved" requests in one
 /// debounce window), and the queue is bounded so a long failing save cannot
-/// accumulate unbounded strings.
+/// accumulate unbounded entries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingSuccessToasts {
-    queue: Vec<String>,
+    queue: Vec<QueuedToast>,
 }
 
 impl PendingSuccessToasts {
     /// At most this many queued success messages; oldest is dropped first.
     pub const MAX: usize = 4;
 
-    /// Queue `message` in the UI child. Returns `true` when the caller should
-    /// show it immediately instead (preview mode); the message is only copied
-    /// when it is actually queued.
-    pub fn push(&mut self, direct_save: bool, message: &str) -> bool {
+    fn enqueue(&mut self, direct_save: bool, toast: QueuedToast) -> bool {
         if !direct_save {
             return true;
         }
-        if self.queue.last().map(String::as_str) != Some(message) {
+        if self.queue.last() != Some(&toast) {
             if self.queue.len() >= Self::MAX {
                 self.queue.remove(0);
             }
-            self.queue.push(message.to_owned());
+            self.queue.push(toast);
         }
         false
     }
 
+    /// Queue a static-key success toast; it is translated with the live
+    /// dictionary when the save commits (or shown immediately in previews).
+    pub fn push_key(&mut self, direct_save: bool, key: &'static str) -> bool {
+        self.enqueue(
+            direct_save,
+            QueuedToast::Key {
+                key,
+                args: Vec::new(),
+            },
+        )
+    }
+
+    /// Queue a `tf` success toast; the key and placeholder args are stored and
+    /// rendered when the save commits (so a language switch in between is
+    /// reflected in the released toast).
+    pub fn push_tf(&mut self, direct_save: bool, key: &'static str, args: &[(&str, &str)]) -> bool {
+        self.enqueue(
+            direct_save,
+            QueuedToast::Key {
+                key,
+                args: args
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+            },
+        )
+    }
+
+    /// Queue an already-rendered message (test helper for the generic queue
+    /// mechanics; production callers use keyed toasts).
+    #[cfg(test)]
+    pub fn push(&mut self, direct_save: bool, message: &str) -> bool {
+        self.enqueue(direct_save, QueuedToast::Text(message.to_owned()))
+    }
+
     /// Resolve the queue for a save outcome: on commit (`true`) the queued
-    /// messages are drained and returned for display; on any non-commit outcome
-    /// (still write-locked, transient failure) they stay queued for the retry.
-    pub fn settle(&mut self, committed: bool) -> Vec<String> {
+    /// messages are drained, rendered against the live dictionary `i18n`, and
+    /// returned in order for display; on any non-commit outcome (still
+    /// write-locked, transient failure) they stay queued for the retry.
+    pub fn settle(&mut self, committed: bool, i18n: &crate::i18n::I18n) -> Vec<String> {
         if committed {
             std::mem::take(&mut self.queue)
+                .iter()
+                .map(|toast| toast.render(i18n))
+                .collect()
         } else {
             Vec::new()
         }
@@ -1569,10 +1688,34 @@ mod tests {
             recorded_accelerator("F12", false, false, false, true).as_deref(),
             Ok("Win+F12")
         );
-        // Function keys need no modifier; bare letters/digits do.
+        // F12 / Shift+F12 are reserved system/Steam shortcuts: a Ctrl/Alt/Win
+        // modifier is required (core `parse_hotkey` rejects them too).
+        assert!(recorded_accelerator("F12", false, false, false, false).is_err());
+        assert!(recorded_accelerator("F12", false, false, true, false).is_err());
+        assert_eq!(
+            recorded_accelerator("F12", true, false, false, false).as_deref(),
+            Ok("Ctrl+F12")
+        );
+        assert_eq!(
+            recorded_accelerator("F12", false, true, false, false).as_deref(),
+            Ok("Alt+F12")
+        );
+        assert_eq!(
+            recorded_accelerator("F12", true, false, true, false).as_deref(),
+            Ok("Ctrl+Shift+F12")
+        );
+        // Other function keys need no modifier; bare letters/digits do.
         assert_eq!(
             recorded_accelerator("F1", false, false, false, false).as_deref(),
             Ok("F1")
+        );
+        assert_eq!(
+            recorded_accelerator("F11", false, false, false, false).as_deref(),
+            Ok("F11")
+        );
+        assert_eq!(
+            recorded_accelerator("F13", false, false, false, false).as_deref(),
+            Ok("F13")
         );
         assert!(recorded_accelerator("S", false, false, false, false).is_err());
         assert_eq!(
@@ -1843,14 +1986,230 @@ mod tests {
         );
     }
 
-    /// Async save completion policy: a save whose snapshot is still the current
-    /// shared settings commits (dirty cleared, success toasts released); a save
-    /// that raced with newer edits must keep them dirty and re-save, keeping
-    /// their success toasts queued until they actually land.
+    // -- Saved-outcome state machine (P1-A) ---------------------------------
+
+    /// Faithful simulation of the UI-child save loop for the parts that decide
+    /// what happens to a `Saved` outcome: `shared` / `base` / `dirty` plus the
+    /// on-disk `latest` and the real `config::merge_settings_diff` the worker
+    /// runs under the settings lock. `runtime_toggle` mirrors
+    /// `runtime/settings.rs::apply_runtime_enabled` (load latest, overlay
+    /// `enabled`, save).
+    struct SaveModel {
+        shared: AppSettings,
+        base: AppSettings,
+        disk: AppSettings,
+        dirty: bool,
+        toasts: PendingSuccessToasts,
+    }
+
+    impl SaveModel {
+        fn new(disk: AppSettings) -> Self {
+            Self {
+                shared: disk.clone(),
+                base: disk.clone(),
+                disk,
+                dirty: false,
+                toasts: PendingSuccessToasts::default(),
+            }
+        }
+
+        /// One UI edit (`patch`): mutate shared, sanitize, mark dirty and queue
+        /// the action's success toast (deferred while dirty).
+        fn edit(&mut self, f: impl FnOnce(&mut AppSettings)) {
+            f(&mut self.shared);
+            self.shared.sanitize();
+            self.dirty = true;
+            assert!(!self.toasts.push(true, "action ok"));
+        }
+
+        fn runtime_toggle(&mut self, enabled: bool) {
+            let mut latest = self.disk.clone();
+            latest.enabled = enabled;
+            self.disk = latest;
+        }
+
+        /// Run one save job + its `apply_save_outcome` on the frame thread.
+        /// Returns `true` when the outcome committed (Adopt), `false` when it
+        /// replayed newer edits and kept the state dirty.
+        fn save_once(&mut self) -> bool {
+            let edited = self.shared.clone();
+            self.save_with_snapshot(edited)
+        }
+
+        /// Same as [`Self::save_once`], but with the `edited` snapshot the job
+        /// was started from (may differ from `shared` when edits arrived while
+        /// the job was in flight).
+        fn save_with_snapshot(&mut self, edited: AppSettings) -> bool {
+            let saved = crate::config::merge_settings_diff(&self.base, &edited, &self.disk);
+            self.disk = saved.clone();
+            let en = crate::i18n::I18n::new("en");
+            match save_commit_plan(&edited, &saved, &self.shared) {
+                SaveCommitPlan::Adopt { settings } => {
+                    self.shared = settings.clone();
+                    self.base = settings;
+                    self.dirty = false;
+                    assert!(
+                        !self.toasts.settle(true, &en).is_empty(),
+                        "queued success toasts release on Adopt"
+                    );
+                    true
+                }
+                SaveCommitPlan::Replay { settings } => {
+                    self.shared = settings;
+                    self.base = saved;
+                    self.dirty = true;
+                    assert!(self.toasts.settle(false, &en).is_empty());
+                    false
+                }
+            }
+        }
+
+        /// `flush_client_save_before_exit`: up to 3 synchronous attempts.
+        fn close_flush(&mut self) -> bool {
+            for _ in 0..3 {
+                if !self.dirty || self.save_once() {
+                    return !self.dirty;
+                }
+            }
+            !self.dirty
+        }
+    }
+
+    fn settings_with(enabled: bool, step: f64) -> AppSettings {
+        let mut s = AppSettings::default();
+        s.enabled = enabled;
+        s.step_size_px = step;
+        s
+    }
+
+    /// P1-A: an edit pending while the runtime's tray/hotkey toggle writes
+    /// `enabled=false` must not revert the toggle on the follow-up save. The
+    /// merged snapshot is adopted verbatim; the stale in-memory `enabled` is
+    /// not treated as a UI edit.
     #[test]
-    fn save_commit_plan_keeps_newer_edits_dirty() {
-        assert_eq!(save_commit_plan(true), SaveCommitPlan::Commit);
-        assert_eq!(save_commit_plan(false), SaveCommitPlan::KeepDirtyForResave);
+    fn saved_outcome_adopts_merged_runtime_toggle_instead_of_reverting_it() {
+        let mut m = SaveModel::new(settings_with(true, 40.0));
+        m.edit(|s| s.step_size_px = 50.0);
+        m.runtime_toggle(false);
+        // `poll_client_files` skips the runtime write while dirty: shared is stale.
+        assert!(m.shared.enabled);
+        assert!(m.save_once(), "merged snapshot adopted; no follow-up save");
+        assert_eq!(m.disk.enabled, false, "runtime toggle preserved on disk");
+        assert_eq!(m.disk.step_size_px, 50.0);
+        assert_eq!(
+            m.shared.enabled, false,
+            "in-memory state adopted the merged value"
+        );
+        assert!(!m.dirty);
+        // A further (no-op) save must not bring the toggle back.
+        m.shared.sanitize();
+        assert!(!m.dirty);
+    }
+
+    /// P1-A: a genuine newer edit is replayed onto the merged snapshot
+    /// (`diff(edited → current)` only), so the runtime toggle survives the
+    /// follow-up save while the newer edit is persisted.
+    #[test]
+    fn saved_outcome_replays_newer_local_edits_onto_the_merged_snapshot() {
+        let mut m = SaveModel::new(settings_with(true, 40.0));
+        m.edit(|s| s.step_size_px = 50.0);
+        let first_snapshot = m.shared.clone(); // snapshot the first save job took
+        m.runtime_toggle(false);
+        m.edit(|s| s.step_size_px = 60.0); // newer edit while the save is in flight
+        assert!(
+            !m.save_with_snapshot(first_snapshot),
+            "Replay: newer edits need a follow-up save"
+        );
+        // First save wrote the snapshot edit merged with the runtime toggle.
+        assert_eq!(m.disk.step_size_px, 50.0);
+        assert_eq!(m.disk.enabled, false);
+        // In-memory: newer edit + the merged runtime toggle (not the stale true).
+        assert_eq!(m.shared.step_size_px, 60.0);
+        assert_eq!(m.shared.enabled, false);
+        assert!(m.dirty);
+        assert!(m.save_once());
+        assert_eq!(
+            m.disk.enabled, false,
+            "follow-up save must not revert enabled"
+        );
+        assert_eq!(m.disk.step_size_px, 60.0);
+        assert!(!m.dirty);
+    }
+
+    /// P1-A: write-lock repair — a clean settings file restored while the UI
+    /// holds pending edits (and `shared`/`base` still hold the old defaults)
+    /// keeps the restored fields; only the pending edit is applied on top.
+    #[test]
+    fn saved_outcome_preserves_repaired_settings_file_with_pending_edits() {
+        let mut m = SaveModel::new(settings_with(true, 40.0));
+        m.edit(|s| s.step_size_px = 50.0);
+        // User replaces the locked file with a clean backup; the clean-again
+        // poll branch clears write_lock but does NOT reload shared/base.
+        let mut restored = AppSettings::default();
+        restored.enabled = false;
+        restored.step_size_px = 120.0;
+        restored.language = "zh".to_owned();
+        restored.theme = Theme::Dark;
+        m.disk = restored;
+        assert!(m.save_once(), "merged snapshot adopted");
+        assert_eq!(m.disk.step_size_px, 50.0, "pending edit applied");
+        assert_eq!(m.disk.enabled, false, "restored enabled kept");
+        assert_eq!(m.disk.language, "zh", "restored language kept");
+        assert_eq!(m.disk.theme, Theme::Dark, "restored theme kept");
+        assert_eq!(m.shared.language, "zh");
+    }
+
+    /// P1-A: the close path (`flush_client_save_before_exit`) runs the same
+    /// decision; a pending edit + concurrent runtime toggle must keep the
+    /// toggle when the window closes.
+    #[test]
+    fn close_flush_preserves_runtime_toggle_during_pending_edit() {
+        let mut m = SaveModel::new(settings_with(true, 40.0));
+        m.edit(|s| s.step_size_px = 50.0);
+        m.runtime_toggle(false);
+        assert!(m.close_flush(), "close retry loop converges");
+        assert_eq!(
+            m.disk.enabled, false,
+            "runtime toggle survives the close flush"
+        );
+        assert_eq!(m.disk.step_size_px, 50.0);
+        assert!(!m.dirty);
+    }
+
+    /// A newer edit that already matches the merged snapshot (`theme=Dark`
+    /// pulled from disk and also set locally) needs no extra save: adopt.
+    #[test]
+    fn save_commit_plan_adopts_when_replayed_edits_match_the_saved_snapshot() {
+        let mut edited = settings_with(true, 50.0);
+        edited.theme = Theme::System;
+        let mut saved = edited.clone();
+        saved.theme = Theme::Dark;
+        let mut current = edited.clone();
+        current.theme = Theme::Dark;
+        assert_eq!(
+            save_commit_plan(&edited, &saved, &current),
+            SaveCommitPlan::Adopt {
+                settings: saved.clone()
+            }
+        );
+    }
+
+    /// Replay carries only the local diff: non-UI fields merged into `saved`
+    /// keep the merged value.
+    #[test]
+    fn save_commit_plan_replays_only_local_fields_onto_saved() {
+        let edited = settings_with(true, 50.0);
+        let mut saved = edited.clone();
+        saved.enabled = false; // merged runtime toggle
+        let mut current = edited.clone();
+        current.step_size_px = 60.0; // newer local edit
+        match save_commit_plan(&edited, &saved, &current) {
+            SaveCommitPlan::Replay { settings } => {
+                assert_eq!(settings.enabled, false, "merged non-UI field kept");
+                assert_eq!(settings.step_size_px, 60.0, "local edit replayed");
+            }
+            other => panic!("expected Replay, got {other:?}"),
+        }
     }
 
     /// The background unlock/reset worker is only used by the UI child. In
@@ -1937,6 +2296,7 @@ mod tests {
     #[test]
     fn pending_success_toasts_release_only_on_commit() {
         let mut q = PendingSuccessToasts::default();
+        let en = crate::i18n::I18n::new("en");
         // Preview shows immediately and never queues.
         assert!(q.push(false, "Profile saved"));
         assert!(q.is_empty());
@@ -1944,18 +2304,18 @@ mod tests {
         assert!(!q.push(true, "Profile saved"));
         assert!(!q.push(true, "Assigned to app"));
         assert_eq!(q.len(), 2);
-        assert!(q.settle(false).is_empty());
+        assert!(q.settle(false, &en).is_empty());
         assert_eq!(q.len(), 2, "locked/failed save must keep queued toasts");
         // A later commit releases them in order.
         assert_eq!(
-            q.settle(true),
+            q.settle(true, &en),
             vec!["Profile saved".to_owned(), "Assigned to app".to_owned()]
         );
         assert!(q.is_empty());
         // Queued toasts survive until the retry commits; clearing drops them
         // (used when pending edits are discarded, e.g. reset-to-defaults).
         assert!(!q.push(true, "Settings imported"));
-        assert!(q.settle(false).is_empty());
+        assert!(q.settle(false, &en).is_empty());
         q.clear();
         assert!(q.is_empty());
         // Consecutive duplicates collapse (two generic "Saved" in one debounce).
@@ -1969,7 +2329,7 @@ mod tests {
         assert!(!q.push(true, "Saved"));
         assert_eq!(q.len(), PendingSuccessToasts::MAX);
         assert_eq!(
-            q.settle(true),
+            q.settle(true, &en),
             vec![
                 "Profile saved".to_owned(),
                 "Saved".to_owned(),
@@ -1977,6 +2337,46 @@ mod tests {
                 "Saved".to_owned()
             ]
         );
+    }
+
+    /// Keyed queued toasts are rendered when the save commits, so a language
+    /// switch while the edit was pending (write-lock / retry backoff) shows the
+    /// released toast in the new language; plain-text entries stay as queued.
+    #[test]
+    fn pending_success_toasts_render_keys_in_the_language_of_the_commit() {
+        let mut q = PendingSuccessToasts::default();
+        let en = crate::i18n::I18n::new("en");
+        let zh = crate::i18n::I18n::new("zh");
+        assert!(!q.push_key(true, "native.saved"));
+        assert!(!q.push_tf(true, "profiles.deleted", &[("name", "Fast")]));
+        // Duplicate keyed entries collapse like text ones; a changed arg does not.
+        assert!(!q.push_tf(true, "profiles.deleted", &[("name", "Fast")]));
+        assert!(!q.push(true, "plain text"));
+        assert!(!q.push_tf(true, "profiles.deleted", &[("name", "Slow")]));
+        assert_eq!(q.len(), 4);
+        // Nothing is rendered/consumed while the save is not committed.
+        assert!(q.settle(false, &zh).is_empty());
+        assert_eq!(q.len(), 4);
+        // Commit after a language switch: keyed entries render in Chinese (no
+        // literal `{{name}}`), plain text is passed through unchanged.
+        let released = q.settle(true, &zh);
+        assert_eq!(
+            released,
+            vec![
+                zh.t("native.saved"),
+                zh.tf("profiles.deleted", &[("name", "Fast")]),
+                "plain text".to_owned(),
+                zh.tf("profiles.deleted", &[("name", "Slow")]),
+            ]
+        );
+        assert!(!released.iter().any(|t| t.contains("{{")), "{released:?}");
+        // Preview mode still reports "show immediately" and never queues.
+        assert!(q.push_key(false, "native.saved"));
+        assert!(q.push_tf(false, "profiles.deleted", &[("name", "Fast")]));
+        assert!(q.is_empty());
+        // English rendering for comparison.
+        assert!(!q.push_key(true, "native.saved"));
+        assert_eq!(q.settle(true, &en), vec![en.t("native.saved")]);
     }
 
     #[test]

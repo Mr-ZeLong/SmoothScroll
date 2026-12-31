@@ -293,31 +293,48 @@ impl SmoothApp {
     /// still fail or hit a write-lock, so it is deferred until
     /// `flush_client_save` succeeds (a failure shows the save error instead,
     /// and a write-locked file shows the lock banner); in-process previews
-    /// (no disk save) show it immediately.
+    /// (no disk save) show it immediately. Keyed, so the message is rendered
+    /// with the dictionary in use when the save commits (a language switch
+    /// while the edit was pending is reflected in the released toast).
     pub fn toast_saved(&mut self) {
-        let msg = self.t("native.saved");
-        self.toast_after_save(msg);
+        self.toast_after_save_key("native.saved");
     }
 
-    /// Queue a success toast for an action that mutates persisted settings
-    /// (profile save, assignment, exclusion, delete, import, hotkey save). In
-    /// the UI child it is released only when the debounced save actually
-    /// commits; while a save fails or is write-locked it stays queued (so a
-    /// later successful retry/unlock still confirms it, and the user never sees
-    /// "saved" for an edit that never landed). In-process previews
-    /// (`--ui-only`, which never persists) show it immediately.
-    pub fn toast_after_save(&mut self, text: impl Into<String>) {
-        let msg = text.into();
+    /// Queue/show a success toast for a static translation key. Keyed toasts
+    /// are rendered against the live dictionary when they are released (or
+    /// immediately in previews), so a language switch while the edit was
+    /// pending does not release old-language text.
+    pub fn toast_after_save_key(&mut self, key: &'static str) {
         let locked = self.direct_save && self.shared.lock().write_lock.is_some();
         match logic::plan_success_toast(self.direct_save, self.client_dirty, locked) {
             logic::SuccessToastPlan::Defer => {
-                let _ = self.pending_success_toasts.push(true, &msg);
+                let _ = self.pending_success_toasts.push_key(true, key);
             }
-            logic::SuccessToastPlan::ShowNow => self.push_toast(msg, ToastKind::Ok),
+            logic::SuccessToastPlan::ShowNow => self.push_toast(self.t(key), ToastKind::Ok),
             logic::SuccessToastPlan::SuppressLockedNoop => {
                 // Nothing changed and writes are locked: there is no save that
                 // would release a queued toast and nothing was persisted, so do
                 // not claim success (the write-lock banner remains visible).
+            }
+        }
+    }
+
+    /// Queue/show a `tf` success toast (key + placeholder arguments). The key
+    /// and arguments are stored and rendered when the save commits (or shown
+    /// immediately in previews), so both a language switch and user-supplied
+    /// values are resolved at display time.
+    pub fn toast_after_save_tf(&mut self, key: &'static str, args: &[(&str, &str)]) {
+        let locked = self.direct_save && self.shared.lock().write_lock.is_some();
+        match logic::plan_success_toast(self.direct_save, self.client_dirty, locked) {
+            logic::SuccessToastPlan::Defer => {
+                let _ = self.pending_success_toasts.push_tf(true, key, args);
+            }
+            logic::SuccessToastPlan::ShowNow => {
+                let msg = self.tf(key, args);
+                self.push_toast(msg, ToastKind::Ok);
+            }
+            logic::SuccessToastPlan::SuppressLockedNoop => {
+                // See `toast_after_save_key`: a locked no-op never claims success.
             }
         }
     }
@@ -628,7 +645,7 @@ impl SmoothApp {
                 if changed {
                     // Persisted setting: show "Hotkey saved" only once the
                     // debounced save commits (immediately in previews).
-                    self.toast_after_save(self.t("native.hotkey_saved"));
+                    self.toast_after_save_key("native.hotkey_saved");
                 }
                 return false;
             }

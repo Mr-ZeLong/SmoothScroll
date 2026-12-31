@@ -95,7 +95,16 @@ fn random_left_click_timer_id() -> usize {
 /// Used only if `GetDoubleClickTime` ever reports 0 (it does not in practice).
 const DEFAULT_DOUBLE_CLICK_MS: u32 = 500;
 const MIN_LEFT_CLICK_DELAY_MS: u32 = 200;
-const MAX_LEFT_CLICK_DELAY_MS: u32 = 2000;
+/// Windows' own maximum double-click time (`SPI_SETDOUBLECLICKTIME` accepts
+/// 1..=5000 ms). The single-click delay must stay above the *real* system DCT
+/// so a slow double-click is never reported as a single click first.
+const MAX_SYSTEM_DOUBLE_CLICK_MS: u32 = 5000;
+/// Upper bound for the sampled delay: deliberately above the Windows DCT
+/// ceiling so `delay > dct` holds for every system setting. The old 2000 ms cap
+/// broke that invariant for DCT > 1985 ms: a 2500 ms double-click emitted
+/// `LeftClick` at 2015 ms (toggling smoothing) and then `LeftDoubleClick`
+/// (opening settings). `SetTimer` accepts any `u32` millisecond value.
+const MAX_LEFT_CLICK_DELAY_MS: u32 = 6000;
 /// Extra margin beyond the system double-click time so the shell's
 /// `WM_LBUTTONDBLCLK` always reaches us before the single-click timer fires.
 const LEFT_CLICK_MARGIN_MS: u32 = 15;
@@ -106,8 +115,17 @@ const WTS_NOTIFY_FOR_THIS_SESSION: u32 = 0;
 /// synchronous shell call and can take seconds when the taskbar/Explorer is
 /// busy; the handshake is bounded so a slow shell cannot stall runtime startup
 /// or the main loop. On timeout the tray thread is detached and cleans up
-/// itself when its ready send finds the receiver gone.
+/// itself when its ready send finds the receiver gone, or when the spawner's
+/// readiness ack never arrives (see [`TRAY_READY_ACK_TIMEOUT`]).
 const TRAY_READY_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long the tray thread waits for the spawner's readiness ack after its
+/// ready `send` succeeds. The spawner signals `ready_ack` only when it returns
+/// the `TrayIcon` to the runtime; on a ready-timeout / receiver-gone race the
+/// ack is never signaled and the thread cleans up instead of entering the
+/// message loop with an unowned window/icon (which would otherwise leave an
+/// orphan host until the process exits while the runtime's 5 s retry installs
+/// a second icon).
+const TRAY_READY_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 /// Upper bound for `stop_tray`'s wait for the tray thread to finish cleanup.
 /// The tray wndproc/cleanup performs synchronous `Shell_NotifyIconW` calls; if
 /// the shell is unresponsive the thread is detached instead of hanging shutdown
@@ -186,15 +204,28 @@ fn wts_unregister_session_notification(hwnd: HWND) {
 /// default): with a hardcoded 250 ms a double-click whose second click lands
 /// 250-500 ms after the first emitted `LeftClick` (toggling smoothing) and then
 /// `LeftDoubleClick` (opening settings).
-fn left_click_delay_ms() -> u32 {
-    // SAFETY: GetDoubleClickTime takes no arguments and cannot fail.
-    let dct = unsafe { GetDoubleClickTime() };
+///
+/// `left_click_delay_for` is the pure policy: clamp the sampled DCT to
+/// `[MIN_LEFT_CLICK_DELAY_MS, MAX_LEFT_CLICK_DELAY_MS]` (6000 > Windows' 5000 ms
+/// ceiling, so a slow double-click never fires the single-click timer first)
+/// and add [`LEFT_CLICK_MARGIN_MS`]. The probe mirrors this formula to derive
+/// its expected timings (`expected_click_delay_ms` in
+/// `crates/smoothscroll-probe/src/main.rs`).
+fn left_click_delay_for(dct: u32) -> u32 {
+    // The sampled delay must be able to exceed every DCT Windows accepts.
+    debug_assert!(MAX_LEFT_CLICK_DELAY_MS > MAX_SYSTEM_DOUBLE_CLICK_MS);
     let base = if dct == 0 {
         DEFAULT_DOUBLE_CLICK_MS
     } else {
         dct.clamp(MIN_LEFT_CLICK_DELAY_MS, MAX_LEFT_CLICK_DELAY_MS)
     };
     base.saturating_add(LEFT_CLICK_MARGIN_MS)
+}
+
+fn left_click_delay_ms() -> u32 {
+    // SAFETY: GetDoubleClickTime takes no arguments and cannot fail.
+    let dct = unsafe { GetDoubleClickTime() };
+    left_click_delay_for(dct)
 }
 
 // ---------------------------------------------------------------------------
@@ -775,6 +806,7 @@ fn run_tray_thread(
     icon_id: u32,
     class_name: String,
     ready_tx: mpsc::Sender<Result<(u32, isize), String>>,
+    ready_ack: Arc<StopEvent>,
     stop_event: Arc<StopEvent>,
     done_event: Arc<StopEvent>,
 ) {
@@ -897,6 +929,30 @@ fn run_tray_thread(
         }
         crate::signal_main_wake();
 
+        // The spawner signals `ready_ack` only when it hands the `TrayIcon` to
+        // the runtime. If it timed out (or dropped the receiver) between our
+        // successful `send` and its decision, no ack ever arrives: clean up
+        // instead of pumping messages for a host nobody owns. Without this a
+        // ready `send` that races the receiver drop leaves an orphan
+        // window/icon and the runtime's 5 s retry installs a second icon.
+        let ack_deadline = Instant::now() + TRAY_READY_ACK_TIMEOUT;
+        while !ready_ack.is_signaled() {
+            if Instant::now() >= ack_deadline {
+                let state = TRAY_STATE.with(|cell| cell.borrow_mut().take());
+                if let Some(state) = state {
+                    let events = state.events.clone();
+                    destroy_tray_state(state);
+                    // Ask for a replacement if a runtime did keep the receiver
+                    // (spawn returned Ok but was too slow to ack): it will
+                    // stop/join this exiting host and respawn a fresh one.
+                    let _ = events.send(TrayEvent::TrayLost);
+                    crate::signal_main_wake();
+                }
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
         #[cfg(test)]
         if class_name.contains("panictray") {
             // Simulate an unexpected panic outside the wndproc guard (the
@@ -979,6 +1035,11 @@ pub fn spawn_tray_with_cookie_and_instance(
     let thread_stop = Arc::clone(&stop_event);
     let done_event = Arc::new(StopEvent::new()?);
     let thread_done = Arc::clone(&done_event);
+    // Signaled by the `Ok` branch below once the `TrayIcon` is really handed to
+    // the runtime; a ready-timeout detach never signals it, so the tray thread
+    // cleans its window/icon up instead of becoming an orphan host (PS-11).
+    let ready_ack = Arc::new(StopEvent::new()?);
+    let thread_ack = Arc::clone(&ready_ack);
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, isize), String>>();
     let (event_tx, event_rx) = mpsc::channel::<TrayEvent>();
 
@@ -999,6 +1060,7 @@ pub fn spawn_tray_with_cookie_and_instance(
                     icon_id,
                     class_name,
                     ready_tx,
+                    thread_ack,
                     thread_stop,
                     thread_done,
                 );
@@ -1021,18 +1083,24 @@ pub fn spawn_tray_with_cookie_and_instance(
     // and those can take seconds when Explorer/the taskbar is busy. Never block
     // runtime startup or the main loop indefinitely on them.
     match ready_rx.recv_timeout(TRAY_READY_TIMEOUT) {
-        Ok(Ok((thread_id, hwnd))) => Ok((
-            TrayIcon {
-                hwnd,
-                thread_id,
-                icon_id,
-                shared: shared_tooltip,
-                stop_event,
-                done_event,
-                join: Some(join),
-            },
-            event_rx,
-        )),
+        Ok(Ok((thread_id, hwnd))) => {
+            // Hand-off ack: only now is the host owned by the returned
+            // `TrayIcon`; the tray thread was waiting for this signal before
+            // entering its message loop.
+            ready_ack.signal();
+            Ok((
+                TrayIcon {
+                    hwnd,
+                    thread_id,
+                    icon_id,
+                    shared: shared_tooltip,
+                    stop_event,
+                    done_event,
+                    join: Some(join),
+                },
+                event_rx,
+            ))
+        }
         Ok(Err(e)) => {
             let _ = join.join();
             Err(e)
@@ -1133,6 +1201,70 @@ mod tests {
             (0..64).map(|_| random_left_click_timer_id()).collect();
         assert!(ids.iter().all(|id| *id >= 1));
         assert!(ids.len() > 1, "per-launch timer ids must vary");
+    }
+
+    /// PS-3: the single-click timer must fire strictly after the system
+    /// double-click window closes for every DCT Windows accepts (the old
+    /// 2000 ms clamp fired at 2015 ms and split a slow double-click into
+    /// `LeftClick` + `LeftDoubleClick`).
+    #[test]
+    fn left_click_delay_exceeds_windows_max_double_click_time() {
+        assert!(
+            MAX_LEFT_CLICK_DELAY_MS > MAX_SYSTEM_DOUBLE_CLICK_MS,
+            "delay cap {MAX_LEFT_CLICK_DELAY_MS} must exceed the Windows DCT ceiling {MAX_SYSTEM_DOUBLE_CLICK_MS}"
+        );
+        for dct in [
+            0u32,
+            1,
+            100,
+            199,
+            200,
+            350,
+            500,
+            900,
+            1985,
+            2000,
+            2165,
+            2500,
+            3000,
+            4999,
+            MAX_SYSTEM_DOUBLE_CLICK_MS,
+        ] {
+            let delay = left_click_delay_for(dct);
+            let effective_dct = if dct == 0 {
+                DEFAULT_DOUBLE_CLICK_MS
+            } else {
+                dct
+            };
+            assert!(
+                delay > effective_dct,
+                "dct={dct}: delay {delay} ms must exceed the system double-click time {effective_dct} ms"
+            );
+            assert!(
+                delay <= effective_dct.max(MIN_LEFT_CLICK_DELAY_MS) + LEFT_CLICK_MARGIN_MS,
+                "dct={dct}: delay {delay} ms must not overshoot the margin"
+            );
+        }
+        // Concrete values the probe mirrors (expected_click_delay_ms).
+        assert_eq!(left_click_delay_for(0), 515, "0 falls back to 500+15");
+        assert_eq!(
+            left_click_delay_for(100),
+            215,
+            "fast DCT clamps up to 200+15"
+        );
+        assert_eq!(left_click_delay_for(500), 515);
+        assert_eq!(left_click_delay_for(900), 915);
+        assert_eq!(
+            left_click_delay_for(2500),
+            2515,
+            "DCT>2000 is no longer clamped"
+        );
+        assert_eq!(left_click_delay_for(5000), 5015, "Windows DCT ceiling");
+        assert_eq!(
+            left_click_delay_for(5000 + 1000),
+            6015,
+            "bogus DCT above the ceiling is capped at 6000+15"
+        );
     }
 
     #[test]

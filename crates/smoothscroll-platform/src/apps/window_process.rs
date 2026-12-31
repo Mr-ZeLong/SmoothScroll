@@ -6,7 +6,9 @@
 use super::monitor::{monitor_for_hm, monitor_for_point, monitor_for_window, primary_refresh_hz};
 use super::uwp::{
     find_core_window_child, find_uwp_core_window, lookup_uwp_target, record_uwp_target,
+    UWP_CACHE_TTL_MS,
 };
+use super::{display_cache_generation, fill_generation_current};
 use crate::classify::{
     default_display_name, file_name_lower, is_builtin_windows_app_name, path_is_windows_app,
 };
@@ -29,7 +31,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindow, WindowFromPoint, GA_ROOT,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, WindowFromPoint, GA_ROOT,
 };
 
 #[derive(Clone)]
@@ -205,23 +207,27 @@ fn target_cache_hit(
 /// PID survive a re-host of another app. This cache may hold a **resolved
 /// hosted child** target, but only behind stricter validation on every lookup:
 /// same frame root + frame-host PID + monitor + TTL, and the hosted
-/// `CoreWindow` child handle still exists (`IsWindow`) and is still owned by
-/// the recorded child PID. A re-host destroys the previous hosted child (so
-/// `IsWindow` fails) and gives the new hosted app a different child window/PID,
-/// so the cache misses and re-resolves; the shared frame-host fallback (no
-/// child resolved) is never cached.
+/// `CoreWindow` child handle still exists (`IsWindow`), is visible
+/// (`IsWindowVisible`) and is still owned by the recorded child PID. A re-host
+/// destroys or hides the previous hosted child (so `IsWindow`/`IsWindowVisible`
+/// fail) and gives the new hosted app a different child window/PID, so the
+/// cache misses and re-resolves; the shared frame-host fallback (no child
+/// resolved) is never cached.
 ///
 /// Deliberately **no per-hit title read**: the frame title was previously read
 /// with `GetWindowText*` on every hit, a cross-process user32 call on the global
 /// hook thread. Re-host detection relies on the hosted child's HWND/PID
-/// identity (which changes on re-host) plus the short [`TARGET_CACHE_TTL_MS`]
-/// bound: if a pathological re-host left the old child window alive and the
-/// new hosted process reused both its HWND value and PID within the TTL, the
-/// stale target could be served for at most one TTL. The fallback frame-host
-/// target is never cached.
+/// identity and visibility (which change on re-host), the short
+/// [`TARGET_CACHE_TTL_MS`] bound, and the hook-path mapping lookup being capped
+/// at the same TTL: even if a pathological re-host left the old child window
+/// alive and visible and the new hosted process reused both its HWND value and
+/// PID within the TTL, the stale target can be served for at most one TTL
+/// after which [`lookup_uwp_target`] rejects the old mapping by age and the
+/// frame falls back to a fresh child scan. The fallback frame-host target is
+/// never cached.
 ///
-/// On a hit the hook thread pays only two cheap handle queries (`IsWindow` +
-/// `GetWindowThreadProcessId`) and an `Arc::clone`.
+/// On a hit the hook thread pays only cheap handle queries (`IsWindow`,
+/// `IsWindowVisible` + `GetWindowThreadProcessId`) and an `Arc::clone`.
 struct CachedUwpTarget {
     /// Frame root HWND (`ApplicationFrameWindow`) the target was resolved from.
     root: isize,
@@ -253,6 +259,7 @@ fn uwp_target_cache_hit(
     mon_key: isize,
     now: u64,
     child_alive: bool,
+    child_visible: bool,
     child_pid: u32,
 ) -> bool {
     cached.root == root_key
@@ -260,6 +267,7 @@ fn uwp_target_cache_hit(
         && cached.mon == mon_key
         && now.saturating_sub(cached.at_ms) < TARGET_CACHE_TTL_MS
         && child_alive
+        && child_visible
         && child_pid == cached.child_pid
 }
 
@@ -270,6 +278,36 @@ fn uwp_target_cache_hit(
 /// during a transition) is always re-resolved.
 fn uwp_target_cacheable(root_key: isize, root_pid: u32, target: &AppTarget) -> bool {
     target.hwnd != root_key && target.pid != root_pid
+}
+
+/// Held locks for both hook-path target caches.
+///
+/// [`super::monitor::invalidate_monitor_cache`] holds these while it advances
+/// the shared display-cache generation and clears the caches, so a target
+/// reader/fill is serialized with the invalidation: it either completes before
+/// the invalidation (then its entry is cleared) or observes the new generation
+/// and rejects the fill.
+pub(super) struct TargetCacheLocks {
+    target: std::sync::MutexGuard<'static, Option<CachedTarget>>,
+    uwp: std::sync::MutexGuard<'static, Option<CachedUwpTarget>>,
+}
+
+impl TargetCacheLocks {
+    pub(super) fn clear(&mut self) {
+        *self.target = None;
+        *self.uwp = None;
+    }
+}
+
+/// Lock both hook-path target caches (`TARGET_CACHE` then `UWP_TARGET_CACHE`).
+///
+/// Lock order: monitor -> primary -> target -> uwp; no reader takes these in
+/// the reverse order (they hold at most one cache lock at a time).
+pub(super) fn lock_target_caches() -> TargetCacheLocks {
+    TargetCacheLocks {
+        target: lock(&TARGET_CACHE),
+        uwp: lock(&UWP_TARGET_CACHE),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -724,7 +762,9 @@ fn process_meta(pid: u32, resolve_display: bool) -> Option<Arc<ProcessMeta>> {
 /// so re-using a frame for another app within the TTL must not serve the old
 /// child. Full callers run the top-level scan (falling back to a validated
 /// `UWP_CACHE` mapping when the scan is inconclusive); the hook path
-/// re-validates through `lookup_uwp_target` or the child scan.
+/// re-validates through `lookup_uwp_target` capped at [`TARGET_CACHE_TTL_MS`]
+/// (or the child scan), so an old hosted child cannot be reused past one
+/// hook-target TTL after a re-host.
 pub(super) fn resolve_core(root: HWND, need_display: bool, allow_top_uwp: bool) -> Option<AppCore> {
     resolve_core_inner(root, need_display, allow_top_uwp, false)
 }
@@ -798,21 +838,26 @@ fn resolve_core_inner(
 
     if root_is_frame_host {
         // A cached frame-host mapping is accepted only while its title still
-        // matches and the hosted child window still belongs to its recorded
-        // PID; otherwise fall back to the cheap child scan. Full callers run
-        // the top-level scan first and fall back to the validated mapping only
-        // when the scan is inconclusive (e.g. a transient title lag), so a
-        // re-hosted frame never keeps serving a destroyed child's app.
+        // matches, the mapping is fresh enough for this caller, and the hosted
+        // child window is alive, visible and still owned by its recorded PID;
+        // otherwise fall back to the cheap child scan. Full callers run the
+        // top-level scan first and fall back to the validated mapping only when
+        // the scan is inconclusive (e.g. a transient title lag), so a re-hosted
+        // frame never keeps serving a destroyed child's app.
         let found = if allow_top_uwp {
             match find_uwp_core_window(root, root_pid, &title) {
                 Some((child, child_pid)) => {
                     record_uwp_target(root_key, &title, child, child_pid, now);
                     Some((child, child_pid))
                 }
-                None => lookup_uwp_target(root_key, &title, now),
+                None => lookup_uwp_target(root_key, &title, now, UWP_CACHE_TTL_MS),
             }
         } else {
-            lookup_uwp_target(root_key, &title, now).or_else(|| {
+            // Hook path: a cached mapping may only be reused for one hook-target
+            // TTL; older mappings are re-resolved through the cheap child scan
+            // (Win10) or fall back to the frame host (Win11) instead of serving
+            // a stale hosted child after a same-title/empty-title re-host.
+            lookup_uwp_target(root_key, &title, now, TARGET_CACHE_TTL_MS).or_else(|| {
                 let found = find_core_window_child(root);
                 if let Some((child, child_pid)) = found {
                     record_uwp_target(root_key, &title, child, child_pid, now);
@@ -963,8 +1008,11 @@ pub(crate) fn app_under_point(x: i32, y: i32) -> Option<AppTarget> {
 /// and shared `ApplicationFrameHost.exe` PID survive a re-host); a resolved
 /// hosted child is instead stored in the stricter `UWP_TARGET_CACHE`, which
 /// re-validates root/frame PID/monitor/TTL and the hosted child's
-/// HWND/liveness/PID on every hit (no per-hit title read), so a re-hosted frame
-/// cannot serve the old child.
+/// HWND/liveness/visibility/PID on every hit (no per-hit title read), so a
+/// re-hosted frame cannot serve the old child; the fallback lookup on a miss is
+/// capped at one TTL as well. Both target caches are dropped by
+/// [`super::monitor::invalidate_monitor_cache`] on display changes, and a fill
+/// that raced an invalidation is returned for that event but never cached.
 pub(crate) fn app_under_point_arc(x: i32, y: i32) -> Option<Arc<AppTarget>> {
     init_dpi_awareness();
     // SAFETY: plain point query; the returned window is only inspected.
@@ -980,70 +1028,109 @@ pub(crate) fn app_under_point_arc(x: i32, y: i32) -> Option<Arc<AppTarget>> {
     let mon_key = hmon.0 as isize;
     let now = crate::monotonic_ms();
 
-    if let Some(cached) = lock(&TARGET_CACHE).as_ref() {
-        if target_cache_hit(cached, root_key, mon_key, root_pid, now) {
-            return Some(Arc::clone(&cached.target));
+    // A hit is read together with the display-cache generation, under the same
+    // cache lock the invalidator holds: a pre-change entry can never be paired
+    // with the post-invalidation generation. The generation is re-checked after
+    // releasing the lock, so a hit that raced an invalidation is not served
+    // (it falls through and re-resolves against the new topology).
+    let target_hit = {
+        let guard = lock(&TARGET_CACHE);
+        let generation = display_cache_generation();
+        guard.as_ref().and_then(|cached| {
+            target_cache_hit(cached, root_key, mon_key, root_pid, now)
+                .then(|| (Arc::clone(&cached.target), generation))
+        })
+    };
+    if let Some((target, hit_generation)) = target_hit {
+        if fill_generation_current(hit_generation, display_cache_generation()) {
+            return Some(target);
         }
     }
 
     // Validated UWP frame-host target cache. Only an entry for this exact
     // frame root/PID/monitor that is still within TTL pays the child
-    // `IsWindow`/PID checks (no cross-process title read on the hit path);
-    // everything else falls through to a full hook resolution. (UWP entries
-    // live here, never in `TARGET_CACHE`.)
-    if let Some(cached) = lock(&UWP_TARGET_CACHE).as_ref() {
-        if cached.root == root_key
-            && cached.root_pid == root_pid
-            && cached.mon == mon_key
-            && now.saturating_sub(cached.at_ms) < TARGET_CACHE_TTL_MS
-        {
+    // `IsWindow`/`IsWindowVisible`/PID checks (no cross-process title read on
+    // the hit path); everything else falls through to a full hook resolution.
+    // (UWP entries live here, never in `TARGET_CACHE`.)
+    let uwp_hit = {
+        let guard = lock(&UWP_TARGET_CACHE);
+        let generation = display_cache_generation();
+        guard.as_ref().and_then(|cached| {
+            if cached.root != root_key
+                || cached.root_pid != root_pid
+                || cached.mon != mon_key
+                || now.saturating_sub(cached.at_ms) >= TARGET_CACHE_TTL_MS
+            {
+                return None;
+            }
             let child = HWND(cached.child_hwnd as *mut c_void);
             // SAFETY: harmless handle queries; a stale child simply fails the
             // predicate below and triggers a fresh resolution.
             let child_alive = unsafe { IsWindow(Some(child)) }.as_bool();
+            let child_visible = child_alive && unsafe { IsWindowVisible(child) }.as_bool();
             let live_child_pid = if child_alive { window_pid(child) } else { 0 };
-            if uwp_target_cache_hit(
+            uwp_target_cache_hit(
                 cached,
                 root_key,
                 root_pid,
                 mon_key,
                 now,
                 child_alive,
+                child_visible,
                 live_child_pid,
-            ) {
-                return Some(Arc::clone(&cached.target));
-            }
+            )
+            .then(|| (Arc::clone(&cached.target), generation))
+        })
+    };
+    if let Some((target, hit_generation)) = uwp_hit {
+        if fill_generation_current(hit_generation, display_cache_generation()) {
+            return Some(target);
         }
     }
 
+    // Resolve against the current topology. The generation is re-captured
+    // here: if an invalidation lands during the resolution the target (and its
+    // embedded monitor metadata) may be pre-change, so it is returned for this
+    // event but not cached; the next event re-resolves.
+    let fill_generation = display_cache_generation();
     let core = resolve_core_hook(root)?;
     let cacheable = !core.is_uwp_frame_host(root_key);
     let mon = monitor_for_hm(hmon, false).or_else(|| monitor_for_window(root, false));
     let target = Arc::new(attach_monitor(core, mon));
+    // Publish under the same cache lock the invalidator takes and re-check the
+    // generation while holding it: an invalidation can then never interleave
+    // between the check and the store, and one that landed during resolution
+    // is rejected here, so a pre-change target is never stored.
     if cacheable {
-        *lock(&TARGET_CACHE) = Some(CachedTarget {
-            root: root_key,
-            mon: mon_key,
-            pid: root_pid,
-            at_ms: now,
-            target: Arc::clone(&target),
-        });
+        let mut guard = lock(&TARGET_CACHE);
+        if fill_generation_current(fill_generation, display_cache_generation()) {
+            *guard = Some(CachedTarget {
+                root: root_key,
+                mon: mon_key,
+                pid: root_pid,
+                at_ms: now,
+                target: Arc::clone(&target),
+            });
+        }
     } else {
         // UWP frame-host root: cache only a resolved hosted child (never the
         // shared frame-host fallback). Fallback frames are re-resolved on every
         // event rather than risking a stale shared-host target.
-        if uwp_target_cacheable(root_key, root_pid, &target) {
-            *lock(&UWP_TARGET_CACHE) = Some(CachedUwpTarget {
-                root: root_key,
-                root_pid,
-                mon: mon_key,
-                child_hwnd: target.hwnd,
-                child_pid: target.pid,
-                at_ms: now,
-                target: Arc::clone(&target),
-            });
-        } else {
-            *lock(&UWP_TARGET_CACHE) = None;
+        let mut guard = lock(&UWP_TARGET_CACHE);
+        if fill_generation_current(fill_generation, display_cache_generation()) {
+            if uwp_target_cacheable(root_key, root_pid, &target) {
+                *guard = Some(CachedUwpTarget {
+                    root: root_key,
+                    root_pid,
+                    mon: mon_key,
+                    child_hwnd: target.hwnd,
+                    child_pid: target.pid,
+                    at_ms: now,
+                    target: Arc::clone(&target),
+                });
+            } else {
+                *guard = None;
+            }
         }
     }
     Some(target)
@@ -1158,11 +1245,13 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// UWP target cache hit validation: O(1) but re-checks frame root/PID,
-    /// monitor, TTL and the hosted child's liveness/PID on every hit. There is
-    /// deliberately no per-hit frame-title read: re-host safety relies on the
-    /// hosted child changing (old child destroyed -> `IsWindow` false, or its
-    /// HWND now owned by a new PID) and the short 800 ms TTL bounding any
-    /// pathological old-child-still-alive + reused-PID window.
+    /// monitor, TTL and the hosted child's liveness/visibility/PID on every
+    /// hit. There is deliberately no per-hit frame-title read: re-host safety
+    /// relies on the hosted child changing (old child destroyed -> `IsWindow`
+    /// false, hidden -> `IsWindowVisible` false, or its HWND now owned by a new
+    /// PID), the short 800 ms TTL, and the hook-path mapping lookup being capped
+    /// at the same TTL (so a same-title/empty-title re-host cannot keep the old
+    /// child past one TTL).
     #[test]
     fn uwp_target_cache_hit_validates_root_child_identity_and_ttl() {
         let root = 0x100isize;
@@ -1174,23 +1263,30 @@ mod tests {
 
         // Same frame root/PID/monitor, live hosted child owned by its PID.
         assert!(uwp_target_cache_hit(
-            &cached, root, root_pid, mon, 1_100, true, child_pid
+            &cached, root, root_pid, mon, 1_100, true, true, child_pid
         ));
         // TTL is exclusive at 800 ms; clock skew before `at_ms` saturates.
         assert!(uwp_target_cache_hit(
-            &cached, root, root_pid, mon, 1_799, true, child_pid
+            &cached, root, root_pid, mon, 1_799, true, true, child_pid
         ));
         assert!(!uwp_target_cache_hit(
-            &cached, root, root_pid, mon, 1_800, true, child_pid
+            &cached, root, root_pid, mon, 1_800, true, true, child_pid
         ));
         assert!(uwp_target_cache_hit(
-            &cached, root, root_pid, mon, 999, true, child_pid
+            &cached, root, root_pid, mon, 999, true, true, child_pid
         ));
 
         // Re-host scenario A: the old hosted CoreWindow was destroyed ->
         // `IsWindow` is false, so the cached target must not be served.
         assert!(!uwp_target_cache_hit(
-            &cached, root, root_pid, mon, 1_100, false, child_pid
+            &cached, root, root_pid, mon, 1_100, false, false, child_pid
+        ));
+        // Re-host scenario A2: the old hosted CoreWindow is still alive but
+        // hidden/cloaked (previous child of a re-hosted frame) -> miss.
+        // The hidden child is checked before the TTL, so even a fresh entry is
+        // rejected as soon as the previous app is hidden.
+        assert!(!uwp_target_cache_hit(
+            &cached, root, root_pid, mon, 1_100, true, false, child_pid
         ));
         // Re-host scenario B: the cached child HWND was reused by the newly
         // hosted app's process -> owning PID no longer matches -> miss.
@@ -1200,6 +1296,7 @@ mod tests {
             root_pid,
             mon,
             1_100,
+            true,
             true,
             child_pid + 1
         ));
@@ -1215,6 +1312,7 @@ mod tests {
             mon,
             1_100,
             true,
+            true,
             child_pid
         ));
         assert!(!uwp_target_cache_hit(
@@ -1224,10 +1322,11 @@ mod tests {
             mon + 1,
             1_100,
             true,
+            true,
             child_pid
         ));
         assert!(!uwp_target_cache_hit(
-            &cached, 0x101, root_pid, mon, 1_100, true, child_pid
+            &cached, 0x101, root_pid, mon, 1_100, true, true, child_pid
         ));
     }
 
@@ -1252,6 +1351,189 @@ mod tests {
         // A target that is the root HWND itself is not a hosted child.
         let root_target = target_fixture_with_pid(root, 99, "calculatorapp.exe");
         assert!(!uwp_target_cacheable(root, root_pid, &root_target));
+    }
+
+    fn core_fixture(hwnd: isize, pid: u32, process: &str, uwp_frame_host: bool) -> AppCore {
+        AppCore {
+            hwnd,
+            pid,
+            process_name: process.to_owned(),
+            display_name: process.to_owned(),
+            title: "title".to_owned(),
+            exe_path: None,
+            is_elevated: false,
+            is_windows_app: false,
+            uwp_frame_host,
+        }
+    }
+
+    /// PH-2 (restored from v2.1.2): either detection signal alone — the
+    /// frame-host flag, a hosted HWND different from the root, or the
+    /// ApplicationFrameHost process name — excludes a target from the
+    /// root-keyed caches, so a re-hosted frame can never be served the previous
+    /// hosted app. Standalone Win11 CoreWindow roots (own PID, hwnd == root)
+    /// remain cacheable.
+    #[test]
+    fn uwp_frame_host_targets_are_never_cached_by_root() {
+        let root = 0x100isize;
+        // Regular app: root target, cacheable.
+        let regular = core_fixture(root, 42, "chrome.exe", false);
+        assert!(!regular.is_uwp_frame_host(root));
+        // Hosted UWP child (Win10 child or Win11 top-level CoreWindow): the
+        // target HWND differs from the frame root.
+        let child = core_fixture(0x200, 43, "calculatorapp.exe", true);
+        assert!(child.is_uwp_frame_host(root));
+        // Frame-host fallback with no resolvable child.
+        let frame_fallback = core_fixture(root, 7, "applicationframehost.exe", true);
+        assert!(frame_fallback.is_uwp_frame_host(root));
+        // Defence in depth: each detection signal alone excludes caching.
+        let no_flag_child = core_fixture(0x200, 43, "calc.exe", false);
+        assert!(no_flag_child.is_uwp_frame_host(root));
+        let no_flag_host = core_fixture(root, 7, "ApplicationFrameHost.exe", false);
+        assert!(no_flag_host.is_uwp_frame_host(root));
+        // Profile-name casing does not weaken the process-name signal.
+        let no_flag_host_mixed = core_fixture(root, 7, "applicationframehost.EXE", false);
+        assert!(no_flag_host_mixed.is_uwp_frame_host(root));
+        // Standalone Win11 CoreWindow root (own PID, hwnd == root, not the
+        // frame-host branch): keyed by the app's own PID, stays cacheable.
+        let standalone_core = core_fixture(root, 44, "calculatorapp.exe", false);
+        assert!(!standalone_core.is_uwp_frame_host(root));
+    }
+
+    /// PH-2 (restored from v2.1.2): `CORE_CACHE` validates root + owning PID +
+    /// 800 ms TTL, requires an upgraded display name for full callers, and
+    /// refuses a UWP frame-host entry even if one were ever stored.
+    #[test]
+    fn core_cache_hit_validates_root_pid_ttl_and_rejects_uwp() {
+        let root = 0x100isize;
+        let cached = CachedCore {
+            root,
+            root_pid: 42,
+            at_ms: 1_000,
+            core: core_fixture(root, 42, "chrome.exe", false),
+            display_resolved: false,
+        };
+        // Same root/PID within TTL (800 ms is exclusive); clock skew saturates.
+        assert!(core_cache_hit(&cached, root, 42, 1_100, false));
+        assert!(core_cache_hit(&cached, root, 42, 1_799, false));
+        assert!(!core_cache_hit(&cached, root, 42, 1_800, false));
+        assert!(core_cache_hit(&cached, root, 42, 999, false));
+        // Reused HWND with a different owner PID must miss.
+        assert!(!core_cache_hit(&cached, root, 43, 1_100, false));
+        // Different root window must miss.
+        assert!(!core_cache_hit(&cached, 0x101, 42, 1_100, false));
+        // Full-resolution caller needs the display name upgraded.
+        assert!(!core_cache_hit(&cached, root, 42, 1_100, true));
+        let resolved = CachedCore {
+            display_resolved: true,
+            ..cached
+        };
+        assert!(core_cache_hit(&resolved, root, 42, 1_100, true));
+        // A hypothetically stored UWP frame-host entry is never served, even
+        // when its root/PID/TTL would otherwise match (re-hosted frame case).
+        let uwp = CachedCore {
+            root,
+            root_pid: 42,
+            at_ms: 1_000,
+            core: core_fixture(0x200, 43, "calculatorapp.exe", true),
+            display_resolved: true,
+        };
+        assert!(!core_cache_hit(&uwp, root, 42, 1_100, false));
+        assert!(!core_cache_hit(&uwp, root, 42, 1_100, true));
+        // A frame-host process name at the root HWND is likewise never served.
+        let host = CachedCore {
+            root,
+            root_pid: 42,
+            at_ms: 1_000,
+            core: core_fixture(root, 42, "applicationframehost.exe", false),
+            display_resolved: true,
+        };
+        assert!(!core_cache_hit(&host, root, 42, 1_100, true));
+    }
+
+    /// PH-2 (restored from v2.1.2): `TARGET_CACHE` validates root + monitor +
+    /// PID + 800 ms TTL, only serves targets whose HWND is the root itself, and
+    /// rejects any UWP frame-host target (hosted child or ApplicationFrameHost
+    /// fallback) even if one were ever inserted.
+    #[test]
+    fn target_cache_hit_rejects_uwp_and_stale_identity() {
+        let root = 0x100isize;
+        let mon = 0x300isize;
+        let cached = CachedTarget {
+            root,
+            mon,
+            pid: 42,
+            at_ms: 1_000,
+            target: target_fixture_with_pid(root, 42, "chrome.exe"),
+        };
+        assert!(target_cache_hit(&cached, root, mon, 42, 1_100));
+        assert!(target_cache_hit(&cached, root, mon, 42, 1_799));
+        // TTL boundary is exclusive.
+        assert!(!target_cache_hit(&cached, root, mon, 42, 1_800));
+        // Clock skew before the stored timestamp saturates to fresh.
+        assert!(target_cache_hit(&cached, root, mon, 42, 999));
+        // Monitor switch, root switch, PID change.
+        assert!(!target_cache_hit(&cached, root, 0x301, 42, 1_100));
+        assert!(!target_cache_hit(&cached, 0x101, mon, 42, 1_100));
+        assert!(!target_cache_hit(&cached, root, mon, 43, 1_100));
+        // Even if a UWP frame-host target were ever inserted, a hit must not be
+        // served: hosted child (hwnd != root) or frame-host fallback process.
+        let stale_child = CachedTarget {
+            root,
+            mon,
+            pid: 42,
+            at_ms: 1_000,
+            target: target_fixture_with_pid(0x200, 42, "calculatorapp.exe"),
+        };
+        assert!(!target_cache_hit(&stale_child, root, mon, 42, 1_100));
+        let frame_host = CachedTarget {
+            root,
+            mon,
+            pid: 42,
+            at_ms: 1_000,
+            target: target_fixture_with_pid(root, 42, "applicationframehost.exe"),
+        };
+        assert!(!target_cache_hit(&frame_host, root, mon, 42, 1_100));
+    }
+
+    /// PS-8: `invalidate_monitor_cache` bumps the display generation and drops
+    /// the hook-path target caches that embed monitor identity/height;
+    /// a target fill computed before the invalidation can no longer be
+    /// published (its generation is superseded).
+    #[test]
+    fn invalidate_monitor_cache_clears_target_caches_and_bumps_generation() {
+        let _serial = super::super::cache_test_lock();
+        let root = 0x100isize;
+        let mon = 0x300isize;
+        *lock(&TARGET_CACHE) = Some(CachedTarget {
+            root,
+            mon,
+            pid: 42,
+            at_ms: 1_000,
+            target: target_fixture_with_pid(root, 42, "chrome.exe"),
+        });
+        *lock(&UWP_TARGET_CACHE) = Some(uwp_target_fixture(root, 7, mon, 0x200, 99, 1_000));
+
+        let before = display_cache_generation();
+        super::super::invalidate_monitor_cache();
+        let after = display_cache_generation();
+        assert!(
+            after > before,
+            "invalidation must advance the cache generation"
+        );
+        assert!(
+            lock(&TARGET_CACHE).is_none(),
+            "hook targets embedding monitor height/device must be dropped"
+        );
+        assert!(
+            lock(&UWP_TARGET_CACHE).is_none(),
+            "UWP hook targets embedding monitor height/device must be dropped"
+        );
+        // A fill captured before the invalidation is rejected afterwards, so it
+        // cannot write pre-change monitor data back into the cache; a fill
+        // captured after it is accepted.
+        assert!(!fill_generation_current(before, after));
+        assert!(fill_generation_current(after, display_cache_generation()));
     }
 
     /// P2-2 residual: process creation-time validation is re-read at most once

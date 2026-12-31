@@ -17,10 +17,18 @@
 #   Test-SsPathSameOrUnder <b> <c>   same or contained
 #   Test-SsIsRootPath <path>         drive root (C:\) or UNC share root (\\srv\share\)
 #   Test-SsInstalledPath <path>      installed SmoothScroll app folder (E:\SmoothScrollRust)
-#   Test-SsProdConfigPath <path>     production config dir (...\SmoothScroll\SmoothScroll\config)
+#   Test-SsProdConfigPath <path>     production app-data tree (...\SmoothScroll\SmoothScroll)
+#                                    including its config dir
+#   Test-SsDeniedSystemPath <path>   Windows/ProgramData/ProgramFiles or sensitive user folders
+#                                    (Documents/Desktop/.../AppData\Roaming, profile roots);
+#                                    %TEMP% (AppData\Local\Temp) stays usable
 #   Assert-SsInstallPaths -DeployBase <p> -DeployExe <p> -ConfigDir <p>
 #                         [-AllowExternal] [-Seed <p>]
-#                                    throws with a clear message when unsafe
+#                                    throws with a clear message when unsafe. Checks the
+#                                    deploy base/exe as well as the config dir/seed against
+#                                    the installed folder, the production app-data tree and
+#                                    system/user directories; -AllowExternal only relaxes
+#                                    the scratch-root containment, never those denials.
 
 if (-not ("SsPathGuard" -as [type])) {
     Add-Type @"
@@ -122,10 +130,48 @@ function Test-SsInstalledPath([string]$path) {
 function Test-SsProdConfigPath([string]$path) {
     if ([string]::IsNullOrWhiteSpace($path)) { return $false }
     $p = $path.TrimEnd('\')
-    if ($p -match '\\SmoothScroll\\SmoothScroll\\config(\\|$)') { return $true }
+    # The production app-data tree hosts config/, backups/ and uninstall backups;
+    # deploy/config targets anywhere under it (including the config dir itself)
+    # are refused.
+    if ($p -match '\\SmoothScroll\\SmoothScroll(\\|$)') { return $true }
     if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
+        $prodData = Get-SsRealPath (Join-Path $env:APPDATA 'SmoothScroll\SmoothScroll')
+        if (Test-SsPathSameOrUnder $prodData $p) { return $true }
         $prod = Get-SsRealPath (Join-Path $env:APPDATA 'SmoothScroll\SmoothScroll\config')
         if (Test-SsPathSameOrUnder $prod $p) { return $true }
+    }
+    return $false
+}
+
+# Windows/ProgramData/ProgramFiles trees plus sensitive user locations. The
+# static patterns cover standard drive layouts even if the env vars are absent;
+# the env-based trees cover redirected SystemRoot/ProgramData/ProgramFiles and
+# the current user's profile. %TEMP% (AppData\Local\Temp) and other Local app
+# paths remain usable as scratch.
+function Test-SsDeniedSystemPath([string]$path) {
+    if ([string]::IsNullOrWhiteSpace($path)) { return $false }
+    $p = $path.TrimEnd('\')
+    $trees = @()
+    foreach ($varName in @('SystemRoot', 'windir', 'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)')) {
+        $val = [Environment]::GetEnvironmentVariable($varName)
+        if (-not [string]::IsNullOrWhiteSpace($val)) {
+            try { $trees += ([System.IO.Path]::GetFullPath($val)).TrimEnd('\') } catch { }
+        }
+    }
+    foreach ($t in $trees) {
+        if ($p -ieq $t -or $p.StartsWith($t + '\', [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    if ($p -match '^[A-Za-z]:\\Users(\\[^\\]+)?$') { return $true }
+    if ($p -match '^[A-Za-z]:\\Users\\(Public|Default|Default User|All Users)(\\|$)') { return $true }
+    if ($p -match '^[A-Za-z]:\\Users\\[^\\]+\\(Documents|Desktop|Downloads|Pictures|Music|Videos|OneDrive|AppData\\Roaming)(\\|$)') { return $true }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $prof = ''
+        try { $prof = ([System.IO.Path]::GetFullPath($env:USERPROFILE)).TrimEnd('\') } catch { $prof = '' }
+        if ($prof -ne '') {
+            if ($p -ieq $prof) { return $true }
+            $parent = Split-Path -Parent $prof
+            if ($parent -and ($p -ieq $parent)) { return $true }
+        }
     }
     return $false
 }
@@ -153,6 +199,19 @@ function Assert-SsInstallPaths {
         if (Test-SsInstalledPath $p) {
             throw "path guard: $label resolves into the installed SmoothScroll app folder '$p'; refusing"
         }
+        if ($label -eq 'config dir') {
+            # Keep the historical "production config directory" wording for the
+            # config dir (docs/tests match it); the match now also covers the
+            # surrounding production app-data tree.
+            if (Test-SsProdConfigPath $p) {
+                throw "path guard: config dir resolves to the production config directory '$p'; refusing"
+            }
+        } elseif (Test-SsProdConfigPath $p) {
+            throw "path guard: $label resolves into the production data/config directory '$p'; refusing"
+        }
+        if (Test-SsDeniedSystemPath $p) {
+            throw "path guard: $label resolves into a system/user directory '$p'; refusing"
+        }
     }
     if (-not (Test-SsPathUnder $realBase $realExe)) {
         throw "path guard: deploy exe '$realExe' is not strictly inside the deploy base '$realBase'; refusing"
@@ -172,6 +231,9 @@ function Assert-SsInstallPaths {
         $realSeed = Get-SsRealPath $Seed
         if (Test-SsProdConfigPath $realSeed) {
             throw "path guard: seed config resolves inside the production config directory '$realSeed'; refusing"
+        }
+        if (Test-SsDeniedSystemPath $realSeed) {
+            throw "path guard: seed config resolves into a system/user directory '$realSeed'; refusing"
         }
     }
 }

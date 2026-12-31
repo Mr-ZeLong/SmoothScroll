@@ -1,4 +1,4 @@
-# SmoothScroll Native — Rust implementation (v2.1.3)
+# SmoothScroll Native — Rust implementation (v2.1.4)
 
 A native Rust implementation of SmoothScroll for Windows: a tray runtime built
 on a Win32 low-level mouse hook, `SendInput` wheel emission, tray icon, global
@@ -59,9 +59,10 @@ smoothscroll-app.exe  (tray runtime, ~12 MB)
 │                         click, tooltip, TaskbarCreated re-add, OpenSettings /
 │                         Quit signals from other processes; per-host stop
 │                         event (never WM_QUIT), forged lifecycle messages ignored
-└─ hotkey thread          thread-scoped RegisterHotKey(None, random_id, …) +
-                          thread-queue WM_HOTKEY -> hotkey event; control window
-                          is message-only with a random per-launch class
+└─ hotkey thread          hidden message-only host (random per-launch class/
+                          title) + window-scoped RegisterHotKey(Some(hwnd),
+                          random_id, …); WM_HOTKEY needs id+vk+modifier and the
+                          physical chord held (forged posts are ignored)
 
 smoothscroll-app.exe --ui-child …  (on-demand UI, ~78–103 MB WS, exits on close)
 └─ main thread            winit event loop + eframe/egui (glow) on the process
@@ -176,7 +177,7 @@ crates/smoothscroll-platform/  all Win32: hooks, SendInput, tray, hotkey, pacer,
                                queries, single instance, autostart, reduce-motion, open URL/folder;
                                pure text/classify/device_key modules + WakeEvent (text/classify/device_key also test on Linux);
                                apps/ split into window_process/monitor/uwp/running_apps
-crates/smoothscroll-probe/     binary `platform_probe` (54-check on-Windows self-test; separate
+crates/smoothscroll-probe/     binary `platform_probe` (57-check on-Windows self-test; separate
                                crate so the platform layer stays a library and builds alone)
 crates/smoothscroll-app/       binary `smoothscroll-app` (rename/copy to smoothscroll-native.exe if desired)
   src/main.rs                  CLI, panic logging, dispatch (runtime / ui-only / ui-child)
@@ -276,7 +277,7 @@ All eight settings tabs from the v1.41 UI are implemented:
   picker (14 locales), modifier passthrough (Ctrl/Alt/clear inertia), quick
   scroll modifier + multiplier, precise scroll multiplier, backup/restore,
   re-run onboarding, reset all settings.
-* **About** — app identity, native badges, version 2.1.3, description, releases
+* **About** — app identity, native badges, version 2.1.4, description, releases
   page, logs folder, backup/restore, "what's new", runtime status (hotkey, hook,
   pacer, profile, OS reduce motion), credits, re-run onboarding, reset.
 * **Tray panel** — current app name + app profile selector + smoothing status,
@@ -495,10 +496,10 @@ and `scripts/windows-env.sh`.
 ```bash
 source scripts/windows-env.sh
 scripts/build-windows.sh             # release -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256)
-env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 140 unit tests + 174 vectors, Linux host
-cargo test -p smoothscroll-platform --lib   # 56 platform tests (Windows; 13 pure also run on Linux host)
-cargo test -p smoothscroll-probe --locked   # 5 probe tests (+1 ignored live-guard helper)
-cargo test -p smoothscroll-app       # 223 app unit + 15 build-support tests (Windows)
+env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 148 unit tests + 174 vectors, Linux host
+cargo test -p smoothscroll-platform --lib   # 67 platform tests (Windows; 13 pure also run on Linux host)
+cargo test -p smoothscroll-probe --locked   # 11 probe tests (+1 ignored live-guard helper)
+cargo test -p smoothscroll-app       # 262 app unit + 15 build-support tests (Windows)
 python3 scripts/check-font-coverage.py      # 1,500 codepoints / 0 missing
 python3 scripts/gen-app-ico.py --check      # assets/icons/app.ico matches the RGBA assets
 cargo build --release -p smoothscroll-probe  # -> target/x86_64-pc-windows-gnu/release/platform_probe.exe
@@ -522,12 +523,13 @@ callbacks stay effective; +0.35% size vs thin+abort). The bundled toolchain is
 pinned to 1.100.1 and the declared MSRV is 1.95 (eframe/egui 0.38.1). MSRV
 1.95 is verified with rustc/cargo 1.95.0: `cargo check --workspace --all-targets
 --target x86_64-pc-windows-gnu` and a release build of `smoothscroll-app`
-both succeed (the 1.95 binary runs and reports `SmoothScroll 2.1.3 (native
-Rust)`); regular builds use 1.100.1.
+both succeed (last verified on 2.1.3, where the 1.95 binary reported
+`SmoothScroll 2.1.3 (native Rust)`; not re-run for 2.1.4); regular builds use
+1.100.1.
 
 `crates/smoothscroll-app/build.rs` embeds the PE resources: `app.ico`
 (32/64/128 px, generated from the RGBA assets by `scripts/gen-app-ico.py`),
-VERSIONINFO (2.1.3) and the manifest (`asInvoker`, PerMonitorV2,
+VERSIONINFO (2.1.4) and the manifest (`asInvoker`, PerMonitorV2,
 `longPathAware`, supportedOS Windows 10/11 only; the manifest identity version
 follows `CARGO_PKG_VERSION`; `LegalCopyright` is
 `FSL-1.1-Apache-2.0; see LICENSE and THIRD-PARTY-NOTICES.md`). It uses
@@ -610,10 +612,12 @@ list matching (`is_game`/`is_excluded`/`is_discrete_wheel_app`/
 `converts_vertical_to_horizontal`) is allocation-free with an equivalence
 test matrix; engine test `run`/`run_eff` share one loop.
 
-**Platform probe — 54/54 checks pass** (release, `docs/evidence/platform-probe.log`,
-desktop unlocked, production runtime stopped); `--pacer-only` passes 5/5
-(`docs/evidence/pacer-gate-probe.log`; idle 0 ticks, 160 Hz wake, 0 late ticks,
-stop 0 ms, forced compositor failure → timer → compositor retry). The full probe
+**Platform probe — 57/57 checks pass (v2.1.4, release build).** Full
+unlocked-desktop run with the production runtime stopped
+(`docs/evidence/platform-probe.log`); `--pacer-only` passes 8/8
+(`docs/evidence/pacer-gate-probe.log`: timer 60/120/160/240 Hz + compositor at
+2 s each, |ratio−1| ≤ 0.03, idle 0 ticks, 160 Hz wake, 0 late ticks, stop 0 ms,
+forced compositor failure → timer → compositor retry). The full probe
 now refuses to run while a runtime is alive: default/instance tray host
 windows, the hook host window (`platform::HOOK_WINDOW_CLASS`, which survives a
 failed/torn-down tray), or an exact `smoothscroll-app.exe` /
@@ -761,12 +765,21 @@ delivery are independent and can straddle a health tick); the next tick
 reinstalls only if the hook count still has not advanced (covers a single
 wheel-only scroll with no cursor movement). Cursor-movement stall detection
 and the 5 s reinstall cooldown remain. The diagnostic
-`probe_mouse_hook_alive()` (probe/tests only) now sends one absolute
-same-position mouse move with `WHEEL_MARKER` — ceiling-normalized virtual
-desktop coordinates so the cursor stays on the same pixel on single- and
-multi-monitor layouts; `mouse_hook_proc` swallows the injected marker
-`WM_MOUSEMOVE` before any window sees it while still counting the callback.
-No wheel is emitted. Verification: platform **24 Windows tests** (+1
+`probe_mouse_hook_alive()` sends one absolute same-position mouse move with
+`WHEEL_MARKER` — ceiling-normalized virtual desktop coordinates so the cursor
+stays on the same pixel on single- and multi-monitor layouts; `mouse_hook_proc`
+swallows the injected marker `WM_MOUSEMOVE` before any window sees it while
+still counting the callback. No wheel is emitted. The runtime hook-health loop
+never calls it periodically (any `SendInput` resets the Windows idle timer):
+the runtime calls `probe_mouse_hook_alive()` **only** from
+`runtime/health.rs::confirm_suspected_hook_removal`, i.e. one-shot to confirm a
+two-tick Raw-Input-without-hook suspect (or a cursor stall) before reinstalling.
+It first checks whether the app under the cursor is elevated and otherwise runs
+one marker-probe round-trip; a round-trip (or an elevated cursor target, where
+UIPI blocks the probe) means the hook is alive, so the runtime records
+`FalsePositive`, re-baselines the counters and does **not** reinstall; only a
+failed probe triggers the reinstall. The probe crate and tests also use it as a
+diagnostic. Verification: platform **24 Windows tests** (+1
 coordinate round-trip) / 9 host-pure; app **119/119** both thread modes at
 that revision (+1 tracker test; 111/111 after the stats removal below); full
 probe **54/54**, pacer **5/5**; idle listener saw
@@ -884,7 +897,9 @@ way; old install was never modified):
 real migrated config in Chinese, plus fresh-install onboarding in English):
 Scroll, Engine V3 card, A/B comparison, Apps, tray panel, 2-step onboarding.
 Retained from the v2.1.2 release build on an unlocked desktop (v2.1.2
-footer; 2.1.3 UI layout/copy unchanged apart from the version footer);
+footer; v2.1.4 has small UI fixes — localized runtime-profile label, adaptive
+V3 card height, wrapped long-locale rows — so they are illustrative rather
+than pixel-exact);
 `scripts/win-capture.ps1` sets PerMonitorV2 DPI awareness so the crop rect
 matches the physical desktop.
 
@@ -1061,7 +1076,23 @@ rounds (see that report's §9/§10):
   `build_support.rs` helper tests now run under `cargo test` (15 tests);
   UNC verbatim autostart fix; `path_is_windows_app` component boundary.
 
-**Release / deploy (v2.1.3):** workspace/crates `2.1.3`, manifest `2.1.3.0`,
+**Release / deploy (v2.1.4):** workspace/crates `2.1.4`, manifest `2.1.4.0`,
+VERSIONINFO/About/`--version` `2.1.4`; `dist/smoothscroll-native.exe`
+**10,186,752 B**, SHA-256
+`38bc12ae833ec633291c6729b56afc8025f842e70fbf133efa82c56b789c7993`.
+Full `platform_probe` **57/57** (0 skipped) and `--pacer-only` **8/8** on the
+unlocked desktop with the production runtime stopped; evidence refreshed in
+`docs/evidence/{platform-probe,pacer-gate-probe}.log` (username/app/device
+fields redacted). Deployed to `E:\SmoothScrollRust\smoothscroll-native.exe`
+(same hash; previous v2.1.3 exe backed up to
+`.research/release-2.1.4/installed-before-2.1.4.exe`); scratch-config smoke
+exercised startup + hook/pacer/hotkey + second-launch forwarding + UI child +
+graceful parent-lock shutdown (`ui child exited gracefully during shutdown`,
+no leftover process); production tray runtime restarted `--minimized`
+(startup/hook/pacer/hotkey logs normal; HKCU Run unchanged; `settings.json`
+untouched). README screenshots remain the v2.1.2 captures (see note above).
+
+**Release / deploy (v2.1.3, previous):** workspace/crates `2.1.3`, manifest `2.1.3.0`,
 VERSIONINFO/About/`--version` `2.1.3`; `dist/smoothscroll-native.exe`
 **10,002,944 B**, SHA-256
 `c2b7644d485505b159af35e48a8b2d380d1ab7b2e9dbe3d8bc242e1b336fedd7`.
@@ -1082,16 +1113,22 @@ v2.1.2 captures (2.1.3 UI layout/copy unchanged apart from the footer).
   --check`; core `clippy -D warnings`; font coverage 1,500/0 + `--self-test`;
   `gen-app-ico.py --check`; ops harness 124/124; full `platform_probe`
   **54/54**; `--pacer-only` **5/5**.
-- **Deliberate remaining limits:** R06 cross-session same-user double instance
-  (prior user decision; session-local `Local\` objects + user-level config);
-  UWP no-title cache can only be stale in the pathological "old hosted child
-  stays alive + new app reuses exact HWND+PID within 800 ms" case; hook
-  `join()` still waits for a genuinely stuck hook callback (stop event itself
-  always wakes the loop; no detach while `HOOK_ACTIVE` held); UI close with a
-  background persistence job still in flight after the 2 s drain skips a
-  concurrent sync flush; edits made during an in-flight unlock/reset are
-  superseded by the job snapshot; a few low-value per-frame UI allocations
-  remain.
+- **Deliberate remaining limits (as of the 2026-12-31 r2 follow-up):** R06
+  cross-session same-user double instance (prior user decision; session-local
+  `Local\` objects + user-level config); UWP frame-host mapping — the hook path
+  reuses a validated frame→CoreWindow mapping for at most the 800 ms
+  hook-target TTL, while full-resolution callers run the top-level
+  `EnumWindows` scan first and fall back to a validated `UWP_CACHE` entry (10 s
+  TTL) only when that scan is inconclusive; empty frame titles only match empty
+  titles (no wildcard), so the residual stale window is a **same-title**
+  re-host whose previous hosted child stays alive/visible and passes the
+  child/title validation (≤800 ms on the hook path, up to 10 s only for the
+  full-caller fallback); hook `join()` still waits for a genuinely stuck hook
+  callback (the stop event wakes the message loop; no detach while
+  `HOOK_ACTIVE` held); UI close with a background persistence job still in
+  flight after the 2 s drain skips a concurrent sync flush; edits made during
+  an in-flight unlock/reset are superseded by the job snapshot; a few
+  low-value per-frame UI allocations remain.
 
 ---
 
@@ -1099,12 +1136,18 @@ v2.1.2 captures (2.1.3 UI layout/copy unchanged apart from the footer).
 
 * **Windows-only.** macOS/Linux support from the original project was not
   ported (not required). The core crate and its tests remain portable.
-* **Do not run alongside the installed Tauri build.** Both install a
-  low-level wheel hook and the default hotkey (`Ctrl+Alt+S`); the native
-  runtime's default config is in the same folder, so keep the old app closed
-  when trying this build. Two hook-based smoothers would double-process input
-  (the old app's emitted events are ignored by our marker, but its hook and
-  hotkey still compete).
+* **The installed app is this native Rust build; keep any old Tauri (v1.41)
+  build closed.** The installed application is
+  `E:\SmoothScrollRust\smoothscroll-native.exe` with config in
+  `%APPDATA%\SmoothScroll\SmoothScroll\config`. If an old Tauri/WebView2
+  build is still installed, do not run it alongside the native runtime: both
+  install a low-level wheel hook and the default hotkey (`Ctrl+Alt+S`), and
+  the old Tauri build also used the same config folder. Two hook-based
+  smoothers would double-process input (the old app's emitted events are
+  ignored by our marker, but its hook and hotkey still compete). A scratch
+  `--config-dir` instance gets its own single-instance mutex and skips
+  autostart reconciliation, so it never signals or edits the production
+  instance.
 * **Elevated windows** cannot be captured/injected from a non-elevated
   process (Windows UIPI). Run elevated if needed.
 * The UI window is a child process; when settings are open, tray icon
@@ -1154,9 +1197,10 @@ v2.1.2 captures (2.1.3 UI layout/copy unchanged apart from the footer).
   hook cold path still does lightweight lookups; silent-drop detection now
   uses physical Raw Input activity vs hook callbacks (no synthetic input while
   idle; see the idle-wheel fix below / audit §16 — the former ±1 wheel probe
-  was replaced because full-screen video players acted on it); tray callback messages
-  are now icon-id validated and SHOW/QUIT cookie-gated, while tooltip/
-  TaskbarCreated remain harmless fixed messages; display/session/power
+  was replaced because full-screen video players acted on it); tray callbacks
+  and tooltip/`TaskbarCreated` are icon-id gated (SHOW/QUIT also cookie-gated;
+  `TaskbarCreated` re-adds limited to 1/s), and resume/display/session
+  broadcasts go through the kind-only `BroadcastCoalescer`; display/session/power
   notifications are event-driven (WTS dynamic load best-effort) with polling
   fallback; whole-notch rolling now preserves input notch count without
   acceleration (legacy compatibility output); tiny same-frame micro-delta
@@ -1179,23 +1223,93 @@ v2.1.2 captures (2.1.3 UI layout/copy unchanged apart from the footer).
   §4. The oracle, `research/engine/{vectors,highres_vectors}.json` and
   `crates/smoothscroll-core/tests/{oracle_vectors,oracle_highres_vectors}.rs`
   pin the result.
+* **2026-12-31 r2 follow-up (fixes landed 2027-01-01; released as v2.1.4).**
+  Round-2 audit fixes landed on top of v2.1.3 (see
+  `docs/research/audit-2027-01-01.md`): (a) engine — Physics/Adaptive zero-target
+  done-state direction (same-tick tiny + reverse event), mid-batch q-change
+  pending, cap-saturated reversal truncation, ring negative overshoot/retract,
+  HighRes+cap overflow reset, and large-dt done+cap overshoot; the 4,000-case
+  single-config + 4,000-case multi-config fuzz now reports 0 direction failures
+  and 0 stuck cases; 174/174 oracle rows remain exact. (b) Settings/UI — Save
+  outcome replays local edits onto the merged snapshot instead of reverting
+  concurrent runtime toggles or repaired files; onboarding "Get started" no
+  longer persists defaults before Finish; profile-delete/import/hotkey toasts
+  are keyed and rendered at commit time; V3 mode cards size to their wrapped
+  description; long-locale rows wrap or stack instead of overflowing at
+  900×600; tray "current app" status follows the real routing decision; F12 /
+  Shift+F12 are rejected by the recorder and parser (Windows reserves F12;
+  Ctrl/Alt/Win+F12 stay valid). (c) UWP frame-host cache — see the
+  stale-window wording above (hook path ≤800 ms; full callers scan top-level
+  first and fall back to the validated 10 s cache only when inconclusive; empty
+  titles no longer match a titled frame; monitor cache fills are generation
+  checked and display invalidation also clears the target/UWP caches).
+  (d) Shutdown — the second-launch wait is derived from the bounded cleanup
+  steps (12 s: pacer 2 s + tray 1.5 s + pending-toggle lock 1 s + graceful UI
+  close 5 s + log flush 1.5 s + 1 s margin); the main loop runs inside
+  `catch_unwind` so cleanup still writes the shutdown marker/cookie/logs;
+  cleanup releases the parent-liveness lock and waits up to 5 s for a graceful
+  UI-child close (flush + close) before a forced kill; hook/hotkey/engine
+  `join()` still have no platform timeout (the known hook-join limit).
+  (e) Wake — `WakeEvent::wait` keeps its backoff (8 immediate wakes, 1→64 ms);
+  `open_or_create` detects a pre-created manual-reset (or otherwise
+  non-auto-reset) event and switches to a private unnamed auto-reset event, so
+  a same-IL forged `runtime-cookie` event can no longer spin the runtime/UI
+  child; a forged *auto-reset* event that is re-signalled still only gets the
+  existing backoff. (f) Tray/hotkey/probe — the tray ready-ack handshake
+  (500 ms) replaces the "send must fail" assumption;
+  hotkey ready timeout 1.5 s; left-click delay follows the Windows DCT ceiling
+  (200–6000 ms); probe timer cadence gate ±3% at 60/120/160/240 Hz (2 s each),
+  bounded `DwmFlush` sampling with compositor availability/`is_compositor_active`
+  assertions, `SendInput`-failure skips instead of UIPI false failures, and a
+  `hook_swallowed_count` assertion for the swallow path; probe exit codes
+  0 pass / 1 failed / 2 usage / 3 partial (skipped checks are not a pass).
+  (g) Runtime — unlock/resume refresh is coalesced across the health tick and
+  tray events (2 s), `--config-dir` must be absolute, startup settings
+  signature is read from the same bytes, the engine worker spawn is fallible
+  and retried instead of panicking, and the second-instance fallback claim
+  keeps the file for the next rename attempt. Settings saves remain debounced
+  150 ms in the UI with retry backoff and are flushed on close.
+  (h) Verification (2027-01-01, source tree only — not released or deployed):
+  core **148** unit + **174/174** oracle; platform **67** Windows / **13**
+  host; app **262** unit + **15** build-support; probe **11** (+1 ignored);
+  `--pacer-only` **8/8** live (60/120/160/240 Hz timer + compositor);
+  4,000-case single-config + 4,000-case multi-config engine fuzz with **0**
+  direction failures and **0** stuck cases; `cargo check --workspace
+  --all-targets` 0 warnings; font coverage 1,500/0 + `--self-test`; r2 ops
+  regression harness **39/39**. Release build: **10,186,752 B**, SHA-256
+  `38bc12ae833ec633291c6729b56afc8025f842e70fbf133efa82c56b789c7993`;
+  full 57-check probe **57/57** (0 skipped) + `--pacer-only` **8/8** with the
+  production runtime stopped; deployed and published as `v2.1.4`.
 * Backup/restore uses text path fields rather than native file dialogs to
   keep the build free of extra COM dependencies; defaults point into
   `<config>/backups/`.
-* **Security hardening residual (F-01).** Tray/hook/hotkey hosts stop via a
-  private stop event and ignore forged `WM_QUIT`/`WM_CLOSE`/`WM_DESTROY`/
-  `WM_SYSCOMMAND`; the hotkey host is a message-only window with a random
-  per-launch class and thread-scoped `RegisterHotKey(None, random_id, …)`;
-  tray `WM_TIMER` needs an armed flag plus the random id. Remaining: the
-  `RegisterHotKey` id is still 16-bit (a same-integrity process that finds
-  the thread id could brute-force `PostThreadMessage(WM_HOTKEY, id, vk)` —
-  same-IL can read the cookie/inject input anyway), and forged
-  `WM_DISPLAYCHANGE`/`WM_POWERBROADCAST`/`WM_WTSSESSION_CHANGE` on the tray
-  host only trigger refresh events, and same-kind/same-payload duplicates
-  within 150 ms are coalesced (distinct payloads such as
-  `PBT_APMRESUMEAUTOMATIC`+`PBT_APMRESUMESUSPEND` are still delivered).
-  F-07's probe guard checks tray/hook host windows and exact runtime process
-  images; the full probe passes 54/54 on an unlocked desktop (Round 4).
+* **Security hardening (F-01; v2.1.3 state).** Tray/hook/hotkey hosts stop via
+  a private stop event and ignore forged `WM_QUIT`/`WM_CLOSE`/`WM_DESTROY`/
+  `WM_SYSCOMMAND`; tray `WM_TIMER` needs an armed flag plus the random id.
+  The hotkey is registered **window-scoped** on a hidden message-only host
+  with a random per-launch class/title
+  (`RegisterHotKey(Some(hwnd), random_id, …)`), and `WM_HOTKEY` is accepted
+  only when id + vk + modifier match **and the physical chord is actually
+  held** (`GetAsyncKeyState`): a forged `PostMessage`/`PostThreadMessage
+  (WM_HOTKEY, …)` without the chord is ignored, while real `SendInput` input
+  passes (indistinguishable from a user chord by design). Tray callbacks
+  (`WM_LBUTTONUP`/`WM_RBUTTONUP`/`WM_TIMER`), tooltip posts and
+  `TaskbarCreated` re-adds are gated by the per-launch random icon id;
+  `TRAY_SHOW_SETTINGS`/`TRAY_QUIT` also require the per-launch cookie;
+  `TaskbarCreated` re-adds are limited to 1/s. Broadcast refreshes
+  (`WM_POWERBROADCAST` resume, `WM_WTSSESSION_CHANGE` unlock,
+  `WM_DISPLAYCHANGE`) go through a **kind-only `BroadcastCoalescer`**
+  (power 2 s / session 1 s / display 1 s; payload ignored), so the immediate
+  `PBT_APMRESUMESUSPEND` alternate after `PBT_APMRESUMEAUTOMATIC` is coalesced
+  and the next resume is accepted after the cooldown (pinned by the probe:
+  `immediate_alternate=None`, `after_cooldown_alternate=Some(SystemResume)`).
+  Remaining: the `RegisterHotKey` id is still 16-bit and same-IL processes can
+  enumerate the hidden host window, but without real input they cannot pass
+  the physical-chord check; a same-IL process injecting a real chord via
+  `SendInput` is indistinguishable from the user (design boundary). F-07's
+  probe guard checks tray/hook host windows and exact runtime process images;
+  the full probe passes 57/57 on an unlocked desktop at v2.1.4; the resume-coalescing
+  expectation is in `docs/evidence/platform-probe.log`.
 * **Hotkey semantics / recorder.** Empty/whitespace `hotkey_accelerator`
   means "disabled" (the UI Clear action now persists); malformed or
   `Ctrl+Alt+Del` values sanitize back to the default `Ctrl+Alt+S`; valid
@@ -1205,12 +1319,18 @@ v2.1.2 captures (2.1.3 UI layout/copy unchanged apart from the footer).
   so the recorder ORs the event modifiers with the physical state from
   `platform::current_modifier_state()`; `Win+…` chords record, save, register
   and trigger (verified live with `Shift+Win+F12`).
-* **i18n status.** All 14 locales now carry the full 533 key set (including
-  every `motion_v3.*` key and `settings.easing_curve.physics_note`); `zh`
-  stale/English `motion_v3` values were fixed. `native.*` strings still live
-  only in `extra-en.json`/`extra-zh.json`, so non-en/zh locales show English
-  for those native-only keys (pre-existing architecture); `zh` and `en` are
-  complete. The Noto Sans SC subset was rebuilt for 43 new codepoints
+* **i18n status.** All 14 locales now carry the full **671-key** set: the
+  533-key base (including every `motion_v3.*` key and
+  `settings.easing_curve.physics_note`) plus the 138 `native.*` /
+  `settings.shift_wheel_conversion.keep_vertical` keys that previously lived
+  only in `extra-en.json`/`extra-zh.json` (r2 translated them into the other 12
+  locales; `extra-*` remains the en/zh supplement). The stale
+  `monitor_profiles.description` was retranslated in 13 locales, `language.id`
+  is the endonym “Bahasa Indonesia”, and the zh half-width punctuation / missing
+  clause were fixed. `crates/smoothscroll-app/src/i18n.rs` has a test asserting
+  every locale covers the full `extra-en` key set; font coverage remains
+  1,500 / 0 missing (the r2 translations add no new uncovered codepoints). The
+  Noto Sans SC subset was rebuilt for 43 new codepoints
   (3,028 glyphs / 1,642 cmap codepoints; Regular 595,976 B / Bold 607,940 B),
   including U+6761 `条` added in the 2026-12-31 audit follow-up.
 * **UI a11y/modals.** Dialogs use `egui::Modal` (background blocked, focus/
@@ -1232,18 +1352,30 @@ v2.1.2 captures (2.1.3 UI layout/copy unchanged apart from the footer).
   sanitised (trim, drop empty/`__disabled__`/duplicate first-wins, prune
   dangling bindings); touchpad pixel multiplier is applied exactly once
   (was squared for non-1.0 values).
+* **`cancel_on_reversal` (P3, still open).** The engine derives reversal
+  behaviour from `coast_brake_on_reversal` and never reads the legacy
+  `cancel_on_reversal` flag (`mode.rs` documents this); the Advanced tab still
+  renders it as an enabled toggle. The r2 round fixed P1/P2 only; wiring the
+  control to the spec (force-checked/disabled for Physics/Adaptive) remains a
+  known UI/spec gap.
 * **Ops/legal residual.** Backups stay as `settings.<tag>-<unix>.json` in the
   config dir (deduped, last 5 per tag); corrupt/non-UTF8 backups are tagged
   accurately. `scripts/toolchain.lock` pins rustup-init 1.29.4 and six noble
   MinGW debs (debs hashed from the cached downloads; rustup-init verified
   against the official `.sha256` sidecar). `THIRD-PARTY-NOTICES.md` covers the
-  bundled and egui-default fonts and linked crates. Root `LICENSE` still
-  carries only the upstream author's copyright line — adding the native
-  rewrite copyright is an owner/legal decision (suggested NOTICE wording in
-  `.research/audit-20261224/round3.md`); README screenshots remain from
-  v2.1.0 because the desktop was locked; tracked docs/evidence still contain
-  historical local paths; `.research/` is local gitignored scratch (use
-  `scripts/clean-scratch.sh`, dry-run by default).
+  bundled and egui-default fonts and linked crates. Root `LICENSE` keeps the
+  upstream author's copyright line; the native rewrite's Copyright 2026
+  Mr-ZeLong and contributors and the derivative-work attribution are in
+  `NOTICE` (README and `THIRD-PARTY-NOTICES.md` both reference it). README
+  screenshots are the v2.1.2 captures (v2.1.4 has small UI fixes; see note
+  above). Evidence logs are username/app/device-anonymized
+  (`home\<user>`); docs still reference machine-specific paths
+  (`E:\SmoothScrollRust`, `E:\SmoothScrollTest`, `C:\Users\logilong` in the
+  ops regression/guard fixtures) — adjust them for another machine.
+  `.research/` is local gitignored scratch (use `scripts/clean-scratch.sh`,
+  dry-run by default); the v2.1.3 ops regression harness is under
+  `.research/audit-20261231/fixes/ops/` and is not tracked; the r2 ops
+  regression harness is under `.research/audit-20261231-r2/ops/` (39 tests).
 * Interface font subsets only contain glyphs needed by the embedded locales
   and UI code; unusual third-party characters in app/window names fall back to
   the default Latin fonts (CJK names from the 14 locales and common symbols
@@ -1259,6 +1391,8 @@ v2.1.2 captures (2.1.3 UI layout/copy unchanged apart from the footer).
   questions and how the oracle was built.
 * `docs/research/windows-env.md` — WSL→Windows cross toolchain and deployment
   helper notes.
+* `docs/research/audit-2027-01-01.md` — round-2 audit (v2.1.3 tree): findings,
+  evidence, and the 2027-01-01 P1/P2 fix status (unreleased source fixes).
 * `research/engine/oracle.js`, `research/engine/vectors.json`,
   `research/engine/highres_vectors.json` — Node oracle wrapper (with
   `SMOOTHSCROLL_HIGHRES=1` kind-byte patch) and 70 + 104 golden vectors;

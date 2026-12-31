@@ -4,13 +4,15 @@
 # Usage:
 #   scripts/build-windows.sh [extra cargo args...]
 #   scripts/build-windows.sh --bin smoothscroll-app
+#   scripts/build-windows.sh -h | --help        show this usage without building
 #
 # Builds the Windows release of the app with the bundled toolchain (--locked,
 # explicit --target x86_64-pc-windows-gnu -p smoothscroll-app --bin
 # smoothscroll-app), then verifies the embedded PE resources (manifest markers,
-# VERSIONINFO, .rsrc), copies the app to dist/smoothscroll-native.exe (or
-# $SMOOTHSCROLL_DIST_DIR) and prints its SHA-256 (local distribution; no
-# CI/release publishing).
+# VERSIONINFO FileDescription/LegalCopyright/version, manifest identity version,
+# .rsrc; the expected version comes from the workspace Cargo.toml), copies the
+# app to dist/smoothscroll-native.exe (or $SMOOTHSCROLL_DIST_DIR) and prints its
+# SHA-256 (local distribution; no CI/release publishing).
 #
 # Extra args are passed through (e.g. --offline/--features), except ones that
 # could make cargo build something other than the app or write it elsewhere:
@@ -38,6 +40,13 @@ reject_arg() {
 while [ $# -gt 0 ]; do
   arg="$1"
   case "$arg" in
+    -h|--help)
+      # Handle help before touching any target artifact: --help used to be
+      # passed through to cargo (which prints help and exits 0), after the
+      # previous app exe had already been deleted, so the wrapper then failed
+      # with "expected exe was not produced".
+      awk 'NR > 1 { if (/^#/) { sub(/^# ?/, ""); print; next } exit }' "${BASH_SOURCE[0]}"
+      exit 0 ;;
     --target|--target=*|--target-dir|--target-dir=*|--profile|--profile=*|\
     --manifest-path|--manifest-path=*|--config|--config=*|-Z*|\
     --lib|--bins|--tests|--benches|--examples|--all-targets)
@@ -95,11 +104,15 @@ fi
 
 # Verify the PE resources before publishing: build.rs hard-fails release builds
 # without a resource compiler, but also catch a compiler that silently produced
-# an object without the manifest/version info.
-if ! python3 - "$APP" <<'PY'
+# an object without the manifest/version info, or one whose version resources
+# disagree with the workspace Cargo.toml (the source build.rs reads via
+# CARGO_PKG_VERSION).
+if ! python3 - "$APP" "Cargo.toml" <<'PY'
+import re
 import sys
 
-data = open(sys.argv[1], "rb").read()
+exe_path, cargo_path = sys.argv[1], sys.argv[2]
+data = open(exe_path, "rb").read()
 missing = []
 if b".rsrc" not in data:
     missing.append(".rsrc section")
@@ -110,6 +123,32 @@ if "SmoothScroll native".encode("utf-16le") not in data:
     missing.append("VERSIONINFO FileDescription")
 if "FSL-1.1-Apache-2.0; see LICENSE".encode("utf-16le") not in data:
     missing.append("VERSIONINFO LegalCopyright")
+
+try:
+    cargo_text = open(cargo_path, encoding="utf-8").read()
+except OSError as err:
+    missing.append("workspace Cargo.toml version source (%s)" % err)
+    cargo_text = ""
+version = None
+section = re.search(r"(?ms)^\[workspace\.package\]\s*\n(.*?)(?=^\[|\Z)", cargo_text)
+if section:
+    match = re.search(r'^version\s*=\s*"([^"]+)"', section.group(1), re.M)
+    if match:
+        version = match.group(1)
+if not version:
+    missing.append("workspace version in Cargo.toml")
+else:
+    if version.encode("utf-16le") not in data:
+        missing.append("VERSIONINFO version %s" % version)
+    core = re.split(r"[-+]", version, maxsplit=1)[0]
+    quad = [0, 0, 0, 0]
+    for idx, part in enumerate(core.split(".")[:4]):
+        if part.isdigit():
+            quad[idx] = int(part)
+    manifest_version = ".".join(str(x) for x in quad)
+    if ('version="%s"' % manifest_version).encode("ascii") not in data:
+        missing.append("manifest assemblyIdentity version %s" % manifest_version)
+
 if missing:
     print("missing PE resources: " + ", ".join(missing), file=sys.stderr)
     sys.exit(1)

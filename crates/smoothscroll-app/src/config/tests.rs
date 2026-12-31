@@ -2263,3 +2263,49 @@ fn nested_unknown_fields_survive_load_save_update_and_merge() {
     assert_eq!(saved2["future_top"], json!({"keep": true}));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn loaded_settings_signature_is_same_source_as_the_read() {
+    // R-4: the startup change-detection signature must come from the exact
+    // bytes the load read (never a separate post-load hash, which could cache a
+    // newer concurrent save's signature while the in-memory settings stay
+    // older). Missing files have no signature; clean, corrupt and poll loads
+    // all expose the signature of the bytes they actually observed.
+    let dir = tmp_dir("loaded-signature");
+    let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+
+    // Missing file: no signature (runtime keeps `settings_sig = None`).
+    let loaded = load_settings(&paths.settings, &paths);
+    assert!(!loaded.loaded_from_disk);
+    assert!(loaded.signature.is_none());
+
+    // Clean file: startup load and poll load both carry the file-signature of
+    // exactly the bytes read.
+    let mut settings = AppSettings::default();
+    settings.step_size_px = 175.0;
+    save_settings(&paths.settings, &settings).unwrap();
+    let loaded = load_settings(&paths.settings, &paths);
+    assert_eq!(loaded.signature, file_signature(&paths.settings));
+    assert!(loaded.signature.is_some());
+    let polled = load_settings_for_poll(&paths.settings, &paths).expect("poll loads clean file");
+    assert_eq!(polled.signature, file_signature(&paths.settings));
+    assert_eq!(polled.signature, loaded.signature);
+
+    // A later concurrent-style rewrite changes the signature (so a cached
+    // startup signature detects the change and reloads the newer settings).
+    let mut rewritten = settings.clone();
+    rewritten.step_size_px = 321.0;
+    save_settings(&paths.settings, &rewritten).unwrap();
+    let newer = load_settings(&paths.settings, &paths);
+    assert_ne!(newer.signature, loaded.signature);
+    assert_eq!(newer.signature, file_signature(&paths.settings));
+
+    // Corrupt startup: the corrupt-lock result still carries the corrupt
+    // bytes' signature (so a cached startup sig does not make the first poll
+    // look like an unrelated new change).
+    fs::write(&paths.settings, "{not json").unwrap();
+    let corrupt = load_settings(&paths.settings, &paths);
+    assert!(corrupt.write_lock.is_some());
+    assert_eq!(corrupt.signature, file_signature(&paths.settings));
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -11,7 +11,7 @@ The native Rust rewrite is Copyright 2026 Mr-ZeLong and contributors and is a
 derivative work of the original SmoothScroll project by Nguyen Quang Truong
 (quangtruong2003); see [NOTICE](NOTICE) for the project-level attribution.
 
-*Last reviewed: 2026-12-31 (workspace version 2.1.3; dependency versions from
+*Last reviewed: 2027-01-01 (workspace version 2.1.4; dependency versions from
 `Cargo.lock`, checked against the crates in the local Cargo registry).*
 
 ## 1. Bundled Noto fonts (`assets/fonts/`)

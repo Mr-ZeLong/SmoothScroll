@@ -171,8 +171,12 @@ pub struct RawWheelEvent {
     pub extra_info: usize,
     /// Window/app under the cursor at event time. `None` for our own
     /// `WHEEL_MARKER` injected frames (the hook fast path skips target
-    /// resolution for them). Shared from the hook thread's cached target so a
-    /// physical wheel event does not clone the target's strings; consumers
+    /// resolution for them) and for foreign injected non-marker events (the
+    /// runtime discards those unless `--allow-injected` is on, in which case it
+    /// resolves the cursor target itself). Shared from the hook thread's cached
+    /// target so a physical wheel event does not clone the target's strings;
+    /// hook targets are slim (`display_name`/`exe_path` empty, `title` empty
+    /// for non-frame roots, `monitor_friendly` a fallback "Display N"); consumers
     /// that need owned metadata clone what they keep.
     pub target: Option<Arc<AppTarget>>,
     /// Raw Input device key for the device that last generated input.
@@ -419,7 +423,11 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
 /// Call on display changes (`DisplayChanged`), session unlock and system resume
 /// before restarting the pacer or refreshing the hook; without it the 3 s
 /// monitor cache can feed a pre-change refresh rate/geometry to the restarted
-/// pacer. Also exposed for the health-tick refresh path.
+/// pacer. Also drops the hook-path target caches (which embed monitor
+/// identity/height) and advances the display-cache generation so an in-flight
+/// fill that read the old topology is never published (it is returned for that
+/// event only, and the next event re-resolves). Also exposed for the
+/// health-tick refresh path.
 pub fn invalidate_monitor_cache() {
     apps::invalidate_monitor_cache();
 }
@@ -649,6 +657,19 @@ pub fn hook_event_count() -> u64 {
 }
 
 #[cfg(windows)]
+/// Process-wide count of wheel events the hook callback **swallowed** (returned
+/// non-zero, so Windows does not deliver the original wheel to the target
+/// window). Monotonic, wrapping `u64`; never reset.
+///
+/// Only incremented when the user callback returns `Some(true)`; pass-through
+/// and panics do not count. The probe compares this counter across a swallow
+/// phase to verify the hook actually swallows the marker event instead of only
+/// observing it.
+pub fn hook_swallowed_count() -> u64 {
+    hooks::hook_swallowed_count()
+}
+
+#[cfg(windows)]
 /// Process-wide count of physical mouse Raw Input events (`RIM_TYPEMOUSE`
 /// with a real device handle: movement, buttons and wheel). Monotonic, wrapping
 /// `u64`; never reset.
@@ -686,8 +707,7 @@ pub fn hook_max_callback_ms() -> u32 {
 }
 
 #[cfg(windows)]
-/// Diagnostic round-trip liveness probe for the low-level mouse hook (probe
-/// crate/tests only; the runtime does not use it).
+/// Diagnostic round-trip liveness probe for the low-level mouse hook.
 ///
 /// Injects one **same-position** absolute marker mouse move ([`WHEEL_MARKER`])
 /// and returns `true` iff [`hook_event_count`] advances within ~250 ms. The
@@ -702,7 +722,8 @@ pub fn hook_max_callback_ms() -> u32 {
 /// the Windows idle timer (keeping the machine awake), so normal liveness
 /// compares [`raw_mouse_activity_count`] with [`hook_event_count`] from real
 /// user input. The runtime calls this one-shot only to confirm a suspected
-/// removal before reinstalling.
+/// removal before reinstalling (see `runtime/health.rs`,
+/// `confirm_suspected_hook_removal`); the probe crate and tests use it too.
 pub fn probe_mouse_hook_alive() -> bool {
     hooks::probe_mouse_hook_alive()
 }

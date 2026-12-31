@@ -34,6 +34,88 @@ pub(super) fn pacer_label(
     }
 }
 
+/// Clamp a raw display refresh rate to the pacer's supported range.
+pub(super) fn clamp_pacer_refresh(hz: u32) -> u32 {
+    hz.clamp(30, 240)
+}
+
+/// `(pacer refresh Hz, monitor topology signature)` observed for a display
+/// state. Used by the `WM_DISPLAYCHANGE` handler to avoid restarting the pacer
+/// when neither the effective refresh rate nor the monitor topology changed
+/// (PS-6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DisplayRefreshState {
+    pub(super) refresh_hz: u32,
+    pub(super) topology: u64,
+}
+
+fn mix_bytes(hash: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *hash ^= u64::from(*byte);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+/// Stable, order-independent signature of the monitor topology: per-monitor
+/// device name, geometry, refresh rate and primary flag, sorted by tuple. A
+/// monitor add/remove, mode/resolution change or per-monitor refresh change
+/// yields a different signature; a pure DPI/scale change does not affect the
+/// pacer's Hz and is intentionally not part of it.
+pub(super) fn display_topology_signature(monitors: &[platform::MonitorInfo]) -> u64 {
+    let mut rows: Vec<(&str, i32, i32, i32, i32, u32, bool)> = monitors
+        .iter()
+        .map(|m| {
+            (
+                m.device_name.as_str(),
+                m.x,
+                m.y,
+                m.width_px,
+                m.height_px,
+                m.refresh_hz,
+                m.is_primary,
+            )
+        })
+        .collect();
+    rows.sort_unstable();
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for (name, x, y, width, height, refresh_hz, primary) in rows {
+        mix_bytes(&mut hash, name.as_bytes());
+        for value in [x, y, width, height] {
+            mix_bytes(&mut hash, &value.to_le_bytes());
+        }
+        mix_bytes(&mut hash, &refresh_hz.to_le_bytes());
+        mix_bytes(&mut hash, &[u8::from(primary)]);
+    }
+    hash
+}
+
+/// Whether a `WM_DISPLAYCHANGE` should restart the pacer (PS-6): only when the
+/// pacer is not running, or the refresh rate / monitor topology actually
+/// changed versus the last observed display state. `previous == None` (first
+/// event, or after another path restarted the pacer) restarts once so the new
+/// mode is picked up.
+pub(super) fn display_change_needs_pacer_restart(
+    previous: Option<&DisplayRefreshState>,
+    next: &DisplayRefreshState,
+    pacer_running: bool,
+) -> bool {
+    !pacer_running || previous.is_none_or(|previous| previous != next)
+}
+
+/// Snapshot the current effective pacer refresh and monitor topology (call
+/// after `invalidate_monitor_cache()` so the cached monitor data is fresh).
+pub(super) fn current_display_refresh_state(compositor: bool) -> DisplayRefreshState {
+    let raw_hz = if compositor {
+        platform::primary_refresh_hz()
+    } else {
+        platform::cursor_refresh_hz()
+    };
+    DisplayRefreshState {
+        refresh_hz: clamp_pacer_refresh(raw_hz),
+        topology: display_topology_signature(&platform::list_monitors()),
+    }
+}
+
 impl Runtime {
     pub(super) fn start_pacer(&mut self, compositor: bool) {
         if let Some(old) = self.pacer.take() {
@@ -51,7 +133,7 @@ impl Runtime {
         } else {
             platform::cursor_refresh_hz()
         };
-        let refresh = raw_hz.clamp(30, 240);
+        let refresh = clamp_pacer_refresh(raw_hz);
         let active = self.active.clone();
         let wake = self.wake.clone();
         // Nothing to drive without an engine channel bound.
@@ -89,6 +171,11 @@ impl Runtime {
         self.pacer_compositor = compositor;
         self.pacer_refresh_hz = refresh;
         self.pacer_last_retry = Instant::now();
+        // Any pacer (re)start makes a previously recorded display-change state
+        // stale: the next WM_DISPLAYCHANGE must re-evaluate instead of trusting
+        // an older observation (PS-6). Callers that recorded a state for this
+        // restart (the DisplayChanged handler) re-store it after this call.
+        self.last_display_change_state = None;
         self.publish_pacer_status(running, actual_compositor);
     }
 

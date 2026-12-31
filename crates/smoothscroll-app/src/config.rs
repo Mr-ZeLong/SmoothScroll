@@ -36,6 +36,7 @@ pub use logging::{append_log_line, dropped_log_lines, flush_log, log_async};
 pub(crate) use logging::{append_log_line_rotating, LOG_MAX_BYTES, LOG_ROTATIONS};
 #[allow(unused_imports)] // test-only compatibility re-export (file-lock fallback tests)
 pub(crate) use merge::update_settings_with;
+#[allow(unused_imports)] // compatibility re-export used by tests / internal callers
 pub use merge::{
     merge_settings_diff, update_settings, update_settings_timeout, SettingsSaveOutcome,
 };

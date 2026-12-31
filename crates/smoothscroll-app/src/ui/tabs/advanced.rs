@@ -137,44 +137,39 @@ impl SmoothApp {
             ui.add_space(4.0);
             w::hsep(ui, &p);
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(self.t("settings.shift_wheel_conversion.title"))
-                            .font(regular_font(13.5))
-                            .color(p.text),
-                    );
-                    ui.label(
-                        RichText::new(self.t("settings.shift_wheel_conversion.desc"))
-                            .font(regular_font(11.5))
-                            .color(p.muted),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let opts = [
-                        (
-                            ShiftWheelBehavior::Preserve,
-                            self.t("settings.shift_wheel_conversion.keep_vertical"),
-                        ),
-                        (
-                            ShiftWheelBehavior::ConvertToHorizontal,
-                            self.t("native.vertical_to_horizontal"),
-                        ),
-                    ];
-                    if let Some(v) = w::select(
-                        ui,
-                        &p,
-                        "shift_behavior",
-                        &self.t("settings.shift_wheel_conversion.title"),
-                        &settings.shift_wheel_behavior,
-                        &opts,
-                        210.0,
-                        true,
-                    ) {
-                        self.patch(|s| s.shift_wheel_behavior = v);
-                    }
-                });
-            });
+            {
+                // Responsive row (UI-7): the combo's real width grows with the
+                // selected option's text, so long translations would be
+                // overlapped by the combo. The row keeps the original
+                // side-by-side layout when it fits (default en/zh) and stacks
+                // the combo below the label when it does not.
+                let title = self.t("settings.shift_wheel_conversion.title");
+                let desc = self.t("settings.shift_wheel_conversion.desc");
+                let opts = [
+                    (
+                        ShiftWheelBehavior::Preserve,
+                        self.t("settings.shift_wheel_conversion.keep_vertical"),
+                    ),
+                    (
+                        ShiftWheelBehavior::ConvertToHorizontal,
+                        self.t("native.vertical_to_horizontal"),
+                    ),
+                ];
+                if let Some(v) = w::select_row(
+                    ui,
+                    &p,
+                    "shift_behavior",
+                    &title,
+                    Some(&desc),
+                    &title,
+                    &settings.shift_wheel_behavior,
+                    &opts,
+                    210.0,
+                    true,
+                ) {
+                    self.patch(|s| s.shift_wheel_behavior = v);
+                }
+            }
             ui.add_space(6.0);
             if let Some(v) = w::toggle_row(
                 ui,
@@ -232,34 +227,24 @@ impl SmoothApp {
                     self.t("settings.wheel_output_mode.raw"),
                 ),
             ];
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(self.t("settings.wheel_output_mode.title"))
-                            .font(regular_font(13.5))
-                            .color(p.text),
-                    );
-                    ui.label(
-                        RichText::new(self.t("settings.wheel_output_mode.desc"))
-                            .font(regular_font(11.5))
-                            .color(p.muted),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(v) = w::select(
-                        ui,
-                        &p,
-                        "wheel_output_mode",
-                        &self.t("settings.wheel_output_mode.title"),
-                        &settings.wheel_output_mode,
-                        &out_opts,
-                        200.0,
-                        true,
-                    ) {
-                        self.patch(|s| s.wheel_output_mode = v);
-                    }
-                });
-            });
+            {
+                let title = self.t("settings.wheel_output_mode.title");
+                let desc = self.t("settings.wheel_output_mode.desc");
+                if let Some(v) = w::select_row(
+                    ui,
+                    &p,
+                    "wheel_output_mode",
+                    &title,
+                    Some(&desc),
+                    &title,
+                    &settings.wheel_output_mode,
+                    &out_opts,
+                    200.0,
+                    true,
+                ) {
+                    self.patch(|s| s.wheel_output_mode = v);
+                }
+            }
             ui.add_space(4.0);
             w::hsep(ui, &p);
             ui.add_space(4.0);
@@ -410,6 +395,9 @@ impl SmoothApp {
             });
             ui.add_space(4.0);
             let current_mode = settings.motion_mode();
+            // Group name for the radio cards (UI-10): screen readers hear
+            // "Motion engine: Physics" instead of an isolated "Physics".
+            let mode_group = self.t("motion_v3.mode");
             let modes = [
                 (
                     MotionMode::Legacy,
@@ -439,14 +427,33 @@ impl SmoothApp {
             let cols = 4usize;
             let card_w =
                 ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).max(110.0);
+            // Lay out every description up front at the real card width so the
+            // cards can take the height the tallest wrapped description needs
+            // (title row + description + bottom padding, never below the
+            // historical 78 px). The old fixed 78 px height clipped the 4th
+            // line of the English Physics/Adaptive descriptions and even more
+            // in de/fr/ru/hi (UI-1). All four cards share the tallest height so
+            // the Grid row stays aligned.
+            let desc_galleys: Vec<std::sync::Arc<egui::Galley>> = modes
+                .iter()
+                .map(|(_, _, desc)| {
+                    ui.painter()
+                        .layout(desc.clone(), regular_font(9.8), p.muted, card_w - 20.0)
+                })
+                .collect();
+            let desc_h = desc_galleys
+                .iter()
+                .map(|g| g.size().y)
+                .fold(0.0f32, f32::max);
+            let card_h = v3_card_height(desc_h);
             egui::Grid::new("v3_modes")
                 .num_columns(cols)
                 .spacing([gap, gap])
                 .show(ui, |ui| {
-                    for (i, (mode, name, desc)) in modes.iter().enumerate() {
+                    for (i, (mode, name, _desc)) in modes.iter().enumerate() {
                         let selected = current_mode == *mode;
                         let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(card_w, 78.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
                         let hovered = resp.hovered();
                         let focused = resp.has_focus();
                         let painter = ui.painter_at(rect);
@@ -481,11 +488,9 @@ impl SmoothApp {
                             bold_font(12.5),
                             if selected { p.accent } else { p.text },
                         );
-                        let g =
-                            painter.layout(desc.clone(), regular_font(9.8), p.muted, card_w - 20.0);
                         painter.galley(
                             egui::pos2(rect.left() + 10.0, rect.top() + 28.0),
-                            g,
+                            desc_galleys[i].clone(),
                             p.muted,
                         );
                         if hovered {
@@ -493,14 +498,15 @@ impl SmoothApp {
                         }
                         // `Sense::click()` makes the card focusable and
                         // Space/Enter activates it; expose role + selected
-                        // state + label to screen readers and paint the same
-                        // accent outline as the selected state for focus.
+                        // state + grouped label to screen readers and paint the
+                        // same accent outline as the selected state for focus.
+                        let aria_name = w::grouped_aria(&mode_group, name);
                         resp.widget_info(|| {
                             egui::WidgetInfo::selected(
                                 egui::Role::RadioButton,
                                 true,
                                 selected,
-                                name.as_str(),
+                                aria_name.as_str(),
                             )
                         });
                         card_ids.push((*mode, resp.id));
@@ -601,6 +607,7 @@ impl SmoothApp {
             );
             ui.add_space(3.0);
             {
+                let group = self.t("motion_v3.precision");
                 let precs = [Precision::Legacy, Precision::Unit, Precision::Twelve];
                 let labels = [
                     self.t_ref("motion_v3.precision_legacy"),
@@ -611,7 +618,7 @@ impl SmoothApp {
                     .iter()
                     .position(|x| *x == settings.motion_options.precision)
                     .unwrap_or(0);
-                if let Some(i) = w::segmented(ui, &p, &labels, sel, true) {
+                if let Some(i) = w::segmented(ui, &p, &group, &labels, sel, true) {
                     self.patch(|s| s.motion_options.precision = precs[i]);
                 }
             }
@@ -744,13 +751,16 @@ impl SmoothApp {
                 .position(|s| *s == self.ab.scenario)
                 .unwrap_or(1);
             let label_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+            let scenario_group = self.t("motion_v3.scenario");
             ui.label(
                 RichText::new(self.t("motion_v3.scenario"))
                     .font(regular_font(12.5))
                     .color(p.muted),
             );
             ui.add_space(2.0);
-            if let Some(i) = w::segmented(ui, &p, &label_refs, sel, true) {
+            // The segmented selector compacts/wraps on its own when the ru/hi
+            // scenario labels do not fit at the 900×600 minimum width (UI-7).
+            if let Some(i) = w::segmented(ui, &p, &scenario_group, &label_refs, sel, true) {
                 self.ab.scenario = scenarios[i];
                 self.ab.reset();
             }
@@ -945,5 +955,99 @@ impl SmoothApp {
                 }
             });
         });
+    }
+}
+
+/// Height of one Engine V3 mode card: the 28 px title row, the wrapped
+/// description's galley height, and 8 px bottom padding. Never below the
+/// historical 78 px minimum so short descriptions keep their old look, and all
+/// four cards use the tallest description so the Grid row stays aligned.
+fn v3_card_height(desc_height: f32) -> f32 {
+    (28.0 + desc_height.max(0.0) + 8.0).max(78.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::I18n;
+
+    /// UI-1: each Engine V3 card must be tall enough for its wrapped
+    /// description at both the default 1040 window and the 900×600 minimum
+    /// window, in every bundled locale. The old fixed 78 px height clipped the
+    /// 4th line of the English Physics/Adaptive descriptions and even more in
+    /// de/fr/ru/hi.
+    #[test]
+    fn v3_card_height_fits_every_locale_description() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = crate::ui::theme::palette(true);
+        let mut checked = 0usize;
+        let mut old_clipped = 0usize;
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for loc in crate::i18n::LOCALES {
+                let i18n = I18n::new(loc);
+                let descs = [
+                    i18n.t("motion_v3.legacy_desc"),
+                    i18n.t("motion_v3.pulse_desc"),
+                    i18n.t("settings.easing_curve.PhysicsDescription"),
+                    i18n.t("settings.easing_curve.AdaptiveDescription"),
+                ];
+                // Text widths from the audit: 155.5 px at the default 1040
+                // window, 120.5 px at the 900×600 minimum (card width - 20).
+                for text_width in [155.5_f32, 120.5_f32] {
+                    let heights: Vec<f32> = descs
+                        .iter()
+                        .map(|d| {
+                            ui.painter()
+                                .layout(
+                                    d.clone(),
+                                    regular_font(9.8),
+                                    p.muted,
+                                    text_width,
+                                )
+                                .size()
+                                .y
+                        })
+                        .collect();
+                    let tallest = heights.iter().copied().fold(0.0f32, f32::max);
+                    let card_h = v3_card_height(tallest);
+                    for (desc, h) in descs.iter().zip(&heights) {
+                        checked += 1;
+                        // Description starts at y = 28; its last line must end
+                        // above the card bottom (8 px bottom padding).
+                        assert!(
+                            28.0 + *h + 8.0 <= card_h + 0.01,
+                            "{loc}: description {desc:?} height {h} does not fit card {card_h} (text width {text_width})"
+                        );
+                        // Record that the old fixed 78 px height would clip the
+                        // text (height > 78 - 28 = 50 px) so the test proves it
+                        // is guarding real clipping, not a vacuous invariant.
+                        if *h > 50.0 {
+                            old_clipped += 1;
+                        }
+                    }
+                }
+            }
+        });
+        out.drop_without_applying_deltas();
+        assert_eq!(checked, crate::i18n::LOCALES.len() * 4 * 2);
+        assert!(
+            old_clipped > 0,
+            "expected at least one description taller than the old 50 px text area"
+        );
+    }
+
+    /// The historical minimum is preserved for short (1–2 line) descriptions,
+    /// while long ones grow by exactly the galley height + padding.
+    #[test]
+    fn v3_card_height_grows_from_the_78px_minimum() {
+        assert_eq!(v3_card_height(0.0), 78.0);
+        assert_eq!(v3_card_height(f32::NAN), 78.0);
+        assert_eq!(v3_card_height(42.3), 78.3);
+        let four_lines = 56.4; // 4 * 14.1 logical px (audit's line step)
+        let h = v3_card_height(four_lines);
+        assert_eq!(h, 28.0 + four_lines + 8.0);
+        assert!(h > 78.0, "4-line English descriptions must grow past 78 px");
+        assert!(28.0 + four_lines <= h - 8.0);
     }
 }

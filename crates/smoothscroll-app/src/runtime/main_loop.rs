@@ -92,32 +92,89 @@ impl Runtime {
                         if quit {
                             continue;
                         }
-                        self.paths
-                            .log("display change notification; refreshing pacer");
-                        // Drop the 3 s monitor cache before restarting: without
-                        // this, `start_pacer`/`cursor_refresh_hz` could read the
-                        // pre-change refresh rate and restart at the old Hz.
+                        // Drop the 3 s monitor cache before comparing/restarting:
+                        // without this, `start_pacer`/`cursor_refresh_hz` could
+                        // read the pre-change refresh rate and restart at the old
+                        // Hz.
                         platform::invalidate_monitor_cache();
-                        if self.wheel_tx.is_some() {
-                            let compositor = self.pacer_compositor;
-                            self.start_pacer(compositor);
+                        // Compare the effective refresh rate and monitor
+                        // topology with the last display-change observation: a
+                        // notification that changed neither (e.g. DPI/work-area
+                        // only) must not restart the pacer (PS-6).
+                        let compositor = self.pacer_compositor;
+                        let next = super::pacer::current_display_refresh_state(compositor);
+                        let pacer_running = self.pacer.as_ref().is_some_and(|p| p.is_running());
+                        let restart = super::pacer::display_change_needs_pacer_restart(
+                            self.last_display_change_state.as_ref(),
+                            &next,
+                            pacer_running,
+                        );
+                        self.last_display_check = Instant::now();
+                        if restart {
+                            self.paths.log(&format!(
+                                "display change notification; refreshing pacer (refresh_hz={} topology={:016x})",
+                                next.refresh_hz, next.topology
+                            ));
+                            if self.wheel_tx.is_some() {
+                                self.start_pacer(compositor);
+                            }
+                        } else {
+                            self.paths.log(&format!(
+                                "display change notification: refresh/topology unchanged (refresh_hz={} topology={:016x}); pacer kept",
+                                next.refresh_hz, next.topology
+                            ));
                         }
+                        // `start_pacer` clears this to invalidate older state;
+                        // store the state we just observed/restarted at.
+                        self.last_display_change_state = Some(next);
                     }
                     TrayEvent::SessionUnlocked => {
                         if quit {
                             continue;
                         }
-                        self.session_locked = false;
-                        platform::invalidate_monitor_cache();
-                        self.refresh_hook_and_pacer("session unlocked (event)");
+                        // The 1 Hz health tick may already have seen a normal
+                        // foreground, cleared `session_locked` and refreshed
+                        // hook+pacer; the event is then merged into that recent
+                        // refresh instead of restarting hook+pacer again (PS-6
+                        // dedupe). A lock that was never detected (no recent
+                        // refresh) still refreshes here as the recovery signal.
+                        let since_last_refresh = self.last_hook_pacer_refresh.elapsed();
+                        if super::health::unlock_event_needs_refresh(
+                            self.session_locked,
+                            since_last_refresh,
+                            RESUME_REFRESH_COALESCE,
+                        ) {
+                            self.session_locked = false;
+                            platform::invalidate_monitor_cache();
+                            self.refresh_hook_and_pacer("session unlocked (event)");
+                        } else {
+                            self.paths.log(&format!(
+                                "session unlock event coalesced (tick already refreshed {} ms ago)",
+                                since_last_refresh.as_millis()
+                            ));
+                        }
                     }
                     TrayEvent::SystemResume => {
                         if quit {
                             continue;
                         }
                         self.session_locked = false;
-                        platform::invalidate_monitor_cache();
-                        self.refresh_hook_and_pacer("system resumed");
+                        let since_last_refresh = self.last_hook_pacer_refresh.elapsed();
+                        if super::health::resume_refresh_needed(
+                            since_last_refresh,
+                            RESUME_REFRESH_COALESCE,
+                        ) {
+                            platform::invalidate_monitor_cache();
+                            self.refresh_hook_and_pacer("system resumed");
+                        } else {
+                            // Coalesce a resume right after an unlock/tick/resume
+                            // refresh into that refresh (PS-6): the hook and
+                            // pacer were refreshed <RESUME_REFRESH_COALESCE ago.
+                            self.paths.log(&format!(
+                                "system resume refresh coalesced (last hook/pacer refresh {} ms ago)",
+                                since_last_refresh.as_millis()
+                            ));
+                        }
                     }
                     TrayEvent::TrayLost => {
                         if quit {

@@ -58,7 +58,7 @@ cargo build --release                  # cross-compiles x86_64-pc-windows-gnu (n
 | GPU | Intel Arc 130T (integrated), driver 32.0.101.9261; CPU Core Ultra 5 225H |
 | Network | works via proxy `127.0.0.1:7897` (env vars already set: `https_proxy`, `http_proxy`, `all_proxy`); `archive.ubuntu.com`, GitHub, crates.io, static.rust-lang.org reachable |
 | Windows tools | `pwsh` 7.6.11 (`$HOME/.local/bin/win/pwsh`), `winget` 1.30, PowerShell 5.1, `node`; **no Rust, no Visual Studio / MSVC Build Tools, no admin** |
-| Installed SmoothScroll | `E:\SmoothScroll` (Tauri). Its process is `smoothscroll-app` — **never kill by that name** (see §9.4). Do not write there. |
+| Installed SmoothScroll | Native build: `E:\SmoothScrollRust\smoothscroll-native.exe` (config in `%APPDATA%\SmoothScroll\SmoothScroll\config`). The old v1.41 Tauri build lived in `E:\SmoothScroll` with process `smoothscroll-app` — **never kill by exe name** (see §9.4). Do not write to either folder. |
 | Scratch deploy dir | `E:\SmoothScrollTest\` (created for this work); WSL view `/mnt/e/SmoothScrollTest/` is read-only (readable) |
 | `/tmp` caveat | In this agent sandbox `/tmp` is **per-invocation** (a directory created in one bash call is gone in the next). Keep persistent scratch under `.research/env/tmp/` or the workspace, and never install the toolchain in `/tmp`. |
 
@@ -390,11 +390,25 @@ Windows targets (no `windows_x86_64_gnu` import-lib crate needed). Rust 1.100 + 
 
 ## 9. Deploying, launching, screenshotting from WSL
 
+> **Historical research notes (v2.1.0-era harness: `hello`, manual PowerShell copies,
+> Tauri-era installed app).** Current usage is `scripts/run-on-windows.sh --help` and
+> `docs/NATIVE_REWRITE.md` §7: the script deploys to
+> `<deploy-dir>\<name>\smoothscroll-native.exe`, uses a scratch `--config-dir` under
+> the deploy root, writes screenshots under `<deploy-dir>\shots`, and refuses the
+> installed folder, the production app-data tree and system/user directories on both
+> the bash side and the Windows realpath guard (`install-path-guard.ps1`). Manual
+> recipes below bypass those guards — prefer the script.
+
 All recipes assume the env script is sourced (`SMOOTHSCROLL_WIN_DEPLOY_DIR` defaults to
-`E:\SmoothScrollTest`). **Never write to `E:\SmoothScroll`, never kill
-`smoothscroll-app` by name, and never stop the installed Tauri app.**
+`E:\SmoothScrollTest`). The installed app is this native build
+(`E:\SmoothScrollRust\smoothscroll-native.exe`); **never write to that folder, never
+kill `smoothscroll-native.exe` by name, and keep any old Tauri/WebView2 build closed.**
 
 ### 9.1 Copying the exe (because `/mnt/e` is read-only for Linux here)
+
+> Historical manual recipe; `scripts/run-on-windows.sh` now performs the copy after its
+> path guards (installed folder / production app-data tree / system+user dirs) and
+> scratch-config checks. Manual copies bypass those guards.
 
 Windows PowerShell can read/write both sides, so copy from the UNC view of the WSL path:
 
@@ -409,24 +423,48 @@ pwsh -NoProfile -NonInteractive -Command "
 `wslpath -w <path>` → `\\wsl.localhost\Ubuntu\home\<user>\...`; `wslpath -u 'E:\...'` → `/mnt/e/...`.
 Works for any exe up to tens of MB (hello 12–21 MB copies in well under a second).
 
-### 9.2 `scripts/run-on-windows.sh` — generic deploy + launch + verify + screenshot + memory + stop
+### 9.2 `scripts/run-on-windows.sh` — deploy + launch + verify + screenshot + memory + stop
+
+> Current options/exit codes: `scripts/run-on-windows.sh --help`. The script deploys
+> to `<deploy-dir>\<name>\<exe>` and uses a **scratch config dir** under the deploy
+> dir (`--config-dir`, default `<deploy-dir>\<name>\config`; the app skips autostart
+> reconciliation for custom dirs). Deploy base/dir/exe, config dir and seed are refused
+> under the installed folder (`E:\SmoothScrollRust`), the production app-data tree
+> (`%APPDATA%\SmoothScroll\SmoothScroll`, including `config/`), and
+> Windows/ProgramData/ProgramFiles or sensitive user folders
+> (Documents/Desktop/Downloads/Pictures/Music/Videos/OneDrive/`AppData\Roaming`,
+> profile roots; `%TEMP%` stays usable) — on the bash side **and** in the Windows
+> realpath guard (`install-path-guard.ps1`, which also resolves junctions/symlinks/8.3
+> aliases). `--allow-external-config-dir` only relaxes the scratch-root containment,
+> never those denials.
 
 ```bash
 scripts/run-on-windows.sh <exe-wsl-path> [options] [-- <app args...>]
-#   --name <name>      process/subfolder name (default: exe basename w/o .exe)
-#   --tag <tag>        screenshot prefix (default: name)
-#   --deploy-dir <win> default E:\SmoothScrollTest
-#   --out-dir <wsl>    where PNGs are copied (default <repo>/.research/env/screenshots)
-#   --settle-ms <ms>   delay after window appears before sampling/capture (default 2500)
-#   --keep             leave the process running (default: stop the exact PID it started)
-#   --no-capture       skip screenshots
+#   --name <name>        deploy subfolder / process name (default: exe basename w/o .exe)
+#   --tag <tag>          screenshot prefix (default: name)
+#   --deploy-dir <win>   scratch Windows root (default: $SMOOTHSCROLL_WIN_DEPLOY_DIR or E:\SmoothScrollTest)
+#   --out-dir <wsl>      where PNGs are copied (default <repo>/.research/env/screenshots)
+#   --config-dir <win>   scratch config dir (default <deploy-dir>\<name>\config)
+#   --seed-config <wsl>  seed settings JSON (start_with_os forced false; requires the script-managed config dir)
+#   --allow-external-config-dir  config dir outside the scratch root (still refused for prod/installed/system dirs)
+#   --settle-ms <ms>     delay after the window appears before sampling/capture (default 2500)
+#   --keep               leave the runtime + UI child running (default: stop both)
+#   --no-capture         skip screenshots
 ```
 
-Steps: copy exe to `<deploy-dir>\<name>\<exe>` via PowerShell → `Start-Process -PassThru` →
-poll `MainWindowHandle` up to 20 s → wait `--settle-ms` → sample
+Steps: Windows-side realpath preflight + deploy copy to `<deploy-dir>\<name>\<exe>`
+→ `Start-Process` with the scratch `--config-dir` and `--show-settings` → poll the
+same-exe window (up to 20 s) → wait `--settle-ms` → sample
 `WorkingSet64/PrivateMemorySize64` 3× at 1 s → invoke `scripts/win-capture.ps1` with the
-**exact PID** (full desktop + crop of its main window) → copy PNGs back from
-`/mnt/e/SmoothScrollTest/shots/` → `Stop-Process -Id <child pid>` (unless `--keep`).
+**exact PID and `-ExePath`** (full desktop + crop of the window; stale outputs removed
+first) → copy PNGs back from `<deploy-dir>\shots` → stop processes whose
+`ExecutablePath` equals the deployed scratch exe (unless `--keep`), verifying the PID
+parsed from the launch output still maps to that exe. A missing window, capture
+failure, missing fresh screenshot, copy failure, stop failure or leftover process makes
+the script exit non-zero; missing/invalid app-args JSON or a missing path guard fails
+before launch. Query runs (`-- --version`/`-V`/`--help`/`-h`) print the app's
+stdout/stderr and exit 0 without capture/stop. `--minimized` runs expect no window and
+capture the desktop only (`-FullOnly`).
 
 Example for the real app (keep it open after capture):
 
@@ -451,9 +489,11 @@ pwsh -NoProfile -NonInteractive -Command 'Stop-Process -Id 12345 -Force'
 ```
 
 **Do not** use `Get-Process -Name smoothscroll-app` / `Stop-Process -Name smoothscroll-app`:
-the installed Tauri app's process has the same name (`smoothscroll-app`, seen as PID 31276).
-Always track the PID returned by `Start-Process -PassThru` (or use `Get-Process -Id`).
-`hello`/`winapi-check` names are unique and safe, but the scripts still use PIDs.
+the installed app and any scratch/portable copy share the same exe name
+(`smoothscroll-native.exe`; the old v1.41 Tauri build used `smoothscroll-app.exe`), so a
+name-based stop can kill a different installation. Always track the PID returned by
+`Start-Process -PassThru` / `run-on-windows.sh`, which matches by exact
+`ExecutablePath`.
 
 ### 9.3 Window visibility, foreground lock, and `--topmost`
 
@@ -546,11 +586,14 @@ trigger SmartScreen "unknown publisher" — code signing is out of scope/not set
 If a future build is slow to start or gets locked/blocked, check `Get-MpThreatDetection`
 / add a dev exclusion (needs admin; not done).
 
-**Single-instance / settings:** the installed Tauri app stores settings under the user
-profile; the Rust rewrite must use its own settings namespace/path. Our test deploy
-(`E:\SmoothScrollTest\*\`) is completely separate from `E:\SmoothScroll`; nothing was
-changed there. The real app should use its own app-data dir and its own tray icon
-(`uID`), not the installed app's.
+**Single-instance / settings (current state):** the installed app is the native build
+(`E:\SmoothScrollRust\smoothscroll-native.exe`) with config in
+`%APPDATA%\SmoothScroll\SmoothScroll\config`; the old v1.41 Tauri build used
+`E:\SmoothScroll` and the same user-profile settings folder (legacy migration).
+`run-on-windows.sh` test deploys under `E:\SmoothScrollTest\<name>\` use a scratch
+`--config-dir` and a per-config-dir single-instance mutex, so they never signal the
+production runtime or reconcile its HKCU Run value; the installed app uses its own
+app-data dir and tray icon (`uID`).
 
 **Icons/manifest:** no `.rc`/resource/icon/manifest was embedded in hello (default
 generic app icon; DPI awareness comes from winit/eframe at runtime, not a manifest).
@@ -611,8 +654,8 @@ can be called from Rust too if you need it before winit initializes.
 | Chinese shows as tofu/blank | No CJK font loaded. Load `C:\Windows\Fonts\msyh.ttc` (or simhei/Deng/simsun) via `FontDefinitions`, or enable `eframe/system_fonts` (§8.3). |
 | Monitor rects are 2194×1234 instead of 3840×2160 | Process is not DPI-aware (console exe). eframe/winit is DPI-aware; for Win32-only helpers call `SetProcessDpiAwarenessContext` early. Mixed DPI-aware/unaware processes get virtualized coordinates. |
 | `hello.exe` does nothing / exits silently | GUI subsystem hides stdout; read `hello.log` / `hello-panic.log` next to the exe (or set `--log <path>`). Check `Get-Process -Id` / exit code; `winapi-check.exe` (console) prints errors directly. |
-| `Stop-Process -Name smoothscroll-app` would kill the installed app too | Never do that; both the installed Tauri app and our binary are named `smoothscroll-app`. Track the PID from `Start-Process -PassThru` / `run-on-windows.sh`. |
-| `Copy-Item` from `/mnt/e` fails on Linux | `/mnt/e` is read-only to Linux here; copy via PowerShell from `\\wsl.localhost\Ubuntu\...`, or read `/mnt/e/...` (readable) back into the workspace. Screenshots are copied back from `/mnt/e/SmoothScrollTest/shots/`. |
+| `Stop-Process -Name smoothscroll-app` would kill the installed app too | Never do that; the installed app and any scratch/portable copy share the same exe name (`smoothscroll-native.exe`; the old v1.41 Tauri build used `smoothscroll-app.exe`). Track the PID from `Start-Process -PassThru` / `run-on-windows.sh` (it matches by exact `ExecutablePath`). |
+| `Copy-Item` from `/mnt/e` fails on Linux | `/mnt/e` is read-only to Linux here; copy via PowerShell from `\\wsl.localhost\Ubuntu\...`, or read `/mnt/e/...` (readable) back into the workspace. `run-on-windows.sh` writes screenshots under `<deploy-dir>\shots` and copies them back via the WSL mount (e.g. `/mnt/e/SmoothScrollTest/shots/` when the deploy root is on `E:`). |
 | `/tmp` files disappear between tool calls | `/tmp` is per-invocation in this sandbox; use `.research/env/tmp/` (or the workspace) for persistent scratch, and never install the toolchain under `/tmp`. |
 | PowerShell output shows `????` for Chinese | Set `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = …; $PSStyle.OutputRendering='PlainText'` at the top of the `.ps1` (done in `win-capture.ps1` and the generated launch scripts). Native console exes (`winapi-check.exe`) print UTF-8 correctly. |
 | `pwsh -File` on a script under `\\wsl.localhost\...` fails with SecurityError | Add `-ExecutionPolicy Bypass` (per-session; does not change machine policy). Not needed for scripts on `C:\`/`E:\` (RemoteSigned). |

@@ -37,13 +37,15 @@ portable `.exe` with zero telemetry.
 | ![Tray](docs/screenshots/tray-panel-zh.png) | ![A/B](docs/screenshots/ab-compare-zh.png) | ![Onboarding](docs/screenshots/onboarding-en.png) |
 
 *Screenshots were captured from the v2.1.2 build on a native Windows 11
-desktop (Chinese UI; onboarding shown in English); the 2.1.3 UI layout and
-copy are unchanged apart from the version footer.*
+desktop (Chinese UI; onboarding shown in English). They are illustrative:
+v2.1.4 includes small UI fixes (e.g. localized runtime-profile label, adaptive
+Engine V3 card height, wrapped long-locale rows), so the current build can
+differ in detail from these captures.*
 
 ## Install
 
 Download the single portable `smoothscroll-native.exe` from
-[GitHub Releases](https://github.com/Mr-ZeLong/SmoothScroll/releases/tag/v2.1.3).
+[GitHub Releases](https://github.com/Mr-ZeLong/SmoothScroll/releases/tag/v2.1.4).
 Windows 10/11 x64 only; download and run it with standard user rights.
 
 1. Run the exe — it starts in the tray. Open settings/tray panel from the tray
@@ -55,13 +57,21 @@ Windows 10/11 x64 only; download and run it with standard user rights.
 3. Upgrade: exit from the tray and replace the exe.
    Uninstall (built-in Windows PowerShell 5.1 or PowerShell 7): run
    `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\uninstall.ps1 -WhatIf`
-   (or `pwsh ...` with the same arguments), then run it without `-WhatIf`
-   (it asks for confirmation; add `-Confirm:$false` when non-interactive).
+   (or `pwsh ...` with the same arguments), then run it without `-WhatIf`.
+   It asks for confirmation; add `-Yes` for non-interactive use (works through
+   `-File` in both shells). PowerShell 7 also accepts `-Confirm:$false`;
+   Windows PowerShell 5.1's `-File` cannot bind that switch, so on 5.1 use
+   `-Yes` or
+   `powershell -NoProfile -ExecutionPolicy Bypass -Command "& 'scripts\uninstall.ps1' -Confirm:$false"`.
    Optional: `-RemoveBinary`, `-KeepConfig`, `-KeepAutostart`.
    `-RemoveBinary` only deletes `smoothscroll-native.exe` / `smoothscroll-app.exe`
    (pass `-ForceRemoveBinary` for any other file name); the config backup is
    verified by file list + size + SHA-256 before the config or Run value is
-   removed, and system/user-profile directories are refused.
+   removed, and system/user-profile directories are refused. The HKCU Run value
+   is only removed when it points at the same exe being uninstalled (the Run
+   entry itself, or an explicit `-ExePath` that matches it); uninstalling a
+   portable/scratch copy with `-ExePath` keeps an installed app's Run value by
+   default (`-KeepAutostart` is the explicit form; `-ForceRunValue` overrides).
 
 The exe is not code-signed, so SmartScreen may show "Windows protected your PC":
 choose **More info → Run anyway** after checking the SHA-256 in the release notes.
@@ -82,21 +92,25 @@ Cross-built from WSL2 (Ubuntu) with the bundled toolchain — see
 source scripts/windows-env.sh
 scripts/build-windows.sh   # -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (SHA-256 printed)
 
-env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked   # 140 tests + 174 oracle vectors
-cargo test -p smoothscroll-platform --lib --locked                  # 56 tests (13 host-pure too)
-cargo test -p smoothscroll-probe --locked                           # 5 probe tests (+1 ignored live helper)
-cargo test -p smoothscroll-app --locked                             # 223 unit + 15 build-support tests
+env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked   # 148 tests + 174 oracle vectors
+cargo test -p smoothscroll-platform --lib --locked                  # 67 tests (13 host-pure too)
+cargo test -p smoothscroll-probe --locked                           # 11 probe tests (+1 ignored live helper)
+cargo test -p smoothscroll-app --locked                             # 262 unit + 15 build-support tests
 python3 scripts/check-font-coverage.py                              # 1,500 codepoints / 0 missing
 python3 scripts/gen-app-ico.py --check                              # app.ico matches RGBA assets
-cargo build --release -p smoothscroll-probe                         # platform_probe: 54 self-checks
+cargo build --release -p smoothscroll-probe                         # platform_probe: 57 self-checks
 ```
+
+`v2.1.4` is the current release (see `CHANGELOG.md`): the round-2 audit fixes
+(P1/P2) are included in `dist/smoothscroll-native.exe`, the GitHub release
+asset and the installed build.
 
 Builds and releases are produced locally. The tree is `cargo fmt`-clean and
 `smoothscroll-core` passes `clippy -D warnings`. MSRV is 1.95 (declared floor
 from eframe/egui 0.38.1). It is verified: with rustc/cargo 1.95.0,
 `cargo check --workspace --all-targets --target x86_64-pc-windows-gnu` and a
-release build of `smoothscroll-app` both succeed (the 1.95 binary reports
-`SmoothScroll 2.1.3 (native Rust)`); regular builds use the pinned 1.100.1
+release build of `smoothscroll-app` both succeed (the 1.95 check was last run
+for 2.1.3 and was not re-run for 2.1.4); regular builds use the pinned 1.100.1
 toolchain. The bootstrap pins rustup-init
 1.29.4 and the six MinGW `.deb` SHA-256s in `scripts/toolchain.lock`; changed
 upstream artefacts fail loudly instead of silently installing different
@@ -119,9 +133,10 @@ scratch before archiving/sharing the workspace.
 - [docs/research/xiaomi-feel.md](docs/research/xiaomi-feel.md) — why the
   default feel is `144 px / 260 ms / Physics / Fine / accel 4`.
 - [docs/evidence/platform-probe.log](docs/evidence/platform-probe.log) —
-  platform self-test output (54/54 full run on an unlocked desktop) and
+  platform self-test output (57/57 full run on an unlocked desktop with the
+  production runtime stopped, v2.1.4) and
   [pacer-gate-probe.log](docs/evidence/pacer-gate-probe.log) (`--pacer-only`
-  5/5, live-safe).
+  8/8 on v2.1.4, live-safe).
 
 ## License
 

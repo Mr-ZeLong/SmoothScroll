@@ -32,6 +32,14 @@ pub struct LoadedSettings {
     pub settings: AppSettings,
     pub write_lock: Option<WriteLockInfo>,
     pub loaded_from_disk: bool,
+    /// FNV-1a content signature of the exact bytes this load read from disk
+    /// (`None` when the file was missing or could not be read at all). Callers
+    /// that cache a "last seen" signature for change detection must use this
+    /// value instead of hashing the file again after the load: a concurrent
+    /// writer replacing the file in between would otherwise cache the newer
+    /// content's signature while keeping these older in-memory settings, so the
+    /// next poll would skip the change indefinitely (audit R-4 / P2-9).
+    pub signature: Option<u64>,
 }
 
 /// Load settings with the same safety behavior as the v1.41 app: a corrupt
@@ -59,6 +67,7 @@ fn load_settings_inner(path: &Path, log_paths: &AppPaths, persist: bool) -> Load
             settings: initial_settings(),
             write_lock: None,
             loaded_from_disk: false,
+            signature: None,
         },
         // A non-UTF8 payload is not a transient read race and was never
         // retried: tag it `corrupt` like the poll path (not `unreadable`) and
@@ -70,6 +79,7 @@ fn load_settings_inner(path: &Path, log_paths: &AppPaths, persist: bool) -> Load
             "corrupt",
             &format!("settings file is not valid UTF-8: {err}"),
             persist,
+            best_effort_file_signature(path),
         ),
         Err(err) => corrupt_result(
             path,
@@ -78,6 +88,7 @@ fn load_settings_inner(path: &Path, log_paths: &AppPaths, persist: bool) -> Load
             "unreadable",
             &format!("failed to read {} after retries: {err}", path.display()),
             persist,
+            best_effort_file_signature(path),
         ),
     }
 }
@@ -90,7 +101,19 @@ pub fn file_signature(path: &Path) -> Option<u64> {
     fs::read(path).ok().map(|bytes| fnv1a64(&bytes))
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
+/// Best-effort signature of the file's current bytes for a path whose normal
+/// reader failed (e.g. non-UTF8 payload or a transient sharing error). `None`
+/// when even a raw read fails.
+fn best_effort_file_signature(path: &Path) -> Option<u64> {
+    fs::read(path).ok().map(|bytes| fnv1a64(&bytes))
+}
+
+/// FNV-1a 64 over raw bytes: the one content-signature primitive shared by
+/// [`file_signature`], [`LoadedSettings::signature`] and the legacy-cleanup
+/// stale-snapshot check in `legacy.rs`. `pub(crate)` so callers can compare a
+/// re-read text against a [`LoadedSettings::signature`] without re-hashing
+/// through the filesystem.
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in bytes {
         hash ^= u64::from(*byte);
@@ -236,6 +259,7 @@ pub fn load_settings_for_poll(path: &Path, log_paths: &AppPaths) -> Option<Loade
                 "corrupt",
                 &format!("settings parse failed: {err}"),
                 true,
+                best_effort_file_signature(path),
             ))
         }
         // Transient sharing/access race: keep current state, retry next poll.
@@ -309,6 +333,10 @@ fn interpret_parsed(
         Ok(mut settings) => {
             let disk_version = settings.settings_schema_version;
             let newer = disk_version > CURRENT_SCHEMA_VERSION;
+            // Signature of the exact text this load read; persisted migrations
+            // / legacy rewrites may change the file later, in which case the
+            // next poll sees a different signature and reloads once harmlessly.
+            let signature = original_text.map(|text| fnv1a64(text.as_bytes()));
             settings.sanitize();
             // Presets were removed in favour of one built-in default feel.
             // Configs still carrying one of the old preset value tables are
@@ -392,6 +420,7 @@ fn interpret_parsed(
                 settings,
                 write_lock,
                 loaded_from_disk: true,
+                signature,
             }
         }
         Err(err) => corrupt_result(
@@ -401,6 +430,7 @@ fn interpret_parsed(
             "corrupt",
             &format!("settings parse failed: {err}"),
             persist,
+            original_text.map(|text| fnv1a64(text.as_bytes())),
         ),
     }
 }
@@ -421,6 +451,7 @@ fn corrupt_result(
     tag: &str,
     detail: &str,
     persist: bool,
+    signature: Option<u64>,
 ) -> LoadedSettings {
     let (backup, message) = if persist {
         match backup_corrupt_file(path, tag, now) {
@@ -445,6 +476,7 @@ fn corrupt_result(
             disk_version: None,
         }),
         loaded_from_disk: false,
+        signature,
     }
 }
 

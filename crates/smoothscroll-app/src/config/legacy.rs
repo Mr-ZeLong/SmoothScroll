@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use super::lock::SettingsLock;
 use super::paths::AppPaths;
-use super::settings_io::{write_file_atomic, LoadedSettings};
+use super::settings_io::{fnv1a64, write_file_atomic, LoadedSettings};
 
 /// What [`drop_legacy_persisted_keys`] actually did, so the runtime logs only
 /// the actions that took place (never a generic "dropped key and stats files"
@@ -54,7 +54,10 @@ impl LegacyCleanup {
 /// `touchpad_acceleration_factor` inside a string value or a nested unknown
 /// object is not rewritten on every startup. Writes happen under the settings
 /// lock; settings writes are skipped while the file is write-locked
-/// (corrupt/newer schema), while retired stats files are removed regardless.
+/// (corrupt/newer schema) or when the file changed since it was loaded (audit
+/// R-4: re-read and verify under the lock instead of overwriting a concurrent
+/// save with the older `loaded.settings` snapshot), while retired stats files
+/// are removed regardless.
 pub fn drop_legacy_persisted_keys(paths: &AppPaths, loaded: &LoadedSettings) -> LegacyCleanup {
     // Serialize with the UI child's settings writer: this normally runs before
     // any child exists, but a closing child from a previous runtime could still
@@ -66,13 +69,24 @@ pub fn drop_legacy_persisted_keys(paths: &AppPaths, loaded: &LoadedSettings) -> 
     let mut cleanup = LegacyCleanup::default();
     if loaded.write_lock.is_none() {
         if let Ok(raw) = fs::read_to_string(&paths.settings) {
-            let has_legacy_key = serde_json::from_str::<serde_json::Value>(&raw)
-                .ok()
-                .is_some_and(|value| value.get("touchpad_acceleration_factor").is_some());
-            if has_legacy_key {
-                if let Ok(json) = serde_json::to_string_pretty(&loaded.settings) {
-                    if write_file_atomic(&paths.settings, json.as_bytes()).is_ok() {
-                        cleanup.settings_rewritten = true;
+            let unchanged_since_load = loaded.signature == Some(fnv1a64(raw.as_bytes()));
+            if !unchanged_since_load {
+                // A concurrent writer (e.g. a closing UI child from a previous
+                // runtime, a second runtime or an external editor) replaced
+                // settings.json after `loaded` was read. Never rewrite it from
+                // the older snapshot; the next startup/load retries cleanup.
+                paths.log(
+                    "legacy cleanup: settings.json changed since load; skipping rewrite (stale snapshot not written)",
+                );
+            } else {
+                let has_legacy_key = serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .is_some_and(|value| value.get("touchpad_acceleration_factor").is_some());
+                if has_legacy_key {
+                    if let Ok(json) = serde_json::to_string_pretty(&loaded.settings) {
+                        if write_file_atomic(&paths.settings, json.as_bytes()).is_ok() {
+                            cleanup.settings_rewritten = true;
+                        }
                     }
                 }
             }
@@ -147,6 +161,49 @@ mod tests {
         let second = drop_legacy_persisted_keys(&paths, &loaded);
         assert!(!second.changed());
         assert!(second.summary().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R-4: the cleanup re-reads the file under the settings lock and only
+    /// rewrites when it is still byte-identical to the snapshot `loaded` was
+    /// parsed from. A concurrent save (e.g. an old closing UI child, a second
+    /// runtime or an external editor) must never be overwritten by the older
+    /// `loaded.settings` snapshot.
+    #[test]
+    fn stale_loaded_snapshot_does_not_overwrite_a_concurrent_save() {
+        let dir = tmp_dir("legacy-stale-snapshot");
+        let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+        let original = r#"{"settings_schema_version": 3, "style_default_version": 4, "touchpad_acceleration_factor": 2.0, "step_size_px": 100.0}"#;
+        fs::write(&paths.settings, original).unwrap();
+        let loaded = load_settings(&paths.settings, &paths);
+        assert!(loaded.signature.is_some(), "load records the read bytes");
+
+        // A concurrent writer saves a newer file (still carrying the legacy
+        // key) after `loaded` was parsed.
+        let newer = r#"{"settings_schema_version": 3, "style_default_version": 4, "touchpad_acceleration_factor": 2.0, "step_size_px": 321.0}"#;
+        fs::write(&paths.settings, newer).unwrap();
+        let cleanup = drop_legacy_persisted_keys(&paths, &loaded);
+        assert!(
+            !cleanup.settings_rewritten,
+            "the stale snapshot must not be written over the concurrent save"
+        );
+        assert_eq!(
+            fs::read_to_string(&paths.settings).unwrap(),
+            newer,
+            "the concurrent save must survive byte-for-byte"
+        );
+
+        // Without a concurrent change, a fresh load+cleanup still drops the
+        // legacy key and preserves the newer value.
+        let loaded = load_settings(&paths.settings, &paths);
+        let cleanup = drop_legacy_persisted_keys(&paths, &loaded);
+        assert!(cleanup.settings_rewritten);
+        let text = fs::read_to_string(&paths.settings).unwrap();
+        assert!(
+            !text.contains("touchpad_acceleration_factor"),
+            "legacy key should be dropped: {text}"
+        );
+        assert!(text.contains("321"), "newer value preserved: {text}");
         let _ = fs::remove_dir_all(&dir);
     }
 

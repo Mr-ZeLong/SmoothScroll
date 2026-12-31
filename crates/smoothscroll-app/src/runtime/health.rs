@@ -159,6 +159,34 @@ pub(super) fn resolve_session_locked(
     }
 }
 
+/// Whether a `SessionUnlocked` tray event still needs the hook/pacer refresh
+/// (PS-6).
+///
+/// * `session_locked == true`: the lock is still marked as active, so the tick
+///   has not done the unlock refresh yet — refresh now.
+/// * `session_locked == false` and the last hook/pacer refresh is within
+///   `coalesce`: the 1 Hz health tick (or a resume/unlock refresh) already
+///   observed the unlock and refreshed — the event is merged into it.
+/// * `session_locked == false` and no recent refresh: the lock was never
+///   detected (e.g. the lock screen foreground could not be resolved), so the
+///   event is the only recovery signal after a lock that may have dropped the
+///   hook or changed the display mode — refresh once.
+pub(super) fn unlock_event_needs_refresh(
+    session_locked: bool,
+    since_last_refresh: Duration,
+    coalesce: Duration,
+) -> bool {
+    session_locked || resume_refresh_needed(since_last_refresh, coalesce)
+}
+
+/// Whether a `SystemResume` tray event should run the hook+pacer refresh
+/// (PS-6). A resume arriving within `coalesce` of the previous refresh (e.g.
+/// the unlock refresh or a duplicate resume broadcast) is merged into that
+/// refresh; the hook/pacer is at most `coalesce` old.
+pub(super) fn resume_refresh_needed(since_last_refresh: Duration, coalesce: Duration) -> bool {
+    since_last_refresh >= coalesce
+}
+
 fn is_shell_process(process_name: &str) -> bool {
     matches!(
         process_name.to_ascii_lowercase().as_str(),
@@ -199,12 +227,12 @@ pub(super) fn is_own_window_pid(target_pid: u32, own_pid: u32, ui_child_pid: u32
     target_pid == own_pid || (ui_child_pid != 0 && target_pid == ui_child_pid)
 }
 
-/// True when the engine worker thread has finished unexpectedly. The engine
-/// only exits on `EngineMsg::Stop` (sent by `cleanup`, which then joins the
-/// handle), so a finished handle observed on a health tick means the worker
-/// panicked or otherwise exited while the runtime is still running.
+/// True when the engine worker thread needs to be (re)started: a finished
+/// handle means it panicked/exited unexpectedly, and `None` means it never
+/// started (startup thread-spawn failure) or the last restart attempt failed.
+/// The health tick retries either case (audit P1-1 / R-5).
 pub(super) fn engine_thread_needs_restart(handle: Option<&JoinHandle<()>>) -> bool {
-    handle.is_some_and(|handle| handle.is_finished())
+    handle.is_none_or(|handle| handle.is_finished())
 }
 
 impl Runtime {
@@ -216,29 +244,67 @@ impl Runtime {
     /// smoothing never advances again and `active` stays true forever (the
     /// idle gate never closes and `DwmFlush`/timers run continuously while
     /// idle; audit P1-1).
+    ///
+    /// Also retries a worker that never started (startup spawn failure) and a
+    /// failed restart (audit R-5): the spawn is fallible, the new channel is
+    /// bound only after the worker exists, and a failure logs (rate-limited),
+    /// clears the binding and retries on the next health tick instead of
+    /// panicking the main loop or leaving the engine permanently dead.
     pub(super) fn check_engine_thread_health(&mut self) {
+        let handle_finished = self
+            .engine_thread
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished);
         if !engine_thread_needs_restart(self.engine_thread.as_ref()) {
             return;
         }
-        self.paths
-            .log("engine worker thread exited unexpectedly; restarting engine and hook");
-        if self.wheel_tx.is_none() {
-            return;
+        if handle_finished {
+            self.paths
+                .log("engine worker thread exited unexpectedly; restarting engine and hook");
         }
         let (tx, rx) = mpsc::channel();
-        self.active.store(false, Ordering::Release);
-        // Bind both the hook-facing sender slot and the pacer's shared tick
-        // sink to the new channel before any wheel can reach the new worker.
-        // The running pacer needs no restart: its closure sends through
-        // `tick_sink`, which now addresses the new worker.
-        bind_engine_channel(&mut self.wheel_tx, &self.tick_sink, tx);
-        self.engine_thread = Some(spawn_engine_worker(
+        // Spawn first; bind hook+pacer only once a worker exists. A failed
+        // spawn leaves the old binding cleared (hook sends fail and pass wheels
+        // through) and the next health tick retries.
+        match spawn_engine_worker(
             self.shared.clone(),
             rx,
             self.active.clone(),
             self.wake.clone(),
-        ));
-        self.install_hook("engine restart");
+        ) {
+            Ok(handle) => {
+                self.active.store(false, Ordering::Release);
+                // Bind both the hook-facing sender slot and the pacer's shared
+                // tick sink to the new channel before any wheel can reach the
+                // new worker. The running pacer needs no restart: its closure
+                // sends through `tick_sink`, which now addresses the new worker.
+                bind_engine_channel(&mut self.wheel_tx, &self.tick_sink, tx);
+                self.engine_thread = Some(handle);
+                self.install_hook("engine restart");
+                // A startup spawn failure skipped `start_pacer` (no bound
+                // sink); start it now that the engine channel exists.
+                if self.pacer.is_none() && self.tick_sink.is_bound() {
+                    let compositor = self.shared.settings().compositor_pacing;
+                    self.start_pacer(compositor);
+                }
+            }
+            Err(err) => {
+                self.active.store(false, Ordering::Release);
+                self.wheel_tx = None;
+                self.tick_sink.clear();
+                self.engine_thread = None;
+                let now = Instant::now();
+                let should_log = self
+                    .last_engine_spawn_failure_log
+                    .is_none_or(|last| now.duration_since(last) >= ENGINE_RESPAWN_LOG_INTERVAL);
+                if should_log {
+                    self.last_engine_spawn_failure_log = Some(now);
+                    self.paths.log(&format!(
+                        "engine worker failed to start/restart: {err}; retrying on health ticks"
+                    ));
+                }
+            }
+        }
     }
 
     /// Publish the pacer's actual state (compositor vs timer fallback, running
@@ -534,6 +600,12 @@ impl Runtime {
         // picks the mode's refresh rate so we do not restart at the stale Hz
         // (P2-14; the tray event path also invalidates before calling us).
         platform::invalidate_monitor_cache();
+        // Record the refresh time so a `SystemResume` arriving right after an
+        // unlock/tick refresh is coalesced into it instead of restarting the
+        // hook+pacer again (PS-6). `start_pacer` clears the display-change
+        // dedupe state because this restart makes any cached display state
+        // stale.
+        self.last_hook_pacer_refresh = Instant::now();
         self.paths
             .log(&format!("{reason}; refreshing hook and pacer"));
         self.install_hook(reason);
@@ -564,7 +636,7 @@ impl Runtime {
         } else {
             platform::cursor_refresh_hz()
         };
-        let hz = raw_hz.clamp(30, 240);
+        let hz = super::pacer::clamp_pacer_refresh(raw_hz);
         if hz != self.pacer_refresh_hz {
             self.paths.log(&format!(
                 "display refresh changed: {} -> {} Hz ({} mode); restarting pacer",

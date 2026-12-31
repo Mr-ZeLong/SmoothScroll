@@ -32,48 +32,40 @@ impl SmoothApp {
             ui.add_space(4.0);
             w::hsep(ui, &p);
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(self.t("settings.reduce_motion.title"))
-                            .font(regular_font(13.5))
-                            .color(p.text),
-                    );
-                    ui.label(
-                        RichText::new(self.t("settings.reduce_motion.desc"))
-                            .font(regular_font(11.5))
-                            .color(p.muted),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let opts = [
-                        (
-                            RespectReduceMotion::Auto,
-                            self.t("settings.reduce_motion.auto"),
-                        ),
-                        (
-                            RespectReduceMotion::Always,
-                            self.t("settings.reduce_motion.always"),
-                        ),
-                        (
-                            RespectReduceMotion::Never,
-                            self.t("settings.reduce_motion.never"),
-                        ),
-                    ];
-                    if let Some(v) = w::select(
-                        ui,
-                        &p,
-                        "reduce_motion",
-                        &self.t("settings.reduce_motion.title"),
-                        &settings.respect_reduce_motion,
-                        &opts,
-                        190.0,
-                        true,
-                    ) {
-                        self.patch(|s| s.respect_reduce_motion = v);
-                    }
-                });
-            });
+            {
+                // Responsive row: side by side when it fits, stacked above the
+                // combo at 900×600 with long translations (UI-7).
+                let title = self.t("settings.reduce_motion.title");
+                let desc = self.t("settings.reduce_motion.desc");
+                let opts = [
+                    (
+                        RespectReduceMotion::Auto,
+                        self.t("settings.reduce_motion.auto"),
+                    ),
+                    (
+                        RespectReduceMotion::Always,
+                        self.t("settings.reduce_motion.always"),
+                    ),
+                    (
+                        RespectReduceMotion::Never,
+                        self.t("settings.reduce_motion.never"),
+                    ),
+                ];
+                if let Some(v) = w::select_row(
+                    ui,
+                    &p,
+                    "reduce_motion",
+                    &title,
+                    Some(&desc),
+                    &title,
+                    &settings.respect_reduce_motion,
+                    &opts,
+                    190.0,
+                    true,
+                ) {
+                    self.patch(|s| s.respect_reduce_motion = v);
+                }
+            }
             ui.add_space(2.0);
             let os = self.shared.lock().os_reduce_motion;
             w::tiny(
@@ -230,66 +222,64 @@ impl SmoothApp {
         w::section_label(ui, &p, self.t_ref("section.theme"));
         w::card(ui, &p, |ui| {
             let themes = [Theme::System, Theme::Light, Theme::Dark];
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(self.t("settings.theme.title"))
-                            .font(regular_font(13.5))
-                            .color(p.text),
-                    );
-                    ui.label(
-                        RichText::new(self.t("settings.theme.desc"))
-                            .font(regular_font(11.5))
-                            .color(p.muted),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let sel = themes
-                        .iter()
-                        .position(|t| *t == settings.theme)
-                        .unwrap_or(0);
-                    let labels = [
-                        self.t_ref("settings.theme.System"),
-                        self.t_ref("settings.theme.Light"),
-                        self.t_ref("settings.theme.Dark"),
-                    ];
-                    if let Some(i) = w::segmented(ui, &p, &labels, sel, true) {
+            {
+                let title = self.t("settings.theme.title");
+                let desc = self.t("settings.theme.desc");
+                let group = title.clone();
+                let sel = themes
+                    .iter()
+                    .position(|t| *t == settings.theme)
+                    .unwrap_or(0);
+                const THEME_KEYS: [&str; 3] = [
+                    "settings.theme.System",
+                    "settings.theme.Light",
+                    "settings.theme.Dark",
+                ];
+                let control_width = {
+                    let labels = THEME_KEYS.map(|k| self.t_ref(k));
+                    w::segmented_natural_width(ui, &labels)
+                };
+                w::label_control_row(ui, &p, &title, Some(&desc), 13.5, control_width, |ui| {
+                    let labels = THEME_KEYS.map(|k| self.t_ref(k));
+                    // The group is the visible "Theme" label so screen
+                    // readers hear "Theme: Dark" instead of a bare "Dark".
+                    if let Some(i) = w::segmented(ui, &p, &group, &labels, sel, true) {
                         self.patch(|s| s.theme = themes[i]);
                     }
                 });
-            });
+            }
             ui.add_space(4.0);
             w::hsep(ui, &p);
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(self.t("section.language"))
-                            .font(regular_font(13.5))
-                            .color(p.text),
-                    );
-                    ui.label(
-                        RichText::new(self.t("language.select_label"))
-                            .font(regular_font(11.5))
-                            .color(p.muted),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let opts: Vec<(String, String)> = crate::i18n::LOCALES
-                        .iter()
-                        .map(|loc| (loc.to_string(), self.i18n.language_name(loc)))
-                        .collect();
-                    let cur = settings.language.clone();
-                    let aria = self.t("language.select_label");
-                    if let Some(sel) =
-                        w::select(ui, &p, "language_select", &aria, &cur, &opts, 190.0, true)
-                    {
-                        // `patch` applies the new language to the live I18n
-                        // dictionary immediately (centralized locale sync).
-                        self.patch(|s| s.language = sel);
-                    }
-                });
-            });
+            {
+                let label = self.t("section.language");
+                let desc = self.t("language.select_label");
+                let opts: Vec<(String, String)> = crate::i18n::LOCALES
+                    .iter()
+                    .map(|loc| (loc.to_string(), self.i18n.language_name(loc)))
+                    .collect();
+                // Persisted tags can be non-canonical (`zh-CN`, `en-US`, `""`)
+                // or unknown (`xx`); the UI renders the normalized locale, so
+                // match the picker against the same canonical form (unknown ->
+                // English) instead of showing "—" (UI-8).
+                let cur = crate::i18n::normalize_locale(&settings.language);
+                if let Some(sel) = w::select_row(
+                    ui,
+                    &p,
+                    "language_select",
+                    &label,
+                    Some(&desc),
+                    &desc,
+                    &cur,
+                    &opts,
+                    190.0,
+                    true,
+                ) {
+                    // `patch` applies the new language to the live I18n
+                    // dictionary immediately (centralized locale sync).
+                    self.patch(|s| s.language = sel);
+                }
+            }
         });
         ui.add_space(10.0);
 
@@ -330,12 +320,14 @@ impl SmoothApp {
             ui.add_space(4.0);
             w::hsep(ui, &p);
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(self.t("settings.quick_scroll_modifier.title"))
-                        .font(regular_font(13.0))
-                        .color(p.text),
-                );
+            {
+                // Label + 5-way segmented control. They stay on one row when
+                // both fit (default 1040 en/zh); long translations (es/it/ru/
+                // pt-BR, and de/fr/id) would overlap the rightmost "Ctrl + Alt"
+                // segment at 900×600, so the label stacks above the segmented
+                // control instead (UI-7).
+                let title = self.t("settings.quick_scroll_modifier.title");
+                let group = title.clone();
                 let mods = [
                     QuickScrollModifier::None,
                     QuickScrollModifier::Ctrl,
@@ -347,21 +339,26 @@ impl SmoothApp {
                     .iter()
                     .position(|m| *m == settings.quick_scroll_modifier)
                     .unwrap_or(0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                const MOD_KEYS: [&str; 5] = [
+                    "settings.quick_scroll_modifier.none",
+                    "settings.quick_scroll_modifier.ctrl",
+                    "settings.quick_scroll_modifier.alt",
+                    "settings.quick_scroll_modifier.shift",
+                    "settings.quick_scroll_modifier.ctrl_alt",
+                ];
+                let control_width = {
+                    let labels = MOD_KEYS.map(|k| self.t_ref(k));
+                    w::segmented_natural_width(ui, &labels)
+                };
+                w::label_control_row(ui, &p, &title, None, 13.0, control_width, |ui| {
                     // Borrowed inside this closure: the labels borrow `self`
                     // only for the `segmented` call, before `self.patch` below.
-                    let labels = [
-                        self.t_ref("settings.quick_scroll_modifier.none"),
-                        self.t_ref("settings.quick_scroll_modifier.ctrl"),
-                        self.t_ref("settings.quick_scroll_modifier.alt"),
-                        self.t_ref("settings.quick_scroll_modifier.shift"),
-                        self.t_ref("settings.quick_scroll_modifier.ctrl_alt"),
-                    ];
-                    if let Some(i) = w::segmented(ui, &p, &labels, sel, true) {
+                    let labels = MOD_KEYS.map(|k| self.t_ref(k));
+                    if let Some(i) = w::segmented(ui, &p, &group, &labels, sel, true) {
                         self.patch(|s| s.quick_scroll_modifier = mods[i]);
                     }
                 });
-            });
+            }
             let mut qm = settings.quick_scroll_multiplier;
             if w::slider_row(
                 ui,

@@ -133,10 +133,11 @@ impl SmoothApp {
                 }
             });
             if changed {
-                let msg = self.tf("excluded.added", &[("name", &format!("{key}.exe"))]);
                 // Deferred until the debounced save commits; under write-lock the
                 // entry stays pending behind the explicit locked error (P2-11).
-                self.toast_after_save(msg);
+                // Keyed so a delayed toast uses the language active at commit.
+                let display = format!("{key}.exe");
+                self.toast_after_save_tf("excluded.added", &[("name", display.as_str())]);
             }
         } else {
             self.excluded_add = Some(st);

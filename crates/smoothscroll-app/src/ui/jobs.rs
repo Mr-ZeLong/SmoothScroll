@@ -119,7 +119,14 @@ pub enum ResetOutcome {
 
 /// Event delivered back to the egui frame thread.
 pub enum PersistEvent {
-    Save(Result<SettingsSaveOutcome, std::io::Error>),
+    /// Save outcome plus the exact edited snapshot the job was built from. The
+    /// frame thread needs it to tell "newer local edits arrived while saving"
+    /// apart from "the merge pulled non-UI fields (runtime toggle / repaired
+    /// file) from disk" — see `ui::logic::save_commit_plan` (audit P1-A).
+    Save {
+        edited: AppSettings,
+        result: Result<SettingsSaveOutcome, std::io::Error>,
+    },
     Export {
         path: PathBuf,
         result: Result<(), String>,
@@ -142,6 +149,9 @@ fn run_job(job: PersistJob) -> PersistEvent {
             base,
             edited,
         } => {
+            // Keep the edited snapshot to hand back with the outcome; the
+            // merge closure consumes the job's copy.
+            let edited_snapshot = edited.clone();
             let outcome = crate::config::update_settings_timeout(
                 &paths,
                 &base,
@@ -150,7 +160,10 @@ fn run_job(job: PersistJob) -> PersistEvent {
                 },
                 crate::ui::logic::CLIENT_SAVE_LOCK_TIMEOUT,
             );
-            PersistEvent::Save(outcome)
+            PersistEvent::Save {
+                edited: edited_snapshot,
+                result: outcome,
+            }
         }
         PersistJob::Export { path, settings } => {
             let result = (|| -> Result<(), String> {
@@ -459,7 +472,9 @@ mod tests {
     /// Save job merges the UI diff (`base -> edited`) onto the latest disk state
     /// and reports the signature computed from the written file — the same
     /// semantics as the synchronous `update_settings_timeout` path, just off
-    /// the frame thread.
+    /// the frame thread. The event also hands back the exact edited snapshot
+    /// the job was built from (pre-merge), so the frame thread can distinguish
+    /// newer local edits from fields the merge pulled in from disk (P1-A).
     #[test]
     fn worker_save_merges_onto_latest_disk_and_returns_signature() {
         let (dir, paths) = temp_paths("worker-save-merge");
@@ -478,10 +493,18 @@ mod tests {
             edited,
         }));
         match next_event(&mut worker, 5_000) {
-            PersistEvent::Save(Ok(SettingsSaveOutcome::Saved {
-                settings,
-                signature,
-            })) => {
+            PersistEvent::Save {
+                edited: edited_snapshot,
+                result:
+                    Ok(SettingsSaveOutcome::Saved {
+                        settings,
+                        signature,
+                    }),
+            } => {
+                // The snapshot is the pre-merge UI state (enabled still true,
+                // only the step edit), not the merged result.
+                assert!(edited_snapshot.enabled, "edited snapshot is pre-merge");
+                assert_eq!(edited_snapshot.step_size_px, 123.0);
                 assert!(!settings.enabled, "runtime toggle preserved by merge");
                 assert_eq!(settings.step_size_px, 123.0, "UI edit applied");
                 assert_eq!(
@@ -495,6 +518,48 @@ mod tests {
                 assert_eq!(on_disk.step_size_px, 123.0);
             }
             _ => panic!("expected Saved outcome"),
+        }
+        cleanup(&dir);
+    }
+
+    /// The Save event carries the pre-merge edited snapshot even when the merge
+    /// changed fields the UI did not touch (the case P1-A needs to detect).
+    #[test]
+    fn worker_save_event_returns_the_edited_snapshot_it_was_built_from() {
+        let (dir, paths) = temp_paths("worker-save-snapshot");
+        // Disk: runtime toggled enabled off + external theme change.
+        let mut disk = AppSettings::default();
+        disk.enabled = false;
+        disk.theme = smoothscroll_core::settings::Theme::Dark;
+        crate::config::save_settings(&paths.settings, &disk).expect("seed disk settings");
+        let base = AppSettings::default();
+        let mut edited = AppSettings::default();
+        edited.step_size_px = 77.0;
+        let mut worker = PersistWorker::new(egui::Context::default());
+        assert!(worker.send(PersistJob::Save {
+            paths: paths.clone(),
+            base,
+            edited,
+        }));
+        match next_event(&mut worker, 5_000) {
+            PersistEvent::Save {
+                edited: edited_snapshot,
+                result: Ok(SettingsSaveOutcome::Saved { settings, .. }),
+            } => {
+                // The snapshot is what the UI sent: defaults + step edit, i.e.
+                // enabled=true and theme=System (the pre-merge values).
+                assert!(edited_snapshot.enabled);
+                assert_eq!(
+                    edited_snapshot.theme,
+                    smoothscroll_core::settings::Theme::System
+                );
+                assert_eq!(edited_snapshot.step_size_px, 77.0);
+                // The merged write kept the disk's non-UI fields.
+                assert!(!settings.enabled);
+                assert_eq!(settings.theme, smoothscroll_core::settings::Theme::Dark);
+                assert_eq!(settings.step_size_px, 77.0);
+            }
+            _ => panic!("expected Save event"),
         }
         cleanup(&dir);
     }

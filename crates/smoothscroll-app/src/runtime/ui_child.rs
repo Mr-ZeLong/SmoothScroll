@@ -251,6 +251,13 @@ pub(super) fn rewrite_pending_ui_request(path: &Path, pending: Option<UiRequestF
 pub(super) const WATCHDOG_GRACE_MAX: Duration = Duration::from_secs(8);
 /// Poll interval of the watchdog's close-grace loop.
 const WATCHDOG_GRACE_POLL: Duration = Duration::from_millis(100);
+/// Parent-liveness probe interval of the watchdog. Kept short so a runtime that
+/// releases its parent-liveness lock during shutdown gets the child's
+/// close/save path started promptly: cleanup waits only
+/// `UI_GRACEFUL_CLOSE_WAIT` (5 s) for the child before force-killing it
+/// (audit R-7). The probe is a single open + no-wait exclusive lock on a
+/// sentinel file, so 4 probes/s are negligible.
+pub(super) const WATCHDOG_PARENT_POLL: Duration = Duration::from_millis(250);
 
 /// Outcome of one watchdog grace-poll tick after the parent runtime is gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,7 +308,7 @@ fn spawn_parent_watchdog(
     let _ = std::thread::Builder::new()
         .name("smoothscroll-ui-watchdog".to_owned())
         .spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(WATCHDOG_PARENT_POLL);
             let parent_gone = match &parent_lock {
                 Some(name) => parent_liveness_lock_released(&config_dir.join(name)),
                 None => !platform::process_alive(parent_pid),
@@ -326,6 +333,14 @@ fn spawn_parent_watchdog(
             let wait_start = Instant::now();
             loop {
                 std::thread::sleep(WATCHDOG_GRACE_POLL);
+                // Repeat the close request every grace tick: the first one is a
+                // no-op when the UI context does not exist yet (`ui_ctx` is set
+                // only after eframe created the window/GL context), e.g. when
+                // the parent died while the child was still starting up. Once
+                // the context appears, the next request closes the window and
+                // the normal save/flush path runs; duplicates while the window
+                // is already closing are harmless (audit R-6).
+                shared.request_ui_close();
                 match parent_gone_watchdog_step(
                     ui_exited.load(Ordering::Acquire),
                     wait_start.elapsed(),
@@ -458,8 +473,15 @@ impl Runtime {
         // stale request left by a crashed/quit runtime is discarded only after
         // it has been claimed (removed from the original path).
         let Some((request, modified)) = SecondInstanceRequest::claim_with_mtime(&path) else {
-            self.paths
-                .log("second launch: unreadable request file discarded");
+            // `None` is also returned for a request that the read-only
+            // rename-failure fallback already delivered (the retained file is
+            // deduplicated by fingerprint, audit R-9) and for a retained file
+            // a later rename retry just consumed: only log a genuinely
+            // unreadable file that is still present.
+            if path.is_file() && SecondInstanceRequest::read(&path).is_none() {
+                self.paths
+                    .log("second launch: unreadable request file discarded");
+            }
             return;
         };
         if claimed_second_instance_is_stale(modified, SystemTime::now()) {

@@ -65,7 +65,7 @@
     "direction": "方向",
     "behavior": "行为",
     "excluded_apps": "排除的应用",
-    "monitor_profiles": "监视器配置",
+    "monitor_profiles": "显示器配置",
     "profiles": "滚动配置",
     "app_profiles": "应用对应配置",
     "language": "语言",
@@ -106,15 +106,15 @@
     "platform_error": "无法检查平台状态。请重启 SmoothScroll。",
     "session_label": "会话：",
     "wayland_hint": "主显示服务器 — 需要 /dev/uinput + /dev/input/event*",
-    "linux_uinput_ok": "/dev/uinput: 就绪",
-    "linux_uinput_denied": "/dev/uinput: 权限被拒绝",
-    "linux_evdev_ok": "/dev/input/event*: 就绪",
-    "linux_evdev_denied": "/dev/input/event*: 权限被拒绝",
-    "linux_grant_pkexec": "授予权限 (pkexec)",
+    "linux_uinput_ok": "/dev/uinput：就绪",
+    "linux_uinput_denied": "/dev/uinput：权限被拒绝",
+    "linux_evdev_ok": "/dev/input/event*：就绪",
+    "linux_evdev_denied": "/dev/input/event*：权限被拒绝",
+    "linux_grant_pkexec": "授予权限（pkexec）",
     "linux_relogin_hint": "规则已安装。如用户组尚未生效请注销后重新登录，然后点击重试。",
     "linux_pkexec_missing": "未找到 pkexec。请在终端中手动运行上方命令。",
     "linux_pkexec_cancelled": "已取消身份验证。",
-    "linux_pkexec_failed": "自动配置失败: {{error}}",
+    "linux_pkexec_failed": "自动配置失败：{{error}}",
     "linux_x11_hint": "正在使用 X11 兼容回退模式",
     "linux_input_group_ok": "input 组：已加入",
     "linux_input_group_missing": "input 组：未加入",
@@ -172,18 +172,18 @@
   },
   "backup": {
     "title": "备份与恢复",
-    "description": "将设置导出为 JSON 文件,或从备份中恢复。在迁移到新机器时很有用。",
+    "description": "将设置导出为 JSON 文件，或从备份中恢复。在迁移到新机器时很有用。",
     "export": "导出设置",
     "import": "导入设置",
     "exported_to": "设置已导出到 {{path}}",
     "export_error": "无法导出设置。",
     "imported": "设置已导入。正在重新加载…",
     "import_error": "无法解析备份文件。请确保它是从 SmoothScroll 导出的。",
-    "confirm_import": "导入将覆盖您当前的设置。是否继续?",
+    "confirm_import": "导入将覆盖您当前的设置。是否继续？",
     "write_locked_title": "设置写入已锁定",
     "write_locked_future_schema": "磁盘上的配置文件使用了更新的结构版本。已暂停自动保存以防覆盖。",
     "write_locked_corrupt": "配置文件无法解析并已备份。在重置或解锁前已暂停自动保存。",
-    "write_locked_backup": "备份路径: {{path}}",
+    "write_locked_backup": "备份已保存到：{{path}}",
     "reset_and_unlock": "重置为默认并解锁",
     "unlock_keep_current": "保留当前设置并解锁",
     "unlocked": "已解锁并保存设置。",
@@ -365,12 +365,12 @@
     },
     "reduce_motion": {
       "title": "尊重系统的减少动画设置",
-      "desc": "当系统请求减少动画时,滚动将变为即时而非平滑",
-      "auto": "自动(跟随系统)",
+      "desc": "当系统请求减少动画时，滚动将变为即时而非平滑",
+      "auto": "自动（跟随系统）",
       "always": "始终即时",
       "never": "始终平滑",
-      "status_on": "系统减少动画:开",
-      "status_off": "系统减少动画:关"
+      "status_on": "系统减少动画：开",
+      "status_off": "系统减少动画：关"
     },
     "reset_to_default": "恢复默认值",
     "touchpad": {
@@ -425,7 +425,7 @@
     "quick_scroll_modifier": {
       "title": "快速滚动修饰键",
       "desc": "按住以应用快速滚动倍率的修饰键",
-      "none": "无 (已禁用)",
+      "none": "无（已禁用）",
       "ctrl": "Ctrl",
       "alt": "Alt",
       "shift": "Shift",
@@ -499,7 +499,7 @@
     "select_profile_aria": "{{name}} 的滚动配置"
   },
   "monitor_profiles": {
-    "description": "为特定监视器分配滚动配置文件。应用配置文件始终优先。",
+    "description": "为每台显示器分配滚动配置。当您切换到其他显示器时，SmoothScroll 会自动切换。",
     "global_default": "默认（全局）",
     "select_profile_aria": "{{name}} 的滚动配置"
   },
@@ -542,7 +542,7 @@
     "fr": "Français",
     "de": "Deutsch",
     "hi": "हिन्दी",
-    "id": "Indonesia",
+    "id": "Bahasa Indonesia",
     "it": "Italiano",
     "ja": "日本語",
     "ko": "한국어",
@@ -553,7 +553,7 @@
   },
   "common": {
     "loading_settings": "正在加载设置…",
-    "load_failed": "加载设置失败: {{error}}",
+    "load_failed": "加载设置失败：{{error}}",
     "cancel": "取消",
     "save": "保存",
     "add": "添加",
@@ -571,7 +571,7 @@
     "check_now": "立即检查",
     "checking": "正在检查…",
     "up_to_date": "您正在使用最新版本。",
-    "update_available": "有可用更新: v{{version}}",
+    "update_available": "有可用更新：v{{version}}",
     "install_now": "立即安装",
     "downloading": "正在下载… {{pct}}%",
     "ready_to_restart": "已安装更新。重新启动以应用。",
@@ -582,14 +582,14 @@
   },
   "support": {
     "title": "支持这个项目",
-    "description": "感谢使用 SmoothScroll。如果觉得有用,可以请我喝杯咖啡:",
+    "description": "感谢使用 SmoothScroll。如果觉得有用，可以请我喝杯咖啡：",
     "buy_me_a_coffee": "请我喝杯咖啡",
-    "or_bank_transfer": "或直接银行转账:",
+    "or_bank_transfer": "或直接银行转账：",
     "bank_account": "账户",
     "bank_name": "银行",
     "copy_account": "复制账号",
     "copied_toast": "账号已复制",
-    "copy_failed": "复制失败。手动: {{account}}",
+    "copy_failed": "复制失败。手动：{{account}}",
     "qr_load_failed": "无法加载二维码",
     "qr_zoom_title": "扫码转账",
     "qr_alt": "用于银行转账的 VietQR",
@@ -598,7 +598,7 @@
   },
   "forced_update": {
     "title": "必须更新",
-    "description": "有新版本可用，您必须更新 SmoothScroll 才能继续使用。(当前: v{{current}} → 最新: v{{latest}})",
+    "description": "有新版本可用，您必须更新 SmoothScroll 才能继续使用。（当前：v{{current}} → 最新：v{{latest}}）",
     "unknown_version": "?",
     "notes_heading": "更新内容",
     "install": "下载并安装",
@@ -608,7 +608,7 @@
     "restarting": "已安装更新。正在重新启动…",
     "quit": "退出应用",
     "skip": "跳过（受信任设备）",
-    "error": "更新失败: {{message}}",
+    "error": "更新失败：{{message}}",
     "error_generic": "更新失败。请重试。"
   },
   "tray": {
@@ -647,7 +647,7 @@
     "finish": "看起来不错 — 完成",
     "step3": {
       "title": "试用一下",
-      "subtitle": "滚动下方区域。如果感觉良好,请完成。"
+      "subtitle": "滚动下方区域。如果感觉良好，请完成。"
     }
   },
   "error_boundary": {
@@ -669,14 +669,14 @@
     "remove_game_aria": "移除 {{name}}"
   },
   "device_profiles": {
-    "description": "按物理鼠标 (VID:PID) 自定义平滑滚动或直通。",
+    "description": "按物理鼠标（VID:PID）自定义平滑滚动或直通。",
     "refresh": "刷新设备",
-    "empty": "尚未检测到带滚轮的鼠标。",
+    "empty": "尚未检测到带滚轮的鼠标。请连接鼠标并刷新。",
     "disconnected": "已断开",
     "mode_aria": "{{name}} 的模式",
     "mode_default": "全局默认",
     "mode_enabled": "强制启用",
-    "mode_disabled": "直通 (原始)",
+    "mode_disabled": "直通（原始）",
     "remove_aria": "移除 {{name}} 的设备覆盖",
     "speed_mult": "速度倍率",
     "step_size": "步长",

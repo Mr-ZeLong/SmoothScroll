@@ -134,12 +134,62 @@ const STALE_TMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const SECOND_INSTANCE_REQUEST_MAX_AGE: Duration = Duration::from_secs(10);
 /// Timeout for acquiring the runtime's parent-liveness lock sentinel.
 const PARENT_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Bounded shutdown-cleanup step budgets (ms). `SHUTDOWN_WAIT_MAX` is the sum
+/// of every bounded cleanup step plus a margin, so a second launch that sees
+/// the `shutting-down` marker waits long enough for a *slow but bounded* old
+/// runtime to release the single-instance mutex and then starts its own runtime
+/// instead of forwarding a request into a dying instance (audit R-2/R-7).
+///
+/// * pacer stop: platform `STOP_JOIN_TIMEOUT_MS` (2 s; detach if DWM stalls);
+/// * tray stop: platform `TRAY_STOP_TIMEOUT` (1.5 s; detach if a shell call
+///   stalls);
+/// * pending runtime toggle flush: `CLEANUP_TOGGLE_SAVE_TIMEOUT` (1 s lock
+///   wait; fsync + rename retries fall into the margin);
+/// * graceful UI child close: `UI_GRACEFUL_CLOSE_WAIT` (the released parent
+///   lock makes the child watchdog flush+close; forced kill only after this);
+/// * final log flush: config `LOG_FLUSH_TIMEOUT` (1.5 s);
+/// * margin for settings fsync / rename retries (0/10/30/80 ms) and control
+///   file writes.
+///
+/// `hook.stop()` / `hotkey.stop()` / engine `join()` have no platform timeout;
+/// a truly stuck callback is the known hook-join limitation (see §10.2 of the
+/// previous audit). Those are the only cleanup steps not covered by this sum.
+const PACER_STOP_BOUND_MS: u64 = 2_000;
+const TRAY_STOP_BOUND_MS: u64 = 1_500;
+const CLEANUP_TOGGLE_SAVE_TIMEOUT_MS: u64 = 1_000;
+const UI_GRACEFUL_CLOSE_WAIT_MS: u64 = 5_000;
+const LOG_FLUSH_BOUND_MS: u64 = 1_500;
+const SHUTDOWN_WAIT_MARGIN_MS: u64 = 1_000;
+const SHUTDOWN_WAIT_MAX_MS: u64 = PACER_STOP_BOUND_MS
+    + TRAY_STOP_BOUND_MS
+    + CLEANUP_TOGGLE_SAVE_TIMEOUT_MS
+    + UI_GRACEFUL_CLOSE_WAIT_MS
+    + LOG_FLUSH_BOUND_MS
+    + SHUTDOWN_WAIT_MARGIN_MS;
 /// Maximum time a second launch waits for a runtime that is in shutdown
 /// cleanup (its `shutting-down` marker is present) to release the
 /// single-instance mutex before falling back to forwarding a request to it
-/// (audit P2-8). Covers cleanup's bounded steps: pacer stop (up to 2 s),
-/// optional pending-toggle save, and the final log flush (up to 1.5 s).
-const SHUTDOWN_WAIT_MAX: Duration = Duration::from_millis(6000);
+/// (audit P2-8). Sized from the bounded cleanup step budgets above (12 s);
+/// previously a hand-written 6 s missed pacer+tray+graceful-UI+flush
+/// combinations and swallowed second launches during slow shutdowns (R-2).
+const SHUTDOWN_WAIT_MAX: Duration = Duration::from_millis(SHUTDOWN_WAIT_MAX_MS);
+/// Bounded lock wait for the shutdown-time pending `enabled` toggle flush.
+/// The normal 5 s default is longer than the whole shutdown budget; a toggle
+/// that cannot be flushed in this window is left to the next launch/retry.
+const CLEANUP_TOGGLE_SAVE_TIMEOUT: Duration = Duration::from_millis(CLEANUP_TOGGLE_SAVE_TIMEOUT_MS);
+/// Maximum cleanup wait for a live UI child to close itself after the
+/// parent-liveness lock is released (its watchdog flushes + closes); only a
+/// child still alive after this bound is killed (audit R-7).
+const UI_GRACEFUL_CLOSE_WAIT: Duration = Duration::from_millis(UI_GRACEFUL_CLOSE_WAIT_MS);
+/// Poll interval of the cleanup graceful-close wait.
+const UI_CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Session-resume refresh coalescing window (PS-6): a `SystemResume` event
+/// arriving within this window of the previous hook/pacer refresh is merged
+/// into that refresh instead of restarting hook+pacer again.
+const RESUME_REFRESH_COALESCE: Duration = Duration::from_secs(2);
+/// Rate limit for logging repeated engine-worker (re)spawn failures from the
+/// health tick (the tick retries every second; log at most once per interval).
+const ENGINE_RESPAWN_LOG_INTERVAL: Duration = Duration::from_secs(30);
 /// Poll interval of the shutdown wait loop.
 const SHUTDOWN_WAIT_STEP: Duration = Duration::from_millis(40);
 /// Brief settle wait when a second launch fails to acquire the instance mutex
@@ -165,6 +215,17 @@ pub fn run(args: Args) -> i32 {
             );
             return 2;
         }
+    }
+    // A relative path depends on the process cwd: a second launch from another
+    // working directory would resolve a different config dir/instance and the
+    // help text promises an absolute path. Reject it explicitly; UNC
+    // (`\\server\share\...`) and `\\?\` paths are absolute and stay allowed.
+    if relative_config_dir_requested(&args) {
+        eprintln!(
+            "SmoothScroll: --config-dir must be an absolute path: {}",
+            args.config_dir.as_deref().unwrap_or("")
+        );
+        return 2;
     }
     if args.ui_child {
         return run_ui_child(args);
@@ -340,7 +401,12 @@ pub fn run(args: Args) -> i32 {
     // the on-demand UI is a separate process with the same exe name, so its PID
     // must be treated as "own window" just like the runtime's own PID.
     let ui_child_pid = Arc::new(AtomicU32::new(0));
-    let settings_sig = config::file_signature(&paths.settings);
+    // Signature of the exact bytes `load_shared` read (audit R-4): never
+    // re-hash the file after the load, which could cache a newer concurrent
+    // save's signature while the in-memory settings remain the older snapshot
+    // (the poll would then skip that change forever). Migration/legacy rewrites
+    // after the read make the next poll reload once harmlessly.
+    let settings_sig = loaded.signature;
 
     let mut runtime = Runtime {
         args: args.clone(),
@@ -388,25 +454,42 @@ pub fn run(args: Args) -> i32 {
         last_slow_hook_count: platform::hook_slow_callback_count(),
         last_hook_max_callback_ms: platform::hook_max_callback_ms(),
         hook_stall_checks: 0,
-        hook_last_reinstall: Instant::now() - HOOK_REINSTALL_COOLDOWN,
-        hook_last_install: Instant::now() - HOOK_MISSING_RETRY,
+        hook_last_reinstall: now_minus(HOOK_REINSTALL_COOLDOWN),
+        hook_last_install: now_minus(HOOK_MISSING_RETRY),
         session_locked: false,
         last_display_check: Instant::now(),
-        last_foreground_poll: Instant::now() - Duration::from_secs(10),
+        last_foreground_poll: now_minus(Duration::from_secs(10)),
         last_foreground_hwnd: 0,
-        last_foreground_resolve: Instant::now() - FOREGROUND_CACHE_TTL,
+        last_foreground_resolve: now_minus(FOREGROUND_CACHE_TTL),
         foreground_locked: false,
         foreground_elevated: false,
         foreground_app: None,
         settings_sig,
         tray_last_retry: Instant::now(),
         last_file_poll: Instant::now(),
-        last_runtime_write: Instant::now() - Duration::from_secs(10),
+        last_runtime_write: now_minus(Duration::from_secs(10)),
         last_runtime_file: None,
+        last_hook_pacer_refresh: now_minus(Duration::from_secs(10)),
+        last_display_change_state: None,
+        last_engine_spawn_failure_log: None,
     };
 
-    runtime.start_runtime();
-    runtime.main_loop()
+    // Catch a panic in startup or the main loop (audit R-5): run the minimal
+    // panic cleanup (log, shutdown marker, cookie/snapshot, parent lock so an
+    // open UI child closes) and exit non-zero without unwinding `Runtime`
+    // (its Drop impls join hook/hotkey/pacer/engine threads without timeouts).
+    let loop_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.start_runtime();
+        runtime.main_loop()
+    }));
+    match loop_result {
+        Ok(code) => code,
+        Err(payload) => {
+            let message = panic_message(payload.as_ref());
+            runtime.emergency_cleanup_after_panic(&message);
+            std::process::exit(1);
+        }
+    }
 }
 
 fn load_shared(paths: &AppPaths, args: &Args) -> (Arc<Shared>, config::LoadedSettings) {
@@ -580,6 +663,18 @@ struct Runtime {
     last_file_poll: Instant,
     last_runtime_write: Instant,
     last_runtime_file: Option<RuntimeFile>,
+    /// When `refresh_hook_and_pacer` last ran (unlock / resume hook+pacer
+    /// refresh). Used to coalesce a `SystemResume` arriving right after an
+    /// unlock/tick refresh into the same refresh (PS-6).
+    last_hook_pacer_refresh: Instant,
+    /// `(pacer refresh Hz, monitor topology signature)` last observed while
+    /// handling `WM_DISPLAYCHANGE`; the next display-change event only
+    /// restarts the pacer when the refresh rate or the topology actually
+    /// changed (PS-6). `None` until the first display-change event (or after
+    /// another path restarted the pacer, so the next event re-evaluates).
+    last_display_change_state: Option<pacer::DisplayRefreshState>,
+    /// Last time an engine-worker (re)spawn failure was logged (rate limit).
+    last_engine_spawn_failure_log: Option<Instant>,
 }
 
 impl Runtime {
@@ -630,13 +725,23 @@ impl Runtime {
         // Hook and pacer must address the same engine channel; the pacer's
         // closure clones `tick_sink` in `start_pacer` so a later engine-worker
         // restart can rebind both without restarting the pacer (audit P1-1).
-        bind_engine_channel(&mut self.wheel_tx, &self.tick_sink, wheel_tx);
-        self.engine_thread = Some(spawn_engine_worker(
-            self.shared.clone(),
-            wheel_rx,
-            self.active.clone(),
-            wake,
-        ));
+        // Spawn the worker BEFORE binding: a failed spawn must never leave the
+        // hook/pacer bound to a channel with no receiver. The health tick
+        // retries starting the engine (and starts the pacer/hook once it is
+        // bound) instead of the runtime panicking or staying permanently dead
+        // (audit R-5).
+        match spawn_engine_worker(self.shared.clone(), wheel_rx, self.active.clone(), wake) {
+            Ok(handle) => {
+                self.engine_thread = Some(handle);
+                bind_engine_channel(&mut self.wheel_tx, &self.tick_sink, wheel_tx);
+            }
+            Err(err) => {
+                self.paths.log(&format!(
+                    "engine worker failed to start (will retry on health ticks): {err}"
+                ));
+                self.last_engine_spawn_failure_log = Some(Instant::now());
+            }
+        }
 
         // --- mouse hook ----------------------------------------------------
         self.install_hook("startup");
@@ -696,12 +801,30 @@ impl Runtime {
                 "shutdown: could not write shutting-down marker: {err}"
             ));
         }
+        // Marker mtime bounds which pending second-launch request belongs to
+        // this dying runtime: only requests written BEFORE the marker are
+        // cleared; a request written after it belongs to a next-generation
+        // launch waiting for the mutex (audit R-3).
+        let marker_mtime =
+            std::fs::metadata(config::shutting_down_marker_path(&self.paths.config_dir))
+                .and_then(|meta| meta.modified())
+                .ok();
         self.paths.log("shutdown: stopping runtime");
         // Stop the wake path first: no tray/hotkey/UI signal can wake a loop
         // that is no longer running, and any signal after this is a no-op.
         platform::set_main_wake(None);
         self.main_wake = None;
         self.ui_wake = None;
+        // Release the parent-liveness sentinel BEFORE the remaining stops: a
+        // live UI child's watchdog treats the released lock as "parent gone"
+        // and starts its normal close/save/exit path in parallel with our
+        // hook/pacer/tray teardown, so cleanup can wait for it gracefully
+        // instead of killing it immediately (audit R-7). The sentinel file is
+        // removed only after the child is gone (a still-probing watchdog would
+        // recreate it otherwise).
+        if let Some(lock) = self.parent_lock.take() {
+            drop(lock);
+        }
         if let Some(hook) = self.hook.take() {
             hook.stop();
         }
@@ -723,11 +846,62 @@ impl Runtime {
         if let Some(handle) = self.engine_thread.take() {
             let _ = handle.join();
         }
+        // Graceful UI child close (audit R-7): the released parent lock makes
+        // the child watchdog flush pending edits and close its window. Wait a
+        // bounded time for it to exit; only kill/reap if it is still alive
+        // after `UI_GRACEFUL_CLOSE_WAIT`. This wait is part of the bounded
+        // cleanup budget behind SHUTDOWN_WAIT_MAX.
         if let Some(mut child) = self.ui_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let started = Instant::now();
+            let mut exited: Option<std::process::ExitStatus> = match child.try_wait() {
+                Ok(status) => status,
+                Err(_) => None,
+            };
+            // The watchdog only sees the released parent lock when the
+            // sentinel was handed to the child (`--parent-lock`); without it
+            // the child falls back to a PID check that cannot see our death
+            // until the process exits, so waiting for a graceful close would
+            // only delay shutdown. It may still have exited on its own (user
+            // closed the window), which the initial try_wait above catches.
+            if exited.is_none() && self.parent_lock_file.is_some() {
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            exited = Some(status);
+                            break;
+                        }
+                        Ok(None) => {
+                            if started.elapsed() >= UI_GRACEFUL_CLOSE_WAIT {
+                                break;
+                            }
+                            std::thread::sleep(UI_CLOSE_POLL_INTERVAL);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            let pid = child.id();
+            match exited {
+                Some(status) if status.success() => self.paths.log(&format!(
+                    "ui child exited gracefully during shutdown (pid={pid}, {status})"
+                )),
+                Some(status) => self.paths.log(&format!(
+                    "ui child exited with failure during shutdown (pid={pid}, {status})"
+                )),
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    self.paths.log(&format!(
+                        "ui child terminated (forced after {} ms graceful-close wait, pid={pid})",
+                        started.elapsed().as_millis()
+                    ));
+                }
+            }
             self.ui_child_pid.store(0, Ordering::Release);
-            self.paths.log("ui child terminated");
+        }
+        // The child is gone: remove the parent-liveness sentinel file now.
+        if let Some(file) = self.parent_lock_file.take() {
+            let _ = std::fs::remove_file(self.paths.config_dir.join(file));
         }
         // Ownership: only touch shared control/state files while this launch
         // still owns `runtime-cookie`. A newer runtime may already have taken
@@ -738,19 +912,21 @@ impl Runtime {
         let still_owner =
             config::read_runtime_cookie(&self.paths).is_none_or(|cookie| cookie == self.cookie);
         if still_owner {
-            // A pending second-launch request targets this runtime, which is
-            // shutting down: clear it so the next startup does not open a window
-            // for it (a request written concurrently with shutdown is bounded by
-            // the poll's stale-age check).
-            let _ = std::fs::remove_file(&self.paths.second_instance_request);
-        }
-        // Release the parent-liveness lock only after the UI child is gone, so
-        // a child being killed can never observe the lock free and race us.
-        if let Some(lock) = self.parent_lock.take() {
-            drop(lock);
-        }
-        if let Some(file) = self.parent_lock_file.take() {
-            let _ = std::fs::remove_file(self.paths.config_dir.join(file));
+            // A pending second-launch request that existed BEFORE this runtime
+            // announced shutdown targets a runtime that has stopped polling:
+            // clear it so the next startup does not open a window for it. A
+            // request written after the marker belongs to a second launch that
+            // saw the shutdown marker and is waiting to become the next runtime
+            // (or will start one); deleting it there would swallow that launch
+            // (audit R-3). On coarse-timestamp filesystems equal mtimes keep the
+            // request (the next runtime's 10 s staleness check bounds it).
+            let request = &self.paths.second_instance_request;
+            let request_mtime = std::fs::metadata(request)
+                .and_then(|meta| meta.modified())
+                .ok();
+            if cleanup_should_remove_second_instance_request(request_mtime, marker_mtime) {
+                let _ = std::fs::remove_file(request);
+            }
         }
         if still_owner {
             self.clear_runtime_snapshot();
@@ -766,18 +942,26 @@ impl Runtime {
         if !still_owner {
             self.pending_enabled = None;
         } else if let Some(desired) = self.pending_enabled.take() {
-            match config::update_settings(&self.paths, &self.shared.settings(), |s| {
-                s.enabled = desired;
-            }) {
+            // Bounded lock wait (1 s) instead of the 5 s default: the flush must
+            // fit inside the shutdown budget (audit R-2); a toggle that cannot
+            // be saved in that window is retried on the next launch.
+            match config::update_settings_timeout(
+                &self.paths,
+                &self.shared.settings(),
+                |s| {
+                    s.enabled = desired;
+                },
+                CLEANUP_TOGGLE_SAVE_TIMEOUT,
+            ) {
                 Ok(SettingsSaveOutcome::Saved { .. }) => {
                     self.paths.log("shutdown: pending toggle flushed")
                 }
                 Ok(SettingsSaveOutcome::WriteLocked { .. }) => self
                     .paths
                     .log("shutdown: pending toggle skipped (write-locked)"),
-                Err(err) => self
-                    .paths
-                    .log(&format!("shutdown: final toggle save failed: {err}")),
+                Err(err) => self.paths.log(&format!(
+                    "shutdown: final toggle save failed (bounded wait): {err}"
+                )),
             }
         }
         // Only remove the cookie if it still holds this launch's token; a newer
@@ -796,6 +980,62 @@ impl Runtime {
         // Persist the shutdown lines ("shutdown: stopping runtime", "shutdown
         // complete", pending toggle messages) through the async batch logger
         // before the runtime process exits.
+        config::flush_log();
+    }
+
+    /// Minimal cleanup when startup/the main loop unwinds from a panic (audit
+    /// R-5): log, announce shutdown with the marker so a second launch waits
+    /// for the mutex instead of forwarding into a dying process, release the
+    /// parent-liveness lock so an open UI child flushes/closes itself, clear
+    /// our control/snapshot files and cookie (ownership-checked), and flush the
+    /// log. The caller then exits non-zero without unwinding `Runtime` (its
+    /// `Drop` impls join hook/hotkey/pacer/engine threads without timeouts).
+    pub(super) fn emergency_cleanup_after_panic(&mut self, message: &str) {
+        self.paths.log(&format!(
+            "runtime panicked in startup/main loop: {message}; running minimal panic cleanup"
+        ));
+        self.paths.log("shutdown: stopping runtime (panic cleanup)");
+        if let Err(err) = config::write_shutting_down_marker(&self.paths.config_dir, self.cookie) {
+            self.paths.log(&format!(
+                "panic cleanup: could not write shutting-down marker: {err}"
+            ));
+        }
+        let marker_mtime =
+            std::fs::metadata(config::shutting_down_marker_path(&self.paths.config_dir))
+                .and_then(|meta| meta.modified())
+                .ok();
+        platform::set_main_wake(None);
+        self.main_wake = None;
+        self.ui_wake = None;
+        self.tick_sink.clear();
+        // Release the parent liveness sentinel first: the UI child (separate
+        // process) notices it and runs its own close/save path, then exits.
+        if let Some(lock) = self.parent_lock.take() {
+            drop(lock);
+        }
+        if let Some(file) = self.parent_lock_file.take() {
+            let _ = std::fs::remove_file(self.paths.config_dir.join(file));
+        }
+        let still_owner =
+            config::read_runtime_cookie(&self.paths).is_none_or(|cookie| cookie == self.cookie);
+        if still_owner {
+            let request = &self.paths.second_instance_request;
+            let request_mtime = std::fs::metadata(request)
+                .and_then(|meta| meta.modified())
+                .ok();
+            if cleanup_should_remove_second_instance_request(request_mtime, marker_mtime) {
+                let _ = std::fs::remove_file(request);
+            }
+            self.clear_runtime_snapshot();
+        }
+        if !config::remove_runtime_cookie_if_owned(&self.paths, self.cookie)
+            && still_owner
+            && config::read_runtime_cookie(&self.paths).is_none()
+        {
+            config::remove_runtime_cookie(&self.paths);
+        }
+        self.paths
+            .log("shutdown: panic cleanup complete (exiting non-zero)");
         config::flush_log();
     }
 }
@@ -826,6 +1066,61 @@ fn empty_config_dir_requested(args: &Args) -> bool {
     args.config_dir
         .as_deref()
         .is_some_and(|dir| dir.trim().is_empty())
+}
+
+/// True when `--config-dir` carries a non-empty path that is neither absolute
+/// nor drive-relative (drive-relative forms have their own message). The help
+/// text promises an absolute path: a relative path resolves against the
+/// process cwd, so a second launch from another directory would address a
+/// different config dir/instance key (audit R-8). UNC paths
+/// (`\\server\share\...`) and `\\?\` paths report `is_absolute() == true` on
+/// Windows and stay allowed.
+fn relative_config_dir_requested(args: &Args) -> bool {
+    args.config_dir
+        .as_deref()
+        .filter(|dir| !dir.trim().is_empty())
+        .filter(|dir| !config::is_drive_relative_config_dir(dir))
+        .is_some_and(|dir| !Path::new(dir).is_absolute())
+}
+
+/// `Instant::now() - duration` without the std underflow panic on a freshly
+/// booted machine (uptime shorter than the duration).
+fn now_minus(duration: Duration) -> Instant {
+    Instant::now()
+        .checked_sub(duration)
+        .unwrap_or_else(Instant::now)
+}
+
+/// Whether cleanup should delete a pending `second-instance.json` (audit R-3).
+///
+/// Only a request written strictly BEFORE the shutting-down marker belongs to
+/// this dying runtime (it has stopped polling, so the request would otherwise
+/// fire on a later launch). A request with a mtime at/after the marker was
+/// written by a next-generation second launch that saw the shutdown marker and
+/// is waiting to become the new runtime: keep it. Missing mtimes (marker write
+/// failed, metadata unavailable) also keep the request — the next runtime's
+/// 10 s staleness check bounds how long a leftover can live. Equal mtimes are
+/// kept for coarse-timestamp filesystems (FAT/exFAT), where a request written
+/// right after the marker can share the marker's timestamp.
+fn cleanup_should_remove_second_instance_request(
+    request_mtime: Option<SystemTime>,
+    marker_mtime: Option<SystemTime>,
+) -> bool {
+    match (request_mtime, marker_mtime) {
+        (Some(request), Some(marker)) => request < marker,
+        _ => false,
+    }
+}
+
+/// Extract a printable message from a `catch_unwind` panic payload.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
 }
 
 /// Single-instance mutex name: the default config dir keeps the historical

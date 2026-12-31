@@ -51,6 +51,19 @@ impl SmoothApp {
         self.confirm = None;
         match action {
             ConfirmAction::DeleteProfile(id) => {
+                // Resolve the display name before the profile is removed so the
+                // success toast can interpolate it: `t("profiles.deleted")`
+                // rendered the literal `{{name}}` placeholder in every locale
+                // (audit P3-1). The name is captured here because the confirm
+                // action only carries the id.
+                let name = self
+                    .settings()
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| p.name.clone())
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| id.clone());
                 let mut removed = false;
                 self.patch(|s| {
                     let in_use = s.app_profiles.values().any(|v| v == &id)
@@ -63,8 +76,9 @@ impl SmoothApp {
                 });
                 if removed {
                     // Persisted edit: only confirm once the debounced save lands
-                    // (immediate in `--ui-only` previews; never under write-lock).
-                    self.toast_after_save(self.t("profiles.deleted"));
+                    // (immediate in `--ui-only` previews; never under write-lock),
+                    // and rendered in the language that is live at that point.
+                    self.toast_after_save_tf("profiles.deleted", &[("name", name.as_str())]);
                 }
             }
             ConfirmAction::ResetAllSettings => {
@@ -92,10 +106,10 @@ impl SmoothApp {
                 self.shared
                     .log(&format!("settings imported from {}", path.display()));
                 // `patch` applies the imported language to the live I18n
-                // dictionary immediately; the success toast is deferred until
-                // the debounced save commits (or the async save lands).
-                let msg = self.t("native.import_ok");
-                self.toast_after_save(msg);
+                // dictionary immediately; the keyed success toast is deferred
+                // until the debounced save commits (or the async save lands) and
+                // rendered in that post-import language.
+                self.toast_after_save_key("native.import_ok");
             }
         }
     }

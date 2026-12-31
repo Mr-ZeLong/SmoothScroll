@@ -913,11 +913,6 @@ impl AxisState {
         // (oracle T=1->10 and T=3000->2000 stay exact).
         let anim_ms = sanitize_animation_time_ms(eff.animation_time_ms);
         self.hr_precision_legacy = eff.output.precision_legacy;
-        // Pending target magnitude before this event (used by the high-res
-        // overflow guard below; the oracle resets the axis when queued target
-        // travel would exceed 14400 units in Physics/Adaptive or 115200 in
-        // legacy/cadence modes).
-        let pending_before = (self.final_target - self.emitted).abs();
         // Mode, V3 activation, whole-notch and quantum rules were already
         // normalised once by `EffectiveConfig::resolve`; the engine only
         // matches the resolved `engine_mode`/`output`.
@@ -931,6 +926,15 @@ impl AxisState {
             .as_ref()
             .map(|p| if p.sign >= 0.0 { 1 } else { -1 })
             .unwrap_or(0);
+        // A `PhysState` with nothing left to emit (done and already at its
+        // final output, e.g. an event whose target rounded to zero) is inert.
+        // Drop it before the reversal/retarget logic so a same-tick follow-up
+        // event starts a fresh batch with its own direction instead of
+        // retargeting the stale state and inheriting its `sign` (audit r2 C1).
+        if self.phys.is_some() && !phys_pending {
+            self.phys = None;
+            self.final_target = self.emitted;
+        }
         let seg_active = self.segments.iter().any(|s| s.progress() < 1.0);
         // A ring/instant batch can be "finished" (every segment at p == 1, or
         // instant) while it still owes travel: a speed-cap drain, a short-T
@@ -996,6 +1000,15 @@ impl AxisState {
         // A completed batch with nothing left to emit (segments non-empty,
         // no in-flight segment, `emitted == final_target`) was already reset
         // by the `else if` branch above.
+
+        // Pending target magnitude *after* any reversal reset above (audit r2
+        // C3): a reversing event cancels the old backlog before its own travel
+        // is bounded, so the remaining pending of the cancelled batch must not
+        // shrink the new event's contribution. Also used by the high-res
+        // overflow guard below; the oracle resets the axis when queued target
+        // travel would exceed 14400 units in Physics/Adaptive or 115200 in
+        // legacy/cadence modes.
+        let pending_before = (self.final_target - self.emitted).abs();
 
         // --- acceleration estimate -----------------------------------------
         let physics_like = eff.output.physics_like;
@@ -1229,7 +1242,22 @@ impl AxisState {
         // oracle-pinned (see their docs), and the recorded physics/ring cap
         // vectors remain below the resulting limit. Without a cap the
         // original 14400 / 115200 unit bounds are unchanged.
-        let pending_limit = match effective_speed_cap(eff.max_speed_px_s) {
+        // Bound the queued target by the cap that will actually drain it: a
+        // running Physics batch keeps the cap it was created with (`phys.cap`),
+        // a ring batch keeps `self.max_speed_cap`, and a fresh batch uses this
+        // event's cap. Bounding with a newer event's (larger) cap while an
+        // older batch drains at its own slower cap could queue up to
+        // `new_cap * tail_s` units whose drain takes far longer than `tail_s`
+        // (e.g. a 1000 px/s batch accepting a 4000 px/s event -> 115 200 units
+        // = 115 s at 1000 px/s; audit r2 C3/C5 mixed-cap follow-up).
+        let drain_cap = if let Some(ph) = self.phys.as_ref() {
+            ph.cap
+        } else if !self.segments.is_empty() {
+            self.max_speed_cap
+        } else {
+            effective_speed_cap(eff.max_speed_px_s)
+        };
+        let pending_limit = match drain_cap {
             Some(cap) => {
                 let tail_s = if physics_pending_limit {
                     MAX_CAP_TAIL_PHYSICS_S
@@ -1249,7 +1277,17 @@ impl AxisState {
         let over_limit = |distance: f64| {
             !distance.is_finite() || pending_before as f64 + distance > pending_limit
         };
-        if p.source == InputSource::HighResWheel && pending_before > 0 && over_limit(distance) {
+        // The oracle-pinned high-res overflow guard compares against the unit
+        // bound only (14400 / 115200), independent of the cap-derived time
+        // bound (audit r2 C5). When a speed cap is active, queued travel past
+        // `cap * tail_s` is clamped below exactly like Wheel/Touchpad input so
+        // a high-res stream keeps its queued travel instead of resetting the
+        // whole axis and dropping it.
+        let base_over_limit = |distance: f64| {
+            !distance.is_finite() || pending_before as f64 + distance > base_pending_limit
+        };
+        if p.source == InputSource::HighResWheel && pending_before > 0 && base_over_limit(distance)
+        {
             // Oracle-pinned WASM behaviour: a rolling high-res stream whose
             // queued target would pass the limit resets the axis and drops
             // the event.
@@ -1305,6 +1343,19 @@ impl AxisState {
                 let v_old = ph.v_at_step;
                 ph.retarget(d_base, extra, v_old, gap_ms, phys_b, anim);
                 ph.q = q;
+                // A mid-batch quantum change must never round the batch's
+                // final target below what was already emitted (audit r2 C2):
+                // otherwise `emitted` can never equal `final_signed`,
+                // `done_now` stays false and `has_pending()` sticks forever.
+                // Round the committed target up to the next quantum multiple
+                // when the new quantization would drop below `emitted`.
+                let emitted_abs =
+                    ((self.emitted - ph.base) as f64 * ph.sign).round().max(0.0) as i64;
+                if ph.final_magnitude() < emitted_abs {
+                    let qf = q as f64;
+                    let needed = qf * (emitted_abs as f64 / qf).ceil();
+                    ph.target = ph.target.max(needed);
+                }
                 self.final_target = ph.base + ph.sign as i64 * ph.final_magnitude();
                 self.quantum = q;
                 return;
@@ -1797,12 +1848,20 @@ impl AxisState {
             let n = (l30 / q).trunc() * q;
             // Never let the ring emit past the batch's final target: an
             // oversized carry (grace drain, or a follow-up during a cap
-            // drain) would otherwise overshoot and later retract.
+            // drain) would otherwise overshoot and later retract. Clamp in
+            // both directions and treat `remaining == 0` as exactly zero:
+            // testing `remaining >= 0` let a negative `n` through when nothing
+            // was left (audit r2 C4), emitting a quantum past the target that
+            // the finish path then retracted (`n=-1` then `+1` for a tiny
+            // q=1 batch; `-120` then `+120` for a negative whole-notch grace
+            // drain).
             let remaining = self.final_target - self.emitted;
-            let n_clamped = if remaining >= 0 {
-                n.min(remaining as f64)
+            let n_clamped = if remaining > 0 {
+                n.clamp(0.0, remaining as f64)
+            } else if remaining < 0 {
+                n.clamp(remaining as f64, 0.0)
             } else {
-                n.max(remaining as f64)
+                0.0
             };
             self.legacy_residual = l30 - n_clamped;
             self.emitted + n_clamped as i64
@@ -1990,9 +2049,18 @@ impl AxisState {
             // The un-emitted remainder stays in `final_target` and is emitted
             // by subsequent steps.
             out_abs = out_abs.min(MAX_STEP_OUTPUT as i64);
+            // Never emit past the rounded final magnitude (audit r2 C6): the
+            // cap-limited step can exceed the remaining output when `dt` is
+            // large; overshooting leaves `done` true with `emitted !=
+            // final_signed`, so `done_now` never fires and `has_pending()`
+            // would stick forever.
+            let remaining_out = (final_mag as f64 - emitted_abs).max(0.0) as i64;
+            out_abs = out_abs.min(remaining_out);
             let out = sign as i64 * out_abs;
             let final_signed = base + sign as i64 * final_mag;
-            let done_now = done && self.emitted + out == final_signed;
+            let done_now = done
+                && (self.emitted + out == final_signed
+                    || (out_abs == 0 && emitted_abs >= final_mag as f64));
             (out, done_now, base, sign, final_signed)
         };
         let _ = (base, sign);

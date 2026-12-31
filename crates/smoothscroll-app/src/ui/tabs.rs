@@ -383,6 +383,34 @@ fn mode_label(easing: &EasingMode, opts: &MotionOptions, i18n: &crate::i18n::I18
     })
 }
 
+/// Localized label for the profile that actually applies to `app` (or the
+/// global default when no current app is known).
+///
+/// Mirrors `routing::profile_label`'s precedence (app+monitor > app > monitor
+/// > global) but replaces the core's hard-coded English strings with the
+/// existing localized `native.profile_default` / `native.disabled_passthrough`
+/// keys or the real profile name (UI-6), so the Runtime → Profile row no
+/// longer shows English `Default (global)` in every language.
+fn effective_profile_label(
+    i18n: &crate::i18n::I18n,
+    settings: &AppSettings,
+    app: Option<&platform::AppTarget>,
+) -> String {
+    let choice = match app {
+        Some(app) => {
+            routing::resolve_profile_choice(settings, &app.process_name, &app.monitor_device)
+        }
+        None => routing::ProfileChoice::Global,
+    };
+    match choice {
+        routing::ProfileChoice::Global => i18n.t("native.profile_default"),
+        routing::ProfileChoice::Profile(profile) => profile.name.clone(),
+        routing::ProfileChoice::Disabled | routing::ProfileChoice::MonitorDisabled => {
+            i18n.t("native.disabled_passthrough")
+        }
+    }
+}
+
 fn upsert_device(
     s: &mut AppSettings,
     device_key: &str,
@@ -411,6 +439,7 @@ fn upsert_device(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::i18n::I18n;
 
     /// Keys added for the UI/i18n P3 fixes (UI-16/17/19/23, I18N-5): every
@@ -496,5 +525,149 @@ mod tests {
             en.t("native.import_hint"),
             en.t("native.export_ok").split("{{").next().unwrap().trim()
         );
+    }
+
+    /// UI-6: the Runtime → Profile row must be localized and reflect the
+    /// profile that actually applies to the current app (app+monitor > app >
+    /// monitor > global), never the core's hard-coded English
+    /// `Default (global)` / `Disabled (pass-through)`.
+    #[test]
+    fn effective_profile_label_is_localized_and_follows_binding_precedence() {
+        use smoothscroll_core::settings::{MonitorProfile, ScrollProfile, PROFILE_DISABLED};
+        use smoothscroll_platform::AppTarget;
+
+        let en = I18n::new("en");
+        let zh = I18n::new("zh");
+        let mut settings = AppSettings::default();
+        let app = |proc: &str, monitor: &str| AppTarget {
+            process_name: proc.to_owned(),
+            monitor_device: monitor.to_owned(),
+            ..Default::default()
+        };
+        let chrome = app("chrome.exe", "\\\\.\\DISPLAY1");
+        let other = app("notepad.exe", "\\\\.\\DISPLAY1");
+        let other_monitor = app("notepad.exe", "\\\\.\\DISPLAY2");
+
+        // No current app and no bindings -> localized global default.
+        assert_eq!(
+            effective_profile_label(&zh, &settings, None),
+            zh.t("native.profile_default")
+        );
+        assert_eq!(
+            effective_profile_label(&zh, &settings, None),
+            "默认（全局）"
+        );
+        assert_ne!(
+            effective_profile_label(&zh, &settings, None),
+            "Default (global)"
+        );
+        assert_eq!(
+            effective_profile_label(&en, &settings, Some(&chrome)),
+            en.t("native.profile_default")
+        );
+        assert_eq!(
+            effective_profile_label(&en, &settings, Some(&chrome)),
+            "Default (global)"
+        );
+
+        // App profile: the real profile name is shown.
+        settings.profiles.push(ScrollProfile {
+            id: "fast".to_owned(),
+            name: "Fast".to_owned(),
+            ..Default::default()
+        });
+        // `sanitize()` stores canonical process keys (lowercase, no `.exe`),
+        // so the fixtures use the same canonical form.
+        settings
+            .app_profiles
+            .insert("chrome".to_owned(), "fast".to_owned());
+        assert_eq!(
+            effective_profile_label(&zh, &settings, Some(&chrome)),
+            "Fast"
+        );
+
+        // Monitor profile for another app (no app binding).
+        settings.monitor_profiles.push(MonitorProfile {
+            device_name: "\\\\.\\DISPLAY1".to_owned(),
+            friendly_name: String::new(),
+            profile_id: "fast".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(
+            effective_profile_label(&zh, &settings, Some(&other)),
+            "Fast"
+        );
+        assert_eq!(
+            effective_profile_label(&zh, &settings, Some(&other_monitor)),
+            zh.t("native.profile_default")
+        );
+
+        // App binding set to Disabled -> localized pass-through text.
+        settings
+            .app_profiles
+            .insert("chrome".to_owned(), PROFILE_DISABLED.to_owned());
+        assert_eq!(
+            effective_profile_label(&zh, &settings, Some(&chrome)),
+            zh.t("native.disabled_passthrough")
+        );
+        assert_ne!(
+            effective_profile_label(&zh, &settings, Some(&chrome)),
+            "Disabled (pass-through)"
+        );
+        // App+monitor binding wins over the disabled app binding on that
+        // monitor only.
+        settings
+            .app_monitor_profiles
+            .push(smoothscroll_core::settings::AppMonitorProfile {
+                process_name: "chrome".to_owned(),
+                device_name: "\\\\.\\DISPLAY1".to_owned(),
+                friendly_name: String::new(),
+                profile_id: "fast".to_owned(),
+                ..Default::default()
+            });
+        assert_eq!(
+            effective_profile_label(&zh, &settings, Some(&chrome)),
+            "Fast"
+        );
+        assert_eq!(
+            effective_profile_label(&zh, &settings, Some(&app("chrome.exe", "\\\\.\\DISPLAY2"))),
+            zh.t("native.disabled_passthrough")
+        );
+
+        // Monitor-only binding set to Disabled -> localized pass-through.
+        settings.monitor_profiles[0].profile_id = PROFILE_DISABLED.to_owned();
+        assert_eq!(
+            effective_profile_label(&zh, &settings, Some(&other)),
+            zh.t("native.disabled_passthrough")
+        );
+        assert_eq!(
+            effective_profile_label(&en, &settings, Some(&other)),
+            "Disabled (pass-through)"
+        );
+    }
+
+    /// UI-8: the language picker matches the canonical locale the live
+    /// dictionary renders for non-canonical / empty / unknown persisted tags.
+    #[test]
+    fn normalized_language_tags_are_picker_options() {
+        for (tag, expected) in [
+            ("zh-CN", "zh"),
+            ("zh_CN", "zh"),
+            ("zh", "zh"),
+            ("en-US", "en"),
+            ("EN", "en"),
+            ("", "en"),
+            ("xx", "en"),
+            ("pt-br", "pt-BR"),
+            ("pt-BR", "pt-BR"),
+            ("de-DE", "de"),
+        ] {
+            let norm = crate::i18n::normalize_locale(tag);
+            assert_eq!(norm, expected, "normalize_locale({tag:?})");
+            assert!(
+                crate::i18n::LOCALES.contains(&norm.as_str()),
+                "{tag:?} -> {norm:?} is not a picker option"
+            );
+        }
     }
 }

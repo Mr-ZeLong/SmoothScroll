@@ -123,7 +123,7 @@
     "read_only_note": "Changes save automatically.",
     "preview_note": "Preview mode: changes are not saved.",
     "show_tray_state": "Show ON/OFF state on the tray icon",
-    "hotkey_note_modifier": "Include Ctrl, Alt, Shift or Win — or use a function key (F1–F24).",
+    "hotkey_note_modifier": "Include Ctrl, Alt, Shift or Win — or use a function key (F1–F11, F13–F24; F12 needs Ctrl, Alt or Win).",
     "hotkey_status_ok": "OK",
     "hotkey_status_off": "OFF",
     "hook": "Mouse hook",

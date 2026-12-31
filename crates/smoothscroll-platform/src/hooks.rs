@@ -60,6 +60,15 @@ static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// not cleared on reinstall).
 static HOOK_EVENT_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// Process-wide count of wheel events the hook callback **swallowed** (returned
+/// `LRESULT(1)` / `true`). Monotonic, wraps only after 2^64 events and is not
+/// reset on reinstall. The probe uses this to verify that the swallow return
+/// path is really taken for a swallowed marker event (returning `true` in the
+/// callback is the product's core "replace the OS wheel with smooth output"
+/// behaviour; only observing that the callback ran would not catch a hook that
+/// stopped swallowing).
+static HOOK_SWALLOWED_COUNT: AtomicU64 = AtomicU64::new(0);
+
 /// Callback-latency telemetry (threshold 50 ms): number of hook callbacks whose
 /// target resolution + user callback took at least [`SLOW_CALLBACK_MS`], and
 /// the all-time maximum observed duration in milliseconds. Process-wide,
@@ -232,7 +241,10 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     // the fallback if resolution/callback panicked).
     match guard_ffi(None, || unsafe { mouse_hook_proc_checked(wparam, lparam) }) {
         // Returning non-zero swallows the event.
-        Some(true) => LRESULT(1),
+        Some(true) => {
+            HOOK_SWALLOWED_COUNT.fetch_add(1, Ordering::Relaxed);
+            LRESULT(1)
+        }
         Some(false) | None => pass_through(),
     }
 }
@@ -355,6 +367,14 @@ unsafe fn mouse_hook_proc_checked(wparam: WPARAM, lparam: LPARAM) -> Option<bool
 /// removed hook and reinstall it (drop the old `MouseHook`, spawn a new one).
 pub(crate) fn hook_event_count() -> u64 {
     HOOK_EVENT_COUNT.load(Ordering::Relaxed)
+}
+
+/// Count of wheel events the hook callback swallowed (returned `LRESULT(1)`).
+///
+/// Process-wide, monotonic (not reset on reinstall). Incremented only when the
+/// user callback returns `Some(true)`; panics and pass-through never count.
+pub(crate) fn hook_swallowed_count() -> u64 {
+    HOOK_SWALLOWED_COUNT.load(Ordering::Relaxed)
 }
 
 /// Count of hook callbacks whose resolution + user callback took >= 50 ms.

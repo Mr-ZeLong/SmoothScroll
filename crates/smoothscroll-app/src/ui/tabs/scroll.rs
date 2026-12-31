@@ -155,6 +155,7 @@ impl SmoothApp {
         w::section_label(ui, &p, self.t_ref("native.runtime"));
         w::card(ui, &p, |ui| {
             let runtime = self.shared.lock().runtime.clone();
+            let current_app = self.shared.lock().current_app.clone();
             let v3 = settings.motion_mode() != MotionMode::Legacy && !settings.suspend_v3_motion;
             let rows = [
                 (
@@ -184,7 +185,10 @@ impl SmoothApp {
                 ),
                 (
                     self.t("tray.current_app.profile"),
-                    routing::profile_label(&settings, "", ""),
+                    // Localized label for the profile that really applies to
+                    // the current app (or the localized global default):
+                    // `routing::profile_label` returns hard-coded English.
+                    effective_profile_label(&self.i18n, &settings, current_app.as_ref()),
                 ),
                 (
                     self.t("native.tray_memory"),

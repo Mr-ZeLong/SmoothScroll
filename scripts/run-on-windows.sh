@@ -8,10 +8,15 @@
 # passes its PID to win-capture.ps1, and stops the runtime plus any same-exe
 # child (the runtime's parent-PID watchdog closes the child after a hard kill).
 #
-# It NEVER touches E:\SmoothScrollRust (installed app), the production config dir or
-# its HKCU Run entry: every run uses a scratch config dir under the deploy dir
-# (--config-dir <scratch>, where the app disables autostart reconciliation) and
-# forces start_with_os=false when seeding a config.
+# It NEVER touches E:\SmoothScrollRust (installed app), the production app-data
+# tree (\SmoothScroll\SmoothScroll: config/backups), or its HKCU Run entry: every
+# run uses a scratch config dir under the deploy dir (--config-dir <scratch>,
+# where the app disables autostart reconciliation) and forces start_with_os=false
+# when seeding a config. Deploy/config targets under the installed folder, the
+# production app-data tree, Windows/ProgramData/ProgramFiles or sensitive user
+# folders (Documents/Desktop/.../AppData\Roaming, profile roots) are refused on
+# both the bash side and the Windows path guard; --allow-external-config-dir
+# only relaxes the scratch-root containment, never those denials.
 #
 # Usage:
 #   scripts/run-on-windows.sh <exe-wsl-path> [options] [-- <app args...>]
@@ -36,7 +41,8 @@
 # Defaults added to the app arguments (unless already present in `-- <app args>`):
 #   * `--config-dir <scratch>` (never the production config dir)
 #   * `--show-settings` unless the args request `--minimized`, `--tray-panel`,
-#     `--ui-only`, `--ui-child`, `--version`/`-V`, or already pass `--show-settings`
+#     `--ui-only`, `--ui-child`, `--version`/`-V`, `--help`/`-h`, or already pass
+#     `--show-settings`
 #
 # Examples:
 #   # real app with a fresh scratch config (onboarding opens): keep it running
@@ -65,13 +71,20 @@
 #     from path components, so `E:\SmoothScrollRust.` -> `E:\SmoothScrollRust`,
 #     `...\config.` -> `...\config`; `..`, device paths (`\\?\...`), drive-relative paths
 #     and drive/UNC roots are rejected/normalized so they cannot bypass the installed-app
-#     or production-config guards. A Windows-side realpath guard (install-path-guard.ps1)
-#     re-checks junctions/symlinks/8.3 aliases before the launch copies anything.
+#     or production-config guards. The deploy base/dir/exe, config dir and seed are also
+#     refused under the production app-data tree (\SmoothScroll\SmoothScroll, including
+#     config/) and under Windows/ProgramData/ProgramFiles or sensitive user folders
+#     (Documents/Desktop/Downloads/.../AppData\Roaming, profile roots; %TEMP% stays usable).
+#     A Windows-side realpath guard (install-path-guard.ps1) re-checks
+#     junctions/symlinks/8.3 aliases and the same denials before the launch copies anything.
 #     App-args `--config-dir` is held to the scratch-root rule too (unless
 #     `--allow-external-config-dir`) and is rewritten to its canonical form.
 #   * Exit status: 0 only when every requested step succeeded. A missing expected window,
 #     capture failure, missing fresh screenshot, copy failure, stop failure or leftover
 #     runtime/UI PID makes the script exit non-zero (after attempting cleanup).
+#   * Query runs (`-- --version`/`-V`/`--help`/`-h`): the app prints and exits before any
+#     window; the launch step captures its stdout/stderr, returns the app's exit code and
+#     the script skips capture/stop and exits 0 on a successful query.
 #   * `--keep` leaves the runtime/UI child running by design; a missing window or capture
 #     failure still exits non-zero.
 #   * PowerShell process queries escape single quotes in the executable name for WQL (WQL
@@ -170,10 +183,23 @@ win_is_installed_path() { # installed app folder heuristics on a canonical path
   esac
   return 1
 }
-is_prod_config_path() { # canonical path
+is_prod_config_path() { # canonical path: production app-data tree (config/backups, incl. config itself)
   case "$(win_lower "${1%\\}")" in
-    *\\smoothscroll\\smoothscroll\\config|*\\smoothscroll\\smoothscroll\\config\\*) return 0 ;;
+    *\\smoothscroll\\smoothscroll|*\\smoothscroll\\smoothscroll\\*) return 0 ;;
   esac
+  return 1
+}
+is_denied_system_or_user_path() { # canonical path: Windows/ProgramData/ProgramFiles trees + sensitive user folders
+  local p
+  p="$(win_lower "${1%\\}")"
+  local re_sys='^[a-z]:\\(windows|programdata|program files|program files \\(x86\\))(\\|$)'
+  local re_user_root='^[a-z]:\\users(\\[^\\]+)?$'
+  local re_user_pub='^[a-z]:\\users\\(public|default|default user|all users)(\\|$)'
+  local re_user_sens='^[a-z]:\\users\\[^\\]+\\(documents|desktop|downloads|pictures|music|videos|onedrive|appdata\\roaming)(\\|$)'
+  [[ "$p" =~ $re_sys ]] && return 0
+  [[ "$p" =~ $re_user_root ]] && return 0
+  [[ "$p" =~ $re_user_pub ]] && return 0
+  [[ "$p" =~ $re_user_sens ]] && return 0
   return 1
 }
 
@@ -281,6 +307,14 @@ if win_is_installed_path "$DEPLOY_BASE"; then
   echo "run-on-windows.sh: refusing to deploy into the installed app folder '$DEPLOY_BASE'; choose a scratch --deploy-dir/--name" >&2
   exit 2
 fi
+if is_prod_config_path "$DEPLOY_BASE"; then
+  echo "run-on-windows.sh: refusing to deploy into the production app-data/config directory '$DEPLOY_BASE'; choose a scratch --deploy-dir" >&2
+  exit 2
+fi
+if is_denied_system_or_user_path "$DEPLOY_BASE"; then
+  echo "run-on-windows.sh: refusing to deploy into a system/user directory '$DEPLOY_BASE'; choose a scratch --deploy-dir" >&2
+  exit 2
+fi
 DEPLOY_DIR="$(win_canon "--deploy-dir/--name" "${DEPLOY_BASE}\\${NAME}")" || exit 2
 DEPLOY_EXE="$(win_canon "--deploy-dir/--name" "${DEPLOY_DIR}\\${EXE_BASENAME}")" || exit 2
 SHOTS_WIN="$(win_canon "--deploy-dir shots" "${DEPLOY_BASE}\\shots")" || exit 2
@@ -290,6 +324,14 @@ if ! win_strictly_under "$DEPLOY_BASE" "$DEPLOY_DIR" || ! win_strictly_under "$D
 fi
 if win_is_installed_path "$DEPLOY_DIR" || win_is_installed_path "$DEPLOY_EXE"; then
   echo "run-on-windows.sh: refusing to deploy into the installed app folder '$DEPLOY_DIR'; choose a scratch --deploy-dir/--name" >&2
+  exit 2
+fi
+if is_prod_config_path "$DEPLOY_DIR" || is_prod_config_path "$DEPLOY_EXE"; then
+  echo "run-on-windows.sh: refusing to deploy into the production app-data/config directory '$DEPLOY_DIR'; choose a scratch --deploy-dir/--name" >&2
+  exit 2
+fi
+if is_denied_system_or_user_path "$DEPLOY_DIR" || is_denied_system_or_user_path "$DEPLOY_EXE"; then
+  echo "run-on-windows.sh: refusing to deploy into a system/user directory '$DEPLOY_DIR'; choose a scratch --deploy-dir/--name" >&2
   exit 2
 fi
 EXE_WIN="$(wslpath -w "$EXE")"
@@ -313,6 +355,10 @@ if win_is_installed_path "$CONFIG_DIR"; then
 fi
 if is_prod_config_path "$CONFIG_DIR"; then
   echo "run-on-windows.sh: refusing to use the production config dir '$CONFIG_DIR'; pass a scratch --config-dir" >&2
+  exit 2
+fi
+if is_denied_system_or_user_path "$CONFIG_DIR"; then
+  echo "run-on-windows.sh: refusing a --config-dir in a system/user directory: '$CONFIG_DIR'" >&2
   exit 2
 fi
 if ! win_strictly_under "$DEPLOY_BASE" "$CONFIG_DIR"; then
@@ -355,6 +401,10 @@ validate_app_config_dir() { # <label> <value>
   fi
   if is_prod_config_path "$canon"; then
     echo "run-on-windows.sh: refusing the production config dir in app args: '$canon'" >&2
+    exit 2
+  fi
+  if is_denied_system_or_user_path "$canon"; then
+    echo "run-on-windows.sh: refusing $1 in a system/user directory: '$canon'" >&2
     exit 2
   fi
   if ! win_strictly_under "$DEPLOY_BASE" "$canon"; then
@@ -402,7 +452,7 @@ for a in ${APP_ARGS[@]+"${APP_ARGS[@]}"}; do
   case "$a" in
     --show-settings|--show-settings=*) HAS_SHOW=1 ;;
     --tray-panel) HAS_TRAY=1 ;;
-    --minimized|--ui-only|--ui-child|--version|-V) NO_WINDOW=1 ;;
+    --minimized|--ui-only|--ui-child|--version|-V|--help|-h) NO_WINDOW=1 ;;
   esac
 done
 if [ "$HAS_SHOW" = "1" ] || [ "$HAS_TRAY" = "1" ]; then EXPECT_WINDOW=1; else
@@ -428,6 +478,10 @@ if [ -n "$SEED_CONFIG" ]; then
   SEED_WIN="$(win_canon "--seed-config" "$SEED_WIN")" || exit 2
   if is_prod_config_path "$SEED_WIN"; then
     echo "run-on-windows.sh: refusing a --seed-config inside the production config dir: '$SEED_WIN'" >&2
+    exit 2
+  fi
+  if is_denied_system_or_user_path "$SEED_WIN"; then
+    echo "run-on-windows.sh: refusing a --seed-config in a system/user directory: '$SEED_WIN'" >&2
     exit 2
   fi
 fi
@@ -586,7 +640,26 @@ function ConvertTo-QuotedArg([string]$a) {
     return '"' + $escaped + '"'
 }
 $argLine = (@($argList) | ForEach-Object { ConvertTo-QuotedArg ([string]$_) }) -join ' '
-if ($argLine -ne '') {
+$isQuery = $false
+foreach ($a in $argList) {
+    if ($a -eq '--version' -or $a -eq '-V' -or $a -eq '--help' -or $a -eq '-h') { $isQuery = $true }
+}
+$qout = ''
+$qerr = ''
+if ($isQuery) {
+    # Query runs print to stdout/stderr and exit without opening a window. A
+    # GUI-subsystem exe started via Start-Process does not echo to the caller's
+    # console, so capture both streams to temp files and print them after the
+    # process exits; a zero exit is success for a query run.
+    $qbase = Join-Path ([System.IO.Path]::GetTempPath()) ("ss-query-{0}-{1}" -f $PID, [guid]::NewGuid().ToString('N'))
+    $qout = "$qbase.out"
+    $qerr = "$qbase.err"
+    if ($argLine -ne '') {
+        $rt = Start-Process -FilePath $deployExe -ArgumentList $argLine -PassThru -RedirectStandardOutput $qout -RedirectStandardError $qerr
+    } else {
+        $rt = Start-Process -FilePath $deployExe -PassThru -RedirectStandardOutput $qout -RedirectStandardError $qerr
+    }
+} elseif ($argLine -ne '') {
     $rt = Start-Process -FilePath $deployExe -ArgumentList $argLine -PassThru
 } else {
     $rt = Start-Process -FilePath $deployExe -PassThru
@@ -613,7 +686,21 @@ if ($win) { $winPid = $win.Id; $winHwnd = $win.MainWindowHandle; $winTitle = $wi
 "UI_PID=$winPid"
 "window_ready=$($winPid -ne 0) hwnd=$winHwnd title=[$winTitle]"
 if ($null -eq $rtProc -and $null -eq $win) {
-    "status=exited_early"
+    $exitCode = $null
+    try { if ($rt.WaitForExit(2000)) { $exitCode = $rt.ExitCode } } catch { $exitCode = $null }
+    if ($isQuery) {
+        foreach ($qf in @($qout, $qerr)) {
+            if ($qf -ne '' -and (Test-Path -LiteralPath $qf)) {
+                $qt = Get-Content -LiteralPath $qf -Raw -ErrorAction SilentlyContinue
+                if ($qt) { Write-Output ($qt.TrimEnd()) }
+                Remove-Item -LiteralPath $qf -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if ($null -eq $exitCode) { $exitCode = 0 }
+        "status=exited_ok code=$exitCode"
+        exit $exitCode
+    }
+    "status=exited_early code=$exitCode"
     exit 3
 }
 Start-Sleep -Milliseconds $settleMs
@@ -661,6 +748,7 @@ fi
 CHILD_PID="$(printf '%s\n' "$LAUNCH_OUT" | sed -n 's/^PID=\([0-9][0-9]*\).*/\1/p' | head -1)"
 UI_PID="$(printf '%s\n' "$LAUNCH_OUT" | sed -n 's/^UI_PID=\([0-9][0-9]*\).*/\1/p' | head -1)"
 WINDOW_READY="$(printf '%s\n' "$LAUNCH_OUT" | sed -n 's/^window_ready=\([^ ]*\).*/\1/p' | head -1)"
+EARLY_EXIT="$(printf '%s\n' "$LAUNCH_OUT" | sed -n 's/^status=exited_ok code=\([0-9][0-9]*\).*/\1/p' | head -1)"
 [ -z "$UI_PID" ] && UI_PID=0
 [ -z "$WINDOW_READY" ] && WINDOW_READY=False
 if [ -z "$CHILD_PID" ]; then
@@ -669,14 +757,22 @@ if [ -z "$CHILD_PID" ]; then
 fi
 echo "runtime_pid=$CHILD_PID ui_child_pid=$UI_PID config_dir=$CONFIG_DIR"
 
+SKIP_STEPS=0
+if [ -n "$EARLY_EXIT" ]; then
+  # Windowless query (--version/--help): the app printed and exited; there is
+  # no window to capture and no process to stop.
+  SKIP_STEPS=1
+  echo "query_exit=$EARLY_EXIT (windowless query; skipping capture/stop)"
+fi
+
 FAILED=0
-if [ "$EXPECT_WINDOW" = "1" ] && [ "$WINDOW_READY" != "True" ]; then
+if [ "$SKIP_STEPS" != "1" ] && [ "$EXPECT_WINDOW" = "1" ] && [ "$WINDOW_READY" != "True" ]; then
   echo "run-on-windows.sh: expected window did not appear (window_ready=$WINDOW_READY); capture/stop will still run, but the script will exit non-zero" >&2
   FAILED=1
 fi
 
 # --- 2. capture screenshots (full desktop + cropped window) ---------------------------
-if [ "$CAPTURE" = "1" ]; then
+if [ "$CAPTURE" = "1" ] && [ "$SKIP_STEPS" != "1" ]; then
   echo "== capture =="
   CAPTURE_PID="$CHILD_PID"
   if [ "$UI_PID" != "0" ]; then CAPTURE_PID="$UI_PID"; fi
@@ -726,6 +822,10 @@ if [ "$CAPTURE" = "1" ]; then
 fi
 
 # --- 3. stop the runtime + its UI child (or keep both) --------------------------------
+if [ "$SKIP_STEPS" = "1" ]; then
+  echo "== stop =="
+  echo "query run exited before any window; nothing to stop"
+else
 STOP_PS="$TMP_DIR/stop-${NAME}-$$.ps1"
 STOP_CFG="$TMP_DIR/stop-cfg-${NAME}-$$.json"
 python3 - "$STOP_CFG" "$DEPLOY_EXE" "$CHILD_PID" "$KEEP" <<'PY'
@@ -836,11 +936,14 @@ else
     fi
   fi
 fi
+fi
 
 echo "== done =="
 echo "deployed exe : $DEPLOY_EXE  (WSL: $EXE)"
 echo "config dir   : $CONFIG_DIR (scratch; autostart reconciliation disabled)"
-if [ "$CAPTURE" = "1" ] && [ "$FULL_ONLY" = "1" ]; then
+if [ "$SKIP_STEPS" = "1" ]; then
+  echo "screenshots  : (not applicable; windowless query exited)"
+elif [ "$CAPTURE" = "1" ] && [ "$FULL_ONLY" = "1" ]; then
   echo "screenshots  : $OUT_DIR/${TAG}-full.png (desktop only; no window expected)"
 elif [ "$CAPTURE" = "1" ]; then
   echo "screenshots  : $OUT_DIR/${TAG}-full.png, $OUT_DIR/${TAG}-window.png"

@@ -36,13 +36,14 @@ portable `.exe` with zero telemetry.
 |---|---|---|
 | ![Tray](docs/screenshots/tray-panel-zh.png) | ![A/B](docs/screenshots/ab-compare-zh.png) | ![Onboarding](docs/screenshots/onboarding-en.png) |
 
-*Screenshots were captured from the current v2.1.2 build on a
-native Windows 11 desktop (Chinese UI; onboarding shown in English).*
+*Screenshots were captured from the v2.1.2 build on a native Windows 11
+desktop (Chinese UI; onboarding shown in English); the 2.1.3 UI layout and
+copy are unchanged apart from the version footer.*
 
 ## Install
 
 Download the single portable `smoothscroll-native.exe` from
-[GitHub Releases](https://github.com/Mr-ZeLong/SmoothScroll/releases/tag/v2.1.2).
+[GitHub Releases](https://github.com/Mr-ZeLong/SmoothScroll/releases/tag/v2.1.3).
 Windows 10/11 x64 only; download and run it with standard user rights.
 
 1. Run the exe — it starts in the tray. Open settings/tray panel from the tray
@@ -81,11 +82,11 @@ Cross-built from WSL2 (Ubuntu) with the bundled toolchain — see
 source scripts/windows-env.sh
 scripts/build-windows.sh   # -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (SHA-256 printed)
 
-env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked   # 124 tests + 174 oracle vectors
-cargo test -p smoothscroll-platform --lib --locked                  # 34 tests (9 host-pure too)
+env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked   # 140 tests + 174 oracle vectors
+cargo test -p smoothscroll-platform --lib --locked                  # 56 tests (13 host-pure too)
 cargo test -p smoothscroll-probe --locked                           # 5 probe tests (+1 ignored live helper)
-cargo test -p smoothscroll-app --locked                             # 171 tests
-python3 scripts/check-font-coverage.py                              # 1,499 codepoints / 0 missing
+cargo test -p smoothscroll-app --locked                             # 223 unit + 15 build-support tests
+python3 scripts/check-font-coverage.py                              # 1,500 codepoints / 0 missing
 python3 scripts/gen-app-ico.py --check                              # app.ico matches RGBA assets
 cargo build --release -p smoothscroll-probe                         # platform_probe: 54 self-checks
 ```
@@ -95,7 +96,7 @@ Builds and releases are produced locally. The tree is `cargo fmt`-clean and
 from eframe/egui 0.38.1). It is verified: with rustc/cargo 1.95.0,
 `cargo check --workspace --all-targets --target x86_64-pc-windows-gnu` and a
 release build of `smoothscroll-app` both succeed (the 1.95 binary reports
-`SmoothScroll 2.1.2 (native Rust)`); regular builds use the pinned 1.100.1
+`SmoothScroll 2.1.3 (native Rust)`); regular builds use the pinned 1.100.1
 toolchain. The bootstrap pins rustup-init
 1.29.4 and the six MinGW `.deb` SHA-256s in `scripts/toolchain.lock`; changed
 upstream artefacts fail loudly instead of silently installing different

@@ -76,6 +76,49 @@ impl RawHookTracker {
         self.last_hook = hook;
         status
     }
+
+    /// True when the Raw Input counter advanced since the last observation.
+    /// Used by the cursor-movement check: a programmatic cursor warp
+    /// (`SetCursorPos`) changes the cursor without any Raw Input event, so it
+    /// must not be treated as evidence of a dead hook.
+    pub(super) fn raw_advanced(&self, raw: u64) -> bool {
+        raw != self.last_raw
+    }
+}
+
+/// Outcome of confirming a suspected hook removal before reinstalling it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HookReinstallDecision {
+    /// Not a confirmed removal (normal/ordering race).
+    None,
+    /// Reinstall the hook.
+    Reinstall,
+    /// Raw Input advanced, but the cursor is over an elevated window or the
+    /// same-position marker probe round-tripped: the hook is alive and the
+    /// event was simply invisible to us (a swallowing foreign hook, UIPI over
+    /// an elevated target, or a touchpad/pen stream). Do not reinstall.
+    FalsePositive,
+}
+
+/// Pure confirmation policy for a `RawHookStatus::Reinstall` observation.
+///
+/// `probe_alive` is the result of the same-position marker probe (only run
+/// when the cursor is not over an elevated window; UIPI can block our own
+/// injected move there); `cursor_target_elevated` is the elevation of the app
+/// under the cursor, which can differ from the foreground app (e.g. "scroll
+/// inactive windows on hover").
+pub(super) fn raw_reinstall_decision(
+    status: RawHookStatus,
+    probe_alive: bool,
+    cursor_target_elevated: bool,
+) -> HookReinstallDecision {
+    match status {
+        RawHookStatus::Healthy | RawHookStatus::Suspect => HookReinstallDecision::None,
+        RawHookStatus::Reinstall if cursor_target_elevated || probe_alive => {
+            HookReinstallDecision::FalsePositive
+        }
+        RawHookStatus::Reinstall => HookReinstallDecision::Reinstall,
+    }
 }
 
 /// Whether hook-liveness detection must pause for the current foreground
@@ -85,6 +128,35 @@ impl RawHookTracker {
 /// unknown integrity level and is likewise not evidence of a dead hook.
 pub(super) fn hook_liveness_paused(foreground_elevated: bool, foreground_known: bool) -> bool {
     foreground_elevated || !foreground_known
+}
+
+/// Resolve the session-lock state from the latest foreground sample (audit P3
+/// lock-screen heuristic).
+///
+/// * `prev_locked`: `session_locked` from the previous tick.
+/// * `foreground_known`: `foreground_app().is_some()` — false when the
+///   foreground cannot be resolved (locked desktop where `GetForegroundWindow`
+///   yields 0, secure desktop / UAC transition, protected/elevated target).
+/// * `foreground_locked`: the resolved foreground process is the lock screen
+///   (`LockApp.exe` / `LogonUI.exe`); always false when unknown.
+///
+/// A known lock-screen foreground latches locked; a known non-lock foreground
+/// clears it. An unknown foreground **preserves** `prev_locked` instead of
+/// being treated as "unlocked": `None` is never evidence that the session is
+/// unlocked, and the tray-level unlock event / next resolved normal app are
+/// what drive the transition back to unlocked. This prevents lock-screen
+/// `Some(LockApp) -> None -> Some(LockApp)` transitions from announcing a
+/// fake "session unlocked" and reinstalling hook/pacer while still locked.
+pub(super) fn resolve_session_locked(
+    prev_locked: bool,
+    foreground_known: bool,
+    foreground_locked: bool,
+) -> bool {
+    if foreground_known {
+        foreground_locked
+    } else {
+        prev_locked
+    }
 }
 
 fn is_shell_process(process_name: &str) -> bool {
@@ -136,10 +208,14 @@ pub(super) fn engine_thread_needs_restart(handle: Option<&JoinHandle<()>>) -> bo
 }
 
 impl Runtime {
-    /// Detect a dead engine worker and restart it (plus reinstall the hook so
-    /// its captured sender points at the new channel). Without this a worker
-    /// panic closes the wheel channel: the hook then passes every wheel
-    /// through (no smoothing) until the app restarts.
+    /// Detect a dead engine worker and restart it (reinstall the hook so its
+    /// captured sender points at the new channel, and rebind the pacer's tick
+    /// sink so pacing ticks address the new worker too). Without the hook
+    /// reinstall the hook passes wheels through; without the tick rebind the
+    /// running pacer keeps sending ticks to the dead worker's channel, so
+    /// smoothing never advances again and `active` stays true forever (the
+    /// idle gate never closes and `DwmFlush`/timers run continuously while
+    /// idle; audit P1-1).
     pub(super) fn check_engine_thread_health(&mut self) {
         if !engine_thread_needs_restart(self.engine_thread.as_ref()) {
             return;
@@ -151,7 +227,11 @@ impl Runtime {
         }
         let (tx, rx) = mpsc::channel();
         self.active.store(false, Ordering::Release);
-        self.wheel_tx = Some(tx);
+        // Bind both the hook-facing sender slot and the pacer's shared tick
+        // sink to the new channel before any wheel can reach the new worker.
+        // The running pacer needs no restart: its closure sends through
+        // `tick_sink`, which now addresses the new worker.
+        bind_engine_channel(&mut self.wheel_tx, &self.tick_sink, tx);
         self.engine_thread = Some(spawn_engine_worker(
             self.shared.clone(),
             rx,
@@ -245,9 +325,10 @@ impl Runtime {
     /// unchanged for two consecutive checks, or physical mouse Raw Input
     /// advanced without any hook callback (a wheel-only scroll with no cursor
     /// movement; confirmed on the following tick to allow for Raw
-    /// Input/hook delivery ordering), the OS silently dropped our hook: stop
-    /// the old hook thread (it is still alive) and reinstall. No synthetic
-    /// input is injected. Detection is paused while the session is locked
+    /// Input/hook delivery ordering), the OS silently dropped our hook: first
+    /// confirm with one same-position marker probe (or an elevated target under
+    /// the cursor, where UIPI blocks the probe), then stop the old hook thread
+    /// (it is still alive) and reinstall. Detection is paused while the session is locked
     /// (`LockApp.exe`/`LogonUI.exe` foreground) or the foreground window is
     /// elevated: UIPI keeps `WH_MOUSE_LL` from receiving input aimed at a
     /// higher-integrity window while Raw Input and the cursor still move. On
@@ -263,7 +344,15 @@ impl Runtime {
         // version/UWP resolution every second. A lock screen / secure desktop
         // changes the foreground HWND (or yields 0) and resolves immediately.
         self.refresh_foreground_if_stale();
-        let locked = self.foreground_locked;
+        // An unresolved foreground (`None`, e.g. `GetForegroundWindow() == 0`
+        // on the locked desktop or during a secure-desktop transition) is
+        // unknown, not "unlocked": keep the previous lock state so we do not
+        // log a fake unlock and reinstall hook/pacer mid-lock (audit P3).
+        let locked = resolve_session_locked(
+            self.session_locked,
+            self.foreground_app.is_some(),
+            self.foreground_locked,
+        );
         if locked != self.session_locked {
             self.session_locked = locked;
             if locked {
@@ -288,6 +377,7 @@ impl Runtime {
         }
         let count = platform::hook_event_count();
         let cursor = platform::cursor_position();
+        let raw = platform::raw_mouse_activity_count();
         // UIPI / unresolved foreground: not evidence of a dead hook. Keep
         // every baseline current so focus returning to a normal window starts
         // clean.
@@ -302,7 +392,13 @@ impl Runtime {
             self.raw_hook_liveness
                 .reset(platform::raw_mouse_activity_count(), count);
         } else {
-            if cursor != self.last_cursor_pos && count == self.last_hook_event_count {
+            // Cursor movement is only evidence when physical Raw Input also
+            // advanced: `SetCursorPos`/programmatic warps move the cursor with
+            // no input event at all and must not trigger a reinstall.
+            if cursor != self.last_cursor_pos
+                && count == self.last_hook_event_count
+                && self.raw_hook_liveness.raw_advanced(raw)
+            {
                 self.hook_stall_checks = self.hook_stall_checks.saturating_add(1);
             } else {
                 self.hook_stall_checks = 0;
@@ -311,21 +407,34 @@ impl Runtime {
             self.last_cursor_pos = cursor;
             if self.hook_stall_checks >= 2 {
                 if self.hook_last_reinstall.elapsed() >= HOOK_REINSTALL_COOLDOWN {
-                    self.paths.log(&format!(
-                        "hook health: cursor moved but hook_event_count stayed {count} for 2 checks; reinstalling hook"
-                    ));
-                    self.install_hook("stalled");
-                    return;
+                    match self.confirm_suspected_hook_removal() {
+                        HookReinstallDecision::Reinstall => {
+                            self.paths.log(&format!(
+                                "hook health: cursor moved but hook_event_count stayed {count} for 2 checks; reinstalling hook"
+                            ));
+                            self.install_hook("stalled");
+                            return;
+                        }
+                        HookReinstallDecision::FalsePositive => {
+                            self.paths.log(
+                                "hook health: cursor moved with physical input but hook probe/elevated target confirmed the hook is alive; not reinstalling",
+                            );
+                            self.reset_liveness_baselines();
+                            return;
+                        }
+                        HookReinstallDecision::None => {}
+                    }
                 } else {
                     self.hook_stall_checks = 0;
                 }
             }
-            // Physical-input liveness check (no synthetic probe): Raw Input
-            // keeps arriving even if the OS silently removed WH_MOUSE_LL. A
-            // one-tick mismatch is only "suspect" because the Raw Input event
-            // and the hook callback for it are delivered independently;
-            // reinstall only when the next tick still sees no hook callback.
-            let raw = platform::raw_mouse_activity_count();
+            // Physical-input liveness check: Raw Input keeps arriving even if
+            // the OS silently removed WH_MOUSE_LL. A one-tick mismatch is only
+            // "suspect" because the Raw Input event and the hook callback for
+            // it are delivered independently; once confirmed on the next tick,
+            // confirm with the marker probe / elevated-cursor check before
+            // reinstalling (a swallowing foreign hook or UIPI hover is not a
+            // dead hook).
             if was_paused {
                 // First tick after a paused period: raw input and hook
                 // callbacks around the pause/resume boundary were deliberately
@@ -338,11 +447,22 @@ impl Runtime {
                     RawHookStatus::Healthy | RawHookStatus::Suspect => {}
                     RawHookStatus::Reinstall => {
                         if self.hook_last_reinstall.elapsed() >= HOOK_REINSTALL_COOLDOWN {
-                            self.paths.log(&format!(
-                                "hook health: physical mouse input was observed but hook_event_count stayed {count}; reinstalling hook"
-                            ));
-                            self.install_hook("stalled");
-                            return;
+                            match self.confirm_suspected_hook_removal() {
+                                HookReinstallDecision::Reinstall => {
+                                    self.paths.log(&format!(
+                                        "hook health: physical mouse input was observed but hook_event_count stayed {count}; reinstalling hook"
+                                    ));
+                                    self.install_hook("stalled");
+                                    return;
+                                }
+                                HookReinstallDecision::FalsePositive => {
+                                    self.paths.log(
+                                        "hook health: physical mouse input was observed without a hook callback, but the hook probe/elevated target confirmed the hook is alive; not reinstalling",
+                                    );
+                                    self.reset_liveness_baselines();
+                                }
+                                HookReinstallDecision::None => {}
+                            }
                         }
                     }
                 }
@@ -366,10 +486,54 @@ impl Runtime {
         }
     }
 
+    /// Confirm a suspected hook removal before paying for a stop/reinstall.
+    ///
+    /// Raw Input advancing while our `WH_MOUSE_LL` counter does not is not
+    /// conclusive: a foreign hook ahead of ours in the chain may have swallowed
+    /// the event, the input may have been aimed at an elevated window while a
+    /// normal window was foreground ("scroll inactive windows on hover"), or a
+    /// touchpad/pen stream may not traverse the low-level hook the same way.
+    /// First check whether the app under the cursor is elevated (UIPI blocks
+    /// both hook callbacks and our marker probe there); otherwise inject one
+    /// same-position marker move through the existing diagnostic probe and
+    /// only reinstall if the hook still does not answer.
+    fn confirm_suspected_hook_removal(&self) -> HookReinstallDecision {
+        let cursor_target_elevated =
+            platform::app_under_cursor().is_some_and(|app| app.is_elevated);
+        let probe_alive = if cursor_target_elevated {
+            false
+        } else {
+            platform::probe_mouse_hook_alive()
+        };
+        raw_reinstall_decision(
+            RawHookStatus::Reinstall,
+            probe_alive,
+            cursor_target_elevated,
+        )
+    }
+
+    /// Re-baseline every liveness counter after a confirmed false positive (or
+    /// a diagnostic probe) and rate-limit further attempts through the normal
+    /// reinstall cooldown.
+    fn reset_liveness_baselines(&mut self) {
+        let count = platform::hook_event_count();
+        let raw = platform::raw_mouse_activity_count();
+        self.last_hook_event_count = count;
+        self.last_cursor_pos = platform::cursor_position();
+        self.raw_hook_liveness.reset(raw, count);
+        self.hook_stall_checks = 0;
+        self.hook_last_reinstall = Instant::now();
+    }
+
     /// Reinstall the hook and restart the pacer after session unlock / system
     /// resume (the OS may have dropped the low-level hook or changed the
     /// display mode while locked/asleep).
     pub(super) fn refresh_hook_and_pacer(&mut self, reason: &str) {
+        // The display topology/refresh may have changed while locked or
+        // asleep; drop the cached monitor/refresh data before `start_pacer`
+        // picks the mode's refresh rate so we do not restart at the stale Hz
+        // (P2-14; the tray event path also invalidates before calling us).
+        platform::invalidate_monitor_cache();
         self.paths
             .log(&format!("{reason}; refreshing hook and pacer"));
         self.install_hook(reason);

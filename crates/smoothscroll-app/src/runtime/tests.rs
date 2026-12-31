@@ -1,7 +1,8 @@
 //! Unit tests for the runtime module (moved from the former inline test module).
 
 use super::health::{
-    foreground_cache_fresh, hook_liveness_paused, is_own_window_pid, RawHookStatus, RawHookTracker,
+    foreground_cache_fresh, hook_liveness_paused, is_own_window_pid, raw_reinstall_decision,
+    HookReinstallDecision, RawHookStatus, RawHookTracker,
 };
 use super::settings::publish_routing_snapshot;
 use super::snapshot::snapshot_unchanged;
@@ -98,6 +99,46 @@ fn raw_hook_tracker_reinstalls_only_after_confirmed_raw_only_activity() {
     // Multiple raw-only ticks in a row: suspect, then reinstall.
     assert_eq!(tracker.observe(31, 44), RawHookStatus::Suspect);
     assert_eq!(tracker.observe(32, 44), RawHookStatus::Reinstall);
+}
+
+#[test]
+fn cursor_movement_requires_raw_activity_to_count_as_hook_stall() {
+    // A programmatic cursor warp (`SetCursorPos`) moves the cursor without
+    // any physical Raw Input event; it must not be treated as a dead hook.
+    let mut tracker = RawHookTracker::new(10, 20);
+    assert!(!tracker.raw_advanced(10));
+    assert!(tracker.raw_advanced(11));
+    assert_eq!(tracker.observe(11, 20), RawHookStatus::Suspect);
+    assert!(!tracker.raw_advanced(11));
+}
+
+#[test]
+fn raw_only_reinstall_is_confirmed_by_probe_or_elevated_cursor_target() {
+    assert_eq!(
+        raw_reinstall_decision(RawHookStatus::Healthy, false, false),
+        HookReinstallDecision::None
+    );
+    assert_eq!(
+        raw_reinstall_decision(RawHookStatus::Suspect, false, false),
+        HookReinstallDecision::None
+    );
+    // No probe answer and a normal cursor target: the hook is really gone.
+    assert_eq!(
+        raw_reinstall_decision(RawHookStatus::Reinstall, false, false),
+        HookReinstallDecision::Reinstall
+    );
+    // A swallowing foreign hook / invisible touchpad stream: our marker probe
+    // round-trips, so do not churn the hook.
+    assert_eq!(
+        raw_reinstall_decision(RawHookStatus::Reinstall, true, false),
+        HookReinstallDecision::FalsePositive
+    );
+    // UIPI over an elevated target under the cursor: the marker probe itself
+    // can be blocked, so elevation is enough to treat it as a false positive.
+    assert_eq!(
+        raw_reinstall_decision(RawHookStatus::Reinstall, false, true),
+        HookReinstallDecision::FalsePositive
+    );
 }
 
 #[test]
@@ -314,16 +355,18 @@ fn runtime_snapshot_skips_unchanged_and_rewrites_missing_or_changed() {
 
 #[test]
 fn routing_snapshot_publish_swaps_arc_without_mutating_old_readers() {
-    let slot = RwLock::new(Arc::new(AppSettings::default()));
+    let slot = RwLock::new(Arc::new(RoutingSnapshot::from_settings(
+        AppSettings::default(),
+    )));
     let old_reader = slot.read().unwrap().clone();
     let mut next = AppSettings::default();
-    next.enabled = !old_reader.enabled;
+    next.enabled = !old_reader.settings.enabled;
     let expected_enabled = next.enabled;
     publish_routing_snapshot(&slot, next);
     let published = slot.read().unwrap().clone();
-    assert_eq!(published.enabled, expected_enabled);
+    assert_eq!(published.settings.enabled, expected_enabled);
     // A reader that already cloned the old Arc keeps its consistent snapshot.
-    assert_eq!(old_reader.enabled, !expected_enabled);
+    assert_eq!(old_reader.settings.enabled, !expected_enabled);
     assert!(!Arc::ptr_eq(&old_reader, &published));
 }
 
@@ -534,4 +577,387 @@ fn stale_second_instance_requests_are_discarded_but_fresh_and_future_skew_kept()
         now + Duration::from_secs(5),
         now
     ));
+}
+
+#[test]
+fn second_launch_waits_out_shutdown_marker_then_forwards() {
+    use super::{second_launch_wait_step, SecondLaunchWait, SHUTDOWN_WAIT_MAX};
+    // Marker present (a runtime is in shutdown cleanup): keep retrying the
+    // single-instance mutex inside the wait budget so this launch becomes the
+    // next runtime instead of writing a request to a dying instance that has
+    // stopped polling (audit P2-8).
+    assert_eq!(
+        second_launch_wait_step(true, Duration::ZERO, SHUTDOWN_WAIT_MAX),
+        SecondLaunchWait::Retry
+    );
+    assert_eq!(
+        second_launch_wait_step(
+            true,
+            SHUTDOWN_WAIT_MAX - Duration::from_millis(1),
+            SHUTDOWN_WAIT_MAX
+        ),
+        SecondLaunchWait::Retry
+    );
+    // Budget exhausted (e.g. cleanup hung): stop waiting and fall back to the
+    // old best-effort forwarding path.
+    assert_eq!(
+        second_launch_wait_step(true, SHUTDOWN_WAIT_MAX, SHUTDOWN_WAIT_MAX),
+        SecondLaunchWait::Forward
+    );
+    assert_eq!(
+        second_launch_wait_step(
+            true,
+            SHUTDOWN_WAIT_MAX + Duration::from_secs(1),
+            SHUTDOWN_WAIT_MAX
+        ),
+        SecondLaunchWait::Forward
+    );
+    // No marker: the mutex is held by a live runtime (or by nobody after a
+    // crash, in which case the initial acquire already succeeded): forward.
+    assert_eq!(
+        second_launch_wait_step(false, Duration::ZERO, SHUTDOWN_WAIT_MAX),
+        SecondLaunchWait::Forward
+    );
+    assert_eq!(
+        second_launch_wait_step(false, Duration::from_millis(10), SHUTDOWN_WAIT_MAX),
+        SecondLaunchWait::Forward
+    );
+}
+
+#[test]
+fn startup_launch_options_are_consumed_by_the_first_open() {
+    // Runtime startup args become one-shot pending launch options; the first
+    // UI open merges them and consumes them, so later tray opens are default
+    // (audit P2-7).
+    let mut args = Args::default();
+    args.tab = Some("apps".to_owned());
+    args.scroll = 120.0;
+    args.topmost = true;
+    args.no_auto_close = true;
+    let mut pending = second_instance_options(&args);
+    let first = UiLaunchOptions::resolve(&mut pending, &UiLaunchOptions::default());
+    assert_eq!(
+        first
+            .spawn_args()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec![
+            "--topmost",
+            "--no-auto-close",
+            "--tab",
+            "apps",
+            "--scroll",
+            "120"
+        ]
+    );
+    assert!(pending.is_default(), "startup options must be consumed");
+    let second = UiLaunchOptions::resolve(&mut pending, &UiLaunchOptions::default());
+    assert_eq!(
+        second
+            .spawn_args()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["--tab", "scroll"],
+        "subsequent opens must carry no sticky flags"
+    );
+}
+
+#[test]
+fn parent_gone_watchdog_waits_for_close_save_then_forces_failure_exit() {
+    use super::ui_child::{parent_gone_watchdog_step, WatchdogDecision, WATCHDOG_GRACE_MAX};
+    // UI still closing/flushing: keep waiting inside the grace budget; never
+    // force-exit mid-save (audit P2-12).
+    assert_eq!(
+        parent_gone_watchdog_step(false, Duration::ZERO, WATCHDOG_GRACE_MAX),
+        WatchdogDecision::KeepWaiting
+    );
+    assert_eq!(
+        parent_gone_watchdog_step(
+            false,
+            WATCHDOG_GRACE_MAX - Duration::from_millis(1),
+            WATCHDOG_GRACE_MAX
+        ),
+        WatchdogDecision::KeepWaiting
+    );
+    // Grace budget exhausted while the UI is still alive: force a failure exit
+    // so a stuck close path is visible instead of looking like clean status 0.
+    assert_eq!(
+        parent_gone_watchdog_step(false, WATCHDOG_GRACE_MAX, WATCHDOG_GRACE_MAX),
+        WatchdogDecision::ForceExit
+    );
+    assert_eq!(
+        parent_gone_watchdog_step(
+            false,
+            WATCHDOG_GRACE_MAX + Duration::from_secs(1),
+            WATCHDOG_GRACE_MAX
+        ),
+        WatchdogDecision::ForceExit
+    );
+    // The UI loop finished (normal close/flush/exit path): watchdog stands
+    // down even if the budget also elapsed.
+    assert_eq!(
+        parent_gone_watchdog_step(true, Duration::ZERO, WATCHDOG_GRACE_MAX),
+        WatchdogDecision::UiExited
+    );
+    assert_eq!(
+        parent_gone_watchdog_step(true, WATCHDOG_GRACE_MAX, WATCHDOG_GRACE_MAX),
+        WatchdogDecision::UiExited
+    );
+    // The grace must comfortably cover the bounded close-time save + log flush.
+    assert!(WATCHDOG_GRACE_MAX >= Duration::from_secs(5));
+}
+
+#[test]
+fn second_launch_waits_out_shutdown_marker_then_acquires_mutex() {
+    // Integration-level check of the P2-8 wait loop: a "runtime" holds the
+    // single-instance mutex, has written its shutting-down marker, and releases
+    // shortly after. A second launch must wait for the mutex and then acquire
+    // it (starting its own runtime) instead of giving up and writing a request
+    // to the dying instance.
+    let dir =
+        std::env::temp_dir().join(format!("smoothscroll-shutdown-wait-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = config::AppPaths::resolve(Some(dir.to_str().unwrap()));
+    config::write_shutting_down_marker(&dir, 0xabc).unwrap();
+    let held = platform::acquire_single_instance(&single_instance_name(&dir))
+        .expect("test holds the instance mutex");
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        drop(held);
+    });
+    let started = Instant::now();
+    let acquired = acquire_single_instance_or_wait(&paths);
+    release.join().unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(acquired, SingleInstanceGuard::Acquired(_)),
+        "second launch must start its own runtime once the shutting-down runtime releases the mutex"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(100),
+        "it must have waited for the holder to finish cleanup (took {elapsed:?})"
+    );
+    assert!(
+        elapsed < SHUTDOWN_WAIT_MAX + Duration::from_secs(1),
+        "wait must stay bounded by the shutdown budget (took {elapsed:?})"
+    );
+    drop(acquired);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn second_launch_forwards_immediately_without_shutdown_marker() {
+    // A live runtime that is not shutting down (no marker) must still get a
+    // forwarded request without any shutdown wait.
+    let dir =
+        std::env::temp_dir().join(format!("smoothscroll-shutdown-live-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = config::AppPaths::resolve(Some(dir.to_str().unwrap()));
+    let held = platform::acquire_single_instance(&single_instance_name(&dir))
+        .expect("test holds the instance mutex");
+    let started = Instant::now();
+    let acquired = acquire_single_instance_or_wait(&paths);
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(acquired, SingleInstanceGuard::Forward),
+        "a live runtime must be forwarded to, not waited out"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "no shutdown marker must mean no wait (took {elapsed:?})"
+    );
+    drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn instance_acquire_action_classifies_three_way_status() {
+    use super::{instance_acquire_action, InstanceAcquireAction};
+    // AlreadyRunning: wait out a shutting-down holder or forward to a live one.
+    assert_eq!(
+        instance_acquire_action(&platform::SingleInstanceAcquire::AlreadyRunning),
+        InstanceAcquireAction::WaitOrForward
+    );
+    // Mutex-creation error: never mistaken for another instance; start without
+    // the guard and never write a second-instance request (audit P3 tri-state).
+    assert_eq!(
+        instance_acquire_action(&platform::SingleInstanceAcquire::Error(
+            "CreateMutexW failed: access denied".to_owned()
+        )),
+        InstanceAcquireAction::StartWithoutGuard
+    );
+    // A real Acquired status from a unique test mutex maps to StartOwned.
+    let name = format!("SmoothScrollRuntimeTriStateTest_{}", std::process::id());
+    let status = platform::acquire_single_instance_status(&name);
+    assert_eq!(
+        instance_acquire_action(&status),
+        InstanceAcquireAction::StartOwned
+    );
+    drop(status);
+}
+
+#[test]
+fn hotkey_attempt_outcome_treats_unavailable_service_as_terminal() {
+    use super::settings::{hotkey_attempt_outcome, HotkeyAttemptOutcome};
+    // Unavailable service: terminal (no 5..60 s retry loop), regardless of the
+    // placeholder error text.
+    assert_eq!(
+        hotkey_attempt_outcome(false, &Ok(())),
+        HotkeyAttemptOutcome::ServiceUnavailable
+    );
+    assert_eq!(
+        hotkey_attempt_outcome(false, &Err("hotkey service unavailable".to_owned())),
+        HotkeyAttemptOutcome::ServiceUnavailable
+    );
+    // Platform's own "not available" text (race after is_available) is terminal.
+    assert_eq!(
+        hotkey_attempt_outcome(
+            true,
+            &Err("hotkey service is not available (thread failed to start)".to_owned())
+        ),
+        HotkeyAttemptOutcome::ServiceUnavailable
+    );
+    // Available service: success applies; taken/invalid/timeout stay retryable.
+    assert_eq!(
+        hotkey_attempt_outcome(true, &Ok(())),
+        HotkeyAttemptOutcome::Applied
+    );
+    for retryable in [
+        "RegisterHotKey failed: hotkey already registered",
+        "another hotkey update is already in progress",
+        "hotkey request timed out or was not processed",
+        "invalid accelerator",
+    ] {
+        assert_eq!(
+            hotkey_attempt_outcome(true, &Err(retryable.to_owned())),
+            HotkeyAttemptOutcome::RetryWithBackoff,
+            "transient failure must stay retryable: {retryable}"
+        );
+    }
+}
+
+#[test]
+fn lock_screen_stays_locked_through_unknown_foreground() {
+    use super::health::resolve_session_locked;
+    // Some(LockApp) -> None (foreground unknown) -> Some(LockApp): an unknown
+    // foreground sample must never be treated as "unlocked" (audit P3
+    // lock-screen heuristic).
+    let mut locked = false;
+    locked = resolve_session_locked(locked, true, true);
+    assert!(locked, "a LockApp foreground must latch session_locked");
+    locked = resolve_session_locked(locked, false, false);
+    assert!(
+        locked,
+        "an unknown foreground must keep the previous locked state"
+    );
+    locked = resolve_session_locked(locked, true, true);
+    assert!(locked, "LockApp again keeps the session locked");
+    // A resolved normal app is the real unlock signal.
+    locked = resolve_session_locked(locked, true, false);
+    assert!(!locked, "a known non-lock foreground clears session_locked");
+}
+
+#[test]
+fn unknown_foreground_then_normal_app_is_unlocked() {
+    use super::health::resolve_session_locked;
+    // None -> Chrome while previously unlocked: the unknown sample keeps the
+    // previous (unlocked) state and the resolved Chrome sample stays unlocked.
+    let mut locked = false;
+    locked = resolve_session_locked(locked, false, false);
+    assert!(!locked, "unknown foreground must not invent a lock");
+    locked = resolve_session_locked(locked, true, false);
+    assert!(!locked);
+    // Chrome -> None while unlocked also stays unlocked (no fake lock).
+    locked = resolve_session_locked(locked, false, false);
+    assert!(!locked);
+}
+
+#[test]
+fn autostart_reconcile_policy_covers_toggle_and_concurrent_reset() {
+    use super::settings::autostart_reconcile_needed;
+    // Start-with-OS flipped in either direction -> reconcile.
+    assert!(autostart_reconcile_needed(true, false, false, false));
+    assert!(autostart_reconcile_needed(false, true, false, false));
+    // No change -> no-op.
+    assert!(!autostart_reconcile_needed(true, true, false, false));
+    assert!(!autostart_reconcile_needed(false, false, false, false));
+    // Write-locked settings are fallback defaults, never a user preference.
+    assert!(!autostart_reconcile_needed(true, false, true, false));
+    assert!(!autostart_reconcile_needed(false, true, true, false));
+    // Custom --config-dir must never touch HKCU Run.
+    assert!(!autostart_reconcile_needed(true, false, false, true));
+    assert!(!autostart_reconcile_needed(false, true, false, true));
+}
+
+#[test]
+fn claimed_second_instance_staleness_uses_claimed_mtime() {
+    use super::ui_child::claimed_second_instance_is_stale;
+    let now = SystemTime::now();
+    // Missing mtime on the claimed copy: treat as fresh (never silently drop).
+    assert!(!claimed_second_instance_is_stale(None, now));
+    assert!(claimed_second_instance_is_stale(
+        Some(now - Duration::from_secs(20)),
+        now
+    ));
+    assert!(!claimed_second_instance_is_stale(
+        Some(now - Duration::from_secs(2)),
+        now
+    ));
+    // Future mtime (coarse clock skew) is never stale.
+    assert!(!claimed_second_instance_is_stale(
+        Some(now + Duration::from_secs(5)),
+        now
+    ));
+}
+
+#[test]
+fn pending_ui_request_survives_child_exit_clear_and_reaches_new_child() {
+    use super::ui_child::rewrite_pending_ui_request;
+    use crate::shared::{UiLaunchOptions, UiRequest, UiRequestFile};
+    use std::path::PathBuf;
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "smoothscroll-pending-ui-request-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ui-request.json");
+    let options = UiLaunchOptions {
+        tab: Some("apps".to_owned()),
+        ..UiLaunchOptions::default()
+    };
+    assert!(
+        UiRequestFile::from_request_with_options(&UiRequest::ShowSettings, &options).write(&path)
+    );
+    // The exited-child branch claims the pending request BEFORE
+    // clear_runtime_snapshot removes `ui-request.json`; without the claim it
+    // would be dropped (audit P3).
+    let pending = UiRequestFile::claim(&path).expect("pending request claimed");
+    assert!(!path.exists(), "claimed request is consumed from the path");
+    // After the new child is spawned, the pending request is written back and
+    // the new child claims it like any forwarded request.
+    assert!(rewrite_pending_ui_request(&path, Some(pending)));
+    let delivered = UiRequestFile::claim(&path).expect("new child claims pending request");
+    assert_eq!(delivered.into_parts().1.tab.as_deref(), Some("apps"));
+    assert!(!path.exists());
+    // Nothing pending -> nothing written (no empty/stale file).
+    assert!(!rewrite_pending_ui_request(&path, None));
+    assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ui_only_preview_hotkey_status_uses_the_runtime_effective_rule() {
+    use super::ui_child::preview_hotkey_status;
+    // Preview `hotkey_ok` must match the live runtime: enable flag AND a
+    // non-empty accelerator (empty accelerator = intentional disabled state).
+    assert!(preview_hotkey_status(true, "Ctrl+Alt+S"));
+    assert!(!preview_hotkey_status(true, ""));
+    assert!(!preview_hotkey_status(true, "   "));
+    assert!(!preview_hotkey_status(false, "Ctrl+Alt+S"));
+    assert!(!preview_hotkey_status(false, ""));
 }

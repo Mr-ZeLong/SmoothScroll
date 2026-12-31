@@ -19,6 +19,13 @@
 //!   its message loop) and joins. The tray/hotkey/hook threads never exit on a
 //!   queued `WM_QUIT` (window- or thread-targeted, possibly forged): only their
 //!   own stop event ends the loop.
+//! * The global hotkey is registered **window-scoped** on a hidden message-only
+//!   control window with a random per-launch class/id; a `WM_HOTKEY` is accepted
+//!   only when its id, virtual key and modifier bits all match the live
+//!   registration *and* the chord is physically held at handling time
+//!   (registered modifiers down, or the bare F-key down), so forged posts that
+//!   brute-force the 16-bit id are rejected; thread-queue `WM_HOTKEY` messages
+//!   are ignored.
 //! * `MouseHook`, `TrayIcon`, `HotkeyService`, `Pacer` and `SingleInstance` are
 //!   `Drop`-safe: forgetting to call `stop()` still unhooks/removes the tray
 //!   icon/unregisters the hotkey/joins the thread/close the mutex. The lock
@@ -199,6 +206,95 @@ pub enum TrayEvent {
     /// The system resumed from sleep/hibernate (`WM_POWERBROADCAST` with
     /// `PBT_APMRESUMEAUTOMATIC` or `PBT_APMRESUMESUSPEND`).
     SystemResume,
+    /// The tray host lost its icon or its thread is exiting: the shell's
+    /// `TaskbarCreated` re-add failed (both `NIM_ADD` and `NIM_MODIFY`), the
+    /// message loop ended unexpectedly (`GetMessageW` error), or the host
+    /// thread panicked outside the wndproc guard. The runtime should drop this
+    /// tray host (stopping/joining it) and spawn a fresh one; the normal retry
+    /// cooldown applies if the respawn also fails.
+    TrayLost,
+}
+
+// ---------------------------------------------------------------------------
+// Tray broadcast coalescing (pure; compiled and tested on the host as well)
+// ---------------------------------------------------------------------------
+
+/// Minimum spacing between two accepted `WM_POWERBROADCAST` resume events:
+/// `PBT_APMRESUMEAUTOMATIC` + `PBT_APMRESUMESUSPEND` (and forged alternating
+/// values) are one class and produce a single refresh event.
+pub(crate) const POWER_BROADCAST_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+/// Minimum spacing between two accepted `WM_WTSSESSION_CHANGE` unlock events.
+pub(crate) const SESSION_BROADCAST_COOLDOWN: std::time::Duration =
+    std::time::Duration::from_secs(1);
+/// Minimum spacing between two accepted `WM_DISPLAYCHANGE` events.
+pub(crate) const DISPLAY_BROADCAST_COOLDOWN: std::time::Duration =
+    std::time::Duration::from_secs(1);
+
+/// System broadcast classes forwarded from the tray host as refresh events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BroadcastKind {
+    /// `WM_DISPLAYCHANGE` (mode / resolution / DPI / topology change).
+    Display,
+    /// `WM_WTSSESSION_CHANGE` with `WTS_SESSION_UNLOCK`.
+    Session,
+    /// `WM_POWERBROADCAST` resume (`PBT_APMRESUMEAUTOMATIC` /
+    /// `PBT_APMRESUMESUSPEND`).
+    Power,
+}
+
+impl BroadcastKind {
+    /// Cooldown for this broadcast class. Keyed by kind only: payloads and
+    /// message parameters are deliberately ignored so distinct payloads (the
+    /// two resume power values, or forged alternating values) cannot bypass the
+    /// duplicate window.
+    pub(crate) const fn cooldown(self) -> std::time::Duration {
+        match self {
+            BroadcastKind::Power => POWER_BROADCAST_COOLDOWN,
+            BroadcastKind::Session => SESSION_BROADCAST_COOLDOWN,
+            BroadcastKind::Display => DISPLAY_BROADCAST_COOLDOWN,
+        }
+    }
+}
+
+/// Kind-only broadcast coalescer used by the tray host's window proc.
+///
+/// One cooldown slot per [`BroadcastKind`]: an event is accepted only when no
+/// event of the same kind was accepted within that kind's cooldown. A flood of
+/// `WM_POWERBROADCAST` / `WM_WTSSESSION_CHANGE` / `WM_DISPLAYCHANGE` messages
+/// (real bursts or messages forged by another local process) therefore yields
+/// at most one refresh event per kind per cooldown instead of one per message.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BroadcastCoalescer {
+    last_display: Option<std::time::Instant>,
+    last_session: Option<std::time::Instant>,
+    last_power: Option<std::time::Instant>,
+}
+
+impl BroadcastCoalescer {
+    pub(crate) const fn new() -> Self {
+        Self {
+            last_display: None,
+            last_session: None,
+            last_power: None,
+        }
+    }
+
+    /// True when an event of `kind` should be emitted at `now`; false when an
+    /// event of the same kind was already accepted inside its cooldown. A
+    /// backwards clock (`now` before the stored instant) is treated as "inside
+    /// the cooldown" instead of panicking.
+    pub(crate) fn allow(&mut self, kind: BroadcastKind, now: std::time::Instant) -> bool {
+        let slot = match kind {
+            BroadcastKind::Display => &mut self.last_display,
+            BroadcastKind::Session => &mut self.last_session,
+            BroadcastKind::Power => &mut self.last_power,
+        };
+        if slot.is_some_and(|at| now.saturating_duration_since(at) < kind.cooldown()) {
+            return false;
+        }
+        *slot = Some(now);
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,16 +331,24 @@ pub struct TrayIcon {
     /// Manual-reset stop event shared with the tray thread; the only
     /// authoritative stop condition for its message loop.
     pub(crate) stop_event: Arc<util::StopEvent>,
+    /// Manual-reset "tray thread finished cleanup" event, signalled by the tray
+    /// thread's exit guard (including early failures and panic unwinds). Lets
+    /// `stop()` bound its wait instead of joining a thread that may be blocked
+    /// inside a synchronous `Shell_NotifyIcon` call on a wedged shell.
+    pub(crate) done_event: Arc<util::StopEvent>,
     pub(crate) join: Option<JoinHandle<()>>,
 }
 
 #[cfg(windows)]
 pub struct HotkeyService {
-    /// Hidden message-only control window; hotkey registration is thread-scoped
-    /// (`RegisterHotKey(None, ...)`), so a window-targeted `WM_HOTKEY` is ignored.
+    /// Hidden message-only control window with a random per-launch class; the
+    /// hotkey is registered window-scoped on it (`RegisterHotKey(Some(hwnd), …)`),
+    /// so a legitimate `WM_HOTKEY` targets this window and must match the live
+    /// registration's id + virtual key + modifier bits and pass the physical
+    /// key-state confirmation (the chord must actually be held).
     pub(crate) hwnd: isize,
     pub(crate) thread_id: u32,
-    /// Per-launch random hotkey id used for `RegisterHotKey` and thread-queue
+    /// Per-launch random hotkey id used for `RegisterHotKey` and window
     /// `WM_HOTKEY` matching.
     pub(crate) hotkey_id: i32,
     /// Manual-reset stop event shared with the hotkey thread; the only
@@ -270,6 +374,7 @@ pub struct Pacer {
 }
 
 #[cfg(windows)]
+#[derive(Debug)]
 pub struct SingleInstance {
     pub(crate) handle: isize,
 }
@@ -305,6 +410,18 @@ pub fn cursor_refresh_hz() -> u32 {
 #[cfg(windows)]
 pub fn list_monitors() -> Vec<MonitorInfo> {
     apps::list_monitors()
+}
+
+#[cfg(windows)]
+/// Drop cached monitor metadata and the cached primary-monitor refresh rate so
+/// the next query re-enumerates the current display topology / mode / DPI.
+///
+/// Call on display changes (`DisplayChanged`), session unlock and system resume
+/// before restarting the pacer or refreshing the hook; without it the 3 s
+/// monitor cache can feed a pre-change refresh rate/geometry to the restarted
+/// pacer. Also exposed for the health-tick refresh path.
+pub fn invalidate_monitor_cache() {
+    apps::invalidate_monitor_cache();
 }
 
 #[cfg(windows)]
@@ -411,9 +528,12 @@ pub fn open_url(url: &str) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-/// Acquire a named single-instance lock. Returns `None` when another instance
-/// already owns it; in that case the caller should call
-/// [`signal_existing_instance_with_cookie_and_instance`] and exit.
+/// Acquire a named single-instance lock.
+///
+/// Legacy wrapper: returns `Some(instance)` only when this process created/owns
+/// the named mutex, and `None` both when another instance already owns it
+/// (`AlreadyRunning`) and when `CreateMutexW` failed (`Error`). Prefer
+/// [`acquire_single_instance_status`], which distinguishes the two cases.
 pub fn acquire_single_instance(name: &str) -> Option<SingleInstance> {
     system::acquire_single_instance(name)
 }
@@ -465,8 +585,9 @@ impl SingleInstance {
 // them at the crate root so app/runtime code uses `smoothscroll_platform::*`.
 #[cfg(windows)]
 pub use system::{
-    acquire_file_lock, acquire_named_mutex, activate_raw_window, allow_any_foreground,
-    current_modifier_state, process_alive, FileLock, NamedMutex, NamedMutexLock,
+    acquire_file_lock, acquire_named_mutex, acquire_single_instance_status, activate_raw_window,
+    allow_any_foreground, current_modifier_state, process_alive, FileLock, NamedMutex,
+    NamedMutexLock, SingleInstanceAcquire,
 };
 
 // ---------------------------------------------------------------------------
@@ -487,9 +608,10 @@ pub use system::{
 /// fields: `extra_info`/`injected`/position/delta/time are populated, while
 /// `target`, `device_key`, `touchpad_device` and `modifiers` are skipped
 /// (`None`/`false`/default) so emitted output never pays target-resolution cost
-/// on the hook thread. Physical events and foreign injected events (e.g.
-/// `--allow-injected` tests) are resolved lazily on the hook path (`target` is
-/// always populated for them when resolution succeeds).
+/// on the hook thread. Foreign injected non-marker events also skip target
+/// resolution (`target = None`); `--allow-injected` resolves the cursor target
+/// in the runtime callback via `app_under_cursor()`. Physical events are
+/// resolved lazily on the hook path.
 ///
 /// The hook thread also registers a Raw Input sink, so physical events carry
 /// `device_key` and `touchpad_device` from the last device that generated input.
@@ -535,9 +657,10 @@ pub fn hook_event_count() -> u64 {
 /// of `WH_MOUSE_LL`: injected input (`SendInput`) carries a NULL `hDevice` and
 /// is not counted, and touchpad HID contact reports (`RIM_TYPEHID`) are not
 /// counted. The runtime compares this with [`hook_event_count`] to detect a
-/// silently removed low-level hook from real user activity — with no synthetic
-/// wheel or mouse probe that apps could observe or that would reset the
-/// Windows idle timer.
+/// silently removed low-level hook from real user activity — with no periodic
+/// synthetic wheel or mouse probe that apps could observe or that would reset
+/// the Windows idle timer; a one-shot same-position marker probe confirms only
+/// a suspected removal before reinstalling.
 pub fn raw_mouse_activity_count() -> u64 {
     input::raw_mouse_activity_count()
 }
@@ -575,10 +698,11 @@ pub fn hook_max_callback_ms() -> u32 {
 /// (e.g. an elevated foreground window under UIPI) — so only repeated `false`
 /// results should be treated as an unhealthy hook.
 ///
-/// Runtime hook health does **not** call this: any `SendInput` resets the
-/// Windows idle timer (keeping the machine awake), so the runtime instead
+/// Runtime hook health never calls this periodically: any `SendInput` resets
+/// the Windows idle timer (keeping the machine awake), so normal liveness
 /// compares [`raw_mouse_activity_count`] with [`hook_event_count`] from real
-/// user input.
+/// user input. The runtime calls this one-shot only to confirm a suspected
+/// removal before reinstalling.
 pub fn probe_mouse_hook_alive() -> bool {
     hooks::probe_mouse_hook_alive()
 }
@@ -633,7 +757,9 @@ impl TrayIcon {
     }
 
     /// Update the hover tooltip (best-effort; truncated to the 127-character
-    /// `NOTIFYICONDATAW.szTip` limit).
+    /// `NOTIFYICONDATAW.szTip` limit). The internal tray message carries this
+    /// host's random icon id in `wParam`; the tray proc ignores tooltip posts
+    /// with any other id, so forged tooltip messages cannot force shell calls.
     pub fn set_tooltip(&self, tooltip: &str) {
         tray::set_tray_tooltip(self, tooltip);
     }
@@ -647,14 +773,24 @@ impl TrayIcon {
 
 #[cfg(windows)]
 /// Start the global hotkey thread. The service is always returned; call
-/// [`HotkeyService::set`] to register the configured accelerator and surface
-/// registration errors (already in use, invalid, etc.).
+/// [`HotkeyService::is_available`] to detect that the thread/hidden control
+/// window could not start (in that case `set` returns an error and no hotkey is
+/// registered), and [`HotkeyService::set`] to register the configured
+/// accelerator and surface registration errors (already in use, invalid, etc.).
 pub fn spawn_hotkey() -> (HotkeyService, Receiver<()>) {
     hotkey::spawn_hotkey()
 }
 
 #[cfg(windows)]
 impl HotkeyService {
+    /// True when the hotkey thread and its hidden message-only control window
+    /// started (so `set` can register/unregister an accelerator). `false` for
+    /// the unavailable service returned when thread/host creation failed; a
+    /// runtime can treat that as terminal (no hotkey will ever register).
+    pub fn is_available(&self) -> bool {
+        self.hwnd != 0
+    }
+
     /// Register (or replace) the global accelerator, e.g. `Ctrl+Alt+S`.
     ///
     /// An empty/whitespace accelerator unregisters any active hotkey and returns
@@ -663,6 +799,12 @@ impl HotkeyService {
     /// The previous accelerator is unregistered first; when the new one cannot
     /// be registered the previous working accelerator is restored (when there
     /// was one), so a failed change never silently disables the hotkey.
+    /// Registration is window-scoped on the hidden message-only host: a
+    /// `WM_HOTKEY` is honoured only when its id, virtual key and modifier bits
+    /// all match the live registration *and* the chord is physically held
+    /// (registered modifiers down; bare F-keys must be down). This rejects
+    /// forged `PostMessage` posts that guess the id while the user is idle; a
+    /// real chord injected with `SendInput` is real input and passes.
     pub fn set(&self, accelerator: &str) -> Result<(), String> {
         hotkey::set_hotkey(self, accelerator)
     }
@@ -739,5 +881,74 @@ impl Pacer {
     pub fn is_compositor_active(&self) -> bool {
         self.compositor_active
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod broadcast_coalescer_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn resume_pair_and_alternating_power_storm_yield_one_event() {
+        let t0 = Instant::now();
+        let mut c = BroadcastCoalescer::new();
+        // Real resume: PBT_APMRESUMEAUTOMATIC followed by PBT_APMRESUMESUSPEND
+        // (or any forged alternating payload values) are one class.
+        assert!(c.allow(BroadcastKind::Power, t0));
+        for step in [1u64, 10, 500, 1999] {
+            assert!(
+                !c.allow(BroadcastKind::Power, t0 + Duration::from_millis(step)),
+                "power resume inside the 2 s cooldown must coalesce (t+{step} ms)"
+            );
+        }
+        // At the cooldown boundary a later, genuine resume is accepted again.
+        assert!(c.allow(BroadcastKind::Power, t0 + POWER_BROADCAST_COOLDOWN));
+        assert!(!c.allow(
+            BroadcastKind::Power,
+            t0 + POWER_BROADCAST_COOLDOWN + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn fixed_payload_rate_limit_is_kind_cooldown() {
+        let t0 = Instant::now();
+        let mut c = BroadcastCoalescer::new();
+        // A steady stream of the same message every 100 ms yields 1 event/s
+        // (display cooldown), not 10/s.
+        let mut accepted = 0;
+        for i in 0..=20u64 {
+            if c.allow(BroadcastKind::Display, t0 + Duration::from_millis(i * 100)) {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, 3, "0 ms, 1000 ms and 2000 ms are accepted");
+
+        let mut s = BroadcastCoalescer::new();
+        let mut unlock_accepted = 0;
+        for i in 0..=10u64 {
+            if s.allow(BroadcastKind::Session, t0 + Duration::from_millis(i * 100)) {
+                unlock_accepted += 1;
+            }
+        }
+        assert_eq!(unlock_accepted, 2, "0 ms and 1000 ms are accepted");
+    }
+
+    #[test]
+    fn kinds_have_independent_cooldowns_and_never_panic_on_backwards_clock() {
+        let t0 = Instant::now();
+        let mut c = BroadcastCoalescer::new();
+        // One event of each kind at t0 passes; different kinds do not starve
+        // each other (e.g. display change right after a resume).
+        assert!(c.allow(BroadcastKind::Power, t0));
+        assert!(c.allow(BroadcastKind::Session, t0));
+        assert!(c.allow(BroadcastKind::Display, t0));
+        assert!(!c.allow(BroadcastKind::Power, t0 + Duration::from_millis(5)));
+        assert!(!c.allow(BroadcastKind::Session, t0 + Duration::from_millis(5)));
+        assert!(!c.allow(BroadcastKind::Display, t0 + Duration::from_millis(5)));
+        // Backwards clock: treated as inside the cooldown, no panic.
+        if let Some(earlier) = t0.checked_sub(Duration::from_millis(50)) {
+            assert!(!c.allow(BroadcastKind::Power, earlier));
+        }
     }
 }

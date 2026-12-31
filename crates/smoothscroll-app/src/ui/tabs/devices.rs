@@ -98,8 +98,9 @@ impl SmoothApp {
                 .iter()
                 .find(|d| d.device_key.eq_ignore_ascii_case(&lookup_key))
                 .cloned();
-            let is_touchpad = dev.name.to_ascii_lowercase().contains("touchpad")
-                || dev.name.to_ascii_lowercase().contains("precision");
+            // Lowercase once per device per frame instead of twice (F6).
+            let lower_name = dev.name.to_ascii_lowercase();
+            let is_touchpad = lower_name.contains("touchpad") || lower_name.contains("precision");
             w::card(ui, &p, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&dev.name).font(bold_font(13.5)).color(p.text));

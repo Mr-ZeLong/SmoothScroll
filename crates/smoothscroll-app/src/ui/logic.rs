@@ -156,6 +156,16 @@ pub fn accelerator_key_name(key: Key) -> Option<String> {
     Some(mapped)
 }
 
+/// Whether a click on the hotkey Record button should toggle recording this
+/// frame. A synthetic click (`egui` FAKE_PRIMARY_CLICKED from Space/Enter on a
+/// focused button) must not toggle it when `handle_keyboard` /
+/// `cancel_hotkey_recording_on_blur_or_click` already ended the recording this
+/// frame: that would re-arm the recorder right after a chord was saved (or
+/// silently cancel it on a bare Space/Enter).
+pub fn record_click_toggles(clicked: bool, recording_ended_this_frame: bool) -> bool {
+    clicked && !recording_ended_this_frame
+}
+
 /// Build a canonical accelerator string from a captured key name and the
 /// physical modifier state, in the same modifier order the core parser emits
 /// (`Ctrl+Alt+Shift+Win+Key`). A bare non-function key is rejected so the UI
@@ -249,6 +259,303 @@ pub fn client_save_action(
 /// True when the 220 ms UI-child file poll is due.
 pub fn client_poll_due(last_poll: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last_poll) >= CLIENT_POLL_INTERVAL
+}
+
+// -- Write-lock / deferred-success policy (P2-11) ----------------------------
+
+/// What an edit in the UI should do about persistence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientEditPolicy {
+    /// In-process preview (`--ui-only`): edits never persist and never dirty.
+    PreviewOnly,
+    /// UI child, not write-locked: mark dirty and debounce a save.
+    Save,
+    /// UI child, write-locked: keep the edit pending (so "Keep current &
+    /// unlock" can persist it) without attempting a save; `notify` is true for
+    /// the first edit of a locked episode so the user gets one explicit locked
+    /// error instead of a silent no-op.
+    SaveLocked { notify: bool },
+}
+
+/// Policy for a settings edit, given whether this process persists edits, the
+/// current write-lock state, and whether the locked error was already shown in
+/// this locked episode.
+pub fn client_edit_policy(
+    direct_save: bool,
+    locked: bool,
+    locked_notified: bool,
+) -> ClientEditPolicy {
+    if !direct_save {
+        ClientEditPolicy::PreviewOnly
+    } else if locked {
+        ClientEditPolicy::SaveLocked {
+            notify: !locked_notified,
+        }
+    } else {
+        ClientEditPolicy::Save
+    }
+}
+
+/// What the frame loop's save driver should do for the current dirty state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientSaveDriver {
+    /// Nothing to do (preview mode or no pending edits).
+    Idle,
+    /// A background save is already in flight: do not start another and do not
+    /// schedule a wake (the worker wakes the UI when its event is ready).
+    InFlight,
+    /// Pending edits are held behind the write lock or an in-flight
+    /// unlock/reset job: do not attempt a save and do not spin frames; the lock
+    /// release or the unlock/reset completion re-enters `SaveNow`.
+    Blocked,
+    /// Debounce elapsed (and retry backoff clear): start the background save.
+    SaveNow,
+    /// Wake up after this delay and re-evaluate.
+    Wait(Duration),
+}
+
+/// Decide the frame-loop save action for a dirty UI child.
+///
+/// * `in_flight`: a background save job is already running (`save_in_flight`);
+///   waiting for its event always wins so no second writer is started.
+/// * `blocked`: settings writes are currently refused by a write lock or an
+///   in-flight unlock/reset job. A write lock always wins over the
+///   debounce/retry deadlines: pending edits stay dirty and queued success
+///   toasts stay deferred until the block is lifted.
+pub fn client_save_driver(
+    direct_save: bool,
+    dirty: bool,
+    blocked: bool,
+    in_flight: bool,
+    now: Instant,
+    dirty_since: Option<Instant>,
+    retry_at: Option<Instant>,
+) -> ClientSaveDriver {
+    if !direct_save || !dirty {
+        return ClientSaveDriver::Idle;
+    }
+    if in_flight {
+        return ClientSaveDriver::InFlight;
+    }
+    if blocked {
+        return ClientSaveDriver::Blocked;
+    }
+    match client_save_action(now, dirty_since, retry_at) {
+        ClientSaveAction::SaveNow => ClientSaveDriver::SaveNow,
+        ClientSaveAction::Wait(wait) => ClientSaveDriver::Wait(wait),
+    }
+}
+
+/// What the frame thread should do when a background save reports `Saved`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveCommitPlan {
+    /// The shared settings still equal the saved snapshot: commit it, clear the
+    /// dirty flag, release queued success toasts and wake the runtime.
+    Commit,
+    /// Newer edits arrived while the save was in flight: the saved snapshot is
+    /// now the merge base, but the dirty flag/queued toasts must stay so the
+    /// newer edits are saved too (and their toasts only claim success then).
+    KeepDirtyForResave,
+}
+
+pub fn save_commit_plan(saved_matches_current: bool) -> SaveCommitPlan {
+    if saved_matches_current {
+        SaveCommitPlan::Commit
+    } else {
+        SaveCommitPlan::KeepDirtyForResave
+    }
+}
+
+/// Where unlock/reset persistence may run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnlockStoragePlan {
+    /// `--ui-only` preview: strictly read-only — update in-memory state only;
+    /// never acquire the settings lock or write `settings.json`.
+    InMemoryOnly,
+    /// UI child: run the unlock/reset write on the background worker.
+    BackgroundWorker,
+}
+
+pub fn unlock_storage_plan(direct_save: bool) -> UnlockStoragePlan {
+    if direct_save {
+        UnlockStoragePlan::BackgroundWorker
+    } else {
+        UnlockStoragePlan::InMemoryOnly
+    }
+}
+
+/// Built-in defaults snapshot for a reset: keeps the user's language and marks
+/// onboarding complete so the wizard does not pop up again. Shared by the
+/// background reset job and the read-only `--ui-only` in-memory reset.
+pub fn reset_defaults_snapshot(language: &str, now_unix_ms: i64) -> AppSettings {
+    let mut fresh = AppSettings::default();
+    fresh.language = language.to_owned();
+    fresh.onboarding_completed_at = Some(now_unix_ms);
+    fresh
+}
+
+/// Onboarding completion state after importing a backup: a backup exported
+/// before onboarding finished (`None`) must not re-open the wizard in an app
+/// that already completed it, so the current completion timestamp is kept.
+/// An imported timestamp (including one from another machine) wins; two
+/// `None`s stay `None` (the app was never onboarded either).
+pub fn onboarding_after_import(current: Option<i64>, imported: Option<i64>) -> Option<i64> {
+    match (current, imported) {
+        (Some(current), None) => Some(current),
+        (_, imported) => imported,
+    }
+}
+
+/// Apply an imported backup's settings while preserving the current onboarding
+/// completion state when the backup has none (see [`onboarding_after_import`]).
+pub fn settings_after_import(
+    mut imported: AppSettings,
+    current_onboarding: Option<i64>,
+) -> AppSettings {
+    imported.onboarding_completed_at =
+        onboarding_after_import(current_onboarding, imported.onboarding_completed_at);
+    imported
+}
+
+/// What `unlock_keep_current` should do when the on-disk settings file is now
+/// valid ("Clean") and there may be local edits that were held behind the lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanUnlockAction {
+    /// No pending local edits: adopt the clean disk state.
+    AdoptDisk,
+    /// Pending local edits exist: merge them onto the clean disk state and save
+    /// so "Keep current & unlock" really keeps the current edits.
+    SavePendingEdits,
+}
+
+pub fn clean_unlock_action(direct_save: bool, pending_dirty: bool) -> CleanUnlockAction {
+    if direct_save && pending_dirty {
+        CleanUnlockAction::SavePendingEdits
+    } else {
+        CleanUnlockAction::AdoptDisk
+    }
+}
+
+/// What to do with a persisted action's success toast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuccessToastPlan {
+    /// Show it immediately: previews never persist, and a no-op edit on an
+    /// unlocked UI child has nothing to save.
+    ShowNow,
+    /// UI child with a pending (possibly write-locked) edit: queue it and release
+    /// it only when the debounced save actually commits (or is discarded).
+    Defer,
+    /// UI child, write-locked, and the action changed nothing (nothing pending
+    /// to save): suppress the success toast — it would never be released and
+    /// nothing was persisted. The write-lock banner stays visible.
+    SuppressLockedNoop,
+}
+
+/// Policy for a success toast after a persisted-settings action.
+pub fn plan_success_toast(direct_save: bool, dirty: bool, locked: bool) -> SuccessToastPlan {
+    if !direct_save {
+        return SuccessToastPlan::ShowNow;
+    }
+    if dirty {
+        return SuccessToastPlan::Defer;
+    }
+    if locked {
+        return SuccessToastPlan::SuppressLockedNoop;
+    }
+    SuccessToastPlan::ShowNow
+}
+
+/// Queue of success toasts in the UI child. A persisted action queues its
+/// success message here; the message is released only when `flush_client_save`
+/// reports `Saved`. In preview mode (`--ui-only`, no persistence) messages are
+/// shown immediately by the caller.
+///
+/// Consecutive duplicates collapse (e.g. two generic "Saved" requests in one
+/// debounce window), and the queue is bounded so a long failing save cannot
+/// accumulate unbounded strings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingSuccessToasts {
+    queue: Vec<String>,
+}
+
+impl PendingSuccessToasts {
+    /// At most this many queued success messages; oldest is dropped first.
+    pub const MAX: usize = 4;
+
+    /// Queue `message` in the UI child. Returns `true` when the caller should
+    /// show it immediately instead (preview mode); the message is only copied
+    /// when it is actually queued.
+    pub fn push(&mut self, direct_save: bool, message: &str) -> bool {
+        if !direct_save {
+            return true;
+        }
+        if self.queue.last().map(String::as_str) != Some(message) {
+            if self.queue.len() >= Self::MAX {
+                self.queue.remove(0);
+            }
+            self.queue.push(message.to_owned());
+        }
+        false
+    }
+
+    /// Resolve the queue for a save outcome: on commit (`true`) the queued
+    /// messages are drained and returned for display; on any non-commit outcome
+    /// (still write-locked, transient failure) they stay queued for the retry.
+    pub fn settle(&mut self, committed: bool) -> Vec<String> {
+        if committed {
+            std::mem::take(&mut self.queue)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Drop queued success messages without showing them (edits discarded, e.g.
+    /// reset-to-defaults, adopting disk state, or a runtime settings reload).
+    pub fn clear(&mut self) {
+        self.queue.clear();
+    }
+
+    #[allow(dead_code)] // used by queue-policy unit tests; kept for parity with Vec
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+}
+
+// -- Backup import guard (P2-5) ----------------------------------------------
+
+/// Maximum backup size accepted for import. A settings backup is a small JSON
+/// document (the live file is a few tens of KB); anything larger is rejected
+/// before `read_to_string` so a wrong/huge file cannot freeze or OOM the UI
+/// thread while it reads and parses on the frame thread.
+pub const MAX_BACKUP_IMPORT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Validate a user-selected backup file path before reading it: it must be a
+/// regular file no larger than [`MAX_BACKUP_IMPORT_BYTES`]. Returns a
+/// user-facing error detail on failure (the caller wraps it in
+/// `native.import_fail`).
+pub fn validate_backup_import_path(path: &std::path::Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("cannot read file: {e}"))?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    backup_import_size_error(meta.len())
+}
+
+/// Pure size check split from the filesystem probe so the limit is unit-tested
+/// without allocating multi-megabyte fixtures.
+pub fn backup_import_size_error(len: u64) -> Result<(), String> {
+    if len > MAX_BACKUP_IMPORT_BYTES {
+        Err(format!(
+            "backup file is too large ({len} bytes; limit {MAX_BACKUP_IMPORT_BYTES} bytes)"
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 /// Short label used in logs when a forwarded cross-process UI request is
@@ -1235,6 +1542,18 @@ mod tests {
     }
 
     #[test]
+    fn record_click_does_not_toggle_when_logic_ended_recording() {
+        // Normal click / keyboard activation with recording state unchanged.
+        assert!(record_click_toggles(true, false));
+        assert!(!record_click_toggles(false, false));
+        // `logic` saved a chord (or Esc/cancel/blur ended recording) this frame:
+        // a synthetic click from the still-focused Record button is ignored so
+        // the recorder cannot re-arm itself after saving.
+        assert!(!record_click_toggles(true, true));
+        assert!(!record_click_toggles(false, true));
+    }
+
+    #[test]
     fn recorded_accelerator_builds_canonical_chords_including_win() {
         // Modifier order matches core `parse_hotkey`/`to_accelerator`.
         assert_eq!(
@@ -1386,6 +1705,298 @@ mod tests {
         assert_eq!(CLIENT_SAVE_LOCK_TIMEOUT, Duration::from_millis(250));
         assert_eq!(CLIENT_SAVE_DEBOUNCE, Duration::from_millis(150));
         assert_eq!(CLIENT_SAVE_MIN_WAIT, Duration::from_millis(40));
+    }
+
+    // -- P2-11 write-lock / deferred-success state policy ------------------
+
+    #[test]
+    fn edit_policy_never_silently_saves_under_write_lock() {
+        // Preview never persists: no dirty state, no locked toast.
+        assert_eq!(
+            client_edit_policy(false, false, false),
+            ClientEditPolicy::PreviewOnly
+        );
+        assert_eq!(
+            client_edit_policy(false, true, true),
+            ClientEditPolicy::PreviewOnly
+        );
+        // Unlocked UI child: normal debounced save.
+        assert_eq!(
+            client_edit_policy(true, false, false),
+            ClientEditPolicy::Save
+        );
+        // The stale notify flag cannot leak into an unlocked edit.
+        assert_eq!(
+            client_edit_policy(true, false, true),
+            ClientEditPolicy::Save
+        );
+        // Locked UI child: edits stay pending, first one raises one explicit
+        // locked error, later edits in the same episode stay quiet.
+        assert_eq!(
+            client_edit_policy(true, true, false),
+            ClientEditPolicy::SaveLocked { notify: true }
+        );
+        assert_eq!(
+            client_edit_policy(true, true, true),
+            ClientEditPolicy::SaveLocked { notify: false }
+        );
+    }
+
+    #[test]
+    fn success_toast_policy_never_confirms_unpersisted_edits() {
+        use SuccessToastPlan::*;
+        // Preview (`--ui-only`): never persists -> show immediately.
+        assert_eq!(plan_success_toast(false, false, false), ShowNow);
+        assert_eq!(plan_success_toast(false, true, false), ShowNow);
+        assert_eq!(plan_success_toast(false, true, true), ShowNow);
+        // UI child with a changed edit pending (locked or not) -> defer until
+        // the save commits (or unlock persists/discards it).
+        assert_eq!(plan_success_toast(true, true, false), Defer);
+        assert_eq!(plan_success_toast(true, true, true), Defer);
+        // UI child with no pending save (no-op edit / unchanged re-apply):
+        // unlocked shows immediately; write-locked suppresses the toast because
+        // nothing will be persisted and no save will ever release it.
+        assert_eq!(plan_success_toast(true, false, false), ShowNow);
+        assert_eq!(plan_success_toast(true, false, true), SuppressLockedNoop);
+    }
+
+    #[test]
+    fn save_driver_blocks_all_saves_while_write_locked() {
+        let now = abs_time(5_000);
+        let elapsed = Some(now - Duration::from_millis(1_000));
+        // Preview / clean: no save driver work at all.
+        assert_eq!(
+            client_save_driver(false, true, false, false, now, elapsed, None),
+            ClientSaveDriver::Idle
+        );
+        assert_eq!(
+            client_save_driver(true, false, false, false, now, elapsed, None),
+            ClientSaveDriver::Idle
+        );
+        // Dirty + blocked (write-locked or unlock/reset in flight): never
+        // SaveNow/Wait, even when the debounce and retry deadlines have long
+        // elapsed — edits stay pending without spinning.
+        assert_eq!(
+            client_save_driver(true, true, true, false, now, elapsed, None),
+            ClientSaveDriver::Blocked
+        );
+        assert_eq!(
+            client_save_driver(
+                true,
+                true,
+                true,
+                false,
+                now,
+                elapsed,
+                Some(now - Duration::from_millis(1))
+            ),
+            ClientSaveDriver::Blocked
+        );
+        // A background save already in flight always wins: no second writer is
+        // started and no frame polling is scheduled (the worker wakes the UI),
+        // even if a write lock appeared meanwhile.
+        assert_eq!(
+            client_save_driver(true, true, false, true, now, elapsed, None),
+            ClientSaveDriver::InFlight
+        );
+        assert_eq!(
+            client_save_driver(
+                true,
+                true,
+                true,
+                true,
+                now,
+                elapsed,
+                Some(now + Duration::from_millis(500))
+            ),
+            ClientSaveDriver::InFlight
+        );
+        // Unlocked + idle worker: original debounce/backoff behavior is preserved
+        // and now selects the background save path (`SaveNow` starts the job).
+        assert_eq!(
+            client_save_driver(true, true, false, false, now, elapsed, None),
+            ClientSaveDriver::SaveNow
+        );
+        assert_eq!(
+            client_save_driver(
+                true,
+                true,
+                false,
+                false,
+                now,
+                Some(now - Duration::from_millis(100)),
+                None
+            ),
+            ClientSaveDriver::Wait(Duration::from_millis(80))
+        );
+        assert_eq!(
+            client_save_driver(
+                true,
+                true,
+                false,
+                false,
+                now,
+                elapsed,
+                Some(now + Duration::from_millis(500))
+            ),
+            ClientSaveDriver::Wait(Duration::from_millis(500))
+        );
+    }
+
+    /// Async save completion policy: a save whose snapshot is still the current
+    /// shared settings commits (dirty cleared, success toasts released); a save
+    /// that raced with newer edits must keep them dirty and re-save, keeping
+    /// their success toasts queued until they actually land.
+    #[test]
+    fn save_commit_plan_keeps_newer_edits_dirty() {
+        assert_eq!(save_commit_plan(true), SaveCommitPlan::Commit);
+        assert_eq!(save_commit_plan(false), SaveCommitPlan::KeepDirtyForResave);
+    }
+
+    /// The background unlock/reset worker is only used by the UI child. In
+    /// `--ui-only` preview mode unlock/reset are in-memory only (no settings
+    /// lock, no writes to settings.json).
+    #[test]
+    fn preview_unlock_and_reset_never_touch_storage() {
+        assert_eq!(unlock_storage_plan(false), UnlockStoragePlan::InMemoryOnly);
+        assert_eq!(
+            unlock_storage_plan(true),
+            UnlockStoragePlan::BackgroundWorker
+        );
+
+        // Reset snapshot: built-in defaults, language preserved, onboarding
+        // marked complete (so resetting never re-opens the wizard).
+        let snap = reset_defaults_snapshot("zh", 1_234_567);
+        assert_eq!(snap.language, "zh");
+        assert_eq!(snap.onboarding_completed_at, Some(1_234_567));
+        let defaults = AppSettings::default();
+        assert_eq!(snap.enabled, defaults.enabled);
+        assert_eq!(snap.step_size_px, defaults.step_size_px);
+        assert_eq!(snap.easing_mode, defaults.easing_mode);
+        assert_eq!(snap.hotkey_accelerator, defaults.hotkey_accelerator);
+        // An empty language is kept as-is (I18n::normalize_locale falls back to
+        // English at render time); the timestamp is always set.
+        let snap_empty = reset_defaults_snapshot("", 42);
+        assert_eq!(snap_empty.language, "");
+        assert_eq!(snap_empty.onboarding_completed_at, Some(42));
+    }
+
+    /// P2-10 residual: importing a backup that predates onboarding completion
+    /// (`onboarding_completed_at = None`) must not re-open the wizard in an app
+    /// that already completed it; an imported timestamp wins; two `None`s stay
+    /// `None`.
+    #[test]
+    fn import_preserves_current_onboarding_completion() {
+        assert_eq!(onboarding_after_import(Some(100), None), Some(100));
+        assert_eq!(onboarding_after_import(Some(100), Some(200)), Some(200));
+        assert_eq!(onboarding_after_import(None, Some(200)), Some(200));
+        assert_eq!(onboarding_after_import(None, None), None);
+
+        let mut backup = AppSettings::default();
+        backup.step_size_px = 333.0;
+        backup.onboarding_completed_at = None;
+        backup.language = "de".to_owned();
+        let merged = settings_after_import(backup.clone(), Some(999));
+        assert_eq!(merged.onboarding_completed_at, Some(999));
+        assert_eq!(merged.step_size_px, 333.0, "other imported fields applied");
+        assert_eq!(merged.language, "de", "imported language applied");
+
+        let mut completed_backup = backup.clone();
+        completed_backup.onboarding_completed_at = Some(555);
+        let merged = settings_after_import(completed_backup, Some(999));
+        assert_eq!(merged.onboarding_completed_at, Some(555));
+
+        let merged = settings_after_import(backup, None);
+        assert_eq!(merged.onboarding_completed_at, None);
+    }
+
+    #[test]
+    fn clean_unlock_keeps_pending_edits_instead_of_discarding_them() {
+        // "Keep current & unlock" with edits queued behind the lock must persist
+        // them (merge+save) rather than adopting disk and dropping them.
+        assert_eq!(
+            clean_unlock_action(true, true),
+            CleanUnlockAction::SavePendingEdits
+        );
+        // No pending edits: adopt the clean disk state as before.
+        assert_eq!(
+            clean_unlock_action(true, false),
+            CleanUnlockAction::AdoptDisk
+        );
+        // Preview never writes; its edits are not persisted by unlock.
+        assert_eq!(
+            clean_unlock_action(false, true),
+            CleanUnlockAction::AdoptDisk
+        );
+        assert_eq!(
+            clean_unlock_action(false, false),
+            CleanUnlockAction::AdoptDisk
+        );
+    }
+
+    #[test]
+    fn pending_success_toasts_release_only_on_commit() {
+        let mut q = PendingSuccessToasts::default();
+        // Preview shows immediately and never queues.
+        assert!(q.push(false, "Profile saved"));
+        assert!(q.is_empty());
+        // UI child queues; nothing is released while the save fails or is locked.
+        assert!(!q.push(true, "Profile saved"));
+        assert!(!q.push(true, "Assigned to app"));
+        assert_eq!(q.len(), 2);
+        assert!(q.settle(false).is_empty());
+        assert_eq!(q.len(), 2, "locked/failed save must keep queued toasts");
+        // A later commit releases them in order.
+        assert_eq!(
+            q.settle(true),
+            vec!["Profile saved".to_owned(), "Assigned to app".to_owned()]
+        );
+        assert!(q.is_empty());
+        // Queued toasts survive until the retry commits; clearing drops them
+        // (used when pending edits are discarded, e.g. reset-to-defaults).
+        assert!(!q.push(true, "Settings imported"));
+        assert!(q.settle(false).is_empty());
+        q.clear();
+        assert!(q.is_empty());
+        // Consecutive duplicates collapse (two generic "Saved" in one debounce).
+        assert!(!q.push(true, "Saved"));
+        assert!(!q.push(true, "Saved"));
+        assert_eq!(q.len(), 1);
+        // Non-consecutive repeat is kept, and the queue is bounded (oldest out).
+        assert!(!q.push(true, "Profile saved"));
+        assert!(!q.push(true, "Saved"));
+        assert!(!q.push(true, "Profile saved"));
+        assert!(!q.push(true, "Saved"));
+        assert_eq!(q.len(), PendingSuccessToasts::MAX);
+        assert_eq!(
+            q.settle(true),
+            vec![
+                "Profile saved".to_owned(),
+                "Saved".to_owned(),
+                "Profile saved".to_owned(),
+                "Saved".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn backup_import_size_cap_is_enforced_before_reading() {
+        assert!(backup_import_size_error(0).is_ok());
+        assert!(backup_import_size_error(MAX_BACKUP_IMPORT_BYTES).is_ok());
+        let too_big = backup_import_size_error(MAX_BACKUP_IMPORT_BYTES + 1).unwrap_err();
+        assert!(too_big.contains("too large"), "{too_big}");
+        // Bound must stay small enough that a frame-thread read cannot OOM the
+        // UI (a settings backup is tens of KB; limit is a safety cap, not a quota).
+        assert!(MAX_BACKUP_IMPORT_BYTES <= 8 * 1024 * 1024);
+        // Path validation rejects a directory and a missing file without reading.
+        let dir = std::env::temp_dir();
+        let err = validate_backup_import_path(&dir).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        let missing = dir.join(format!(
+            "smoothscroll-no-such-backup-{}.json",
+            std::process::id()
+        ));
+        assert!(validate_backup_import_path(&missing).is_err());
     }
 
     #[test]

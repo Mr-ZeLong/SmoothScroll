@@ -3,6 +3,7 @@
 //! lightweight tray process stays resident.
 
 pub mod dialogs;
+pub mod jobs;
 pub mod logic;
 pub mod sync;
 pub mod tabs;
@@ -78,6 +79,11 @@ pub struct SmoothApp {
     pub confirm: Option<dialogs::ConfirmState>,
     pub backup: Option<dialogs::BackupState>,
     pub hotkey_recording: bool,
+    /// True only during the frame in which `handle_keyboard` or
+    /// `cancel_hotkey_recording_on_blur_or_click` ended a recording (chord saved,
+    /// Esc, cancel, blur/click-away). The Record button ignores any synthetic
+    /// click in that same frame so the recorder cannot re-arm itself.
+    pub hotkey_ended_this_frame: bool,
     pub hotkey_note: Option<String>,
     /// Screen rect of the hotkey record button from the last frame; used to
     /// cancel an in-progress recording when the pointer is pressed elsewhere.
@@ -115,9 +121,35 @@ pub struct SmoothApp {
     pub client_dirty_since: Option<Instant>,
     /// Earliest next save attempt after a failed direct save (backoff).
     pub client_retry_at: Option<Instant>,
-    /// A "Saved" toast was requested by an edit in the UI child: show it when
-    /// the debounced save actually succeeds instead of immediately.
-    pub pending_saved_toast: bool,
+    /// Success toasts requested by edits in the UI child (generic "Saved" or a
+    /// specific action message): released only when the debounced save actually
+    /// succeeds, retained while a save is write-locked/failing so a later unlock
+    /// or retry can still confirm it, and cleared when pending edits are
+    /// discarded. In-process previews (`--ui-only`) show them immediately.
+    pub pending_success_toasts: logic::PendingSuccessToasts,
+    /// One explicit "write-locked, not saved" error has been shown for the
+    /// current locked episode; further edits stay quiet until state is reset.
+    pub locked_edit_notified: bool,
+    /// Background persistence worker (P2-5): debounced saves, backup export,
+    /// backup import parsing and unlock/reset writes run off the egui frame
+    /// thread. Results are polled into the state machine in `ui/sync.rs`.
+    pub jobs: jobs::PersistWorker,
+    /// A background settings-save job is in flight (no second writer starts
+    /// until its event is applied).
+    pub save_in_flight: bool,
+    /// A background "Keep current & unlock" / reset job is in flight. While set,
+    /// new saves and unlock/reset actions are held off; the completion event
+    /// applies the outcome and releases them.
+    pub unlock_in_flight: bool,
+    /// Success toast key shown when the in-flight reset job completes
+    /// (`native.unlocked` for "Reset and unlock", `native.saved` for the regular
+    /// reset-to-defaults action).
+    pub reset_toast_key: &'static str,
+    /// Backup export job in flight: disables the dialog's action buttons and
+    /// shows the busy state.
+    pub export_busy: bool,
+    /// Backup import-parse job in flight.
+    pub import_busy: bool,
     pub last_file_poll: Instant,
     /// Content signatures (FNV-1a) of the last-seen settings / runtime files:
     /// coarse-timestamp filesystems can keep mtime unchanged across rewrites.
@@ -199,6 +231,7 @@ impl SmoothApp {
             confirm: None,
             backup: None,
             hotkey_recording: false,
+            hotkey_ended_this_frame: false,
             hotkey_note: None,
             hotkey_record_rect: None,
             ab: dialogs::AbState::new(),
@@ -222,7 +255,14 @@ impl SmoothApp {
             client_save_failures: 0,
             client_dirty_since: None,
             client_retry_at: None,
-            pending_saved_toast: false,
+            pending_success_toasts: logic::PendingSuccessToasts::default(),
+            locked_edit_notified: false,
+            jobs: jobs::PersistWorker::new(cc.egui_ctx.clone()),
+            save_in_flight: false,
+            unlock_in_flight: false,
+            reset_toast_key: "native.saved",
+            export_busy: false,
+            import_busy: false,
             last_file_poll: Instant::now() - Duration::from_secs(10),
             last_settings_sig: settings_sig,
             last_runtime_sig: runtime_sig,
@@ -255,10 +295,30 @@ impl SmoothApp {
     /// and a write-locked file shows the lock banner); in-process previews
     /// (no disk save) show it immediately.
     pub fn toast_saved(&mut self) {
-        if self.direct_save {
-            self.pending_saved_toast = true;
-        } else {
-            self.push_toast(self.t("native.saved"), ToastKind::Ok);
+        let msg = self.t("native.saved");
+        self.toast_after_save(msg);
+    }
+
+    /// Queue a success toast for an action that mutates persisted settings
+    /// (profile save, assignment, exclusion, delete, import, hotkey save). In
+    /// the UI child it is released only when the debounced save actually
+    /// commits; while a save fails or is write-locked it stays queued (so a
+    /// later successful retry/unlock still confirms it, and the user never sees
+    /// "saved" for an edit that never landed). In-process previews
+    /// (`--ui-only`, which never persists) show it immediately.
+    pub fn toast_after_save(&mut self, text: impl Into<String>) {
+        let msg = text.into();
+        let locked = self.direct_save && self.shared.lock().write_lock.is_some();
+        match logic::plan_success_toast(self.direct_save, self.client_dirty, locked) {
+            logic::SuccessToastPlan::Defer => {
+                let _ = self.pending_success_toasts.push(true, &msg);
+            }
+            logic::SuccessToastPlan::ShowNow => self.push_toast(msg, ToastKind::Ok),
+            logic::SuccessToastPlan::SuppressLockedNoop => {
+                // Nothing changed and writes are locked: there is no save that
+                // would release a queued toast and nothing was persisted, so do
+                // not claim success (the write-lock banner remains visible).
+            }
         }
     }
 
@@ -283,7 +343,12 @@ impl SmoothApp {
             (changed, language, theme, snapshot)
         };
         if let Some(language) = language {
-            self.language = language;
+            // Apply to the live dictionary here, not only in the next
+            // `sync_theme_and_locale`: `patch` already mirrors the new language
+            // into `self.language`, so a comparison against that mirror would
+            // never notice the change (this is what left the UI in the old
+            // language after importing a backup).
+            self.sync_locale(&language);
         }
         if let Some(theme) = theme {
             self.theme_pref = theme;
@@ -331,14 +396,32 @@ impl SmoothApp {
         }
     }
 
+    /// Apply a persisted language to the live `I18n` dictionary and the
+    /// `self.language` mirror. The dictionary is compared against
+    /// `I18n::locale()` — the locale actually on screen — so a language change
+    /// that was already mirrored into `self.language` before the dictionary was
+    /// updated (backup import through `patch`, runtime settings reload in
+    /// `poll_client_files`, `unlock_keep_current`) is still applied. Returns
+    /// true when the rendered locale changed.
+    pub fn sync_locale(&mut self, language: &str) -> bool {
+        if self.language != language {
+            self.language = language.to_owned();
+        }
+        let Some(next) = crate::i18n::locale_change(self.i18n.locale(), language) else {
+            return false;
+        };
+        self.i18n.set_locale(&next);
+        true
+    }
+
     pub fn sync_theme_and_locale(&mut self, ctx: &egui::Context) {
         self.refresh_settings_cache();
-        if self.settings_cache.language != self.language {
-            self.language = self.settings_cache.language.clone();
-            self.i18n.set_locale(&self.language);
-        }
-        if self.settings_cache.theme != self.theme_pref {
-            self.theme_pref = self.settings_cache.theme;
+        // Cheap `Arc` clone so `sync_locale` can take `&mut self` while the
+        // settings snapshot is borrowed (no String allocation per frame).
+        let settings = Arc::clone(&self.settings_cache);
+        self.sync_locale(&settings.language);
+        if settings.theme != self.theme_pref {
+            self.theme_pref = settings.theme;
         }
         self.apply_theme(ctx, false);
     }
@@ -391,23 +474,7 @@ impl SmoothApp {
         }
         self.mode = UiMode::Settings;
         self.focus_seen = false;
-        let mut commands = vec![
-            egui::ViewportCommand::Decorations(true),
-            egui::ViewportCommand::Resizable(true),
-            egui::ViewportCommand::MinInnerSize(Vec2::new(900.0, 600.0)),
-            egui::ViewportCommand::InnerSize(Vec2::new(SETTINGS_W, SETTINGS_H)),
-            egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal),
-            egui::ViewportCommand::Title("SmoothScroll".to_owned()),
-            egui::ViewportCommand::Focus,
-        ];
-        // The tray panel is anchored near the cursor; resizing it in place
-        // would keep that top-left and can push the larger settings window
-        // off-screen. Re-center it in the tray panel's monitor work area.
-        if let Some(geom) = self.tray_geom.as_ref() {
-            let pos = settings_position(geom, Vec2::new(SETTINGS_W, SETTINGS_H));
-            commands.push(egui::ViewportCommand::OuterPosition(pos));
-        }
-        for cmd in commands {
+        for cmd in settings_viewport_commands(self.tray_geom.as_ref()) {
             ctx.send_viewport_cmd(cmd);
         }
         self.activate_window(ctx);
@@ -429,22 +496,7 @@ impl SmoothApp {
         self.mode = UiMode::TrayPanel;
         self.focus_seen = false;
         self.spawned_at = Instant::now();
-        let size = Vec2::new(TRAY_W, TRAY_H);
-        let pos = self.tray_geom.as_ref().map(|g| tray_position(g, size));
-        let mut commands = vec![
-            egui::ViewportCommand::Decorations(false),
-            egui::ViewportCommand::Resizable(false),
-            egui::ViewportCommand::MinInnerSize(size),
-            egui::ViewportCommand::MaxInnerSize(size),
-            egui::ViewportCommand::InnerSize(size),
-            egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop),
-            egui::ViewportCommand::Title("SmoothScroll".to_owned()),
-            egui::ViewportCommand::Focus,
-        ];
-        if let Some(pos) = pos {
-            commands.push(egui::ViewportCommand::OuterPosition(pos));
-        }
-        for cmd in commands {
+        for cmd in tray_viewport_commands(self.tray_geom.as_ref()) {
             ctx.send_viewport_cmd(cmd);
         }
         self.activate_window(ctx);
@@ -505,7 +557,13 @@ impl SmoothApp {
         });
         if cancel {
             self.hotkey_recording = false;
+            self.hotkey_ended_this_frame = true;
             self.hotkey_note = None;
+            // Keyboard focus on the Record (or any other) button must not
+            // survive cancellation: a later Space/Enter press on a focused
+            // clickable widget would be turned into a synthetic click and could
+            // re-arm/trigger the recorder.
+            surrender_focused_widget(ctx);
         }
     }
 
@@ -527,8 +585,18 @@ impl SmoothApp {
                 ..
             } = ev
             {
+                // While recording, a focused clickable widget (e.g. the Record
+                // button itself, focused via Tab/Space) would treat Space/Enter
+                // as a synthetic primary click in the upcoming `ui` pass
+                // (`FAKE_PRIMARY_CLICKED`). That click can re-arm the recorder
+                // right after a chord was saved, or toggle/cancel something else
+                // while the user is only trying to record a chord. Surrender the
+                // focused widget before the UI pass so the recorded key is
+                // consumed by the recorder only (P3: hotkey Space/Enter re-entry).
+                surrender_focused_widget(ctx);
                 if key == Key::Escape {
                     self.hotkey_recording = false;
+                    self.hotkey_ended_this_frame = true;
                     self.hotkey_note = None;
                     return true;
                 }
@@ -555,9 +623,12 @@ impl SmoothApp {
                     s.enable_global_hotkey = true;
                 });
                 self.hotkey_recording = false;
+                self.hotkey_ended_this_frame = true;
                 self.hotkey_note = None;
                 if changed {
-                    self.push_toast(self.t("native.hotkey_saved"), ToastKind::Ok);
+                    // Persisted setting: show "Hotkey saved" only once the
+                    // debounced save commits (immediately in previews).
+                    self.toast_after_save(self.t("native.hotkey_saved"));
                 }
                 return false;
             }
@@ -691,6 +762,69 @@ fn run_inner(shared: Arc<Shared>, direct_save: bool) -> bool {
     ok
 }
 
+/// Viewport commands for switching the single root window from the compact
+/// tray panel to the full settings screen.
+///
+/// `MaxInnerSize(Vec2::INFINITY)` is essential: `switch_to_tray` (and the tray
+/// `build_options`) pin the window to 384x492 with a max-inner-size. That max
+/// is stored in winit's window state and survives every later command, so
+/// without clearing it the settings window would carry a fixed 384x492 max
+/// alongside its 900x600 minimum — `WM_GETMINMAXINFO` would then report an
+/// inverted min > max constraint pair. egui-winit maps a non-finite
+/// `MaxInnerSize` to `window.set_max_inner_size(None)`, removing the bound.
+///
+/// The remaining mode-switch constraints are all set explicitly in both
+/// directions: decorations, resizability, min/max inner size, window level
+/// (always-on-top vs normal) and outer position. The initial `ShowSettings`
+/// viewport has only a min size, so no stale max can exist before the first
+/// switch either.
+pub(crate) fn settings_viewport_commands(
+    tray_geom: Option<&TrayGeom>,
+) -> Vec<egui::ViewportCommand> {
+    let mut commands = vec![
+        egui::ViewportCommand::Decorations(true),
+        egui::ViewportCommand::Resizable(true),
+        // Clear the tray panel's fixed max before applying the settings min/inner
+        // size; keep the order documented by the unit test.
+        egui::ViewportCommand::MaxInnerSize(Vec2::INFINITY),
+        egui::ViewportCommand::MinInnerSize(Vec2::new(900.0, 600.0)),
+        egui::ViewportCommand::InnerSize(Vec2::new(SETTINGS_W, SETTINGS_H)),
+        egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal),
+        egui::ViewportCommand::Title("SmoothScroll".to_owned()),
+        egui::ViewportCommand::Focus,
+    ];
+    // The tray panel is anchored near the cursor; resizing it in place would
+    // keep that top-left and can push the larger settings window off-screen.
+    // Re-center it in the tray panel's monitor work area.
+    if let Some(geom) = tray_geom {
+        let pos = settings_position(geom, Vec2::new(SETTINGS_W, SETTINGS_H));
+        commands.push(egui::ViewportCommand::OuterPosition(pos));
+    }
+    commands
+}
+
+/// Viewport commands for switching the root window to the compact tray panel:
+/// undecorated, non-resizable, pinned to the tray size (min = max = inner),
+/// always-on-top and positioned near the tray click.
+pub(crate) fn tray_viewport_commands(tray_geom: Option<&TrayGeom>) -> Vec<egui::ViewportCommand> {
+    let size = Vec2::new(TRAY_W, TRAY_H);
+    let pos = tray_geom.map(|g| tray_position(g, size));
+    let mut commands = vec![
+        egui::ViewportCommand::Decorations(false),
+        egui::ViewportCommand::Resizable(false),
+        egui::ViewportCommand::MinInnerSize(size),
+        egui::ViewportCommand::MaxInnerSize(size),
+        egui::ViewportCommand::InnerSize(size),
+        egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop),
+        egui::ViewportCommand::Title("SmoothScroll".to_owned()),
+        egui::ViewportCommand::Focus,
+    ];
+    if let Some(pos) = pos {
+        commands.push(egui::ViewportCommand::OuterPosition(pos));
+    }
+    commands
+}
+
 fn build_options(request: &UiRequest) -> eframe::NativeOptions {
     let icon = egui::IconData {
         rgba: include_bytes!("../../../../assets/icons/icon-128.rgba").to_vec(),
@@ -751,6 +885,19 @@ fn build_options(request: &UiRequest) -> eframe::NativeOptions {
     }
 }
 
+/// Drop egui keyboard focus from whichever widget currently holds it.
+///
+/// Used by the hotkey recorder: while recording, Space/Enter on a focused
+/// clickable widget would be turned into `FAKE_PRIMARY_CLICKED` by egui in the
+/// following `ui` pass (`egui::Context::create_widget`), which can re-arm the
+/// recorder after a saved chord or toggle unrelated controls. Surrendering focus
+/// before the UI pass keeps the recorded key recorder-only.
+pub(crate) fn surrender_focused_widget(ctx: &egui::Context) {
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+}
+
 fn activate_native(frame: &mut eframe::Frame, topmost: bool) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(handle) = frame.window_handle() else {
@@ -764,8 +911,15 @@ fn activate_native(frame: &mut eframe::Frame, topmost: bool) {
 
 impl eframe::App for SmoothApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Apply completed background persistence jobs first (save outcome,
+        // export/import/unlock/reset results) so the rest of this frame sees the
+        // committed state.
+        self.poll_persist_events();
         self.sync_theme_and_locale(ctx);
         self.handle_requests(ctx, frame);
+        // Per-frame guard for the Record button: set again below only if this
+        // frame's key/blur handling ended a recording.
+        self.hotkey_ended_this_frame = false;
         self.cancel_hotkey_recording_on_blur_or_click(ctx);
         let hotkey_esc_consumed = self.handle_keyboard(ctx);
         self.on_settings_external_change();
@@ -894,5 +1048,272 @@ impl eframe::App for SmoothApp {
         if self.mode == UiMode::Settings {
             self.render_dialogs(&ctx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_max(cmds: &[egui::ViewportCommand], pred: impl Fn(Vec2) -> bool) -> bool {
+        cmds.iter()
+            .any(|c| matches!(c, egui::ViewportCommand::MaxInnerSize(s) if pred(*s)))
+    }
+
+    fn index_of(
+        cmds: &[egui::ViewportCommand],
+        pred: impl Fn(&egui::ViewportCommand) -> bool,
+    ) -> Option<usize> {
+        cmds.iter().position(pred)
+    }
+
+    fn sample_geom() -> TrayGeom {
+        TrayGeom {
+            cursor: (1800, 1060),
+            work: (0, 0, 1920, 1080),
+            dpi: 96,
+        }
+    }
+
+    /// P2-13: switching tray -> settings must clear the tray panel's fixed
+    /// 384x492 max-inner-size before applying the 900x600 min / 1040x720 inner
+    /// size, so the window never carries an inverted min > max constraint pair
+    /// (which made `WM_GETMINMAXINFO` report `minTrack=1599x1114,
+    /// maxTrack=696x925` at 175% DPI in the audit's live readback).
+    #[test]
+    fn settings_viewport_commands_clear_tray_max_constraint() {
+        let cmds = settings_viewport_commands(Some(&sample_geom()));
+        // The max is cleared via INFINITY (egui-winit maps that to `None`).
+        assert!(
+            is_max(&cmds, |s| s == Vec2::INFINITY),
+            "tray->settings must send MaxInnerSize(INFINITY), got {cmds:?}"
+        );
+        assert!(
+            !is_max(&cmds, |s| s != Vec2::INFINITY),
+            "no finite max may remain after switching to settings: {cmds:?}"
+        );
+        // No stale tray size may remain in any constraint command.
+        for c in &cmds {
+            match c {
+                egui::ViewportCommand::MinInnerSize(s) => {
+                    assert_eq!(*s, Vec2::new(900.0, 600.0), "wrong settings min: {c:?}");
+                }
+                egui::ViewportCommand::InnerSize(s) => {
+                    assert_eq!(
+                        *s,
+                        Vec2::new(SETTINGS_W, SETTINGS_H),
+                        "wrong settings inner size: {c:?}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        // Clear-max must be applied before the min and the inner size so a
+        // resize processed in order never sees the old 384x492 max alongside
+        // the new 900x600 min.
+        let max_i = index_of(
+            &cmds,
+            |c| matches!(c, egui::ViewportCommand::MaxInnerSize(s) if *s == Vec2::INFINITY),
+        )
+        .expect("max clear command");
+        let min_i = index_of(&cmds, |c| {
+            matches!(c, egui::ViewportCommand::MinInnerSize(_))
+        })
+        .expect("min command");
+        let inner_i = index_of(&cmds, |c| matches!(c, egui::ViewportCommand::InnerSize(_)))
+            .expect("inner size command");
+        assert!(
+            max_i < min_i,
+            "clear max before setting min ({max_i} < {min_i})"
+        );
+        assert!(
+            min_i < inner_i,
+            "set min before inner size ({min_i} < {inner_i})"
+        );
+        // Other mode flags are explicit in the settings direction.
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::Decorations(true))));
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::Resizable(true))));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal)
+        )));
+        // Geometry is still re-centered when coming from a tray panel.
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::OuterPosition(_))));
+        assert!(!settings_viewport_commands(None)
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::OuterPosition(_))));
+    }
+
+    /// Tray direction pins the compact size explicitly (min = max = inner) and
+    /// sets the always-on-top/undecorated/non-resizable flags; nothing from the
+    /// settings mode leaks through.
+    #[test]
+    fn tray_viewport_commands_pin_tray_size_and_flags() {
+        let cmds = tray_viewport_commands(Some(&sample_geom()));
+        let size = Vec2::new(TRAY_W, TRAY_H);
+        assert!(is_max(&cmds, |s| s == size));
+        assert!(!is_max(&cmds, |s| s == Vec2::INFINITY));
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::MinInnerSize(s) if *s == size)));
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::InnerSize(s) if *s == size)));
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::Decorations(false))));
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::Resizable(false))));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop)
+        )));
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::OuterPosition(_))));
+        assert!(!tray_viewport_commands(None)
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::OuterPosition(_))));
+    }
+
+    /// A full round trip alternates between the two command sets, so every
+    /// constraint set in one direction is explicitly overridden in the other.
+    #[test]
+    fn mode_switch_constraint_commands_are_symmetric() {
+        let to_tray = tray_viewport_commands(Some(&sample_geom()));
+        let to_settings = settings_viewport_commands(Some(&sample_geom()));
+        // Settings -> tray sets a finite max; tray -> settings clears it.
+        assert!(is_max(&to_tray, |s| s != Vec2::INFINITY));
+        assert!(is_max(&to_settings, |s| s == Vec2::INFINITY));
+        // Min inner size is always set explicitly in both directions.
+        for cmds in [&to_tray, &to_settings] {
+            assert!(cmds
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::MinInnerSize(_))));
+            assert!(cmds.iter().any(|c| matches!(
+                c,
+                egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal)
+                    | egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop)
+            )));
+            assert!(cmds
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Decorations(_))));
+            assert!(cmds
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Resizable(_))));
+            assert!(cmds
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))));
+        }
+    }
+    /// P3 hotkey recorder focus: egui turns Space/Enter on a focused clickable
+    /// widget into a synthetic primary click. While recording, `handle_keyboard`
+    /// surrenders the focused widget before the UI pass; this headless egui test
+    /// proves the focused Record button reports `clicked()` for a Space press
+    /// without the surrender, and does NOT after `surrender_focused_widget`.
+    #[test]
+    fn surrendering_focus_prevents_space_fake_click_on_record_button() {
+        use egui::{Event, Key, Modifiers};
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::default());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(320.0, 200.0));
+
+        // Pass 1: create the button and learn its stable id.
+        let mut button_id = None;
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    button_id = Some(ui.add(egui::Button::new("Record")).id);
+                });
+            },
+        );
+        out.drop_without_applying_deltas();
+        let id = button_id.expect("button id");
+
+        let space = || egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![Event::Key {
+                key: Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let run_button = |ctx: &egui::Context, raw: egui::RawInput| -> bool {
+            let mut clicked = false;
+            let out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    if ui.add(egui::Button::new("Record")).clicked() {
+                        clicked = true;
+                    }
+                });
+            });
+            out.drop_without_applying_deltas();
+            clicked
+        };
+
+        // Focus the Record button (as Tab/Space-start-recording would), then
+        // press Space: without the surrender egui synthesises a click.
+        ctx.memory_mut(|m| m.request_focus(id));
+        // A focus pass so the button is registered as focused before the key.
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = ui.add(egui::Button::new("Record"));
+                });
+            },
+        );
+        out.drop_without_applying_deltas();
+        assert_eq!(ctx.memory(|m| m.focused()), Some(id), "Record focused");
+        assert!(
+            run_button(&ctx, space()),
+            "control: Space on a focused button is a synthetic click"
+        );
+
+        // Same situation, but the recorder surrenders focus first (as
+        // `handle_keyboard` does before the UI pass): no synthetic click, so the
+        // recorder cannot be re-armed and unrelated controls cannot be toggled.
+        ctx.memory_mut(|m| m.request_focus(id));
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = ui.add(egui::Button::new("Record"));
+                });
+            },
+        );
+        out.drop_without_applying_deltas();
+        assert_eq!(ctx.memory(|m| m.focused()), Some(id));
+        surrender_focused_widget(&ctx);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            None,
+            "surrender clears the focused widget"
+        );
+        assert!(
+            !run_button(&ctx, space()),
+            "after surrender, Space must not click the Record button"
+        );
     }
 }

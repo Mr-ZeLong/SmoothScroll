@@ -5,10 +5,20 @@
 #   scripts/build-windows.sh [extra cargo args...]
 #   scripts/build-windows.sh --bin smoothscroll-app
 #
-# Builds the Windows release with the bundled toolchain (--locked), then
-# verifies the embedded PE resources (manifest markers, VERSIONINFO, .rsrc),
-# copies the app to dist/smoothscroll-native.exe (or $SMOOTHSCROLL_DIST_DIR)
-# and prints its SHA-256 (local distribution; no CI/release publishing).
+# Builds the Windows release of the app with the bundled toolchain (--locked,
+# explicit --target x86_64-pc-windows-gnu -p smoothscroll-app --bin
+# smoothscroll-app), then verifies the embedded PE resources (manifest markers,
+# VERSIONINFO, .rsrc), copies the app to dist/smoothscroll-native.exe (or
+# $SMOOTHSCROLL_DIST_DIR) and prints its SHA-256 (local distribution; no
+# CI/release publishing).
+#
+# Extra args are passed through (e.g. --offline/--features), except ones that
+# could make cargo build something other than the app or write it elsewhere:
+# --target/--target-dir/--profile/--manifest-path/--config, -p/--package,
+# --bin (other than `smoothscroll-app`), -Z*, and target selectors
+# (--lib/--bins/--tests/--benches/--examples/--all-targets) are rejected with
+# exit 2. The previous app exe is removed before building, so a stale artifact
+# can never be copied/published with exit 0.
 # Output: ${CARGO_TARGET_DIR:-target}/x86_64-pc-windows-gnu/release/smoothscroll-app.exe
 #         dist/smoothscroll-native.exe
 set -euo pipefail
@@ -17,31 +27,68 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/windows-env.sh"
 cd "$SCRIPT_DIR/.."
 
-# Extra args are passed through, except ones that would send the artifact to a
-# path this script does not copy from (or duplicate the always-on --locked).
+# Extra args are passed through, except ones that could select a different
+# package/bin/target or redirect the artifact (this wrapper always builds
+# `-p smoothscroll-app --bin smoothscroll-app --target x86_64-pc-windows-gnu`).
 declare -a EXTRA_ARGS=()
-for arg in "$@"; do
+reject_arg() {
+  echo "build-windows.sh: '$1' is not supported (this wrapper always builds -p smoothscroll-app --bin smoothscroll-app --target $SMOOTHSCROLL_WIN_TARGET in release)" >&2
+  exit 2
+}
+while [ $# -gt 0 ]; do
+  arg="$1"
   case "$arg" in
-    --target|--target=*|--target-dir|--target-dir=*|--profile|--profile=*)
-      echo "build-windows.sh: '$arg' is not supported (this wrapper always builds target/<triple>/release/smoothscroll-app.exe)" >&2
-      exit 2 ;;
-    --locked) ;; # already passed below
-    *) EXTRA_ARGS+=("$arg") ;;
+    --target|--target=*|--target-dir|--target-dir=*|--profile|--profile=*|\
+    --manifest-path|--manifest-path=*|--config|--config=*|-Z*|\
+    --lib|--bins|--tests|--benches|--examples|--all-targets)
+      reject_arg "$arg" ;;
+    -p|--package)
+      if [ $# -ge 2 ] && [ "$2" = "smoothscroll-app" ]; then
+        shift 2 # redundant: this wrapper always passes -p smoothscroll-app
+      else
+        reject_arg "$arg${2:+ $2}"
+      fi ;;
+    -p=*|--package=*)
+      val="${arg#*=}"
+      if [ "$val" = "smoothscroll-app" ]; then shift; else reject_arg "$arg"; fi ;;
+    --bin)
+      if [ $# -ge 2 ] && [ "$2" = "smoothscroll-app" ]; then
+        shift 2 # redundant: this wrapper always passes --bin smoothscroll-app
+      else
+        reject_arg "$arg${2:+ $2}"
+      fi ;;
+    --bin=*)
+      val="${arg#--bin=}"
+      if [ "$val" = "smoothscroll-app" ]; then shift; else reject_arg "$arg"; fi ;;
+    --locked|--release) shift ;; # always passed below
+    --)
+      reject_arg "--" ;;
+    *)
+      EXTRA_ARGS+=("$arg"); shift ;;
   esac
 done
 
-cargo build --release --locked ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
-
-# Respect CARGO_TARGET_DIR (cargo resolves a relative value against this cwd,
-# which is the repo root here) so a redirected target dir cannot make the
-# script copy a stale exe from an earlier build in ./target.
+# Resolve the artifact path before building. Respect CARGO_TARGET_DIR (cargo
+# resolves a relative value against this cwd, which is the repo root here) so
+# a redirected target dir cannot make the script copy a stale exe from an
+# earlier build in ./target.
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 TARGET_DIR="${TARGET_DIR%/}"
 APP="$TARGET_DIR/x86_64-pc-windows-gnu/release/smoothscroll-app.exe"
+
+# Remove the previous app artifact first: even if extra args or a future cargo
+# flag made the build produce only something else, the presence check below
+# can then never pass on a stale exe from an earlier build.
+rm -f -- "$APP"
+
+cargo build --release --locked --target "$SMOOTHSCROLL_WIN_TARGET" \
+  -p smoothscroll-app --bin smoothscroll-app \
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+
 if [ ! -f "$APP" ]; then
-  # Never exit 0 without updating dist/: a renamed bin target or an unexpected
-  # build path would otherwise leave the previous dist/smoothscroll-native.exe
-  # in place and look like a successful build.
+  # Never exit 0 without updating dist/: an unexpected build path would
+  # otherwise leave the previous dist/smoothscroll-native.exe in place and
+  # look like a successful build.
   echo "build-windows.sh: expected $APP was not produced; dist/ was NOT updated" >&2
   exit 1
 fi

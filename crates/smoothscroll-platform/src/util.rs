@@ -140,7 +140,7 @@ impl StopEvent {
         Self { raw: 0 }
     }
 
-    fn handle(&self) -> HANDLE {
+    pub(crate) fn handle(&self) -> HANDLE {
         HANDLE(self.raw as *mut c_void)
     }
 

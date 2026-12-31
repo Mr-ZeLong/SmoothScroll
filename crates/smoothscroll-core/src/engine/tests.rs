@@ -3,13 +3,27 @@
 
 use super::*;
 use crate::routing::EffectiveConfig;
-use crate::settings::{AppSettings, MotionOptions, Precision, WheelOutputMode};
+use crate::settings::{
+    AppSettings, DeviceProfile, MotionOptions, Precision, ScrollProfile, WheelOutputMode,
+    MAX_ANIMATION_TIME_MS, MIN_ANIMATION_TIME_MS,
+};
 
 fn effective(settings: &AppSettings) -> EffectiveConfig {
     // The single resolved representation: mode/V3/whole-notch/quantum are
     // derived once from settings (`from_settings`) instead of re-derived
     // by each test.
     EffectiveConfig::from_settings(settings)
+}
+
+/// Resolve an event exactly like `routing::resolve_route` does for a
+/// reduce-motion / animation-disabled input (`instant = true`). This keeps the
+/// event's resolved quantum: default Physics settings fall back to Legacy with
+/// q=12 (`mode.rs` `legacy_fallback`), whole-notch resolves to q=120, and
+/// Pulse/Legacy Fine resolve to q=1.
+fn instant_effective(settings: &AppSettings) -> EffectiveConfig {
+    let mut eff = EffectiveConfig::base_from_settings(settings);
+    eff.resolve(settings, true);
+    eff
 }
 
 /// Run a single-axis scenario with an explicit effective config. Returns
@@ -2354,4 +2368,843 @@ fn whole_notch_zoom_quantises_sensitivity_to_whole_notches() {
     assert!(!pending);
     assert!(rows.iter().all(|r| r.1 % 120 == 0), "rows={rows:?}");
     assert_eq!(total, 240);
+}
+
+// -----------------------------------------------------------------------
+// Audit 2026-12-31 core fixes: P1-2 (instant quantum mismatch), P1-3
+// (reversal / coast brake while a finished batch still owes travel) and
+// P2-6 (capped backlog drain-time bound).
+// -----------------------------------------------------------------------
+
+/// Events after `rev_at` may only be pushed in `rev_dir` (0 or negative rows);
+/// an opposite-direction reversal must not emit the old direction again.
+fn assert_no_old_direction_after(rows: &[(f64, i32)], rev_at: f64, old_sign: i32, label: &str) {
+    let mut after: i64 = 0;
+    for (t, d) in rows {
+        if *t > rev_at + 1e-9 {
+            assert!(
+                *d as i64 * old_sign as i64 <= 0,
+                "{label}: old-direction output {d} at {t:.2} ms after reversal at {rev_at:.1} ms; rows={rows:?}"
+            );
+            after += *d as i64;
+        }
+    }
+    assert!(
+        after.abs() > 0 || rows.iter().all(|(t, _)| *t <= rev_at + 1e-9),
+        "{label}: reversal produced no new-direction output; rows={rows:?}"
+    );
+}
+
+#[test]
+fn instant_same_tick_events_coalesce_without_dropping_travel() {
+    // P1-2: reduce-motion / animation-disabled batches force the segment
+    // output quantum to 1 while the routed event's effective quantum is 12
+    // (default Physics -> Legacy fallback) or 120 (whole-notch). The old
+    // "settle a draining batch with a different quantum" branch compared the
+    // forced 1 against the event's 12/120 and cleared the pending batch on
+    // every follow-up event, so only the last event of each tick survived.
+    let dt = 1000.0 / 120.0;
+
+    // Default app settings, reduce motion: Legacy q=12, instant.
+    let s = AppSettings::default();
+    let inst = instant_effective(&s);
+    assert_eq!(inst.engine_mode, EngineMode::Legacy);
+    assert_eq!(inst.quantum, 12);
+    assert!(inst.instant);
+
+    // Two same-tick notches (0 and 4 ms): 144 + 144 = 288 (no acceleration
+    // for the second event of a burst).
+    let (rows, total, pending) = run_eff(&inst, &[(0.0, 120.0), (4.0, 120.0)], dt, 100);
+    assert!(!pending, "same-tick instant pending: rows={rows:?}");
+    assert_eq!(total, 288, "both same-tick notches must be emitted");
+    assert_eq!(
+        rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+        vec![288],
+        "instant output is one frame"
+    );
+
+    // Three same-tick notches (0, 4, 7 ms): the third event is a rolling
+    // burst event (burst_events == 3, gap 3 ms -> full acceleration at am=4),
+    // so distance = 144 * (1 + 3) = 576; total = 144 + 144 + 576 = 864.
+    let (rows, total, pending) =
+        run_eff(&inst, &[(0.0, 120.0), (4.0, 120.0), (7.0, 120.0)], dt, 100);
+    assert!(!pending, "three same-tick instant pending: rows={rows:?}");
+    assert_eq!(total, 864, "all three same-tick notches must be preserved");
+    assert_eq!(
+        rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+        vec![480, 384],
+        "864 needs two clamped frames"
+    );
+
+    // Whole-notch instant resolves to q=120 but still emits raw instant
+    // segments (quantum forced to 1): two same-tick notches -> 2 * 144.
+    let mut whole = AppSettings::default();
+    whole.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+    let whole_inst = instant_effective(&whole);
+    assert_eq!(whole_inst.engine_mode, EngineMode::WholeNotch);
+    assert_eq!(whole_inst.quantum, 120);
+    assert!(whole_inst.instant);
+    let (rows, total, pending) = run_eff(&whole_inst, &[(0.0, 120.0), (4.0, 120.0)], dt, 100);
+    assert!(!pending, "whole-notch instant pending: rows={rows:?}");
+    assert_eq!(total, 288, "whole-notch instant keeps both events");
+    assert_eq!(rows.iter().map(|r| r.1).collect::<Vec<_>>(), vec![288]);
+
+    // A single instant event is unchanged: full travel in one frame.
+    let (rows, total, pending) = run_eff(&inst, &[(0.0, -120.0)], dt, 100);
+    assert!(!pending);
+    assert_eq!(total, -144);
+    assert_eq!(rows.len(), 1);
+}
+
+#[test]
+fn instant_pending_beyond_step_clamp_is_preserved_across_ticks() {
+    // P1-2: an instant batch whose target exceeds the ±480 per-step clamp
+    // keeps `emitted != final_target` across ticks. A follow-up event arriving
+    // while that remainder is still pending must extend the batch (coalesce),
+    // not clear it.
+    let dt = 1000.0 / 120.0;
+    let s = AppSettings::default();
+    let inst = instant_effective(&s); // Legacy q=12, instant
+
+    // +1200 -> 1440 px target: frame 1 emits 480, frame 2 emits 480 (960
+    // emitted, 480 pending). +120 at 20 ms (processed on frame 3) must be
+    // added: 1440 + 144 = 1584.
+    let (rows, total, pending) = run_eff(&inst, &[(0.0, 1200.0), (20.0, 120.0)], dt, 200);
+    assert!(!pending, "pending>480 follow-up: rows={rows:?}");
+    assert_eq!(total, 1584, "the pending 480 must not be dropped");
+    assert_eq!(
+        rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+        vec![480, 480, 480, 144],
+        "remainder plus follow-up drains at ≤480/frame"
+    );
+
+    // Whole-notch instant (effective q=120, forced output q=1): same test.
+    let mut whole = AppSettings::default();
+    whole.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+    let whole_inst = instant_effective(&whole);
+    let (rows, total, pending) = run_eff(&whole_inst, &[(0.0, 1200.0), (20.0, 120.0)], dt, 200);
+    assert!(!pending, "whole-notch pending>480: rows={rows:?}");
+    assert_eq!(total, 1584);
+    assert_eq!(
+        rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+        vec![480, 480, 480, 144]
+    );
+}
+
+#[test]
+fn instant_and_non_instant_mixed_events_preserve_travel() {
+    // P1-2: an instant batch followed/preceded by a non-instant event with
+    // the same resolved quantum (12) must preserve pending travel in both
+    // directions and on a same-tick reversal.
+    let dt = 1000.0 / 120.0;
+    let instant = instant_effective(&AppSettings::default()); // q=12 instant
+    let legacy = effective(&default_settings()); // q=12 non-instant, am=10
+    assert_eq!(legacy.quantum, 12);
+    assert!(!legacy.instant);
+
+    // instant -> non-instant, same direction: 1440 target, 480+480 emitted by
+    // the time the second event arrives; the instant batch's remaining 480 is
+    // carried and the 144 follow-up joins it: 1440 + 144 = 1584.
+    let (rows, total, pending) = run_mixed_events(
+        &[&instant, &legacy],
+        &[],
+        &[(0.0, 1200.0), (20.0, 120.0)],
+        dt,
+        200,
+    );
+    assert!(!pending, "instant->non-instant pending: rows={rows:?}");
+    assert_eq!(total, 1584, "instant remainder + follow-up preserved");
+    assert!(rows.iter().all(|r| r.1 > 0), "rows={rows:?}");
+    assert_eq!(
+        rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+        vec![480, 480, 480, 144]
+    );
+
+    // non-instant -> instant, same direction: legacy 3600 -> 4320 px target;
+    // the instant follow-up (+144) arrives while the legacy segment is still
+    // active, so the whole target jumps to 4464 and drains at 480/frame.
+    let (rows, total, pending) = run_mixed_events(
+        &[&legacy, &instant],
+        &[],
+        &[(0.0, 3600.0), (20.0, 120.0)],
+        dt,
+        400,
+    );
+    assert!(!pending, "non-instant->instant pending: rows={rows:?}");
+    assert_eq!(total, 4464, "legacy target + instant follow-up preserved");
+    assert!(rows.iter().all(|r| r.1 >= 0), "rows={rows:?}");
+    assert!(rows.iter().all(|r| r.1.abs() <= MAX_STEP_OUTPUT));
+
+    // instant -> non-instant, opposite direction: 960 already emitted, the
+    // remaining 480 is cancelled and a fresh -144 batch starts.
+    let (rows, total, pending) = run_mixed_events(
+        &[&instant, &legacy],
+        &[],
+        &[(0.0, 1200.0), (20.0, -120.0)],
+        dt,
+        400,
+    );
+    assert!(!pending, "instant->non-instant reversal: rows={rows:?}");
+    assert_eq!(total, 960 - 144, "pending 480 cancelled, then -144");
+    assert_no_old_direction_after(&rows, 20.0, 1, "instant->non-instant reversal");
+}
+
+#[test]
+fn reversal_during_ring_cap_drain_cancels_backlog() {
+    // P1-3: a ring batch whose segments have all finished can still be
+    // draining under `max_speed_px_s`. An opposite-direction event during that
+    // drain used to be invisible to `has_active`: it was appended to the old
+    // batch and emitted in the OLD direction. It must cancel the remainder and
+    // emit the new direction.
+    let dt = 1000.0 / 120.0;
+    let mut core_events: Vec<(f64, f64)> = (0..10).map(|i| (i as f64 * 50.0, 120.0)).collect();
+    core_events.extend([(1000.0, -120.0), (1100.0, -120.0), (1200.0, -120.0)]);
+    // am=1 neutralises the legacy velocity term so every notch is 144 px.
+    // 10 notches -> 1440 target at 600 px/s = 5 px/frame: 595 px emitted by
+    // 1000 ms (the reversal tick). Cancel 1440-595=845 and emit -144x3=-432:
+    // expected total 595 - 432 = 163.
+
+    // Pulse Fine (V3 ring, q=1), T=260, cap 600.
+    let mut pulse = AppSettings::default();
+    pulse.animation_time_ms = 260.0;
+    pulse.acceleration_max = 1.0;
+    pulse.max_speed_px_s = Some(600.0);
+    pulse.motion_options = MotionOptions {
+        precision: Precision::Unit,
+        physics: false,
+        adaptive: false,
+        ..MotionOptions::default()
+    };
+    pulse.easing_mode = EasingMode::Pulse;
+    let pulse_eff = effective(&pulse);
+    assert_eq!(pulse_eff.engine_mode, EngineMode::Pulse);
+    assert_eq!(pulse_eff.quantum, 1);
+    let (rows, total, pending) = run_eff(&pulse_eff, &core_events, dt, 4000);
+    assert!(!pending, "pulse cap-drain reversal pending: rows={rows:?}");
+    assert_eq!(total, 163, "pulse cap-drain reversal total");
+    let before: i64 = rows
+        .iter()
+        .filter(|r| r.0 < 1000.0 - 1e-9)
+        .map(|r| r.1 as i64)
+        .sum();
+    assert_eq!(before, 595, "emitted before reversal");
+    assert_no_old_direction_after(&rows, 1000.0, 1, "pulse cap drain");
+
+    // Legacy q=12, T=220, cap 600: same arithmetic (each notch 144).
+    let mut legacy = AppSettings::default();
+    legacy.animation_time_ms = 220.0;
+    legacy.acceleration_max = 1.0;
+    legacy.max_speed_px_s = Some(600.0);
+    legacy.motion_options = MotionOptions {
+        precision: Precision::Legacy,
+        physics: false,
+        adaptive: false,
+        ..MotionOptions::default()
+    };
+    let legacy_eff = effective(&legacy);
+    assert_eq!(legacy_eff.engine_mode, EngineMode::Legacy);
+    assert_eq!(legacy_eff.quantum, 12);
+    let (rows, total, pending) = run_eff(&legacy_eff, &core_events, dt, 4000);
+    assert!(!pending, "legacy cap-drain reversal pending: rows={rows:?}");
+    assert_eq!(total, 163, "legacy cap-drain reversal total");
+    assert_no_old_direction_after(&rows, 1000.0, 1, "legacy cap drain");
+
+    // Whole-notch q=120, cap 600, T=220: 720 delta -> 864 -> rounds to 840
+    // (7 notches). At 400 ms only 120 has been emitted, so 720 is pending; the
+    // reverse -120 (rounds to 120) must cancel it: 120 - 120 = 0.
+    let mut whole = AppSettings::default();
+    whole.acceleration_max = 1.0;
+    whole.max_speed_px_s = Some(600.0);
+    whole.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+    let whole_eff = effective(&whole);
+    assert_eq!(whole_eff.engine_mode, EngineMode::WholeNotch);
+    assert_eq!(whole_eff.quantum, 120);
+    let (rows, total, pending) = run_eff(&whole_eff, &[(0.0, 720.0), (400.0, -120.0)], dt, 2000);
+    assert!(
+        !pending,
+        "whole-notch cap-drain reversal pending: rows={rows:?}"
+    );
+    assert_eq!(total, 0, "whole-notch cap-drain reversal total");
+    assert_eq!(
+        rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+        vec![120, -120],
+        "one emitted notch, then the reverse notch"
+    );
+    assert_no_old_direction_after(&rows, 400.0, 1, "whole-notch cap drain");
+    assert!(
+        rows.iter().all(|r| r.1 % 120 == 0),
+        "whole-notch rows stay whole notches: {rows:?}"
+    );
+}
+
+#[test]
+fn reversal_during_no_cap_tail_cancels_remainder() {
+    // P1-3 without a speed cap: a short animation duration can leave travel
+    // beyond what the ±480/frame clamp could emit while the segment elapsed,
+    // so the batch is finished yet still draining. Legacy Fine T=50,
+    // am=1: 3600 delta -> 4320 px; 7 frames x 480 = 3360 emitted by 58.33 ms,
+    // 960 pending when the reverse -120 arrives at 60 ms. Cancel 960 and emit
+    // -144: total 3360 - 144 = 3216.
+    let dt = 1000.0 / 120.0;
+    let mut s = default_settings();
+    s.motion_options.precision = Precision::Unit;
+    s.animation_time_ms = 50.0;
+    s.acceleration_max = 1.0;
+    let eff = effective(&s);
+    assert_eq!(eff.engine_mode, EngineMode::Legacy);
+    assert_eq!(eff.quantum, 1);
+    let (rows, total, pending) = run_eff(&eff, &[(0.0, 3600.0), (60.0, -120.0)], dt, 800);
+    assert!(!pending, "no-cap tail reversal pending: rows={rows:?}");
+    assert_eq!(total, 3360 - 144, "pending tail cancelled, reverse emitted");
+    assert_no_old_direction_after(&rows, 60.0, 1, "no-cap T=50 tail");
+    let before: i64 = rows.iter().filter(|r| r.0 < 60.0).map(|r| r.1 as i64).sum();
+    assert_eq!(before, 3360, "emitted before reversal");
+    assert!(
+        rows.iter().any(|r| r.0 > 60.0 && r.1 < 0),
+        "reversal must emit in the new direction: {rows:?}"
+    );
+}
+
+#[test]
+fn coast_brake_during_ring_drain_drops_reversal_and_stops_old_motion() {
+    // P1-3: `coast_brake_on_reversal` was inside the `has_active` branch, so
+    // a reversal arriving during a finished-but-draining ring batch skipped
+    // the brake entirely. With the brake the old motion must stop at the
+    // event and the reversal event is dropped (no output after it).
+    let dt = 1000.0 / 120.0;
+
+    // Legacy Fine, T=50, am=1, 12000 delta -> 14400 px at 480/frame.
+    // 26 frames x 480 = 12480 emitted by 216.67 ms; the reverse -120 arrives
+    // at 220 ms (gap 220 >= 160 ms coast-brake threshold).
+    let mut brake = default_settings();
+    brake.motion_options.precision = Precision::Unit;
+    brake.animation_time_ms = 50.0;
+    brake.acceleration_max = 1.0;
+    brake.coast_brake_on_reversal = true;
+    let brake_eff = effective(&brake);
+    let (rows, total, pending) = run_eff(&brake_eff, &[(0.0, 12000.0), (220.0, -120.0)], dt, 800);
+    assert!(!pending, "brake drain pending: rows={rows:?}");
+    assert_eq!(total, 12480, "brake stops the old motion at 220 ms");
+    assert_eq!(rows.len(), 26, "no output at/after the dropped reversal");
+    assert!(
+        rows.iter().all(|r| r.0 <= 216.7 && r.1 == 480),
+        "brake rows: {rows:?}"
+    );
+
+    // Same events without the brake: cancel the remaining 1920 and emit the
+    // -144 reversal -> 12480 - 144 = 12336.
+    let mut no_brake = brake.clone();
+    no_brake.coast_brake_on_reversal = false;
+    let no_brake_eff = effective(&no_brake);
+    let (rows, total, pending) =
+        run_eff(&no_brake_eff, &[(0.0, 12000.0), (220.0, -120.0)], dt, 800);
+    assert!(!pending, "no-brake drain pending: rows={rows:?}");
+    assert_eq!(
+        total, 12336,
+        "without brake the remainder cancels and reverses"
+    );
+    assert_no_old_direction_after(&rows, 220.0, 1, "no-brake drain reversal");
+
+    // Cap drain variant: Pulse Fine, T=260, cap 600, am=1, 10 notches ->
+    // 1440 px at 5 px/frame = 595 emitted by 1000 ms. Reversal at 1000 ms
+    // (gap 1000 >= 160) with coast brake -> dropped, total stays 595; without
+    // the brake -> cancel 845 and emit -144 -> 451.
+    let mut pulse = AppSettings::default();
+    pulse.animation_time_ms = 260.0;
+    pulse.acceleration_max = 1.0;
+    pulse.max_speed_px_s = Some(600.0);
+    pulse.motion_options = MotionOptions {
+        precision: Precision::Unit,
+        physics: false,
+        adaptive: false,
+        ..MotionOptions::default()
+    };
+    pulse.easing_mode = EasingMode::Pulse;
+    pulse.coast_brake_on_reversal = true;
+    let pulse_eff = effective(&pulse);
+    let events: Vec<(f64, f64)> = (0..10)
+        .map(|i| (i as f64 * 50.0, 120.0))
+        .chain([(1000.0, -120.0)])
+        .collect();
+    let (rows, total, pending) = run_eff(&pulse_eff, &events, dt, 3000);
+    assert!(!pending, "pulse brake drain pending: rows={rows:?}");
+    assert_eq!(total, 595, "brake drops the reversal during a cap drain");
+    assert!(
+        rows.iter().all(|r| r.0 < 1000.0 && r.1 == 5),
+        "no output at/after the dropped reversal: {rows:?}"
+    );
+
+    let mut pulse_no_brake = pulse.clone();
+    pulse_no_brake.coast_brake_on_reversal = false;
+    let pulse_no_brake_eff = effective(&pulse_no_brake);
+    let (rows, total, pending) = run_eff(&pulse_no_brake_eff, &events, dt, 3000);
+    assert!(!pending, "pulse no-brake drain pending: rows={rows:?}");
+    assert_eq!(total, 595 - 144, "no brake: cancel 845, emit -144");
+    assert_no_old_direction_after(&rows, 1000.0, 1, "pulse brake-off cap drain");
+}
+
+#[test]
+fn whole_notch_same_frame_opposite_notches_cancel() {
+    // P1-3: whole-notch single-notch segments are `short_legacy` (complete at
+    // creation), and instant segments are complete immediately. A same-tick
+    // opposite event used to see `has_active == false` and be appended to the
+    // old batch with the old `batch_sign`, so +120 then -120 same tick emitted
+    // +240. It must cancel the not-yet-emitted +120 and emit -120.
+    let dt = 1000.0 / 120.0;
+    let mut s = default_settings();
+    s.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+    let eff = effective(&s);
+    assert_eq!(eff.engine_mode, EngineMode::WholeNotch);
+    assert!(!eff.instant);
+    assert_eq!(eff.quantum, 120);
+
+    let (rows, total, pending) = run_eff(&eff, &[(0.0, 120.0), (1.0, -120.0)], dt, 200);
+    assert!(!pending, "same-tick opposite pending: rows={rows:?}");
+    assert_eq!(total, -120, "not-yet-emitted +120 is cancelled");
+    assert_eq!(rows.iter().map(|r| r.1).collect::<Vec<_>>(), vec![-120]);
+
+    // Same direction still coalesces to 240.
+    let (rows, total, pending) = run_eff(&eff, &[(0.0, 120.0), (1.0, 120.0)], dt, 200);
+    assert!(!pending);
+    assert_eq!(total, 240);
+    assert_eq!(rows.iter().map(|r| r.1).collect::<Vec<_>>(), vec![240]);
+
+    // Next-tick reversal (the +120 already emitted) still nets zero.
+    let (rows, total, pending) = run_eff(&eff, &[(0.0, 120.0), (10.0, -120.0)], dt, 200);
+    assert!(!pending);
+    assert_eq!(total, 0);
+    assert_eq!(
+        rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+        vec![120, -120]
+    );
+    assert_no_old_direction_after(&rows, 10.0, 1, "whole-notch next-tick reversal");
+}
+
+#[test]
+fn short_legacy_q12_same_frame_opposite_cancels() {
+    // P1-3: a Legacy q=12 segment whose distance is <= the quantum (here
+    // delta 10 -> 12 px) is `short_legacy` and complete at creation. Same-tick
+    // opposite events used to be summed with the old batch sign (+24); they
+    // must cancel to -12.
+    let dt = 1000.0 / 120.0;
+    let s = default_settings(); // Legacy q=12
+    let eff = effective(&s);
+    assert_eq!(eff.engine_mode, EngineMode::Legacy);
+    assert_eq!(eff.quantum, 12);
+
+    let (rows, total, pending) = run_eff(&eff, &[(0.0, 10.0), (1.0, -10.0)], dt, 100);
+    assert!(!pending, "short-legacy opposite pending: rows={rows:?}");
+    assert_eq!(total, -12, "not-yet-emitted +12 cancels, emits -12");
+    assert_eq!(rows.iter().map(|r| r.1).collect::<Vec<_>>(), vec![-12]);
+
+    // Same direction still sums: +12 + +12 = +24 (two quanta).
+    let (rows, total, pending) = run_eff(&eff, &[(0.0, 10.0), (1.0, 10.0)], dt, 100);
+    assert!(!pending);
+    assert_eq!(total, 24);
+    assert_eq!(rows.iter().map(|r| r.1).collect::<Vec<_>>(), vec![24]);
+}
+
+#[test]
+#[allow(clippy::assertions_on_constants)] // pins the oracle-derived tail bounds
+fn cap_drain_time_is_bounded_by_cap_times_tail_seconds() {
+    // P2-6: with `max_speed_px_s` enabled the queued target is bounded by
+    // `cap * MAX_CAP_TAIL_*_S` (on top of the unit bound), so a capped backlog
+    // drains within the documented tail instead of minutes.
+    //
+    // Oracle-pinned floors for the constants (see their docs):
+    //   * physics: hr_physics_cap1000_roll7x20_boost4 needs 12 184 units at
+    //     cap 1000 px/s = 12.18 s before its last event;
+    //   * ring: hr_legacy_cap1000_roll7x20_boost4 needs 30 029 units at cap
+    //     1000 px/s = 30.03 s.
+    // `speed_cap_floor_600_matches_oracle` (Physics rolling 12x-120@50 ms, cap
+    // 600) needs 5 183 units = 8.64 s.
+    assert!(
+        MAX_CAP_TAIL_PHYSICS_S > 12.18,
+        "physics cap tail must clear the 12.18 s oracle-pinned floor"
+    );
+    assert!(
+        MAX_CAP_TAIL_RING_S > 30.03,
+        "ring cap tail must clear the 30.03 s oracle-pinned floor"
+    );
+    let dt = 1000.0 / 120.0;
+
+    // Physics (app default: 144/260/20/4, Fine, q=1) with cap 600: rolling
+    // 120-unit wheel every 20 ms for 3 s. Pending is capped at
+    // `600 * MAX_CAP_TAIL_PHYSICS_S`; the tail after the last input is bounded.
+    let mut phys = AppSettings::default();
+    phys.max_speed_px_s = Some(600.0);
+    let phys_eff = effective(&phys);
+    let last_phys = 149.0 * 20.0;
+    let phys_events: Vec<(f64, f64)> = (0..150).map(|i| (i as f64 * 20.0, 120.0)).collect();
+    let mut engine = ScrollEngine::new();
+    let mut ei = 0usize;
+    let mut now = 0.0;
+    let mut total = 0i64;
+    let mut emitted_before_last = 0i64;
+    let mut last_out = 0.0f64;
+    let mut drained = false;
+    for _ in 0..6000 {
+        now += dt;
+        let mut fired = false;
+        while ei < phys_events.len() && phys_events[ei].0 <= now + 1e-9 {
+            engine.on_wheel(
+                Axis::Vertical,
+                phys_events[ei].1,
+                phys_events[ei].0,
+                &phys_eff,
+                InputSource::Wheel,
+            );
+            fired = true;
+            ei += 1;
+        }
+        if fired && ei == phys_events.len() {
+            emitted_before_last = total;
+        }
+        for o in engine.step(dt, now) {
+            total += o.delta as i64;
+            last_out = now;
+        }
+        if ei == phys_events.len() && !engine.has_pending() {
+            drained = true;
+            break;
+        }
+    }
+    assert!(drained, "physics capped burst did not drain");
+    let phys_limit = 600.0 * MAX_CAP_TAIL_PHYSICS_S;
+    assert!(
+        (total - emitted_before_last) as f64 <= phys_limit + 240.0,
+        "physics capped drain queued {} px > cap*{MAX_CAP_TAIL_PHYSICS_S} = {phys_limit}",
+        total - emitted_before_last
+    );
+    let phys_tail_s = (last_out - last_phys) / 1000.0;
+    assert!(
+        phys_tail_s <= MAX_CAP_TAIL_PHYSICS_S + 0.5,
+        "physics capped tail {phys_tail_s:.2}s > bound"
+    );
+    assert!(
+        std::iter::once(total - emitted_before_last).all(|q| (q as f64) <= 14_400.0 + 240.0),
+        "physics pending bound"
+    );
+
+    // Ring (Pulse Fine, T=220, am=1, cap 600): rolling 120-unit wheel every
+    // 10 ms for 5 s. The unit bound was 115 200 (192 s at 600 px/s); now the
+    // time bound caps pending at `600 * MAX_CAP_TAIL_RING_S` (32 s) and the
+    // burst must drain within that tail.
+    let mut ring = AppSettings::default();
+    ring.animation_time_ms = 220.0;
+    ring.acceleration_max = 1.0;
+    ring.max_speed_px_s = Some(600.0);
+    ring.motion_options = MotionOptions {
+        precision: Precision::Unit,
+        physics: false,
+        adaptive: false,
+        ..MotionOptions::default()
+    };
+    ring.easing_mode = EasingMode::Pulse;
+    let ring_eff = effective(&ring);
+    assert_eq!(ring_eff.engine_mode, EngineMode::Pulse);
+    let last_ring = 499.0 * 10.0;
+    let ring_events: Vec<(f64, f64)> = (0..500).map(|i| (i as f64 * 10.0, 120.0)).collect();
+    let mut engine = ScrollEngine::new();
+    let mut ei = 0usize;
+    let mut now = 0.0;
+    let mut total = 0i64;
+    let mut emitted_before_last = 0i64;
+    let mut last_out = 0.0f64;
+    let mut drained = false;
+    for _ in 0..12000 {
+        now += dt;
+        let mut fired = false;
+        while ei < ring_events.len() && ring_events[ei].0 <= now + 1e-9 {
+            engine.on_wheel(
+                Axis::Vertical,
+                ring_events[ei].1,
+                ring_events[ei].0,
+                &ring_eff,
+                InputSource::Wheel,
+            );
+            fired = true;
+            ei += 1;
+        }
+        if fired && ei == ring_events.len() {
+            emitted_before_last = total;
+        }
+        for o in engine.step(dt, now) {
+            total += o.delta as i64;
+            last_out = now;
+        }
+        if ei == ring_events.len() && !engine.has_pending() {
+            drained = true;
+            break;
+        }
+    }
+    assert!(drained, "ring capped burst did not drain");
+    let ring_limit = 600.0 * MAX_CAP_TAIL_RING_S;
+    assert!(
+        (total - emitted_before_last) as f64 <= ring_limit + 240.0,
+        "ring capped drain queued {} px > cap*{MAX_CAP_TAIL_RING_S} = {ring_limit}",
+        total - emitted_before_last
+    );
+    assert!(
+        total <= 25_000,
+        "ring capped total {total} should be far below the old 115200-unit bound"
+    );
+    let ring_tail_s = (last_out - last_ring) / 1000.0;
+    assert!(
+        ring_tail_s <= MAX_CAP_TAIL_RING_S + 0.5,
+        "ring capped tail {ring_tail_s:.2}s > bound"
+    );
+}
+
+// -----------------------------------------------------------------------
+// Audit 2026-12-31 F6/F7/F8: reusable step buffer, unified animation-time
+// contract and non-finite-duration guard.
+// -----------------------------------------------------------------------
+
+#[test]
+fn step_into_reuses_buffer_and_matches_step() {
+    // F6: `step()` allocates a fresh Vec per emitting frame; `step_into()`
+    // writes into a caller-reused buffer. Both must produce identical output,
+    // `step_into` must clear stale contents first, and the buffer must keep
+    // its capacity across frames/events.
+    let dt = 1000.0 / 120.0;
+    let eff = effective(&AppSettings::default()); // Physics Fine
+    let events: Vec<(f64, f64)> = (0..8).map(|i| (i as f64 * 30.0, 120.0)).collect();
+    let mut via_step = ScrollEngine::new();
+    let mut via_into = ScrollEngine::new();
+    let mut buf: Vec<EngineOutput> = Vec::with_capacity(4);
+    let mut ei = 0usize;
+    let mut now = 0.0;
+    let mut rows_step = Vec::new();
+    let mut rows_into = Vec::new();
+    for _ in 0..400 {
+        now += dt;
+        while ei < events.len() && events[ei].0 <= now + 1e-9 {
+            let (at, delta) = events[ei];
+            via_step.on_wheel(Axis::Vertical, delta, at, &eff, InputSource::Wheel);
+            via_into.on_wheel(Axis::Vertical, delta, at, &eff, InputSource::Wheel);
+            ei += 1;
+        }
+        let out = via_step.step(dt, now);
+        // Leftover sentinel from the previous frame: step_into must clear it
+        // rather than append to it.
+        buf.push(EngineOutput {
+            axis: Axis::Horizontal,
+            delta: 999,
+        });
+        via_into.step_into(dt, now, &mut buf);
+        assert_eq!(out, buf, "step vs step_into at {now}");
+        rows_step.extend(out.iter().copied());
+        rows_into.extend(buf.iter().copied());
+        if ei == events.len() && !via_step.has_pending() && !via_into.has_pending() {
+            break;
+        }
+    }
+    assert_eq!(rows_step, rows_into);
+    assert!(!rows_step.is_empty(), "scenario must emit");
+    assert_eq!(
+        buf.capacity(),
+        4,
+        "reused buffer must not grow past the 2-axis capacity"
+    );
+
+    // Both axes in one step: vertical then horizontal order, stale contents
+    // cleared, and equal to `step()`.
+    let mut eng = ScrollEngine::new();
+    eng.on_wheel(Axis::Vertical, 120.0, 0.0, &eff, InputSource::Wheel);
+    eng.on_wheel(Axis::Horizontal, -120.0, 0.0, &eff, InputSource::Wheel);
+    let mut buf = vec![EngineOutput {
+        axis: Axis::Vertical,
+        delta: 7,
+    }];
+    eng.step_into(dt, dt, &mut buf);
+    assert_eq!(buf.len(), 2, "both axes emit: {buf:?}");
+    assert_eq!(buf[0].axis, Axis::Vertical);
+    assert_eq!(buf[1].axis, Axis::Horizontal);
+    assert!(buf[0].delta > 0 && buf[1].delta < 0);
+    let mut eng2 = ScrollEngine::new();
+    eng2.on_wheel(Axis::Vertical, 120.0, 0.0, &eff, InputSource::Wheel);
+    eng2.on_wheel(Axis::Horizontal, -120.0, 0.0, &eff, InputSource::Wheel);
+    assert_eq!(eng2.step(dt, dt), buf);
+}
+
+#[test]
+fn animation_time_contract_matches_sanitize_and_engine() {
+    // F7: `sanitize` (global/profile/device), the engine boundary and the UI
+    // sliders share one `animation_time_ms` contract: 10..=2000 ms, with a
+    // finite 220 ms fallback for NaN/±inf. The engine clamp to 10..=2000 is
+    // oracle-pinned (`legacy_time_T1_clamped_to_10` -> 10,
+    // `legacy_time_T3000_clamped_to_2000` -> 2000), so the persisted range is
+    // widened to match rather than narrowing the engine.
+    assert_eq!(MIN_ANIMATION_TIME_MS, 10.0);
+    assert_eq!(MAX_ANIMATION_TIME_MS, 2000.0);
+    let values = [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -5.0,
+        0.0,
+        1.0,
+        9.9,
+        10.0,
+        49.9,
+        50.0,
+        220.0,
+        260.0,
+        1356.0,
+        1500.0,
+        1500.1,
+        2000.0,
+        2000.1,
+        3000.0,
+        1e9,
+    ];
+    for v in values {
+        let expected = sanitize_animation_time_ms(v);
+        assert!(expected.is_finite(), "v={v} -> {expected}");
+        assert!(
+            (MIN_ANIMATION_TIME_MS..=MAX_ANIMATION_TIME_MS).contains(&expected),
+            "v={v} -> {expected} outside contract"
+        );
+        // Global field.
+        let mut s = AppSettings::default();
+        s.animation_time_ms = v;
+        s.sanitize();
+        assert_eq!(s.animation_time_ms, expected, "global sanitize v={v}");
+        // Profile field and device override use the same helper.
+        let mut ps = AppSettings::default();
+        let mut profile = ScrollProfile::default();
+        profile.id = "p".into();
+        profile.name = "P".into();
+        profile.animation_time_ms = v;
+        ps.profiles.push(profile);
+        let mut device = DeviceProfile::default();
+        device.device_key = "vid_0001".into();
+        device.animation_time_ms = Some(v);
+        ps.device_profiles.push(device);
+        ps.sanitize();
+        assert_eq!(
+            ps.profiles[0].animation_time_ms, expected,
+            "profile sanitize v={v}"
+        );
+        assert_eq!(
+            ps.device_profiles[0].animation_time_ms,
+            Some(expected),
+            "device sanitize v={v}"
+        );
+    }
+    // Non-finite falls back to 220 ms (same value as the old sanitize
+    // fallback), finite in-range values pass through bit-exactly.
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(sanitize_animation_time_ms(bad), 220.0);
+    }
+    for v in [
+        10.0, 50.0, 100.0, 220.0, 260.0, 550.0, 1356.0, 1500.0, 2000.0,
+    ] {
+        assert_eq!(sanitize_animation_time_ms(v), v, "in-range v={v}");
+    }
+    // 1500 ms and 2000 ms are both now persistable (previously 1500.1..2000
+    // was clamped to 1500 by sanitize while the engine ran 2000).
+    for v in [1500.1, 1600.0, 2000.0] {
+        let mut s = AppSettings::default();
+        s.animation_time_ms = v;
+        s.sanitize();
+        assert_eq!(s.animation_time_ms, v, "v={v} must survive sanitize");
+    }
+}
+
+#[test]
+fn non_finite_animation_time_does_not_stick_pending_and_matches_fallback() {
+    // F8: a hand-built `EffectiveConfig` with NaN/±inf `animation_time_ms`
+    // used to poison the Physics integrator (`pos=NaN`, Exp phase ~5 days,
+    // steps emit nothing, `has_pending()` stuck forever). The engine boundary
+    // falls back to the same finite 220 ms default as `sanitize`, so the trace
+    // must be identical to T=220 and every mode must drain.
+    let dt = 1000.0 / 120.0;
+
+    let mut pulse_s = default_settings();
+    pulse_s.easing_mode = EasingMode::Pulse;
+    pulse_s.motion_options.precision = Precision::Unit;
+    let mut whole_s = default_settings();
+    whole_s.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+    let mut adaptive_s = default_settings();
+    adaptive_s.easing_mode = EasingMode::Pulse;
+    adaptive_s.motion_options.precision = Precision::Unit;
+    adaptive_s.motion_options.adaptive = true;
+    let configs: Vec<(&str, EffectiveConfig, i32)> = vec![
+        ("physics", effective(&AppSettings::default()), 144),
+        ("legacy-q12", effective(&default_settings()), 144),
+        ("pulse-fine", effective(&pulse_s), 144),
+        ("whole-notch", effective(&whole_s), 120),
+        ("adaptive", effective(&adaptive_s), 144),
+    ];
+    for (name, base, expected_total) in configs {
+        let mut control = base.clone();
+        control.animation_time_ms = 220.0;
+        let (rows_220, total_220, pending_220) = run_eff(&control, &[(0.0, 120.0)], dt, 4000);
+        assert!(!pending_220, "{name} T=220 control pending");
+        assert_eq!(total_220, expected_total, "{name} T=220 total");
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut eff = base.clone();
+            eff.animation_time_ms = bad;
+            let (rows, total, pending) = run_eff(&eff, &[(0.0, 120.0)], dt, 4000);
+            assert!(
+                !pending,
+                "{name} T={bad}: has_pending must clear; rows={rows:?}"
+            );
+            assert_eq!(total, expected_total, "{name} T={bad} total");
+            assert_eq!(
+                rows, rows_220,
+                "{name} T={bad}: non-finite fallback must be bit-identical to T=220"
+            );
+        }
+    }
+
+    // Finite out-of-range values clamp to the oracle-pinned range ends and
+    // still drain: T=1 behaves as T=10, T=3000 behaves as T=2000.
+    let physics = effective(&AppSettings::default());
+    let run_t = |t: f64| {
+        let mut eff = physics.clone();
+        eff.animation_time_ms = t;
+        run_eff(&eff, &[(0.0, 120.0)], dt, 4000)
+    };
+    let (rows_10, total_10, pending_10) = run_t(10.0);
+    let (rows_1, total_1, pending_1) = run_t(1.0);
+    assert!(!pending_10 && !pending_1, "T=10/T=1 must drain");
+    assert_eq!(
+        (rows_1, total_1),
+        (rows_10, total_10),
+        "T=1 must clamp to T=10"
+    );
+    let (rows_2000, total_2000, pending_2000) = run_t(2000.0);
+    let (rows_3000, total_3000, pending_3000) = run_t(3000.0);
+    assert!(!pending_2000 && !pending_3000, "T=2000/T=3000 must drain");
+    assert_eq!(rows_3000, rows_2000, "T=3000 must clamp to T=2000");
+    assert_eq!(total_3000, total_2000);
+    // Larger than the old sanitize clamp (1500) must not leak into the
+    // engine: in a ring mode the duration is used directly, so T=2000 differs
+    // from T=1500 and still drains (Physics saturates at T>=1000 via
+    // `t_eff <= 1.0`, which is unchanged oracle behaviour).
+    let ring = effective(&default_settings());
+    let run_ring_t = |t: f64| {
+        let mut eff = ring.clone();
+        eff.animation_time_ms = t;
+        run_eff(&eff, &[(0.0, 120.0)], dt, 4000)
+    };
+    let (ring_1500, ring_total_1500, ring_pending_1500) = run_ring_t(1500.0);
+    let (ring_2000, ring_total_2000, ring_pending_2000) = run_ring_t(2000.0);
+    assert!(!ring_pending_1500 && !ring_pending_2000);
+    assert_eq!(ring_total_1500, 144);
+    assert_eq!(ring_total_2000, 144);
+    assert_ne!(
+        ring_2000, ring_1500,
+        "T=2000 must not be clamped to the old sanitize 1500"
+    );
+    let (ring_10, _, _) = run_ring_t(10.0);
+    let (ring_1, _, ring_pending_1) = run_ring_t(1.0);
+    assert!(!ring_pending_1);
+    assert_eq!(ring_1, ring_10, "ring T=1 must clamp to T=10");
+    let (ring_3000, _, ring_pending_3000) = run_ring_t(3000.0);
+    assert!(!ring_pending_3000);
+    assert_eq!(ring_3000, ring_2000, "ring T=3000 must clamp to T=2000");
 }

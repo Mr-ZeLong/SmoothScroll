@@ -34,7 +34,7 @@
 
 use crate::easing::ease;
 use crate::mode::{Axis, EffectiveConfig, EngineMode, InputSource};
-use crate::settings::EasingMode;
+use crate::settings::{sanitize_animation_time_ms, EasingMode};
 
 /// Maximum absolute units emitted in one step (same clamp as the WASM engine).
 pub const MAX_STEP_OUTPUT: i32 = 480;
@@ -44,6 +44,25 @@ const GRACE_TAIL_UNITS: f64 = 300.0;
 pub const WHEEL_DETENT: f64 = 120.0;
 /// Coast-brake reversal threshold measured in the real engine.
 pub const COAST_BRAKE_GAP_MS: f64 = 160.0;
+/// Largest queued-target *time* allowed by the pending-target bound for a
+/// Physics/Adaptive batch when `max_speed_px_s` is active: the queued target
+/// is capped at `cap * MAX_CAP_TAIL_PHYSICS_S`, so the post-input tail is at
+/// most ~13 s at the 600 px/s speed floor (and at most
+/// `14400 / cap <= 13 s` for any cap >= 1108).
+///
+/// Oracle-pinned floor: `hr_physics_cap1000_roll7x20_boost4` queues 12 184
+/// units at cap 1000 px/s (12.18 s) before the last event, so this constant
+/// must stay above 12.18 s; `physics_rolling_12x50_cap4000` needs 2.77 s.
+const MAX_CAP_TAIL_PHYSICS_S: f64 = 13.0;
+/// Same time bound for ring (legacy/Pulse/whole-notch) batches. The recorded
+/// engine behaviour keeps much longer capped tails here:
+/// `hr_legacy_cap1000_roll7x20_boost4` queues 30 029 units at cap 1000 px/s
+/// (30.03 s), and the floor-600 trace in `speed_cap_floor_600_matches_oracle`
+/// needs 8.64 s at cap 600 px/s. This constant therefore must stay above
+/// 30.03 s; it still bounds the 115 200-unit legacy limit (which drained in
+/// up to 192 s at 600 px/s) to 32 s at any cap >= 3600, and to 32 s
+/// (`cap * 32`) at lower caps.
+const MAX_CAP_TAIL_RING_S: f64 = 32.0;
 /// Largest `|delta|` accepted by [`ScrollEngine::on_wheel`]. Platform wheel
 /// events carry a signed `i32` delta (mouse-wheel messages a signed 16-bit
 /// delta); larger finite API values are clamped to ±`i32::MAX` so queued travel
@@ -409,7 +428,11 @@ impl PhysState {
         animation_time_ms: f64,
         first_event: bool,
     ) {
-        let t_ms = animation_time_ms.clamp(10.0, 2000.0);
+        // Shared sanitize/engine clamp (10..=2000, finite fallback for
+        // NaN/inf): the oracle pins T=1 -> 10 and T=3000 -> 2000, and a
+        // hand-built EffectiveConfig with a non-finite duration must not
+        // poison the integrator (audit F7/F8).
+        let t_ms = sanitize_animation_time_ms(animation_time_ms);
         let t_eff = (t_ms / 1000.0).clamp(0.01, 1.0);
         let h = (t_eff / 10.0).clamp(0.008, 0.02);
         let r = (-self.pos).max(0.0);
@@ -775,10 +798,29 @@ impl ScrollEngine {
     /// `dt_ms` is the elapsed time since the previous step and is used for the
     /// `max_speed_px_s` cap. Callers must use the same monotonic clock as the
     /// event timestamps.
+    ///
+    /// This convenience wrapper allocates a fresh `Vec` on every emitting
+    /// frame. Hot paths that step continuously (the engine worker, tests that
+    /// measure timing) should reuse a buffer with [`Self::step_into`] instead;
+    /// the engine itself performs no allocation per step.
     pub fn step(&mut self, dt_ms: f64, now_ms: f64) -> Vec<EngineOutput> {
+        let mut out = Vec::new();
+        self.step_into(dt_ms, now_ms, &mut out);
+        out
+    }
+
+    /// Advance every axis to `now_ms`, writing this step's non-zero wheel
+    /// deltas into `out`.
+    ///
+    /// `out` is cleared first, so a buffer reused across frames can be passed
+    /// directly without a separate `clear()`; at most one [`EngineOutput`] per
+    /// axis is pushed, in vertical-then-horizontal order, and its capacity is
+    /// kept for the next call. Behaviour is otherwise identical to
+    /// [`Self::step`].
+    pub fn step_into(&mut self, dt_ms: f64, now_ms: f64, out: &mut Vec<EngineOutput>) {
+        out.clear();
         let now = now_ms;
         let dt = dt_ms.max(0.0);
-        let mut out = Vec::new();
         for (i, state) in self.axes.iter_mut().enumerate() {
             let axis = if i == 0 {
                 Axis::Vertical
@@ -791,7 +833,6 @@ impl ScrollEngine {
                 }
             }
         }
-        out
     }
 }
 
@@ -864,6 +905,13 @@ impl AxisState {
         let dirf = dir as f64;
         let at = p.at_ms;
         let eff = p.effective;
+        // Boundary guard for `animation_time_ms` (audit F7/F8): the same
+        // helper as `sanitize` clamps to 10..=2000 and falls back to a finite
+        // default for NaN/inf, so a hand-built `EffectiveConfig` cannot poison
+        // the Physics integrator (NaN `pos`/`h` -> Exp phase for days) or make
+        // a ring segment never finish. Finite in-range values are unchanged
+        // (oracle T=1->10 and T=3000->2000 stay exact).
+        let anim_ms = sanitize_animation_time_ms(eff.animation_time_ms);
         self.hr_precision_legacy = eff.output.precision_legacy;
         // Pending target magnitude before this event (used by the high-res
         // overflow guard below; the oracle resets the axis when queued target
@@ -884,16 +932,34 @@ impl AxisState {
             .map(|p| if p.sign >= 0.0 { 1 } else { -1 })
             .unwrap_or(0);
         let seg_active = self.segments.iter().any(|s| s.progress() < 1.0);
-        let has_active = seg_active || phys_pending;
+        // A ring/instant batch can be "finished" (every segment at p == 1, or
+        // instant) while it still owes travel: a speed-cap drain, a short-T
+        // tail beyond the ±480 step clamp, a whole-notch/short-legacy segment
+        // that is complete at creation, or an instant batch spanning steps.
+        // That pending travel is still the old batch direction, so it must
+        // count as active; otherwise an opposite-direction event (or the
+        // coast brake) is ignored and the event is appended to the old batch
+        // and emitted in the old direction.
+        let ring_pending = !self.segments.is_empty() && self.final_target != self.emitted;
+        let has_active = seg_active || phys_pending || ring_pending;
         let active_dir = if phys_pending {
             phys_dir
+        } else if let Some(seg) = self.segments.iter().rev().find(|s| s.progress() < 1.0) {
+            if seg.sign >= 0.0 {
+                1
+            } else {
+                -1
+            }
+        } else if ring_pending {
+            // No in-flight segment left: the un-emitted travel's sign is the
+            // batch direction.
+            if self.final_target >= self.emitted {
+                1
+            } else {
+                -1
+            }
         } else {
-            self.segments
-                .iter()
-                .rev()
-                .find(|s| s.progress() < 1.0)
-                .map(|s| if s.sign >= 0.0 { 1 } else { -1 })
-                .unwrap_or(0)
+            0
         };
         let gap_prev = self
             .accel
@@ -918,13 +984,18 @@ impl AxisState {
             }
         }
 
-        // If a new batch starts while an old complete one is draining under a
-        // speed cap with a different quantum, settle the old batch first.
-        if !self.segments.is_empty() && self.quantum != q && !has_active {
-            self.base = self.emitted;
-            self.final_target = self.emitted;
-            self.segments.clear();
-        }
+        // No quantum "settle" reset here: a ring batch that still owes travel
+        // (`ring_pending`) or has an in-flight segment is kept open and its
+        // pending travel is preserved even when the follow-up event resolves
+        // to a different output quantum (e.g. instant batches force q=1 for
+        // their segments while the routed event carries q=12/120, or a
+        // profile switch changes q while a cap drain is running). The open
+        // batch keeps its own `self.quantum` for flush/cap accounting and the
+        // new segment is quantized with the event's local quantum. Dropping
+        // the batch here used to discard all pending travel (audit F2).
+        // A completed batch with nothing left to emit (segments non-empty,
+        // no in-flight segment, `emitted == final_target`) was already reset
+        // by the `else if` branch above.
 
         // --- acceleration estimate -----------------------------------------
         let physics_like = eff.output.physics_like;
@@ -1078,7 +1149,7 @@ impl AxisState {
                     acc.flick_extra = 0.0;
                 }
                 acc.flick_last_at = at;
-                let gate = ((eff.animation_time_ms - 116.0) / 15.0).clamp(0.0, 1.0);
+                let gate = ((anim_ms - 116.0) / 15.0).clamp(0.0, 1.0);
                 let prev_gap = acc.flick_last_gap;
                 acc.flick_last_gap = gap_prev;
                 let burst_extra = (0.25 * acc.flick_burst_d).min(360.0) * gate;
@@ -1144,11 +1215,30 @@ impl AxisState {
         // resets the whole axis state and drops the event. Measured at
         // physics roll12x50 boost4: event 7 at 300 ms resets; boost 3.5
         // (projected 14368) does not.
-        let pending_limit = if matches!(eff.engine_mode, EngineMode::Physics | EngineMode::Adaptive)
-        {
+        let physics_pending_limit =
+            matches!(eff.engine_mode, EngineMode::Physics | EngineMode::Adaptive);
+        let base_pending_limit: f64 = if physics_pending_limit {
             14400.0
         } else {
             115200.0
+        };
+        // With `max_speed_px_s` active the queued target drains at `cap` px/s,
+        // so `pending` units are `pending / cap` seconds of output after the
+        // user stops. Bound that time as well as the unit count
+        // (`pending_limit <= cap * MAX_CAP_TAIL_*_S`); the constants are
+        // oracle-pinned (see their docs), and the recorded physics/ring cap
+        // vectors remain below the resulting limit. Without a cap the
+        // original 14400 / 115200 unit bounds are unchanged.
+        let pending_limit = match effective_speed_cap(eff.max_speed_px_s) {
+            Some(cap) => {
+                let tail_s = if physics_pending_limit {
+                    MAX_CAP_TAIL_PHYSICS_S
+                } else {
+                    MAX_CAP_TAIL_RING_S
+                };
+                base_pending_limit.min(cap * tail_s)
+            }
+            None => base_pending_limit,
         };
         // Treat a non-finite distance as over the limit as well: NaN fails
         // every ordered comparison, so `pending + NaN > limit` would be false
@@ -1205,7 +1295,7 @@ impl AxisState {
             } else {
                 0.0
             };
-            let anim = eff.animation_time_ms;
+            let anim = anim_ms;
             if let Some(ph) = self.phys.as_mut() {
                 // Use the velocity at the last completed step as `v_old`, not
                 // the in-progress profile velocity. Events arriving before the
@@ -1373,7 +1463,7 @@ impl AxisState {
         // model: non-instant Physics/Adaptive always live in `self.phys`, and
         // instant batches only need the segment path to emit the full target
         // immediately.
-        let duration_ms = eff.animation_time_ms.clamp(10.0, 2000.0);
+        let duration_ms = anim_ms;
 
         let instant = eff.instant;
         let quantum = if instant { 1 } else { q };

@@ -35,7 +35,11 @@ impl SmoothApp {
                 self.t_ref("settings.anim_time.title"),
                 self.t_ref("settings.anim_time.desc"),
                 &mut anim,
-                10.0..=2000.0,
+                // Shared core contract (`sanitize_animation_time_ms` +
+                // engine/oracle clamp), not a UI-local literal: core unifies
+                // this range on 10..=2000 ms.
+                smoothscroll_core::settings::MIN_ANIMATION_TIME_MS
+                    ..=smoothscroll_core::settings::MAX_ANIMATION_TIME_MS,
                 10.0,
                 " ms",
                 0,

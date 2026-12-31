@@ -13,6 +13,13 @@
 #   note=...                           (selection diagnostics: fallback sibling,
 #                                       ambiguous same-name candidates, ignored PID)
 #
+# Stale `<Tag>-full.png` / `<Tag>-window.png` files in -OutDir are removed
+# before capturing, so a copy step can never pick up an image from an earlier
+# run. Without -FullOnly, the script exits non-zero when no matching window is
+# found (or its rect is unusable) instead of reporting success with only a
+# desktop screenshot; -FullOnly is the explicit desktop-only mode (tray-only /
+# --minimized runs pass it from run-on-windows.sh).
+#
 # `-ProcessId` may be the tray runtime (which has no window): the on-demand UI
 # child runs the same executable and is selected as a fallback by exact path.
 # `-ExePath` (passed by run-on-windows.sh) pins the expected executable, so the
@@ -125,6 +132,17 @@ public static class SsCaptureWin {
 [void][SsCaptureWin]::SetProcessDpiAwarenessContext([IntPtr]::new(-4))
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+# Remove outputs from an earlier run first: a failed/partial capture must not
+# leave a stale -window.png behind for a caller to copy as fresh evidence.
+foreach ($staleName in @("$Tag-full.png", "$Tag-window.png")) {
+    $stalePath = Join-Path $OutDir $staleName
+    if (Test-Path -LiteralPath $stalePath) {
+        Remove-Item -LiteralPath $stalePath -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $stalePath) {
+            throw "Could not remove stale capture output '$stalePath'"
+        }
+    }
+}
 # Capture every monitor (VirtualScreen == PrimaryScreen.Bounds on a single-monitor
 # setup, so existing single-display behavior is unchanged).
 $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
@@ -201,6 +219,7 @@ if ($ProcessId -gt 0) {
     if ($sorted.Count -gt 0) { $proc = $sorted[0] }
 }
 
+$windowSaved = $false
 if ($proc) {
     $r = New-Object SsCaptureWin+RECT
     [void][SsCaptureWin]::GetWindowRect($proc.MainWindowHandle, [ref]$r)
@@ -224,6 +243,7 @@ if ($proc) {
         $windowPath = Join-Path $OutDir "$Tag-window.png"
         $crop.Save($windowPath, [System.Drawing.Imaging.ImageFormat]::Png)
         $crop.Dispose()
+        $windowSaved = $true
         "window=$windowPath size=${cw}x${ch}"
     }
 } else {
@@ -232,3 +252,10 @@ if ($proc) {
 
 $g.Dispose()
 $bmp.Dispose()
+
+if (-not $FullOnly -and -not $windowSaved) {
+    if ($proc) {
+        throw "Window capture failed: process pid=$($proc.Id) has no usable on-screen window rect (use -FullOnly for a desktop-only capture)"
+    }
+    throw "No matching window found (pid=$ProcessId exe=[$expectedExe] name=$ProcessName); only the full desktop was captured. Pass -FullOnly to allow a desktop-only capture."
+}

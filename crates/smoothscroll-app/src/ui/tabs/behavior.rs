@@ -135,7 +135,14 @@ impl SmoothApp {
                 // Remember the button's screen rect so `logic` can cancel a
                 // recording when the pointer is pressed anywhere else.
                 self.hotkey_record_rect = Some(record_resp.rect);
-                if record_resp.clicked() {
+                if crate::ui::logic::record_click_toggles(
+                    record_resp.clicked(),
+                    self.hotkey_ended_this_frame,
+                ) {
+                    // Any click toggle also drops keyboard focus so a later
+                    // Space/Enter cannot re-trigger the button as a synthetic
+                    // click while/after recording.
+                    crate::ui::surrender_focused_widget(ui.ctx());
                     self.hotkey_recording = !recording;
                     self.hotkey_note = None;
                 }
@@ -146,7 +153,9 @@ impl SmoothApp {
                     // misleading "Clear" that previously did not clear.
                     if w::secondary_button(ui, &p, self.t_ref("common.cancel"), true) {
                         self.hotkey_recording = false;
+                        self.hotkey_ended_this_frame = true;
                         self.hotkey_note = None;
+                        crate::ui::surrender_focused_widget(ui.ctx());
                     }
                 } else if settings.enable_global_hotkey
                     && !settings.hotkey_accelerator.trim().is_empty()
@@ -275,9 +284,9 @@ impl SmoothApp {
                     if let Some(sel) =
                         w::select(ui, &p, "language_select", &aria, &cur, &opts, 190.0, true)
                     {
-                        self.patch(|s| s.language = sel.clone());
-                        self.i18n.set_locale(&sel);
-                        self.language = sel;
+                        // `patch` applies the new language to the live I18n
+                        // dictionary immediately (centralized locale sync).
+                        self.patch(|s| s.language = sel);
                     }
                 });
             });
@@ -398,7 +407,12 @@ impl SmoothApp {
                 self.onboarding = Some(super::super::dialogs::OnboardingState::new());
                 self.onboarding_dismissed = false;
             }
-            if w::danger_button(ui, &p, self.t_ref("settings.reset_to_default"), true) {
+            if w::danger_button(
+                ui,
+                &p,
+                self.t_ref("settings.reset_to_default"),
+                !self.unlock_in_flight,
+            ) {
                 self.confirm = Some(ConfirmState {
                     title: self.t("settings.reset_to_default"),
                     body: self.t("backup.reset_confirm_prompt"),

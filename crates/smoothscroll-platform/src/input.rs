@@ -75,9 +75,24 @@ impl LastDevice {
 struct CachedDevice {
     key: Option<Arc<str>>,
     touchpad: bool,
+    /// `monotonic_ms` when this classification was stored. Entries older than
+    /// [`HANDLE_CACHE_ENTRY_TTL_MS`] are re-classified so a re-plugged device
+    /// whose raw handle value was reused does not keep the old mapping until a
+    /// UI refresh/generation bump.
+    at_ms: u64,
 }
 
 const HANDLE_CACHE_LIMIT: usize = 128;
+/// Bounded lifetime of a handle -> device classification. Hotplug without a
+/// UI refresh/generation bump otherwise relies on the OS not reusing a raw
+/// device handle value; 5 s keeps a reused handle stale for at most this long
+/// while paying one classification per device per 5 s on the hook thread.
+const HANDLE_CACHE_ENTRY_TTL_MS: u64 = 5_000;
+
+/// True while a handle-cache entry is still fresh (saturating clock skew).
+fn cache_entry_fresh(at_ms: u64, now: u64) -> bool {
+    now.saturating_sub(at_ms) < HANDLE_CACHE_ENTRY_TTL_MS
+}
 
 /// Thread-local handle -> device cache plus the process-global device
 /// generation it was built from. [`sync_handle_cache`] clears the map whenever
@@ -201,6 +216,25 @@ struct TouchpadIdentity {
 /// Cached identities of all touchpad HID collections (built lazily on the first
 /// physical input / `list_input_devices` call).
 static TOUCHPAD_IDENTITIES: Mutex<Option<Vec<TouchpadIdentity>>> = Mutex::new(None);
+
+/// Backoff after a failed touchpad-identity enumeration on the input hot path.
+/// A broken/blocked enumeration must not run on every `WM_INPUT` cache miss on
+/// the hook thread; `register_input` prewarm still forces one attempt per hook
+/// start, and `list_input_devices`/new touchpad reports reset the backoff.
+const TOUCHPAD_ENUM_RETRY_BACKOFF_MS: u64 = 2_000;
+/// `monotonic_ms` before which the lazy hook-path enumeration is suppressed
+/// after a failure (0 = no failure/backoff).
+static TOUCHPAD_ENUM_RETRY_AFTER_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Next retry deadline after an enumeration failure at `now`.
+fn next_enum_retry_at(now: u64) -> u64 {
+    now.saturating_add(TOUCHPAD_ENUM_RETRY_BACKOFF_MS)
+}
+
+/// True while a recent enumeration failure suppresses another lazy attempt.
+fn enum_backoff_active(now: u64, retry_after_ms: u64) -> bool {
+    now < retry_after_ms
+}
 
 struct RawDevice {
     dw_type: RID_DEVICE_INFO_TYPE,
@@ -392,22 +426,40 @@ fn enumerate_touchpad_identities() -> Option<Vec<TouchpadIdentity>> {
     Some(out)
 }
 
-fn touchpad_identities() -> Vec<TouchpadIdentity> {
+/// Snapshot of known touchpad identities for the input hot path.
+///
+/// If the cache is unset and a previous lazy enumeration failed within
+/// [`TOUCHPAD_ENUM_RETRY_BACKOFF_MS`], returns the existing snapshot (usually
+/// empty) **without** enumerating devices again, so a failing enumeration
+/// cannot run on every hook cache miss; once the backoff expires one event
+/// retries. `force_attempt` is used by the one-shot `register_input` prewarm.
+fn touchpad_identities_inner(force_attempt: bool) -> Vec<TouchpadIdentity> {
     {
         let guard = lock(&TOUCHPAD_IDENTITIES);
         if let Some(list) = guard.as_ref() {
             return list.clone();
         }
     }
+    let now = crate::monotonic_ms();
+    if !force_attempt
+        && enum_backoff_active(now, TOUCHPAD_ENUM_RETRY_AFTER_MS.load(Ordering::Relaxed))
+    {
+        return lock(&TOUCHPAD_IDENTITIES)
+            .as_ref()
+            .cloned()
+            .unwrap_or_default();
+    }
     // A transient enumeration failure (device hotplug race, API error) must
     // not replace a known-good snapshot with an empty one or bump the device
-    // generation: keep the existing cache (or retry on the next call).
+    // generation: keep the existing cache and back off before retrying.
     let Some(list) = enumerate_touchpad_identities() else {
+        TOUCHPAD_ENUM_RETRY_AFTER_MS.store(next_enum_retry_at(now), Ordering::Relaxed);
         return lock(&TOUCHPAD_IDENTITIES)
             .as_ref()
             .cloned()
             .unwrap_or_default();
     };
+    TOUCHPAD_ENUM_RETRY_AFTER_MS.store(0, Ordering::Relaxed);
     let mut guard = lock(&TOUCHPAD_IDENTITIES);
     if let Some(existing) = guard.as_ref() {
         // Another thread rebuilt the snapshot while we enumerated (e.g.
@@ -419,6 +471,32 @@ fn touchpad_identities() -> Vec<TouchpadIdentity> {
     drop(guard);
     bump_device_generation();
     list
+}
+
+fn touchpad_identities() -> Vec<TouchpadIdentity> {
+    touchpad_identities_inner(false)
+}
+
+/// One-shot prewarm at hook registration: may ignore a recent-failure backoff
+/// (a hook start is rare and gets one fresh attempt).
+fn prewarm_touchpad_identities() -> Vec<TouchpadIdentity> {
+    touchpad_identities_inner(true)
+}
+
+/// Choose the touchpad identity snapshot to publish from a fresh device list.
+///
+/// A successful-but-transiently-empty snapshot (e.g. the digitizer collection
+/// is briefly missing during a hotplug/reset while its companion mouse
+/// collection is already listed) must not erase known identities; keep the
+/// previous non-empty list until a non-empty snapshot replaces it.
+fn merge_touchpad_identities(
+    existing: Option<&Vec<TouchpadIdentity>>,
+    fresh: Vec<TouchpadIdentity>,
+) -> Vec<TouchpadIdentity> {
+    match existing {
+        Some(old) if fresh.is_empty() && !old.is_empty() => old.clone(),
+        _ => fresh,
+    }
 }
 
 fn add_touchpad_identity(identity: &TouchpadIdentity) {
@@ -433,6 +511,9 @@ fn add_touchpad_identity(identity: &TouchpadIdentity) {
         }
         !known
     };
+    // A touchpad report is a fresh, successful classification path: clear any
+    // enumeration-failure backoff so later companion-mouse misses can match.
+    TOUCHPAD_ENUM_RETRY_AFTER_MS.store(0, Ordering::Relaxed);
     if added {
         // Bumping the global generation invalidates the hook thread's handle
         // cache on its next access (including from `cached_hid_touchpad`), so
@@ -492,15 +573,37 @@ fn set_last(key: Option<Arc<str>>, touchpad: bool) {
     }
 }
 
+/// A mouse classification is only published when the device query produced a
+/// usable key; a failed/empty classification must be retried on the next event
+/// instead of pinning `(None, false)` for the handle until a generation bump.
+fn mouse_classification_cacheable(key: Option<&str>) -> bool {
+    key.is_some()
+}
+
+/// HID touchpad classifications need `RIDI_DEVICEINFO`: a failed info query
+/// must not pin "not a touchpad" for the handle (which would misclassify a
+/// precision touchpad's high-rate reports until a generation bump).
+fn hid_classification_cacheable(info: Option<&RID_DEVICE_INFO>) -> bool {
+    info.is_some()
+}
+
+/// Look up a fresh handle-cache entry; absent, stale (TTL) or invalidated
+/// (generation) entries return `None` so the caller re-classifies.
+fn lookup_cached_device(handle_key: isize, now: u64) -> Option<CachedDevice> {
+    with_handle_cache(device_generation(), |map| {
+        map.get(&handle_key)
+            .filter(|cached| cache_entry_fresh(cached.at_ms, now))
+            .cloned()
+    })
+    .flatten()
+}
+
 fn cached_mouse_device(hdevice: HANDLE) -> (Option<Arc<str>>, bool) {
     let handle_key = hdevice.0 as isize;
-    let cached = with_handle_cache(device_generation(), |map| {
-        map.get(&handle_key)
-            .map(|cached| (cached.key.clone(), cached.touchpad))
-    })
-    .flatten();
+    let now = crate::monotonic_ms();
+    let cached = lookup_cached_device(handle_key, now);
     if let Some(cached) = cached {
-        return cached;
+        return (cached.key, cached.touchpad);
     }
     // Capture the generation before classifying: if a device re-enumeration
     // races with the device query / touchpad match below, this result must not
@@ -515,18 +618,21 @@ fn cached_mouse_device(hdevice: HANDLE) -> (Option<Arc<str>>, bool) {
         Some(tp_key) => (Some(tp_key), true),
         None => (raw_key.map(Arc::from), false),
     };
-    let _ = with_handle_cache(classify_generation, |map| {
-        if map.len() >= HANDLE_CACHE_LIMIT {
-            map.clear();
-        }
-        map.insert(
-            handle_key,
-            CachedDevice {
-                key: key.clone(),
-                touchpad,
-            },
-        );
-    });
+    if mouse_classification_cacheable(key.as_deref()) {
+        let _ = with_handle_cache(classify_generation, |map| {
+            if map.len() >= HANDLE_CACHE_LIMIT {
+                map.clear();
+            }
+            map.insert(
+                handle_key,
+                CachedDevice {
+                    key: key.clone(),
+                    touchpad,
+                    at_ms: now,
+                },
+            );
+        });
+    }
     (key, touchpad)
 }
 
@@ -535,20 +641,9 @@ fn cached_mouse_device(hdevice: HANDLE) -> (Option<Arc<str>>, bool) {
 /// contact reports arrive at a high rate while fingers are down.
 fn cached_hid_touchpad(hdevice: HANDLE) -> Option<Arc<str>> {
     let handle_key = hdevice.0 as isize;
-    // `Some(Some(key))` = cached touchpad; `Some(None)` = cached non-touchpad;
-    // `None` = cache miss (or a concurrent re-enumeration invalidated it).
-    let cached = with_handle_cache(device_generation(), |map| {
-        map.get(&handle_key).map(|cached| {
-            if cached.touchpad {
-                cached.key.clone()
-            } else {
-                None
-            }
-        })
-    })
-    .flatten();
-    if let Some(entry) = cached {
-        return entry;
+    let now = crate::monotonic_ms();
+    if let Some(cached) = lookup_cached_device(handle_key, now) {
+        return if cached.touchpad { cached.key } else { None };
     }
     let classify_generation = device_generation();
     let path = query_device_name(hdevice);
@@ -564,18 +659,23 @@ fn cached_hid_touchpad(hdevice: HANDLE) -> Option<Arc<str>> {
     // If `add_touchpad_identity` discovered a new touchpad it bumped the
     // generation; `with_handle_cache` then clears the cache and skips the
     // insert (dropping stale mouse-handle mappings, as before).
-    let _ = with_handle_cache(classify_generation, |map| {
-        if map.len() >= HANDLE_CACHE_LIMIT {
-            map.clear();
-        }
-        map.insert(
-            handle_key,
-            CachedDevice {
-                key: key.clone(),
-                touchpad,
-            },
-        );
-    });
+    // A failed `RIDI_DEVICEINFO` query (`info == None`) is not published so the
+    // next report retries instead of pinning "not a touchpad".
+    if hid_classification_cacheable(info.as_ref()) {
+        let _ = with_handle_cache(classify_generation, |map| {
+            if map.len() >= HANDLE_CACHE_LIMIT {
+                map.clear();
+            }
+            map.insert(
+                handle_key,
+                CachedDevice {
+                    key: key.clone(),
+                    touchpad,
+                    at_ms: now,
+                },
+            );
+        });
+    }
     key
 }
 
@@ -737,7 +837,7 @@ pub(crate) fn register_input(hwnd: HWND) -> Result<(), String> {
     // from a touchpad's companion collection) then matches against the current
     // device list without an enumeration on the input path. Best-effort: an
     // empty/failed enumeration simply leaves the cache unset for lazy rebuild.
-    let _ = touchpad_identities();
+    let _ = prewarm_touchpad_identities();
     Ok(())
 }
 
@@ -861,7 +961,15 @@ pub fn list_input_devices() -> Vec<InputDevice> {
                 identities.push(identity.clone());
             }
         }
-        *lock(&TOUCHPAD_IDENTITIES) = Some(identities);
+        // Preserve known identities if this snapshot transiently reports none
+        // (e.g. the digitizer collection is briefly missing during a reset
+        // while its companion mouse collection is already listed).
+        let mut guard = lock(&TOUCHPAD_IDENTITIES);
+        let merged = merge_touchpad_identities(guard.as_ref(), identities);
+        *guard = Some(merged);
+        drop(guard);
+        // A successful snapshot clears any lazy-enumeration failure backoff.
+        TOUCHPAD_ENUM_RETRY_AFTER_MS.store(0, Ordering::Relaxed);
         // A fresh device snapshot invalidates any handle classifications built
         // from the previous one (hook-thread cache clears on next access).
         bump_device_generation();
@@ -1008,6 +1116,7 @@ mod tests {
             CachedDevice {
                 key: Some(mouse_key()),
                 touchpad: false,
+                at_ms: 0,
             },
         );
         // Same generation keeps entries and their tagging.
@@ -1034,6 +1143,7 @@ mod tests {
             CachedDevice {
                 key: None,
                 touchpad: false,
+                at_ms: 0,
             },
         );
         assert!(!sync_handle_cache(&mut cache, 6, 7));
@@ -1053,5 +1163,91 @@ mod tests {
         assert!(after > before);
         bump_device_generation();
         assert!(device_generation() > after);
+    }
+
+    /// P3 residuals: handle-cache TTL, and failed/empty classifications must
+    /// not be published.
+    #[test]
+    fn handle_cache_ttl_and_classification_cache_predicates() {
+        assert!(cache_entry_fresh(1_000, 1_000));
+        assert!(cache_entry_fresh(1_000, 5_999));
+        assert!(!cache_entry_fresh(1_000, 6_000));
+        // Clock skew before the stored timestamp saturates to fresh.
+        assert!(cache_entry_fresh(1_000, 999));
+        // A failed/empty mouse classification (`key == None`) is never cached.
+        assert!(mouse_classification_cacheable(Some("vid_046d&pid_c52b")));
+        assert!(!mouse_classification_cacheable(None));
+        // HID classification is only publishable when RIDI_DEVICEINFO worked.
+        assert!(!hid_classification_cacheable(None));
+        let info = RID_DEVICE_INFO {
+            cbSize: size_of::<RID_DEVICE_INFO>() as u32,
+            ..Default::default()
+        };
+        assert!(hid_classification_cacheable(Some(&info)));
+    }
+
+    /// A successful enumeration that transiently reports no touchpad HID
+    /// collection must not erase known touchpad identities.
+    #[test]
+    fn touchpad_identity_merge_preserves_known_identities_on_empty_snapshot() {
+        let known = vec![TouchpadIdentity {
+            key: Arc::from("vid_04f3&pid_30a4"),
+            prefix: Some("vid_04f3&pid_30a4".to_owned()),
+        }];
+        let other = vec![TouchpadIdentity {
+            key: Arc::from("vid_046d&pid_c52b"),
+            prefix: None,
+        }];
+        // Transiently-empty successful snapshot keeps the known identity.
+        let merged = merge_touchpad_identities(Some(&known), Vec::new());
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].key.as_ref(), "vid_04f3&pid_30a4");
+        // A non-empty fresh snapshot replaces the old one.
+        let merged = merge_touchpad_identities(Some(&known), other.clone());
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].key.as_ref(), "vid_046d&pid_c52b");
+        // No previous snapshot / empty old snapshot behave like assignment.
+        assert!(merge_touchpad_identities(None, Vec::new()).is_empty());
+        let empty: Vec<TouchpadIdentity> = Vec::new();
+        assert!(merge_touchpad_identities(Some(&empty), Vec::new()).is_empty());
+        // Sequence: known -> transient empty -> non-empty replacement.
+        let mut current = Some(known.clone());
+        let merged = merge_touchpad_identities(current.as_ref(), Vec::new());
+        current = Some(merged);
+        assert_eq!(current.as_ref().unwrap().len(), 1);
+        let merged = merge_touchpad_identities(current.as_ref(), other);
+        assert_eq!(merged[0].key.as_ref(), "vid_046d&pid_c52b");
+    }
+
+    /// A failed lazy enumeration backs off so hook cache misses do not run a
+    /// full device enumeration on every event. With an unset cache and a future
+    /// retry deadline, `touchpad_identities()` must return the existing (empty)
+    /// snapshot without enumerating (a successful enumeration stores `Some`).
+    #[test]
+    fn touchpad_identity_enumeration_backs_off_after_failure() {
+        let saved_cache = lock(&TOUCHPAD_IDENTITIES).take();
+        let saved_retry = TOUCHPAD_ENUM_RETRY_AFTER_MS.swap(u64::MAX, Ordering::SeqCst);
+        let got = touchpad_identities();
+        assert!(got.is_empty(), "backoff path returns the existing snapshot");
+        assert!(
+            lock(&TOUCHPAD_IDENTITIES).is_none(),
+            "backoff must skip device enumeration on the hook cache-miss path"
+        );
+        assert_eq!(
+            TOUCHPAD_ENUM_RETRY_AFTER_MS.load(Ordering::SeqCst),
+            u64::MAX,
+            "backoff deadline must be kept while suppressed"
+        );
+        // Restore globals for other tests.
+        TOUCHPAD_ENUM_RETRY_AFTER_MS.store(saved_retry, Ordering::SeqCst);
+        *lock(&TOUCHPAD_IDENTITIES) = saved_cache;
+
+        // Pure deadline helpers.
+        assert_eq!(next_enum_retry_at(1_000), 3_000);
+        assert_eq!(next_enum_retry_at(u64::MAX), u64::MAX);
+        assert!(enum_backoff_active(2_999, 3_000));
+        assert!(!enum_backoff_active(3_000, 3_000));
+        assert!(!enum_backoff_active(3_001, 3_000));
+        assert!(!enum_backoff_active(0, 0));
     }
 }

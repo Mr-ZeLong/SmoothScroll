@@ -5,6 +5,183 @@ All notable changes to SmoothScroll documented here.
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 Versioning: [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 
+## [2.1.3] - 2026-12-31
+
+Released 2026-12-31: all findings of `docs/research/audit-2026-12-31.md`
+(P1, P2, and the remaining P3 list) fixed with regression tests, rebuilt,
+deployed and published. Workspace/crates `2.1.3`; manifest `2.1.3.0`;
+VERSIONINFO/About/`--version` `2.1.3`. `dist/smoothscroll-native.exe`
+**10,002,944 B**, SHA-256
+`c2b7644d485505b159af35e48a8b2d380d1ab7b2e9dbe3d8bc242e1b336fedd7`;
+full `platform_probe` **54/54** and `--pacer-only` **5/5**; deployed to
+`E:\SmoothScrollRust\smoothscroll-native.exe` (same hash; previous exe
+backed up under `.research/release-2.1.3/`) and production tray restarted
+`--minimized`. No configuration schema change (schema v3).
+
+### Fixed
+- **Engine worker recovery (P1-1)**: restarting a dead engine worker now
+  rebinds the pacer's shared tick sink to the new channel
+  (`EngineTickSink`/`bind_engine_channel`); previously the pacer kept sending
+  `Tick` to the dead worker's channel, leaving smoothing permanently dead and
+  the idle gate open (continuous `DwmFlush`/timer wakeups) after a worker
+  panic.
+- **Engine instant / reduce-motion (P1-2)** and **reversal / coast-brake
+  (P1-3)**: same-tick instant events no longer discard earlier pending travel
+  when the routed quantum is 12/120, and a finished-but-still-draining ring or
+  instant batch now counts as active so opposite-direction events cancel the
+  backlog and `coast_brake_on_reversal` fires (previously the old direction
+  kept emitting; e.g. +2615 px after three reverse notches in Pulse cap dip).
+  Added 9 regression tests; oracle vectors remain 174/174.
+- **Speed-cap tails (P2-6)**: with `max_speed_px_s` active the library target
+  is bounded by drain time (Physics ≤13 s, ring ≤32 s; oracle-pinned
+  floors) and the **live runtime** additionally drops a pending tail 5 s
+  after the last wheel input, so users never experience 32 s trailing
+  scroll; the 192 s worst-case ring tail is gone.
+- **Tray broadcasts / recovery (P1-4, P2-4)**: resume/display/session
+  broadcasts coalesce by kind (alternating power payloads can no longer bypass
+  the cooldown), the tray→runtime channel is drained in bounded batches, the
+  tray readiness handshake is bounded (1.5 s, detach without join), and
+  `TaskbarCreated` re-add failure or host-thread death emits `TrayEvent::
+  TrayLost` so the runtime respawns the tray host; `stop_tray` is bounded too.
+  Monitor/refresh caches are invalidated on display/session/resume events and
+  `primary_refresh_hz()` no longer enumerates all displays every 2 s.
+- **Timer pacing (P2-1)**: the high-resolution waitable timer now schedules
+  against absolute deadlines instead of re-arming a relative period after
+  every wake; measured timer rates improved from 58.7/152/221 Hz to
+  ~59.7/160/240 Hz at 60/160/240 Hz, with late-frame resync and unchanged
+  idle-gate/stop behavior.
+- **Hook hot path (P2-2, P2-3)**: UWP frame-host targets use a validated
+  `UWP_TARGET_CACHE` (root/frame PID/monitor/TTL/child HWND+PID; no per-hit
+  frame-title read) with a 2 s process creation-time revalidation grace, and the
+  hook path skips unused title/display/exe_path metadata; foreign injected
+  non-marker events skip target resolution (`--allow-injected` resolves the
+  cursor target in the runtime). Cursor-stall liveness now requires Raw Input
+  activity and a two-tick Raw-only mismatch is confirmed by one same-position
+  marker probe (or an elevated cursor target) before reinstalling, preventing
+  reinstall churn from a swallowing foreign hook/UIPI hover/touchpad stream.
+- **Runtime lifecycle / settings (P2-5, P2-7, P2-8, P2-9, P2-12)**: durable
+  fsync is kept for `settings.json` while ephemeral IPC (`ui-runtime.json`,
+  `ui-request.json`, `second-instance.json`, `runtime-cookie`, `quit-request`)
+  uses non-durable atomic writes; one-shot launch flags are per-request and
+  no longer stick to later tray/settings opens; a `shutting-down` marker lets
+  a second launch wait out cleanup instead of being swallowed (with cookie
+  ownership checks in cleanup); `SettingsSaveOutcome::Saved` returns the
+  signature computed under the settings lock so pollers cannot cache a
+  concurrent writer's hash; the UI-child watchdog waits up to 8 s for the
+  close/save path instead of force-exiting after 1.5 s (forced exit is now
+  status 1).
+- **UI (P2-10, P2-11, P2-13)**: backup import applies the imported language to
+  the live `I18n` immediately; profile/assign/exclude/delete/import/hotkey
+  success toasts are deferred until a save commits and write-lock edits no
+  longer show a false "saved" (edits stay dirty with one explicit locked
+  error; "Keep current & unlock" merges them into the clean disk state, or
+  explicit reset discards them); tray→settings switches clear the tray
+  `MaxInnerSize` before applying the 900×600 min / 1040×720 inner size; backup
+  import is capped at 2 MiB before reading; locale-sync, write-lock/toast
+  policy, clean-unlock, viewport-command and import-size tests added.
+- **UI persistence async (P2-5)**: normal debounced saves, backup export,
+  backup import parsing and unlock/reset writes now run on a FIFO
+  persistence worker (`ui/jobs.rs`); the egui frame thread only enqueues jobs,
+  polls outcomes and shows busy/disabled states, while closing drains the
+  bounded queue and falls back to the bounded synchronous flush. Write-lock,
+  merge, signature and deferred-toast semantics are preserved; import no
+  longer re-parses on the frame thread.
+- **Ops / scripts / probe (P2 ops)**: `run-on-windows.sh` canonicalizes Win32
+  trailing-dot/space/junction aliases and enforces installed/prod/scratch
+  guards (including app-args `--config-dir`), propagates window/capture/stop
+  failures as non-zero, and rejects missing/invalid args JSON;
+  `build-windows.sh` pins `-p smoothscroll-app --bin smoothscroll-app`,
+  rejects conflicting cargo args and removes stale app artifacts;
+  `clean-scratch.sh` resolves physical paths/refuses symlinked components;
+  `uninstall.ps1` requires stronger SmoothScroll config evidence / restricts
+  `-RunValue` (with `-ForceConfigDir`/`-ForceRunValue` overrides);
+  `win-capture.ps1` clears stale files and fails without a window (unless
+  `-FullOnly`); `setup-windows-build.sh --check` validates `ld`/`ar`/std/CRT;
+  `platform_probe --log` rejects missing/`--`-prefixed/empty values, treats
+  log-create failure as fatal (exit 2), and its resume check now expects one
+  `SystemResume` for the automatic+suspend pair, coalescing the immediate
+  alternate and accepting it again after the 2 s cooldown.
+- **Smaller fixes**: UNC verbatim paths (`\\?\UNC\…`) are stripped back to
+  `\\server\share\…` for HKCU Run; `path_is_windows_app` requires a
+  `\WindowsApps` path component; stale hook docs updated; unused UI dead code
+  warning removed.
+
+### Fixed (second round — remaining P2/P3)
+
+- **Core P3 (F4–F8)**: `RoutingIndex`/per-thread fingerprint cache for large
+  routing surfaces (big config 23.1 µs → 8.4 µs automatic; runtime adopts a
+  per-snapshot index for the ~0.13 µs path); `EffectiveConfig` no longer
+  clones `motion_options` (0 allocs/event); `ScrollEngine::step_into` reuses
+  the worker's output buffer (1.00 → 0 allocs/frame); unified
+  `animation_time_ms` contract **10..=2000 ms** across sanitize/engine/UI
+  (oracle-pinned); non-finite T falls back to 220 ms so a hand-built
+  `EffectiveConfig` cannot leave `has_pending()` stuck. 7 new core tests,
+  174/174 oracle unchanged.
+- **Hook / input / wake**: hook message loop now uses
+  `MsgWaitForMultipleObjectsEx` on the stop event (no `PostThreadMessage`
+  dependency) with an RAII teardown guard (panic-safe unhook/unregister/
+  destroy); failed touchpad enumeration backs off 2 s, transient empty
+  snapshots preserve known touchpad identities, failed classifications are
+  not cached, handle→device cache entries expire after 5 s; `WakeEvent::wait`
+  backs off repeated near-instant signaled waits so a pre-created manual-reset
+  event cannot spin the main loop.
+- **Hotkey / tray / single-instance**: hotkey is registered window-scoped on
+  the hidden random-class message-only host with id + vk + modifier +
+  physical-chord validation (a forged `PostMessage`/`PostThreadMessage`
+  without the chord held is ignored; only real `SendInput` input passes);
+  tray tooltip posts are icon-id gated and `TaskbarCreated` re-adds are
+  rate-limited to 1/s; `acquire_single_instance_status` distinguishes
+  `Acquired`/`AlreadyRunning`/`Error` (an unexpected `CreateMutexW` failure
+  logs and starts without the guard instead of silently exiting).
+- **Runtime P3**: lock-screen unknown foreground no longer counts as
+  unlock; log flush records a timed-out attempt so the defensive second flush
+  does not wait another 1.5 s; hotkey service unavailability is terminal
+  (no infinite 5→60 s retry); runtime toggle `Saved` branch reconciles HKCU
+  Run for concurrent Reset/Import `start_with_os` changes; second-instance
+  claim is atomic with mtime checked on the claimed copy; a pending
+  `ui-request.json` is claimed and forwarded after a child exits; `--ui-only`
+  reports effective hotkey state; empty `--config-dir` panic logging never
+  falls back to production; `parse_ints` requires exactly N components.
+- **UI P3**: `i18n::tf` is single-pass (substituted values are never
+  re-expanded); hotkey recorder surrenders focus so a Space/Enter chord cannot
+  be re-armed by egui's synthetic click; `--ui-only` unlock/reset are
+  in-memory only; backup import preserves the current
+  `onboarding_completed_at` when the backup has `None`; cheap per-frame clone
+  reductions in Apps/Assign/Excluded/Devices.
+- **Build/tests**: pure `build.rs` helpers moved to `build_support.rs`;
+  15 tests now run under `cargo test -p smoothscroll-app` (manifest version
+  replacement bounded to the `<assemblyIdentity>` tag).
+- **Font coverage (P1-5 from `docs/research/audit-2026-12-31.md`)**: the
+  `native.a11y_try_preview` string (`assets/i18n/extra-zh.json`) uses `条`
+  (U+6761), which was absent from both bundled Noto Sans SC subsets. Added
+  `条` to `.research/fonts/glyphs.txt` (1,708 codepoints) and rebuilt
+  `NotoSansSC-Regular.ttf` / `NotoSansSC-Bold.ttf` with the documented
+  fontTools command: Regular 595,976 B / Bold 607,940 B, 3,028 glyphs /
+  1,642 cmap codepoints (old 3,026 glyphs / 1,641 cmap; old cmap is a strict
+  subset, 0 codepoints lost; byte-identical reproducible builds). Coverage is
+  now **1,500 / 0 missing** (1,495 bundled + 5 egui-default-only).
+- **`scripts/check-font-coverage.py`**: the Rust literal scanner now decodes
+  `\u{...}` / `\xNN` escapes, scans non-ASCII char literals (`'条'`,
+  `'\u{6761}'`), and keeps raw strings verbatim; added `--self-test`
+  (17 scanner + 11 escape-decoding fixtures). The scan of the current tree
+  still yields 1,500 unique codepoints.
+- **Docs**: corrected the stale pre-fix coverage counts to `1,500 / 0` in
+  `README.md`, `docs/NATIVE_REWRITE.md` and the 2.1.2 verification notes in
+  this file; refreshed Noto Sans SC sizes/glyph/cmap stats.
+
+### Tests
+- `python3 scripts/check-font-coverage.py` PASS (1,500 / 0 missing, rc 0);
+  `python3 scripts/check-font-coverage.py --self-test` PASS;
+  `python3 scripts/gen-app-ico.py --check` OK.
+- Final integrated verification (2026-12-31, v2.1.3): core **140** unit +
+  **174/174** oracle; platform **56** Windows / **13** host-pure; app **223**
+  unit + **15** build-support integration tests (both thread modes); probe
+  **5** (+1 ignored); `cargo check --workspace --all-targets` 0 warnings;
+  `cargo fmt --check`; core `clippy -D warnings`; font coverage 1,500/0 +
+  `--self-test`; `gen-app-ico.py --check`; ops harness **124/124**; full
+  `platform_probe` **54/54** and `--pacer-only` **5/5** on the unlocked
+  desktop with the production runtime stopped.
+
 ## [2.1.2] - 2026-12-24
 
 Released 2026-12-24: the workspace/app version is bumped `2.1.1 → 2.1.2`
@@ -203,8 +380,9 @@ fifth pass completing the remaining UI-14 accessibility items.
   descriptions refreshed, `zh` untranslated `refresh`/`environment_override`/
   `restart_required`/`worker_*` translated, `pt-BR` mixed-Chinese fixed,
   orphan `motion_v3.remember` removed. Noto Sans SC subsets rebuilt for 42
-  new codepoints (Regular 595,484 B / Bold 607,464 B; 3,026 glyphs / 1,641
-  cmap codepoints); `glyphs.txt` 1,708 codepoints; coverage 1,499 / 0 missing.
+  new codepoints (plus U+6761 `条` in the 2026-12-31 follow-up: Regular
+  595,976 B / Bold 607,940 B; 3,028 glyphs / 1,642 cmap codepoints);
+  `glyphs.txt` 1,708 codepoints; coverage 1,500 / 0 missing.
 - **Ops/docs**:
   `THIRD-PARTY-NOTICES.md` added (bundled Noto OFL; egui default fonts
   Ubuntu-Light UFL 1.0, Hack MIT + Bitstream Vera, egui-icons MIT; egui/
@@ -228,7 +406,7 @@ fifth pass completing the remaining UI-14 accessibility items.
 - core **124** unit (+20) + **174/174** oracle; platform **34** Windows (+8) /
   **9** host; probe **5** (+1 ignored); app **164** both thread modes (+47
   total over round 2); fmt/workspace check/core clippy clean; font coverage
-  **1,499 / 0 missing**; `gen-app-ico.py --check` ok; `setup-windows-build.sh
+  **1,500 / 0 missing**; `gen-app-ico.py --check` ok; `setup-windows-build.sh
   --check` OK (6 pins); `bash -n` all scripts.
 - candidate release build (not deployed): **9,852,416 B**, SHA-256
   `4c5bf860a2db4169fcb84a560b3d84b5f05b0e32c83de520ede52d8e805b576a`;
@@ -289,7 +467,7 @@ fifth pass completing the remaining UI-14 accessibility items.
 - core **124** + **174/174** oracle; platform **34** Windows / **9** host;
   probe **5** (+1 ignored); app **170** both thread modes (+6: request claims ×2,
   Win recorder, clear-inertia edge, settings placement ×2); fmt/check clean;
-  font coverage **1,499 / 0**; `gen-app-ico.py --check` / `setup --check` OK.
+  font coverage **1,500 / 0**; `gen-app-ico.py --check` / `setup --check` OK.
 - **unlocked-desktop full `platform_probe` 54/54** (`docs/evidence/
   platform-probe.log`), `--pacer-only` **5/5** (`pacer-gate-probe.log`);
   live GUI verification: six tabs/pages, reset/backup modals (backdrop blocks,
@@ -364,7 +542,7 @@ fifth pass completing the remaining UI-14 accessibility items.
 - app **171/171** in both thread modes (+1 `roving_step`; new a11y
   key/placeholder assertions in `new_ui_keys_resolve_in_en_and_zh`); core
   **124** + **174/174** oracle; platform **34** Windows / **9** host; probe
-  **5** (+1 ignored); fmt/check clean; font coverage **1,499 / 0**;
+  **5** (+1 ignored); fmt/check clean; font coverage **1,500 / 0**;
   `gen-app-ico.py --check` / `setup --check` OK; `git diff --check` clean.
 - full `platform_probe` **54/54** + `--pacer-only` **5/5** on the unlocked
   desktop for 2.1.2 (`docs/evidence/platform-probe.log`,

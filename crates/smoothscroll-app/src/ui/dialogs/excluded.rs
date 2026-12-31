@@ -49,10 +49,15 @@ impl SmoothApp {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for app in st.running.iter() {
-                            let hay = format!("{} {}", app.display_name, app.process_name)
-                                .to_ascii_lowercase();
-                            if !q.is_empty() && !hay.contains(&q) {
-                                continue;
+                            // Only build the lowercased haystack when filtering
+                            // (empty query lists everything); avoids per-app
+                            // allocations on every frame (F6).
+                            if !q.is_empty() {
+                                let hay = format!("{} {}", app.display_name, app.process_name)
+                                    .to_ascii_lowercase();
+                                if !hay.contains(&q) {
+                                    continue;
+                                }
                             }
                             shown += 1;
                             let label = if app.display_name.trim().is_empty()
@@ -129,7 +134,9 @@ impl SmoothApp {
             });
             if changed {
                 let msg = self.tf("excluded.added", &[("name", &format!("{key}.exe"))]);
-                self.push_toast(msg, ToastKind::Ok);
+                // Deferred until the debounced save commits; under write-lock the
+                // entry stays pending behind the explicit locked error (P2-11).
+                self.toast_after_save(msg);
             }
         } else {
             self.excluded_add = Some(st);

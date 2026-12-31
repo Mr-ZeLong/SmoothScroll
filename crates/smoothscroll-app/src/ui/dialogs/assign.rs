@@ -117,10 +117,15 @@ impl SmoothApp {
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     for app in st.running.iter() {
-                        let hay = format!("{} {}", app.display_name, app.process_name)
-                            .to_ascii_lowercase();
-                        if !q.is_empty() && !hay.contains(&q) {
-                            continue;
+                        // Filtering is only needed while a query is typed; avoid
+                        // allocating the lowercased haystack for every running
+                        // app on every frame when the search box is empty (F6).
+                        if !q.is_empty() {
+                            let hay = format!("{} {}", app.display_name, app.process_name)
+                                .to_ascii_lowercase();
+                            if !hay.contains(&q) {
+                                continue;
+                            }
                         }
                         shown += 1;
                         let selected = canonical_process_key(&st.process_name)
@@ -300,7 +305,10 @@ impl SmoothApp {
                     "app_profiles.assigned",
                     &[("name", name.as_str()), ("profile", profile_name.as_str())],
                 );
-                self.push_toast(msg, ToastKind::Ok);
+                // Deferred until the debounced save commits (or immediately in
+                // `--ui-only` previews); a write-locked/failed save never shows
+                // "assigned" (P2-11).
+                self.toast_after_save(msg);
             }
         } else {
             self.assign = Some(st);

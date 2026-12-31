@@ -1,7 +1,9 @@
 //! Low-level mouse hook installation, health bookkeeping and the hook callback
 //! that resolves routing and forwards captured wheel jobs to the engine worker.
 
-use smoothscroll_core::routing::{classify_input_source, resolve_route, RouteDecision, RouteInput};
+use smoothscroll_core::routing::{
+    classify_input_source, resolve_route_indexed, RouteDecision, RouteInput,
+};
 use smoothscroll_platform::RawWheelEvent;
 
 use crate::engine_worker::WheelJob;
@@ -83,7 +85,7 @@ impl Runtime {
 /// physical event unless it is explicitly captured.
 fn hook_callback(
     event: RawWheelEvent,
-    routing: &Arc<RwLock<Arc<smoothscroll_core::settings::AppSettings>>>,
+    routing: &Arc<RwLock<Arc<RoutingSnapshot>>>,
     os_reduce: &Arc<AtomicBool>,
     allow_injected: bool,
     own_pid: u32,
@@ -119,10 +121,11 @@ fn hook_callback(
     let own_window = is_own_window_pid(target.pid, own_pid, ui_pid);
     let os_reduce_motion = os_reduce.load(Ordering::Relaxed);
     let decision: RouteDecision = {
-        // Clone the settings Arc under a short read lock; routing runs on the
-        // snapshot without holding the lock, so a concurrent settings write
-        // (UI save / hotkey toggle) never blocks the hook thread.
-        let settings = routing.read().unwrap_or_else(|p| p.into_inner()).clone();
+        // Clone the routing snapshot Arc under a short read lock; indexed
+        // routing runs on it without holding the lock, so a concurrent settings
+        // write (UI save / hotkey toggle) never blocks the hook thread, and the
+        // precomputed index avoids per-event profile/app scans (audit F4).
+        let snapshot = routing.read().unwrap_or_else(|p| p.into_inner()).clone();
         let input = RouteInput {
             process_name: &target.process_name,
             monitor_device_name: &target.monitor_device,
@@ -137,7 +140,7 @@ fn hook_callback(
             os_reduce_motion,
             own_window,
         };
-        resolve_route(&settings, &input)
+        resolve_route_indexed(&snapshot.settings, &snapshot.index, &input)
     };
     if !decision.capture {
         if allow_injected && event.injected {
@@ -146,7 +149,13 @@ fn hook_callback(
                 event.delta,
                 decision.pass,
                 target.process_name,
-                { routing.read().unwrap_or_else(|p| p.into_inner()).enabled }
+                {
+                    routing
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .settings
+                        .enabled
+                }
             ));
         }
         return false;

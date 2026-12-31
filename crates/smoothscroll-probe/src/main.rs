@@ -832,6 +832,10 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
     );
 
     while rx.try_recv().is_ok() {}
+    // Power resume is coalesced **by kind** with a ~2 s cooldown: the first
+    // resume payload emits one SystemResume; the immediately following
+    // alternate payload (PBT_APMRESUMESUSPEND) must be coalesced into that
+    // event, while a payload after the cooldown window is accepted again.
     let _ = unsafe {
         PostMessageW(
             Some(hwnd),
@@ -849,13 +853,30 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
             LPARAM(0),
         )
     };
-    let resume_suspend = rx.recv_timeout(Duration::from_millis(800)).ok();
+    let resume_suspend_immediate = rx.recv_timeout(Duration::from_millis(300)).ok();
+    // Wait past the ~2 s power cooldown, then post the alternate payload
+    // again: it must now produce a fresh SystemResume (cooldown expiry works,
+    // and the payload itself is ignored).
+    thread::sleep(Duration::from_millis(2200));
+    let _ = unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_POWERBROADCAST,
+            WPARAM(PBT_APMRESUMESUSPEND as usize),
+            LPARAM(0),
+        )
+    };
+    let resume_suspend_after_cooldown = rx.recv_timeout(Duration::from_millis(800)).ok();
     checks.check(
         log,
-        "tray WM_POWERBROADCAST resume (0x12/0x07) -> SystemResume",
+        "tray WM_POWERBROADCAST resume coalesced by kind, accepted again after cooldown",
         resume_auto == Some(platform::TrayEvent::SystemResume)
-            && resume_suspend == Some(platform::TrayEvent::SystemResume),
-        format!("resume_automatic={resume_auto:?} resume_suspend={resume_suspend:?}"),
+            && resume_suspend_immediate.is_none()
+            && resume_suspend_after_cooldown == Some(platform::TrayEvent::SystemResume),
+        format!(
+            "resume_automatic={resume_auto:?} immediate_alternate={resume_suspend_immediate:?} \
+             (must be None inside 2s cooldown) after_cooldown_alternate={resume_suspend_after_cooldown:?}"
+        ),
     );
 
     while rx.try_recv().is_ok() {}
@@ -2114,30 +2135,64 @@ Options:
   --log <path>   also write the UTF-8 log to <path>
   --pacer-only   run only the pacer checks (timer/compositor/idle-gate/fallback)
   --help         show this help and exit
+
+An option value that starts with '--' is rejected as a missing value (pass a
+path that does not start with '--'). An invalid/missing --log value or an
+unwritable --log file exits with code 2 before any checks run.
 ";
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut log_path: Option<std::path::PathBuf> = None;
-    let mut pacer_only = false;
-    let mut show_help = false;
+struct ProbeArgs {
+    log_path: Option<std::path::PathBuf>,
+    pacer_only: bool,
+    show_help: bool,
+}
+
+/// Parse the probe CLI. `--log` requires a non-empty value that is not another
+/// `--option` (`--log=<path>` is also accepted); missing/empty values are
+/// usage errors so a following mode flag can never be swallowed as a path.
+/// Unknown arguments keep their historical warning-only behavior so wrappers
+/// can pass extra flags.
+fn parse_probe_args(args: &[String]) -> Result<ProbeArgs, String> {
+    let mut parsed = ProbeArgs {
+        log_path: None,
+        pacer_only: false,
+        show_help: false,
+    };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--log" => {
-                if i + 1 < args.len() {
-                    log_path = Some(std::path::PathBuf::from(&args[i + 1]));
-                    i += 2;
-                } else {
-                    i += 1;
+                let Some(value) = args.get(i + 1) else {
+                    return Err(
+                        "option '--log' requires a value (usage: platform_probe [--log <path>] [--pacer-only])"
+                            .to_owned(),
+                    );
+                };
+                if value.is_empty() {
+                    return Err("option '--log' requires a non-empty value".to_owned());
                 }
+                if value.starts_with("--") {
+                    return Err(format!(
+                        "option '--log' requires a value, got option '{value}' (use --log=<path> if the path starts with '--')"
+                    ));
+                }
+                parsed.log_path = Some(std::path::PathBuf::from(value));
+                i += 2;
             }
             "--pacer-only" => {
-                pacer_only = true;
+                parsed.pacer_only = true;
                 i += 1;
             }
             "--help" | "-h" => {
-                show_help = true;
+                parsed.show_help = true;
+                i += 1;
+            }
+            other if other.starts_with("--log=") => {
+                let value = &other["--log=".len()..];
+                if value.is_empty() {
+                    return Err("option '--log=' requires a non-empty value".to_owned());
+                }
+                parsed.log_path = Some(std::path::PathBuf::from(value));
                 i += 1;
             }
             other => {
@@ -2148,25 +2203,39 @@ fn main() {
             }
         }
     }
-    if show_help {
+    Ok(parsed)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let parsed = match parse_probe_args(&args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            // Usage errors are reported to stderr and exit 2 before any checks
+            // or log/tray/hotkey/input setup (same contract as the app CLI).
+            eprintln!("platform_probe: {err}");
+            std::process::exit(2);
+        }
+    };
+    if parsed.show_help {
         print!("{USAGE}");
         return;
     }
-    let file = match &log_path {
+    let file = match &parsed.log_path {
         Some(path) => match File::create(path) {
             Ok(f) => Some(f),
             Err(e) => {
                 eprintln!(
-                    "platform_probe: cannot create log file {}: {e}",
+                    "platform_probe: cannot create log file {}: {e} (refusing to run without the requested log)",
                     path.display()
                 );
-                None
+                std::process::exit(2);
             }
         },
         None => None,
     };
     let mut log = Logger { file };
-    let code = run(&mut log, pacer_only);
+    let code = run(&mut log, parsed.pacer_only);
     log.line(format!(
         "RESULT: {}",
         if code == 0 { "PASS" } else { "FAIL" }

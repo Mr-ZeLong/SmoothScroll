@@ -4,6 +4,16 @@
 //! The Windows layer gathers a small `RouteInput` (process name, monitor,
 //! modifiers, elevated/UWP flags, device key) and calls [`resolve_route`].
 //! Everything here is deterministic and unit-testable off-Windows.
+//!
+//! Hot-path cost: [`resolve_route`] keeps the direct scan path for small
+//! configs (default settings: ~430 ns/event, zero allocations) and switches to
+//! a cached [`RoutingIndex`] (canonical process sets + profile/binding maps)
+//! when the routing surface is large. Callers that own a settings snapshot
+//! can cache a [`RoutingIndex`] themselves and call [`resolve_route_indexed`]
+//! to skip even the content fingerprint.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 pub use crate::mode::{Axis, EffectiveConfig, EngineMode, InputSource, OutputPolicy};
 use crate::settings::{
@@ -115,7 +125,7 @@ pub struct RouteInput<'a> {
 
 /// Result of routing one event. When `capture` is false the platform must call
 /// the next hook / let the raw event through; `pass` explains why.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RouteDecision {
     pub capture: bool,
     pub pass: Option<PassReason>,
@@ -237,6 +247,286 @@ fn choice_from_id<'a>(settings: &'a AppSettings, profile_id: &str) -> Option<Pro
     }
 }
 
+/// Minimum routing-surface size (list entries + profiles + bindings) above
+/// which [`resolve_route`] uses the cached [`RoutingIndex`] instead of the
+/// direct scan path. Small configs (default: 28 known games, no lists or
+/// profiles) stay on the direct path and keep their existing cost; configs
+/// with large/accumulated lists switch to O(1) lookups.
+const ROUTING_INDEX_THRESHOLD: usize = 128;
+/// Number of content-hash-keyed indices kept per thread by [`resolve_route`].
+const ROUTING_INDEX_CACHE_ENTRIES: usize = 2;
+
+thread_local! {
+    /// Content-validated per-thread cache used by [`resolve_route`] for large
+    /// routing surfaces.
+    ///
+    /// Entries are keyed by [`routing_surface_fingerprint`] (a 128-bit hash of
+    /// exactly the settings fields [`RoutingIndex`] is built from), not by
+    /// address or a revision counter: in-place edits to the lists, profiles,
+    /// bindings or app-profile map change the fingerprint and rebuild the
+    /// index, so the cache cannot serve stale routing data. A settings
+    /// snapshot held by a caller (e.g. the runtime hook) can cache a
+    /// [`RoutingIndex`] itself and call [`resolve_route_indexed`] to skip the
+    /// fingerprint as well.
+    static ROUTING_INDEX_CACHE: RefCell<Vec<(u128, RoutingIndex)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Precomputed lookup tables for [`resolve_route_indexed`].
+///
+/// Built once from an [`AppSettings`] snapshot:
+/// * canonical-lowercase sets for the four process-name lists
+///   (`game_mode_known_apps`, `excluded_apps`, `discrete_wheel_apps`,
+///   `vertical_to_horizontal_apps`);
+/// * profile ID -> index map (trimmed IDs, first profile wins, empty and
+///   `__disabled__` IDs excluded — matching `profile_by_id`/`choice_from_id`);
+/// * app-profile maps: raw-key exact lookup plus canonical-key alias lookup
+///   (BTreeMap order, first canonical match wins), preserving the unsanitized
+///   legacy-key fallback;
+/// * app+monitor bindings grouped by exact binding `process_name`, keeping
+///   list order (first matching device wins).
+///
+/// Monitor profiles and device profiles remain direct scans: they are tiny
+/// and their first-match/case-insensitive order is preserved as-is. Profile
+/// data is read from `settings` at lookup time; only IDs/bindings are indexed.
+#[derive(Clone, Debug)]
+pub struct RoutingIndex {
+    games: HashSet<String>,
+    excluded: HashSet<String>,
+    discrete: HashSet<String>,
+    vertical_to_horizontal: HashSet<String>,
+    profiles: HashMap<String, usize>,
+    app_profiles_exact: HashMap<String, String>,
+    app_profiles_alias: HashMap<String, String>,
+    app_monitor_profiles: HashMap<String, Vec<(String, String)>>,
+}
+
+impl RoutingIndex {
+    /// Precompute the lookup tables for one settings snapshot.
+    pub fn from_settings(settings: &AppSettings) -> Self {
+        fn canonical_set(list: &[String]) -> HashSet<String> {
+            let mut set = HashSet::with_capacity(list.len());
+            for entry in list {
+                // Lowercased canonical key; empty keys are kept so an empty
+                // lookup behaves exactly like `process_list_contains`.
+                set.insert(canonical_process_key(entry));
+            }
+            set
+        }
+        let mut profiles = HashMap::with_capacity(settings.profiles.len());
+        for (i, profile) in settings.profiles.iter().enumerate() {
+            let id = profile.id.trim();
+            if id.is_empty() || id == PROFILE_DISABLED {
+                continue;
+            }
+            profiles.entry(id.to_owned()).or_insert(i);
+        }
+        let mut app_profiles_exact = HashMap::with_capacity(settings.app_profiles.len());
+        let mut app_profiles_alias = HashMap::with_capacity(settings.app_profiles.len());
+        for (key, value) in &settings.app_profiles {
+            // Exact lookup (the normal path: `wanted` is a canonical key and
+            // `sanitize` stores canonical keys)...
+            app_profiles_exact.insert(key.clone(), value.clone());
+            // ...plus the unsanitized legacy-key fallback: first key in
+            // BTreeMap order whose canonical form matches.
+            let canonical = canonical_process_key(key);
+            app_profiles_alias
+                .entry(canonical)
+                .or_insert_with(|| value.clone());
+        }
+        let mut app_monitor_profiles: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for binding in &settings.app_monitor_profiles {
+            app_monitor_profiles
+                .entry(binding.process_name.clone())
+                .or_default()
+                .push((binding.device_name.clone(), binding.profile_id.clone()));
+        }
+        Self {
+            games: canonical_set(&settings.game_mode_known_apps),
+            excluded: canonical_set(&settings.excluded_apps),
+            discrete: canonical_set(&settings.discrete_wheel_apps),
+            vertical_to_horizontal: canonical_set(&settings.vertical_to_horizontal_apps),
+            profiles,
+            app_profiles_exact,
+            app_profiles_alias,
+            app_monitor_profiles,
+        }
+    }
+}
+
+/// Number of settings entries [`RoutingIndex`] has to canonicalise/index.
+fn routing_surface_size(settings: &AppSettings) -> usize {
+    settings.game_mode_known_apps.len()
+        + settings.excluded_apps.len()
+        + settings.discrete_wheel_apps.len()
+        + settings.vertical_to_horizontal_apps.len()
+        + settings.app_profiles.len()
+        + settings.profiles.len()
+        + settings.app_monitor_profiles.len()
+}
+
+/// 128-bit content fingerprint of exactly the settings fields
+/// [`RoutingIndex`] is built from (two independent seeded 64-bit hashes).
+///
+/// Used only to validate the per-thread index cache in [`resolve_route`].
+/// `0xff` separators and length prefixes make different list/map shapes hash
+/// differently; `0xff` cannot occur in valid UTF-8, so strings cannot alias
+/// across separators. Fallback/hit cost is O(surface bytes) hashing (no
+/// canonicalisation, no allocation) versus O(surface) canonicalising scans;
+/// callers holding a snapshot can bypass it with [`resolve_route_indexed`].
+fn routing_surface_fingerprint(settings: &AppSettings) -> u128 {
+    // Chunked (8 bytes/iteration) mixing keeps the validation pass cheap
+    // relative to the canonicalising scans it replaces; two independent
+    // accumulators form the 128-bit key. Lengths are fed explicitly and bytes
+    // are packed little-endian, so different list/map shapes cannot alias.
+    const MUL_A: u64 = 0x9e37_79b9_7f4a_7c15;
+    const MUL_B: u64 = 0xbf58_476d_1ce4_e5b9;
+    #[inline]
+    fn mix_word(a: &mut u64, b: &mut u64, word: u64) {
+        *a = (*a ^ word).wrapping_mul(MUL_A).rotate_left(29);
+        *b = b
+            .wrapping_add(word.rotate_left(23) ^ 0x5851_f42d_4c95_7f2d)
+            .wrapping_mul(MUL_B)
+            .rotate_left(31);
+    }
+    #[inline]
+    fn feed(a: &mut u64, b: &mut u64, bytes: &[u8]) {
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            mix_word(a, b, u64::from_le_bytes(*chunk));
+        }
+        let mut word = tail.len() as u64;
+        for (i, &byte) in tail.iter().enumerate() {
+            word |= u64::from(byte) << (8 * (i + 1));
+        }
+        mix_word(a, b, word);
+    }
+    #[inline]
+    fn feed_len(a: &mut u64, b: &mut u64, len: usize) {
+        mix_word(a, b, len as u64);
+    }
+    let mut ha = 0xcbf2_9ce4_8422_2325;
+    let mut hb = 0x6c62_272e_07bb_0142;
+    for list in [
+        &settings.game_mode_known_apps,
+        &settings.excluded_apps,
+        &settings.discrete_wheel_apps,
+        &settings.vertical_to_horizontal_apps,
+    ] {
+        feed_len(&mut ha, &mut hb, list.len());
+        for entry in list {
+            feed_len(&mut ha, &mut hb, entry.len());
+            feed(&mut ha, &mut hb, entry.as_bytes());
+        }
+    }
+    feed_len(&mut ha, &mut hb, settings.profiles.len());
+    for profile in &settings.profiles {
+        feed_len(&mut ha, &mut hb, profile.id.len());
+        feed(&mut ha, &mut hb, profile.id.as_bytes());
+    }
+    feed_len(&mut ha, &mut hb, settings.app_profiles.len());
+    for (key, value) in &settings.app_profiles {
+        feed_len(&mut ha, &mut hb, key.len());
+        feed(&mut ha, &mut hb, key.as_bytes());
+        feed_len(&mut ha, &mut hb, value.len());
+        feed(&mut ha, &mut hb, value.as_bytes());
+    }
+    feed_len(&mut ha, &mut hb, settings.app_monitor_profiles.len());
+    for binding in &settings.app_monitor_profiles {
+        for field in [
+            &binding.process_name,
+            &binding.device_name,
+            &binding.profile_id,
+        ] {
+            feed_len(&mut ha, &mut hb, field.len());
+            feed(&mut ha, &mut hb, field.as_bytes());
+        }
+    }
+    (u128::from(ha) << 64) | u128::from(hb)
+}
+
+/// Resolve the profile selected for `(process, monitor)` using a precomputed
+/// [`RoutingIndex`]; semantics match [`resolve_profile_choice`] exactly.
+pub fn resolve_profile_choice_indexed<'a>(
+    settings: &'a AppSettings,
+    index: &RoutingIndex,
+    process_name: &str,
+    monitor_device_name: &str,
+) -> ProfileChoice<'a> {
+    let wanted = canonical_process_key_cow(process_name);
+    resolve_profile_choice_wanted(settings, index, &wanted, monitor_device_name)
+}
+
+/// Indexed profile choice for an already canonicalised `wanted` process key.
+fn resolve_profile_choice_wanted<'a>(
+    settings: &'a AppSettings,
+    index: &RoutingIndex,
+    wanted: &str,
+    monitor_device_name: &str,
+) -> ProfileChoice<'a> {
+    // 1. App + monitor binding (exact binding process_name, first matching
+    // device in list order; unknown/deleted profile falls through).
+    if !wanted.is_empty() && !monitor_device_name.is_empty() {
+        if let Some(bindings) = index.app_monitor_profiles.get(wanted) {
+            if let Some((_, profile_id)) = bindings
+                .iter()
+                .find(|(device, _)| device.eq_ignore_ascii_case(monitor_device_name))
+            {
+                if let Some(choice) = choice_from_id_indexed(settings, index, profile_id) {
+                    return choice;
+                }
+            }
+        }
+    }
+    // 2. App binding: exact raw-key lookup first (matches `BTreeMap::get`
+    // for the canonical `wanted`), then the legacy canonical-key alias.
+    if !wanted.is_empty() {
+        if let Some(value) = index
+            .app_profiles_exact
+            .get(wanted)
+            .or_else(|| index.app_profiles_alias.get(wanted))
+        {
+            if let Some(choice) = choice_from_id_indexed(settings, index, value) {
+                return choice;
+            }
+        }
+    }
+    // 3. Monitor binding (small list; first matching device).
+    if !monitor_device_name.is_empty() {
+        if let Some(binding) = settings
+            .monitor_profiles
+            .iter()
+            .find(|m| m.device_name.eq_ignore_ascii_case(monitor_device_name))
+        {
+            match choice_from_id_indexed(settings, index, &binding.profile_id) {
+                Some(ProfileChoice::Disabled) => return ProfileChoice::MonitorDisabled,
+                Some(choice) => return choice,
+                None => {}
+            }
+        }
+    }
+    ProfileChoice::Global
+}
+
+/// Indexed [`choice_from_id`]: trimmed ID, `__disabled__` sentinel, first
+/// profile wins. Uses `Vec::get` so a mismatched settings/index pair can
+/// never panic (unknown index -> `None` -> fall through).
+fn choice_from_id_indexed<'a>(
+    settings: &'a AppSettings,
+    index: &RoutingIndex,
+    profile_id: &str,
+) -> Option<ProfileChoice<'a>> {
+    let profile_id = profile_id.trim();
+    if profile_id == PROFILE_DISABLED {
+        Some(ProfileChoice::Disabled)
+    } else {
+        index
+            .profiles
+            .get(profile_id)
+            .and_then(|&i| settings.profiles.get(i))
+            .map(ProfileChoice::Profile)
+    }
+}
+
 /// Name shown in the tray panel for the selected profile.
 pub fn profile_label(
     settings: &AppSettings,
@@ -253,9 +543,67 @@ pub fn profile_label(
 }
 
 /// Resolve routing for one wheel event.
+///
+/// Fast path: when the routing surface is large (see
+/// [`ROUTING_INDEX_THRESHOLD`]) the canonical sets and profile/binding maps
+/// are built once into a [`RoutingIndex`] and cached per thread, keyed by a
+/// 128-bit content fingerprint of exactly the settings fields the index
+/// depends on (in-place settings edits invalidate it by content). Small
+/// configs keep the original direct scan path. The decision is identical to
+/// [`resolve_route_indexed`] with a freshly built index (unit-tested).
 pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDecision {
+    if routing_surface_size(settings) < ROUTING_INDEX_THRESHOLD {
+        return resolve_route_impl(settings, None, input);
+    }
+    let fingerprint = routing_surface_fingerprint(settings);
+    ROUTING_INDEX_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some(pos) = entries.iter().position(|(hash, _)| *hash == fingerprint) {
+            return resolve_route_impl(settings, Some(&entries[pos].1), input);
+        }
+        let index = RoutingIndex::from_settings(settings);
+        let decision = resolve_route_impl(settings, Some(&index), input);
+        if entries.len() >= ROUTING_INDEX_CACHE_ENTRIES {
+            entries.pop();
+        }
+        entries.insert(0, (fingerprint, index));
+        decision
+    })
+}
+
+/// Resolve routing using a precomputed [`RoutingIndex`] built from the same
+/// `settings`.
+///
+/// Zero-scan hot path for callers that hold a settings snapshot: cache the
+/// `RoutingIndex` alongside the snapshot (rebuild it when the snapshot is
+/// replaced) and call this per event; no list scans, canonical-key
+/// allocations or index hashing happen per event. The route decision is
+/// identical to [`resolve_route`]. The index stores profile indices, so it
+/// must be built from the same `settings` snapshot (a mismatched index cannot
+/// panic; profile lookups simply fall through as unknown IDs).
+pub fn resolve_route_indexed(
+    settings: &AppSettings,
+    index: &RoutingIndex,
+    input: &RouteInput<'_>,
+) -> RouteDecision {
+    resolve_route_impl(settings, Some(index), input)
+}
+
+/// Shared routing implementation: `index = None` uses the original direct
+/// scans (small configs), `Some` uses the precomputed lookup tables. Both
+/// paths are kept in lock-step by `resolve_both` in the unit tests.
+fn resolve_route_impl(
+    settings: &AppSettings,
+    index: Option<&RoutingIndex>,
+    input: &RouteInput<'_>,
+) -> RouteDecision {
     let mut effective = EffectiveConfig::base_from_settings(settings);
     let mut flags = RouteFlags::default();
+
+    // Indexed lookups canonicalise the process name once; the direct path
+    // keeps calling the settings helpers, which canonicalise per list.
+    let wanted_cow = index.map(|_| canonical_process_key_cow(input.process_name));
+    let wanted: &str = wanted_cow.as_deref().unwrap_or("");
 
     // `sanitize()` lowercases/trims device keys; match case-insensitively in
     // case routing is called before sanitisation.
@@ -291,7 +639,11 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
     }
 
     // Game mode: keep raw input in known games.
-    if settings.is_game(input.process_name) {
+    let is_game = match index {
+        Some(index) => settings.game_mode_enabled && index.games.contains(wanted),
+        None => settings.is_game(input.process_name),
+    };
+    if is_game {
         return RouteDecision::pass(effective, PassReason::GameMode, input);
     }
 
@@ -305,13 +657,21 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
     }
 
     // Legacy exclusions list.
-    if !device_forced && settings.is_excluded(input.process_name) {
+    let is_excluded = match index {
+        Some(index) => index.excluded.contains(wanted),
+        None => settings.is_excluded(input.process_name),
+    };
+    if !device_forced && is_excluded {
         return RouteDecision::pass(effective, PassReason::AppExcluded, input);
     }
 
     // Resolve profile (app+monitor > app > monitor > global).
-    let profile_choice =
-        resolve_profile_choice(settings, input.process_name, input.monitor_device_name);
+    let profile_choice = match index {
+        Some(index) => {
+            resolve_profile_choice_wanted(settings, index, wanted, input.monitor_device_name)
+        }
+        None => resolve_profile_choice(settings, input.process_name, input.monitor_device_name),
+    };
     match profile_choice {
         ProfileChoice::Disabled if !device_forced => {
             return RouteDecision::pass(effective, PassReason::AppProfileDisabled, input);
@@ -364,9 +724,12 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
     // the global app list ORs on top of it. Conversion only applies to
     // physical vertical input: a physical horizontal (tilt) wheel must stay
     // horizontal and keep Raw passthrough.
+    let converts_vertical_to_horizontal = match index {
+        Some(index) => index.vertical_to_horizontal.contains(wanted),
+        None => settings.converts_vertical_to_horizontal(input.process_name),
+    };
     let vertical_to_horizontal = input.axis == Axis::Vertical
-        && (settings.converts_vertical_to_horizontal(input.process_name)
-            || effective.vertical_to_horizontal);
+        && (converts_vertical_to_horizontal || effective.vertical_to_horizontal);
     flags.vertical_to_horizontal = vertical_to_horizontal;
 
     // Modifier handling and axis/direction resolution.
@@ -523,7 +886,11 @@ pub fn resolve_route(settings: &AppSettings, input: &RouteInput<'_>) -> RouteDec
     // 144 × zoom 2 → 288 → 240). That quantisation is inherent to whole-notch
     // output ("only whole notches reach the app"), not a bug; it also applies
     // to touchpad events in those apps.
-    if settings.is_discrete_wheel_app(input.process_name) {
+    let is_discrete_wheel_app = match index {
+        Some(index) => index.discrete.contains(wanted),
+        None => settings.is_discrete_wheel_app(input.process_name),
+    };
+    if is_discrete_wheel_app {
         flags.discrete_wheel = true;
         effective.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
     }

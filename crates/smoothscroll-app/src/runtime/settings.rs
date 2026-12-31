@@ -29,7 +29,15 @@ impl Runtime {
         let Some(hotkey) = self.hotkey.as_ref() else {
             return;
         };
-        let result = if effective {
+        // A service whose thread/control window never started can never
+        // register a hotkey: treat it as terminal instead of retrying forever
+        // with 5..60 s backoff (audit P3 hotkey unavailable retry). A failed
+        // registration against an available service (accelerator temporarily
+        // taken, etc.) stays retryable.
+        let service_available = hotkey.is_available();
+        let result = if !service_available {
+            Err(HOTKEY_SERVICE_UNAVAILABLE_ERROR.to_owned())
+        } else if effective {
             hotkey.set(&settings.hotkey_accelerator)
         } else {
             // Empty accelerator unregisters; older platform builds reported an
@@ -42,8 +50,8 @@ impl Runtime {
                 Err(err) => Err(err),
             }
         };
-        match result {
-            Ok(()) => {
+        match hotkey_attempt_outcome(service_available, &result) {
+            HotkeyAttemptOutcome::Applied => {
                 self.hotkey_applied = Some(desired);
                 self.hotkey_failures = 0;
                 self.hotkey_retry_at = None;
@@ -60,12 +68,33 @@ impl Runtime {
                     r.hotkey_error = None;
                 });
             }
-            Err(err) => {
+            HotkeyAttemptOutcome::ServiceUnavailable => {
+                // Terminal: no hotkey can register until the app restarts. Record
+                // the desired tuple so unrelated reloads (and the early-return
+                // branch above) do not re-evaluate or re-log, clear retry state,
+                // and report the failure in the runtime status. Keep the error
+                // empty when the hotkey is intentionally disabled so the UI does
+                // not show an error for a setting the user turned off.
+                self.hotkey_applied = Some(desired);
+                self.hotkey_failures = 0;
+                self.hotkey_retry_at = None;
+                self.paths.log(if effective {
+                    "hotkey service unavailable; global hotkey disabled until app restart (no retry)"
+                } else {
+                    "hotkey service unavailable; hotkey stays disabled (no retry)"
+                });
+                self.shared.set_runtime(|r| {
+                    r.hotkey_ok = false;
+                    r.hotkey_error = effective.then(|| HOTKEY_SERVICE_UNAVAILABLE_ERROR.to_owned());
+                });
+            }
+            HotkeyAttemptOutcome::RetryWithBackoff => {
                 // Do NOT record the failed desired tuple as applied: that made
                 // unrelated settings reloads skip `apply_hotkey` forever after
                 // one failure (e.g. the accelerator was temporarily taken).
                 // Keep the previous applied tuple and retry on reload / health
                 // tick with backoff.
+                let err = result.err().unwrap_or_default();
                 self.hotkey_failures = self.hotkey_failures.saturating_add(1);
                 let backoff = hotkey_retry_backoff(self.hotkey_failures);
                 self.hotkey_retry_at = Some(Instant::now() + backoff);
@@ -86,6 +115,40 @@ impl Runtime {
         if let Some(tray) = self.tray.as_ref() {
             let settings = self.shared.settings();
             tray.set_tooltip(&tray_tooltip(&settings));
+        }
+    }
+
+    /// Reconcile the HKCU Run autostart value with a settings change that
+    /// flipped `start_with_os` (Reset/Import/external edit, or a runtime
+    /// toggle's merged save that picked up a concurrent change). Uses the same
+    /// policy as the reload path: only for the default config dir and never
+    /// while the settings file is write-locked (audit P3 autostart gap).
+    pub(super) fn reconcile_autostart(
+        &self,
+        prev_start_with_os: bool,
+        settings: &smoothscroll_core::settings::AppSettings,
+        write_locked: bool,
+    ) {
+        if !autostart_reconcile_needed(
+            prev_start_with_os,
+            settings.start_with_os,
+            write_locked,
+            config::is_custom_config_dir(&self.paths.config_dir),
+        ) {
+            return;
+        }
+        match platform::set_autostart(settings.start_with_os) {
+            Ok(()) => self.paths.log(&format!(
+                "autostart: reconciled HKCU Run -> {} (settings reload)",
+                if settings.start_with_os {
+                    "enabled"
+                } else {
+                    "removed"
+                }
+            )),
+            Err(err) => self
+                .paths
+                .log(&format!("autostart: reconcile failed: {err}")),
         }
     }
 
@@ -168,24 +231,7 @@ impl Runtime {
         // autostart toggle path; reconcile the HKCU Run value so the registry
         // matches the saved preference immediately (custom config dirs never
         // touch autostart).
-        if !locked
-            && prev_start_with_os != settings.start_with_os
-            && !config::is_custom_config_dir(&self.paths.config_dir)
-        {
-            match platform::set_autostart(settings.start_with_os) {
-                Ok(()) => self.paths.log(&format!(
-                    "autostart: reconciled HKCU Run -> {} (settings reload)",
-                    if settings.start_with_os {
-                        "enabled"
-                    } else {
-                        "removed"
-                    }
-                )),
-                Err(err) => self
-                    .paths
-                    .log(&format!("autostart: reconcile failed: {err}")),
-            }
-        }
+        self.reconcile_autostart(prev_start_with_os, &settings, locked);
         // Disk settings changed (UI child save merge or external edit): wake
         // the live UI child so it re-reads immediately instead of waiting for
         // its ~1 s fallback poll.
@@ -209,6 +255,11 @@ impl Runtime {
     /// `pending_enabled` and is retried with backoff.
     pub(super) fn apply_runtime_enabled(&mut self, desired: bool) {
         let fallback = self.shared.settings();
+        // Captured before the merged save so a concurrent Reset/Import that
+        // changed `start_with_os` (picked up by the merge below) is reconciled
+        // in the Saved branch too, not only on the next reload poll (which
+        // will skip because `settings_sig` advances to this save; audit P3).
+        let prev_start_with_os = fallback.start_with_os;
         match config::update_settings_timeout(
             &self.paths,
             &fallback,
@@ -217,7 +268,10 @@ impl Runtime {
             },
             TOGGLE_SAVE_LOCK_TIMEOUT,
         ) {
-            Ok(SettingsSaveOutcome::Saved { settings, .. }) => {
+            Ok(SettingsSaveOutcome::Saved {
+                settings,
+                signature,
+            }) => {
                 {
                     let mut inner = self.shared.lock();
                     inner.settings = settings.clone();
@@ -234,7 +288,18 @@ impl Runtime {
                 if settings.compositor_pacing != self.pacer_compositor && self.wheel_tx.is_some() {
                     self.start_pacer(settings.compositor_pacing);
                 }
-                self.settings_sig = config::file_signature(&self.paths.settings);
+                // The merged save may have absorbed a concurrent Reset/Import
+                // that changed `start_with_os`; reconcile HKCU Run here with the
+                // same policy as `poll_settings_reload`, because advancing
+                // `settings_sig` below makes the next reload poll skip the file.
+                self.reconcile_autostart(prev_start_with_os, &settings, false);
+                // The signature was computed while the settings lock was still
+                // held, from the exact bytes we just saved (audit P2-9). Do not
+                // re-hash the file here after the lock is released: a concurrent
+                // save could replace it and we would cache the newer content's
+                // signature while keeping this older snapshot in memory, so the
+                // reload poll would skip the concurrent change indefinitely.
+                self.settings_sig = Some(signature);
                 self.pending_enabled = None;
                 self.dirty = false;
                 self.dirty_since = None;
@@ -321,6 +386,62 @@ pub(super) fn hotkey_effective(enable_global_hotkey: bool, accelerator: &str) ->
     enable_global_hotkey && !accelerator.trim().is_empty()
 }
 
+/// Error text reported to the runtime status / UI when the hotkey service is
+/// permanently unavailable (platform's `HotkeyService::set` uses the
+/// "hotkey service is not available" wording for the same condition).
+const HOTKEY_SERVICE_UNAVAILABLE_ERROR: &str = "hotkey service unavailable";
+
+/// Classification of one hotkey registration attempt (audit P3 hotkey
+/// unavailable retry).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HotkeyAttemptOutcome {
+    /// Registration/unregistration succeeded.
+    Applied,
+    /// Transient registration failure (e.g. the chord is held by another app):
+    /// retry with 5..60 s backoff on reload / health ticks.
+    RetryWithBackoff,
+    /// The hotkey service itself is unavailable (thread/control window never
+    /// started): terminal; record the desired tuple, clear retries, log once.
+    ServiceUnavailable,
+}
+
+/// Classify a hotkey attempt. Pure so the terminal-vs-retry policy is
+/// testable: only an unavailable service (or platform's "not available" error
+/// text) is terminal; "taken"/invalid/timeout failures stay retryable because
+/// the competing registration may disappear later.
+pub(super) fn hotkey_attempt_outcome(
+    service_available: bool,
+    set_result: &Result<(), String>,
+) -> HotkeyAttemptOutcome {
+    if !service_available {
+        return HotkeyAttemptOutcome::ServiceUnavailable;
+    }
+    match set_result {
+        Ok(()) => HotkeyAttemptOutcome::Applied,
+        Err(err) if err.contains("hotkey service is not available") => {
+            HotkeyAttemptOutcome::ServiceUnavailable
+        }
+        Err(_) => HotkeyAttemptOutcome::RetryWithBackoff,
+    }
+}
+
+/// Whether a settings change must reconcile the HKCU Run autostart entry.
+/// Pure policy shared by [`Runtime::poll_settings_reload`] and the
+/// runtime-toggle `Saved` branch (audit P3 autostart gap):
+/// * only when `start_with_os` actually changed,
+/// * never while the settings file is write-locked (fallback defaults are not
+///   the user's preference),
+/// * never for a custom `--config-dir` (the Run value is exe-only and belongs
+///   to the default production config).
+pub(super) fn autostart_reconcile_needed(
+    prev_start_with_os: bool,
+    next_start_with_os: bool,
+    write_locked: bool,
+    custom_config_dir: bool,
+) -> bool {
+    !write_locked && !custom_config_dir && prev_start_with_os != next_start_with_os
+}
+
 /// Backoff before retrying a failed global-hotkey registration: 5 s, 10 s,
 /// 20 s, 40 s, then capped at 60 s (`HOTKEY_RETRY_MIN`/`HOTKEY_RETRY_MAX`).
 pub(super) fn hotkey_retry_backoff(failures: u32) -> Duration {
@@ -338,10 +459,12 @@ pub(super) fn hotkey_retry_backoff(failures: u32) -> Duration {
 /// clone, and readers that already cloned the old `Arc` keep a consistent
 /// snapshot.
 pub(super) fn publish_routing_snapshot(
-    routing: &RwLock<Arc<smoothscroll_core::settings::AppSettings>>,
+    routing: &RwLock<Arc<RoutingSnapshot>>,
     settings: smoothscroll_core::settings::AppSettings,
 ) {
-    let settings = Arc::new(settings);
+    // Build the settings + routing index snapshot (and Arc) before taking the
+    // write lock, which only swaps the pointer (audit F4).
+    let snapshot = Arc::new(RoutingSnapshot::from_settings(settings));
     let mut guard = routing.write().unwrap_or_else(|p| p.into_inner());
-    *guard = settings;
+    *guard = snapshot;
 }

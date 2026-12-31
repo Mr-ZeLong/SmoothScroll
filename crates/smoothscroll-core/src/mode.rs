@@ -14,6 +14,36 @@ use crate::settings::{
     ShiftWheelBehavior, WheelOutputMode,
 };
 
+/// Primitive [`MotionOptions`] flags consumed by [`EffectiveConfig::resolve`].
+///
+/// Extracted from the raw options instead of cloning [`MotionOptions`]: the
+/// nested `extra` unknown-field map is never read by `resolve` or the engine,
+/// and deep-cloning its `serde_json::Value`s on every wheel event was a
+/// measurable per-event allocation (`14 allocs / 2 884 B` for one
+/// forward-compatible nested field in both global settings and a profile).
+/// All fields are `Copy`, so building/overlaying an `EffectiveConfig` performs
+/// no heap allocation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MotionFlags {
+    precision: Precision,
+    physics: bool,
+    adaptive: bool,
+    detent_cadence: bool,
+    flick_momentum: bool,
+}
+
+impl From<&MotionOptions> for MotionFlags {
+    fn from(motion: &MotionOptions) -> Self {
+        Self {
+            precision: motion.precision,
+            physics: motion.physics,
+            adaptive: motion.adaptive,
+            detent_cadence: motion.detent_cadence,
+            flick_momentum: motion.flick_momentum,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Axis {
     Vertical,
@@ -132,9 +162,12 @@ pub struct EffectiveConfig {
     pub animation_easing: bool,
     /// Normalised easing for segment (non-Physics) modes.
     pub easing_mode: EasingMode,
-    /// Raw overlaid motion options. Consumed only by [`Self::resolve`]; the
-    /// engine reads the resolved `engine_mode`/`output` fields instead.
-    motion_options: MotionOptions,
+    /// Copy of the overlaid motion flags consumed by [`Self::resolve`] (see
+    /// [`MotionFlags`]); the engine reads the resolved `engine_mode`/`output`
+    /// fields instead. Unknown `motion_options.extra` fields are deliberately
+    /// not carried here: they are persisted on `AppSettings`/`ScrollProfile`
+    /// and are not consumed by routing or the engine.
+    motion: MotionFlags,
     /// User-facing projection of `engine_mode` (diagnostics/trace).
     pub motion_mode: MotionMode,
     /// Single resolved engine dispatch value.
@@ -190,7 +223,7 @@ impl EffectiveConfig {
             tail_to_head_ratio: settings.tail_to_head_ratio,
             animation_easing: settings.animation_easing,
             easing_mode: settings.easing_mode,
-            motion_options: settings.motion_options.clone(),
+            motion: MotionFlags::from(&settings.motion_options),
             motion_mode: MotionMode::Legacy,
             engine_mode: EngineMode::Legacy,
             output: OutputPolicy::default(),
@@ -225,7 +258,7 @@ impl EffectiveConfig {
         self.tail_to_head_ratio = profile.tail_to_head_ratio;
         self.animation_easing = profile.animation_easing;
         self.easing_mode = profile.easing_mode;
-        self.motion_options = profile.motion_options.clone();
+        self.motion = MotionFlags::from(&profile.motion_options);
         self.shift_wheel_behavior = profile.shift_wheel_behavior;
         self.wheel_output_mode = profile.wheel_output_mode;
         self.reverse_wheel_direction = profile.reverse_wheel_direction;
@@ -262,7 +295,7 @@ impl EffectiveConfig {
     /// whole-notch normalisation, output quantum and effective easing are
     /// derived; the engine just matches `engine_mode` and reads `output`.
     pub(crate) fn resolve(&mut self, settings: &AppSettings, instant: bool) {
-        let motion = &self.motion_options;
+        let motion = &self.motion;
         let mut easing = self.easing_mode;
         let mut animation_easing = self.animation_easing;
         let mut mode = if motion.adaptive {
@@ -519,5 +552,86 @@ mod tests {
         assert!(e.zoom_invert);
         assert_eq!(e.zoom_sensitivity, 2.5);
         assert!(e.vertical_to_horizontal);
+    }
+
+    #[test]
+    fn motion_extra_fields_are_not_copied_and_do_not_affect_resolution() {
+        // F5: `EffectiveConfig` copies only the primitive `MotionOptions`
+        // flags consumed by `resolve`; forward-compatible nested `extra`
+        // fields stay on `AppSettings`/`ScrollProfile` and must not be
+        // deep-cloned into the per-event config or change resolution.
+        let mut base = settings();
+        let mut with_extra = settings();
+        with_extra.motion_options.extra.insert(
+            "future_knob".into(),
+            serde_json::json!({"nested": [1, 2, 3], "s": "x".repeat(64)}),
+        );
+        let e_base = EffectiveConfig::from_settings(&base);
+        let e_extra = EffectiveConfig::from_settings(&with_extra);
+        assert_eq!(
+            e_base, e_extra,
+            "unknown motion_options.extra must not change the resolved config"
+        );
+
+        // Every known flag still reaches `resolve` through the overlay:
+        // Twelve precision, physics, cadence and flick (physics_like + flick).
+        let mut profile = ScrollProfile::default();
+        profile.id = "p".into();
+        profile.name = "P".into();
+        profile.motion_options = MotionOptions {
+            precision: Precision::Twelve,
+            physics: true,
+            adaptive: false,
+            detent_cadence: true,
+            flick_momentum: true,
+            cancel_on_reversal: true,
+            extra: Default::default(),
+        };
+        let mut profile_extra = profile.clone();
+        profile_extra
+            .motion_options
+            .extra
+            .insert("future_knob".into(), serde_json::json!({"n": {"x": 1}}));
+        let resolve_with = |p: &ScrollProfile, s: &AppSettings| {
+            let mut e = EffectiveConfig::base_from_settings(s);
+            e.overlay_profile(p);
+            e.resolve(s, false);
+            e
+        };
+        let a = resolve_with(&profile, &base);
+        let b = resolve_with(&profile_extra, &with_extra);
+        assert_eq!(a, b, "profile extra must not change the resolved config");
+        assert_eq!(a.engine_mode, EngineMode::Physics);
+        assert_eq!(a.quantum, 12);
+        assert!(a.output.physics_like);
+        assert!(a.output.flick_momentum);
+        assert!(!a.output.precision_legacy);
+
+        // Adaptive + flick still resolves as before through the reduced flags.
+        let mut adaptive = ScrollProfile::default();
+        adaptive.id = "a".into();
+        adaptive.name = "A".into();
+        adaptive.motion_options = MotionOptions {
+            precision: Precision::Unit,
+            adaptive: true,
+            flick_momentum: true,
+            ..MotionOptions::default()
+        };
+        let mut e = EffectiveConfig::base_from_settings(&base);
+        e.overlay_profile(&adaptive);
+        e.resolve(&base, false);
+        assert_eq!(e.engine_mode, EngineMode::Adaptive);
+        assert_eq!(e.quantum, 1);
+        assert!(e.output.physics_like);
+        assert!(e.output.flick_momentum);
+        // cancel_on_reversal was never read by resolve/engine; it stays a
+        // settings-only compatibility field.
+        let mut tw = with_extra.clone();
+        tw.motion_options.cancel_on_reversal = !tw.motion_options.cancel_on_reversal;
+        assert_eq!(
+            EffectiveConfig::from_settings(&tw),
+            EffectiveConfig::from_settings(&with_extra)
+        );
+        let _ = &mut base;
     }
 }

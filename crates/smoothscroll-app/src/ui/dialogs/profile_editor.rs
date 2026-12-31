@@ -67,7 +67,10 @@ impl SmoothApp {
                             self.t_ref("settings.anim_time.title"),
                             self.t_ref("settings.anim_time.desc"),
                             &mut st.draft.animation_time_ms,
-                            10.0..=2000.0,
+                            // Same shared core range as the global slider
+                            // (10..=2000 ms, sanitize/engine/oracle contract).
+                            smoothscroll_core::settings::MIN_ANIMATION_TIME_MS
+                                ..=smoothscroll_core::settings::MAX_ANIMATION_TIME_MS,
                             10.0,
                             " ms",
                             0,
@@ -390,7 +393,7 @@ impl SmoothApp {
             st.draft.name = name.clone();
             let original_id = st.original_id.clone();
             let mut draft = st.draft.clone();
-            let _changed = self.patch(|s| {
+            self.patch(|s| {
                 if let Some(orig) = &original_id {
                     if let Some(existing) = s.profiles.iter_mut().find(|p| &p.id == orig) {
                         draft.id = existing.id.clone();
@@ -406,10 +409,11 @@ impl SmoothApp {
                     s.profiles.push(draft.clone());
                 }
             });
-            // `patch` returns whether the settings actually changed; saving an
-            // unchanged profile is a valid no-op, not a failure.
+            // Saving an unchanged profile is a valid no-op, not a failure. The
+            // toast is deferred until the debounced save commits, so a save that
+            // is write-locked or later fails never claims success (P2-11).
             let msg = self.tf("profiles.saved", &[("name", name.as_str())]);
-            self.push_toast(msg, ToastKind::Ok);
+            self.toast_after_save(msg);
         } else {
             self.profile_editor = Some(st);
         }

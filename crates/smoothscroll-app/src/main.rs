@@ -92,8 +92,24 @@ running runtime / already-open settings window.
 "
 }
 
+/// Log directory used by the panic hook for a `--config-dir` override.
+///
+/// * `None` (not passed): the default config dir (normal production panic log).
+/// * explicit empty/whitespace value: **no** panic log directory at all. It
+///   must not fall back to the production config dir: `AppPaths::resolve`
+///   treats an empty string as "not set" and would write `panic.log` into the
+///   real production logs for an invocation that `run()` rejects with exit 2
+///   before touching any config dir (audit P3).
+/// * non-empty override: that config dir's `logs/`.
+fn panic_log_dir(config_dir_override: Option<&str>) -> std::path::PathBuf {
+    match config_dir_override {
+        Some(dir) if dir.trim().is_empty() => std::path::PathBuf::new(),
+        other => config::AppPaths::resolve(other).logs_dir,
+    }
+}
+
 fn install_panic_hook(config_dir_override: Option<&str>) {
-    let log_dir = config::AppPaths::resolve(config_dir_override).logs_dir;
+    let log_dir = panic_log_dir(config_dir_override);
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let msg = format!("panic: {info}\n");
@@ -108,9 +124,18 @@ fn install_panic_hook(config_dir_override: Option<&str>) {
 }
 
 fn parse_ints<const N: usize>(value: &str, flag: &str) -> Result<[i32; N], String> {
+    // Require exactly N comma-separated integers: missing components used to be
+    // silently zero-filled and extra components silently ignored (e.g.
+    // `--work 1,2` became `(1,2,0,0)`), which hid malformed invocations (audit
+    // P3). Every component must also parse as an i32.
+    let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+    if parts.len() != N {
+        return Err(format!(
+            "invalid value '{value}' for {flag} (expected exactly {N} comma-separated integers)"
+        ));
+    }
     let mut out = [0i32; N];
-    for (i, part) in value.split(',').take(N).enumerate() {
-        let part = part.trim();
+    for (i, part) in parts.into_iter().enumerate() {
         out[i] = part.parse::<i32>().map_err(|_| {
             format!("invalid value '{value}' for {flag} (expected comma-separated integers)")
         })?;
@@ -444,5 +469,55 @@ mod tests {
         ] {
             assert!(parse(&args).is_err(), "expected error for {args:?}");
         }
+    }
+
+    #[test]
+    fn int_list_options_require_exactly_the_expected_component_count() {
+        // Missing components must not be zero-filled and extras must not be
+        // silently ignored (audit P3 parse_ints).
+        for args in [
+            vec!["--cursor", "5"],
+            vec!["--cursor=5"],
+            vec!["--cursor", "1,2,3"],
+            vec!["--cursor=1,2,3"],
+            vec!["--cursor", "1,,2"],
+            vec!["--work", "1,2"],
+            vec!["--work", "1,2,3"],
+            vec!["--work", "1,2,3,4,5"],
+            vec!["--work=1,2,3,4,5"],
+        ] {
+            assert!(
+                parse(&args).is_err(),
+                "expected exact component count error for {args:?}"
+            );
+        }
+        // Exact counts (including negatives and surrounding whitespace) parse.
+        assert_eq!(parse(&["--cursor", "5,-2"]).unwrap().cursor, (5, -2));
+        assert_eq!(parse(&["--cursor= -3 , 4 "]).unwrap().cursor, (-3, 4));
+        assert_eq!(
+            parse(&["--work=0,0,1920,1080"]).unwrap().work,
+            (0, 0, 1920, 1080)
+        );
+    }
+
+    #[test]
+    fn panic_hook_never_falls_back_to_production_logs_for_empty_config_dir() {
+        // `--config-dir ""`/whitespace is an explicit invalid value (run()
+        // exits 2): the panic hook must not resolve it to the production logs.
+        let default_logs = config::AppPaths::resolve(None).logs_dir;
+        assert_eq!(panic_log_dir(None), default_logs);
+        for empty in ["", " ", "   ", "\t", "\n  "] {
+            assert!(
+                panic_log_dir(Some(empty)).as_os_str().is_empty(),
+                "explicit empty --config-dir {empty:?} must have no panic log dir"
+            );
+        }
+        // A real override still logs into that config dir's logs/.
+        let custom =
+            std::env::temp_dir().join(format!("smoothscroll-panic-dir-{}", std::process::id()));
+        let custom_str = custom.to_str().expect("utf-8 temp dir");
+        let logs = panic_log_dir(Some(custom_str));
+        assert_eq!(logs, custom.join("logs"));
+        assert_ne!(logs, default_logs);
     }
 }

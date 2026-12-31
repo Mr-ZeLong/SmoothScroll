@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::text::contains_ascii_ignore_case;
+use crate::text::{contains_ascii_ignore_case, ends_with_ascii_ignore_case};
 
 // ---------------------------------------------------------------------------
 // Tray identity
@@ -136,7 +136,7 @@ pub(crate) fn is_shell_host_process(name: &str) -> bool {
 /// Installation path is under `WindowsApps` (Store/UWP package payload).
 pub(crate) fn path_is_windows_app(path: &str) -> bool {
     contains_ascii_ignore_case(path, "\\windowsapps\\")
-        || contains_ascii_ignore_case(path, "\\windowsapps")
+        || ends_with_ascii_ignore_case(path, "\\windowsapps")
 }
 
 /// Built-in Windows / Store app heuristics (these already have native smooth
@@ -270,6 +270,12 @@ mod tests {
         assert!(!path_is_windows_app(
             r"C:\Program Files\Google\Chrome\chrome.exe"
         ));
+        // `\WindowsApps` must be a full path component, not a prefix of an
+        // unrelated directory name.
+        assert!(!path_is_windows_app(r"C:\WindowsAppsPortable\app.exe"));
+        assert!(!path_is_windows_app(r"C:\Tools\WindowsApps-Dev\app.exe"));
+        assert!(path_is_windows_app(r"C:\Program Files\WindowsApps"));
+        assert!(path_is_windows_app(r"C:\WindowsApps\app.exe"));
         assert!(is_builtin_windows_app_name("Notepad.exe"));
         assert!(is_builtin_windows_app_name("calculatorapp.exe"));
         assert!(is_builtin_windows_app_name("microsoft.photos.exe"));

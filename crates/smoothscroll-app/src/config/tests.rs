@@ -482,6 +482,42 @@ fn failed_atomic_write_never_deletes_destination() {
 }
 
 #[test]
+fn nodurable_atomic_write_replaces_contents_and_leaves_no_tmp_files() {
+    // Ephemeral IPC/state writes use the non-durable helper: same atomic
+    // old-or-new visibility and cleanup as the durable one, without the fsync
+    // that stalled the runtime main loop (audit P2-5).
+    let dir = tmp_dir("nodurable-write");
+    let target = dir.join("ui-runtime.json");
+    write_file_atomic_nodurable(&target, b"{\"v\":1}").unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "{\"v\":1}");
+    write_file_atomic_nodurable(&target, b"{\"v\":2}").unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "{\"v\":2}");
+    let names: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["ui-runtime.json".to_owned()]);
+
+    // Failed rename (non-empty directory at destination) never deletes the
+    // destination and leaves no temp file behind, same as the durable helper.
+    let blocker = dir.join("blocked");
+    fs::create_dir_all(blocker.join("keep")).unwrap();
+    fs::write(blocker.join("keep").join("marker"), "keep").unwrap();
+    assert!(write_file_atomic_nodurable(&blocker, b"{}").is_err());
+    assert!(blocker.join("keep").join("marker").exists());
+    let names: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !names.iter().any(|n| n.contains(".tmp-")),
+        "stale temp files: {names:?}"
+    );
+}
+
+#[test]
 fn log_rotation_keeps_bounded_generations() {
     let dir = tmp_dir("log-rotate");
     let log = dir.join("smoothscroll.log");
@@ -731,6 +767,44 @@ fn update_settings_merges_under_lock_and_respects_write_lock() {
 }
 
 #[test]
+fn saved_outcome_carries_signature_of_the_saved_content() {
+    // The Saved outcome returns the content signature computed while the
+    // settings lock was still held, so callers never re-hash the file after
+    // releasing the lock (audit P2-9).
+    let dir = tmp_dir("saved-signature");
+    let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+    let base = AppSettings::default();
+    let outcome = update_settings(&paths, &base, |s| s.step_size_px = 175.0).unwrap();
+    let (settings, signature) = match outcome {
+        SettingsSaveOutcome::Saved {
+            settings,
+            signature,
+        } => (settings, signature),
+        SettingsSaveOutcome::WriteLocked { .. } => panic!("expected saved"),
+    };
+    assert_eq!(settings.step_size_px, 175.0);
+    assert_eq!(
+        signature,
+        file_signature(&paths.settings).expect("saved file signature"),
+        "outcome signature must describe the saved file content"
+    );
+    // A later save produces a different signature, so a cached save signature
+    // correctly detects that the file changed since.
+    let outcome2 = update_settings(&paths, &base, |s| s.step_size_px = 160.0).unwrap();
+    match outcome2 {
+        SettingsSaveOutcome::Saved {
+            settings,
+            signature: signature2,
+        } => {
+            assert_eq!(settings.step_size_px, 160.0);
+            assert_eq!(signature2, file_signature(&paths.settings).unwrap());
+            assert_ne!(signature2, signature);
+        }
+        SettingsSaveOutcome::WriteLocked { .. } => panic!("expected saved"),
+    }
+}
+
+#[test]
 fn runtime_cookie_roundtrip_and_lock_name() {
     let dir = tmp_dir("cookie-lock");
     let other = tmp_dir("cookie-lock-other");
@@ -747,6 +821,42 @@ fn runtime_cookie_roundtrip_and_lock_name() {
     assert_eq!(settings_lock_name(&dir), settings_lock_name(&dir));
     assert_ne!(settings_lock_name(&dir), settings_lock_name(&other));
     assert!(SettingsLock::acquire(&dir).is_some());
+}
+
+#[test]
+fn runtime_cookie_removal_respects_a_newer_owner() {
+    // Cleanup of an old runtime must never delete a newer runtime's cookie
+    // (audit P2-8 ownership check).
+    let dir = tmp_dir("cookie-owner");
+    let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+    let first = 0x1111_2222_3333_4444u64;
+    let second = 0x5555_6666_7777_8888u64;
+    write_runtime_cookie(&paths, first).unwrap();
+    write_runtime_cookie(&paths, second).unwrap();
+    assert!(!remove_runtime_cookie_if_owned(&paths, first));
+    assert_eq!(read_runtime_cookie(&paths), Some(second));
+    assert!(remove_runtime_cookie_if_owned(&paths, second));
+    assert!(read_runtime_cookie(&paths).is_none());
+    assert!(!remove_runtime_cookie_if_owned(&paths, second));
+}
+
+#[test]
+fn shutdown_marker_roundtrip_and_live_guard() {
+    // The shutdown marker is a one-shot file signal read by a second launch;
+    // backup export must never overwrite it like other live control files
+    // (audit P2-8).
+    let dir = tmp_dir("shutdown-marker");
+    assert!(!is_shutting_down(&dir));
+    write_shutting_down_marker(&dir, 0xabc).unwrap();
+    assert!(is_shutting_down(&dir));
+    let marker = shutting_down_marker_path(&dir);
+    assert_eq!(marker, dir.join(SHUTTING_DOWN_FILE));
+    assert!(is_live_config_target(&marker, &dir));
+    // Content identifies the shutting-down runtime (diagnostics).
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "0000000000000abc\n");
+    remove_shutting_down_marker(&dir);
+    assert!(!is_shutting_down(&dir));
+    assert!(!marker.exists());
 }
 
 #[test]
@@ -1952,6 +2062,52 @@ fn repeated_flush_without_new_lines_is_a_noop() {
 }
 
 #[test]
+fn timed_out_flush_is_recorded_so_the_defensive_second_flush_does_not_wait_again() {
+    // P3 flush timeout accounting: a flush that timed out (or whose worker is
+    // gone) records the attempted activity target. The defensive second flush
+    // at exit (main after cleanup / UI child after its own flush) for the same
+    // lines then sees flushed == activity and returns immediately instead of
+    // paying another full LOG_FLUSH_TIMEOUT.
+    let dir = tmp_dir("log-flush-timeout");
+    let log = dir.join("smoothscroll.log");
+    // Worker receiver closed: enqueue fails synchronously and counts activity.
+    let logger = AsyncLogger::disconnected_for_test(8);
+    logger.log(&log, "[1] line\n");
+    assert_eq!(logger.activity_state(), (1, 0));
+    // Simulate the first flush timing out for activity=1: the attempted target
+    // must be recorded even without an acknowledgement.
+    logger.record_timeout_for_test(1);
+    assert_eq!(logger.activity_state(), (1, 1));
+    // Defensive second flush for the same activity is now a no-op: it does not
+    // touch the (dead) worker and returns true immediately instead of reporting
+    // failure / waiting another full timeout.
+    let started = std::time::Instant::now();
+    assert!(
+        logger.flush(),
+        "repeated flush after a recorded timeout must be a no-op"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "defensive second flush must not wait again: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(logger.activity_state(), (1, 1));
+    // New activity enqueued after the timeout still gets a fresh flush attempt
+    // (which reports failure here because the worker is unreachable).
+    logger.log(&log, "[2] later\n");
+    assert_eq!(logger.activity_state(), (2, 1));
+    assert!(!logger.flush());
+    // Recording an older target never regresses the recorded activity.
+    logger.record_timeout_for_test(1);
+    assert_eq!(
+        logger.activity_state().1,
+        1,
+        "a stale timeout target must not lower the recorded flushed activity"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn nested_unknown_fields_survive_load_save_update_and_merge() {
     // S-1 + R16 end-to-end through the app config layer: unknown fields inside
     // motion_options / modifier_passthrough / profiles / device_profiles /
@@ -2091,7 +2247,7 @@ fn nested_unknown_fields_survive_load_save_update_and_merge() {
     // `update_settings` read-modify-write also preserves nested extras.
     let outcome = update_settings(&paths, &s, |st| st.enabled = !st.enabled).unwrap();
     let saved_settings = match outcome {
-        SettingsSaveOutcome::Saved { settings } => settings,
+        SettingsSaveOutcome::Saved { settings, .. } => settings,
         SettingsSaveOutcome::WriteLocked { .. } => panic!("expected a saved update"),
     };
     assert_eq!(

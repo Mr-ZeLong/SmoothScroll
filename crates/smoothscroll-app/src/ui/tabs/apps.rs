@@ -16,7 +16,10 @@ impl SmoothApp {
                 w::muted(ui, &p, self.t_ref("profiles.empty"));
             });
         } else {
-            for profile in settings.profiles.clone() {
+            // Borrow the profile list from the per-frame settings snapshot
+            // instead of cloning every profile (with its Strings/extra map) on
+            // each frame; only the clicked row clones its id when needed (F6).
+            for profile in &settings.profiles {
                 let assigned_apps = settings
                     .app_profiles
                     .values()
@@ -350,8 +353,8 @@ impl SmoothApp {
             let mut remove: Option<String> = None;
             for app in &settings.vertical_to_horizontal_apps {
                 ui.horizontal(|ui| {
-                    w::pill(ui, &display_process_name(app), p.text, p.card_soft);
                     let name = display_process_name(app);
+                    w::pill(ui, &name, p.text, p.card_soft);
                     let remove_aria = self.tf("excluded.remove_aria", &[("name", name.as_str())]);
                     if w::icon_link_button(ui, &p, "×", &remove_aria) {
                         remove = Some(app.clone());

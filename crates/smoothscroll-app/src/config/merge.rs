@@ -8,7 +8,7 @@ use smoothscroll_core::settings::AppSettings;
 
 use super::lock::SettingsLock;
 use super::paths::AppPaths;
-use super::settings_io::{load_settings_for_poll, save_settings, WriteLockInfo};
+use super::settings_io::{file_signature, load_settings_for_poll, save_settings, WriteLockInfo};
 
 /// Merge a UI edit (`base` → `edited`) onto the latest settings read from disk.
 /// Fields the UI did not change keep `latest` (e.g. the runtime's `enabled`
@@ -85,8 +85,20 @@ fn merge_json_diff(
 /// Result of a merged read-modify-write of `settings.json`.
 #[derive(Debug)]
 pub enum SettingsSaveOutcome {
-    Saved { settings: AppSettings },
-    WriteLocked { write_lock: Option<WriteLockInfo> },
+    Saved {
+        settings: AppSettings,
+        /// FNV-1a content signature of the bytes written to `settings.json`,
+        /// computed while the settings lock is still held. Callers cache this
+        /// to detect later on-disk changes without re-reading/re-hashing the
+        /// file after releasing the lock: a concurrent writer may replace the
+        /// file in between, and caching the newer content's signature while
+        /// keeping this older snapshot in memory would hide that change
+        /// (audit P2-9).
+        signature: u64,
+    },
+    WriteLocked {
+        write_lock: Option<WriteLockInfo>,
+    },
 }
 
 /// Serialize a read-modify-write of `settings.json` under the cross-process
@@ -167,5 +179,14 @@ where
     update(&mut merged);
     merged.sanitize();
     save_settings(&paths.settings, &merged)?;
-    Ok(SettingsSaveOutcome::Saved { settings: merged })
+    // Compute the signature while `_guard` is still held: every settings
+    // writer takes `SettingsLock`, so the file cannot change under us between
+    // the save and this read. `0` is only a fallback for a file that cannot be
+    // read immediately after a successful write; the next poll then sees a
+    // signature mismatch and reloads harmlessly.
+    let signature = file_signature(&paths.settings).unwrap_or(0);
+    Ok(SettingsSaveOutcome::Saved {
+        settings: merged,
+        signature,
+    })
 }

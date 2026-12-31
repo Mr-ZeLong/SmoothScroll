@@ -165,7 +165,48 @@ const LIVE_CONFIG_NAMES: &[&str] = &[
     "settings.lock",
     "quit-request",
     "second-instance.json",
+    "shutting-down",
 ];
+
+/// File name of the one-shot "this runtime is in shutdown cleanup" marker.
+///
+/// Written at the start of the runtime's `cleanup` and removed by the next
+/// runtime only after it has acquired the single-instance mutex. A second
+/// launch that finds the marker while the mutex is still held waits (bounded)
+/// for the dying runtime to release it and then starts its own runtime instead
+/// of writing a request to an instance that is no longer polling (audit P2-8).
+pub const SHUTTING_DOWN_FILE: &str = "shutting-down";
+
+/// Path of the shutdown-cleanup marker inside `config_dir`.
+pub fn shutting_down_marker_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(SHUTTING_DOWN_FILE)
+}
+
+/// True while a runtime has announced shutdown cleanup for `config_dir`.
+/// Presence is the signal; the content is the owner cookie (diagnostics).
+pub fn is_shutting_down(config_dir: &Path) -> bool {
+    shutting_down_marker_path(config_dir).is_file()
+}
+
+/// Write the shutdown marker. Deliberately a plain `fs::write` (no temp file,
+/// no rename, no fsync): only the file's existence is the signal, its content
+/// (`<cookie hex>`) is diagnostics, and this runs as the very first action of
+/// shutdown cleanup where the shortest possible latency matters (a second
+/// launch in the gap before the marker exists would still forward to the dying
+/// runtime). A partial write still leaves the marker file present.
+pub fn write_shutting_down_marker(config_dir: &Path, cookie: u64) -> std::io::Result<()> {
+    std::fs::write(
+        shutting_down_marker_path(config_dir),
+        format!("{cookie:016x}\n"),
+    )
+}
+
+/// Remove the shutdown marker (best effort). Called by a runtime after it has
+/// acquired the single-instance mutex (a marker left by a prior runtime is
+/// stale at that point), and by tests.
+pub fn remove_shutting_down_marker(config_dir: &Path) {
+    let _ = std::fs::remove_file(shutting_down_marker_path(config_dir));
+}
 
 /// True when `path` points at a live config/state file inside `config_dir`;
 /// backup export must refuse to overwrite these. Covers the reserved root

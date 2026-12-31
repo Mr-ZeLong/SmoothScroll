@@ -28,8 +28,10 @@
 # Usage:
 #   scripts/setup-windows-build.sh [--check] [--write-config] [--with-winlibs]
 #
-#   --check         only verify the existing installation (fast, no downloads);
-#                   also checks cached MinGW .deb downloads against the lock
+#   --check         only verify the existing installation (fast, no downloads):
+#                   pinned cargo/rustc versions, Windows-target std rlibs,
+#                   runnable gcc/ld/ar, MinGW headers/CRT/libgcc and cached
+#                   MinGW .deb downloads against scripts/toolchain.lock
 #   --write-config  also write <repo>/.cargo/config.toml with absolute linker paths
 #                   (optional: sourcing scripts/windows-env.sh already exports the
 #                   same settings as CARGO_* env vars and needs no config file)
@@ -66,6 +68,11 @@ RUSTUP_DIR="$ROOT/rustup"
 CARGO_DIR="$ROOT/cargo"
 MINGW_DIR="$ROOT/mingw-linux"
 MINGW_GCC="$MINGW_DIR/usr/bin/x86_64-w64-mingw32-gcc-posix"
+MINGW_LD="$MINGW_DIR/usr/bin/x86_64-w64-mingw32-ld"
+MINGW_AR="$MINGW_DIR/usr/bin/x86_64-w64-mingw32-ar"
+MINGW_INCLUDE="$MINGW_DIR/usr/x86_64-w64-mingw32/include/windows.h"
+MINGW_CRT="$MINGW_DIR/usr/x86_64-w64-mingw32/lib/libmingw32.a"
+MINGW_CRTSTUB="$MINGW_DIR/usr/x86_64-w64-mingw32/lib/crt2.o"
 DL_DIR="$ROOT/downloads"
 # Export the bundled homes for the whole script: the rustup proxies in
 # `cargo/bin` resolve against RUSTUP_HOME, so without these `check_installation`
@@ -75,12 +82,31 @@ export RUSTUP_HOME="$RUSTUP_DIR"
 export CARGO_HOME="$CARGO_DIR"
 
 # True when an installed Linux-hosted toolchain has the Windows GNU std.
+# Requires the actual std/core rlibs, not just the target directory: a partial
+# rustup download leaves an empty `lib/rustlib/x86_64-pc-windows-gnu` dir.
 has_win_target() {
   local d
   for d in "$RUSTUP_DIR"/toolchains/*-x86_64-unknown-linux-gnu; do
-    [ -d "$d/lib/rustlib/x86_64-pc-windows-gnu" ] && return 0
+    compgen -G "$d/lib/rustlib/x86_64-pc-windows-gnu/lib/libstd-*.rlib" >/dev/null &&
+      compgen -G "$d/lib/rustlib/x86_64-pc-windows-gnu/lib/libcore-*.rlib" >/dev/null &&
+      return 0
   done
   return 1
+}
+
+# True when the extracted Linux-hosted MinGW-w64 cross toolchain can actually
+# compile/link: gcc/ld/ar run, headers + CRT import lib + startup object exist,
+# and gcc resolves its own libgcc.a. A partial `dpkg-deb -x` (or a missing
+# binutils package) must fail `--check` instead of reporting RESULT: OK.
+mingw_complete() {
+  [ -x "$MINGW_GCC" ] && [ -x "$MINGW_LD" ] && [ -x "$MINGW_AR" ] || return 1
+  [ -f "$MINGW_INCLUDE" ] && [ -f "$MINGW_CRT" ] && [ -f "$MINGW_CRTSTUB" ] || return 1
+  "$MINGW_GCC" --version >/dev/null 2>&1 || return 1
+  "$MINGW_LD" --version >/dev/null 2>&1 || return 1
+  "$MINGW_AR" --version >/dev/null 2>&1 || return 1
+  local gcclib
+  gcclib="$("$MINGW_GCC" -print-file-name=libgcc.a 2>/dev/null || true)"
+  [ -n "$gcclib" ] && [ -f "$gcclib" ]
 }
 
 # $CARGO_DIR/bin/{rustfmt,cargo-clippy} are rustup proxy symlinks created by
@@ -213,11 +239,26 @@ check_installation() {
   else
     echo "NOTE: rustfmt/clippy not installed in the bundled toolchain; run scripts/setup-windows-build.sh (or use a host toolchain for fmt/clippy)"
   fi
-  if [ -x "$MINGW_GCC" ]; then
+  if mingw_complete; then
     echo "mingw gcc: $("$MINGW_GCC" --version 2>&1 | head -1)"
-    echo "mingw ld : $("$MINGW_DIR/usr/bin/x86_64-w64-mingw32-ld" --version 2>&1 | head -1)"
+    echo "mingw ld : $("$MINGW_LD" --version 2>&1 | head -1)"
+    echo "mingw ar : $("$MINGW_AR" --version 2>&1 | head -1)"
+    echo "mingw headers/crt: present (windows.h, libmingw32.a, crt2.o, libgcc.a)"
   else
-    echo "MISSING: $MINGW_GCC"; ok=1
+    echo "ERROR: MinGW cross toolchain is incomplete or unusable under $MINGW_DIR"
+    [ -x "$MINGW_GCC" ] || echo "  MISSING: $MINGW_GCC"
+    [ -x "$MINGW_LD" ] || echo "  MISSING: $MINGW_LD"
+    [ -x "$MINGW_AR" ] || echo "  MISSING: $MINGW_AR"
+    [ -f "$MINGW_INCLUDE" ] || echo "  MISSING: $MINGW_INCLUDE"
+    [ -f "$MINGW_CRT" ] || echo "  MISSING: $MINGW_CRT"
+    [ -f "$MINGW_CRTSTUB" ] || echo "  MISSING: $MINGW_CRTSTUB"
+    if [ -x "$MINGW_GCC" ]; then
+      echo "  gcc: $("$MINGW_GCC" --version 2>&1 | head -1)"
+      echo "  gcc libgcc.a: $("$MINGW_GCC" -print-file-name=libgcc.a 2>&1 | head -1)"
+    fi
+    [ -x "$MINGW_LD" ] && echo "  ld : $("$MINGW_LD" --version 2>&1 | head -1)"
+    [ -x "$MINGW_AR" ] && echo "  ar : $("$MINGW_AR" --version 2>&1 | head -1)"
+    ok=1
   fi
   if [ -d "$ROOT/winlibs/mingw64/bin" ]; then
     echo "winlibs (optional fallback): present at $ROOT/winlibs/mingw64/bin"
@@ -302,9 +343,12 @@ install_rust() {
 # 2. Linux-hosted MinGW-w64 cross toolchain from Ubuntu packages (no root)
 # ---------------------------------------------------------------------------
 install_mingw() {
-  if [ -x "$MINGW_GCC" ]; then
+  if mingw_complete; then
     echo "mingw-linux already installed — skipping"
     return 0
+  fi
+  if [ -x "$MINGW_GCC" ]; then
+    echo "mingw-linux is incomplete or unusable — reinstalling MinGW packages"
   fi
   log "downloading Ubuntu mingw-w64 packages (apt-get download, no root)"
   command -v apt-get >/dev/null || die "apt-get not found"
@@ -355,7 +399,10 @@ install_winlibs() {
   fi
   local sum
   sum="$(sha256sum "$zip" | awk '{print $1}')"
-  [ "$sum" = "$WINLIBS_SHA256" ] || die "WinLibs sha256 mismatch: got $sum"
+  [ "$sum" = "$WINLIBS_SHA256" ] || {
+    rm -f "$zip"
+    die "WinLibs sha256 mismatch: got $sum (removed the bad download; re-run to retry)"
+  }
   unzip -q -o "$zip" -d "$ROOT/winlibs" || die "unzip WinLibs failed"
   echo "winlibs extracted to $ROOT/winlibs/mingw64 (Windows PE binaries; fallback only)"
 }

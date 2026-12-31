@@ -300,12 +300,22 @@ impl AsyncLogger {
             }
             current
         };
-        if matches!(done_rx.recv_timeout(LOG_FLUSH_TIMEOUT), Ok(())) {
-            self.flushed_activity.fetch_max(target, Ordering::AcqRel);
-            true
-        } else {
-            false
-        }
+        let acknowledged = matches!(done_rx.recv_timeout(LOG_FLUSH_TIMEOUT), Ok(()));
+        // Record the attempted target even when the worker did not acknowledge
+        // in time: the defensive second flush at process exit (`main` after
+        // cleanup, or the UI child after its own flush) must not wait another
+        // full LOG_FLUSH_TIMEOUT for the same lines after the first attempt
+        // already timed out (audit P3 flush timeout accounting). Any activity
+        // enqueued after this attempt raises `activity` beyond `target` and
+        // still gets its own flush attempt.
+        self.record_flush_attempt(target);
+        acknowledged
+    }
+
+    /// Record activity up to `target` as flushed-attempted (acknowledged or
+    /// timed out). Shared by [`Self::flush`] and the timeout-accounting test.
+    fn record_flush_attempt(&self, target: u64) {
+        self.flushed_activity.fetch_max(target, Ordering::AcqRel);
     }
 
     pub(crate) fn dropped(&self) -> u64 {
@@ -320,6 +330,13 @@ impl AsyncLogger {
             self.activity.load(Ordering::Acquire),
             self.flushed_activity.load(Ordering::Acquire),
         )
+    }
+
+    /// Test seam for a flush attempt that timed out (`recv_timeout` expired):
+    /// records the target exactly as [`Self::flush`] does on timeout.
+    #[cfg(test)]
+    pub(crate) fn record_timeout_for_test(&self, target: u64) {
+        self.record_flush_attempt(target);
     }
 }
 

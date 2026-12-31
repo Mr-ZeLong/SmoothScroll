@@ -83,7 +83,11 @@ impl I18n {
         self.locale = locale;
     }
 
-    #[cfg(test)]
+    /// Canonical locale tag currently backing `t`/`tf` (e.g. `"zh"` for a
+    /// persisted `"zh-CN"`). This is the source of truth for "what language is
+    /// on screen"; callers must compare against it (not a mirrored settings
+    /// field) to decide whether a persisted language change still needs to be
+    /// applied to the dictionary.
     pub fn locale(&self) -> &str {
         &self.locale
     }
@@ -104,13 +108,48 @@ impl I18n {
     }
 
     /// Look up with `{{name}}` placeholder substitution.
+    ///
+    /// Single-pass scan of the **template**: each `{{name}}` in the translated
+    /// string is replaced by the matching argument value (first matching arg
+    /// wins), unknown placeholders stay literal, and a value inserted for one
+    /// placeholder is never rescanned — so user-controlled strings containing
+    /// `{{other}}` (profile/process names, paths, OS error text) cannot be
+    /// expanded by a later argument (previously the sequential `str::replace`
+    /// loop re-expanded placeholders embedded in earlier values).
+    ///
+    /// Templates with a placeholder nested inside an unknown `{{...}}` (e.g.
+    /// `{{a{{b}}}}`) still resolve the inner placeholder, matching the old
+    /// substring-replace behavior for templates; only substituted *values* are
+    /// protected from re-expansion.
     pub fn tf(&self, key: &str, args: &[(&str, &str)]) -> String {
-        let mut text = self.t_ref(key).to_owned();
-        for (name, value) in args {
-            text = text.replace(&format!("{{{{{name}}}}}"), value);
+        let template = self.t_ref(key);
+        if args.is_empty() {
+            return template.to_owned();
         }
-        // Always normalize placeholders for missing translations.
-        text
+        let mut out = String::with_capacity(template.len());
+        let mut rest = template;
+        while let Some(open) = rest.find("{{") {
+            out.push_str(&rest[..open]);
+            let after_open = &rest[open + 2..];
+            let Some(close) = after_open.find("}}") else {
+                // Unterminated placeholder: keep the remainder verbatim.
+                out.push_str(&rest[open..]);
+                return out;
+            };
+            let name = &after_open[..close];
+            if let Some((_, value)) = args.iter().find(|(arg_name, _)| *arg_name == name) {
+                out.push_str(value);
+                rest = &after_open[close + 2..];
+            } else {
+                // Unknown placeholder: emit the leading `{{` and keep scanning
+                // after it (lets a nested known placeholder inside the bogus
+                // name still match; the literal remainder is copied verbatim).
+                out.push_str("{{");
+                rest = after_open;
+            }
+        }
+        out.push_str(rest);
+        out
     }
 
     pub fn language_name(&self, locale: &str) -> String {
@@ -136,6 +175,21 @@ pub(crate) fn normalize_locale(locale: &str) -> String {
     } else {
         "en".to_owned()
     }
+}
+
+/// Decide whether a persisted language tag requires the live dictionary to
+/// change, given the locale currently applied to it.
+///
+/// Compares canonical forms, so a tag whose normalized form already matches the
+/// applied locale (e.g. persisted `"zh-CN"` with `"zh"` applied, or `"EN"` with
+/// `"en"` applied) is a no-op. The common canonical case (`language ==
+/// applied`) returns without allocating.
+pub fn locale_change(applied_locale: &str, language: &str) -> Option<String> {
+    if language == applied_locale {
+        return None;
+    }
+    let next = normalize_locale(language);
+    (next != applied_locale).then_some(next)
 }
 
 /// Flattened `raw + extra` lookup table for a normalized locale.
@@ -574,6 +628,44 @@ mod tests {
         assert_eq!(i18n.t("settings.step_size.title"), "Step size");
     }
 
+    /// The UI child applies a persisted language by comparing the raw settings
+    /// tag with the locale actually backing `I18n` (`I18n::locale()`), never
+    /// with a mirrored settings field. `locale_change` is that decision:
+    /// canonical tags are cheap no-ops, unknown/empty tags map to `en`, and a
+    /// real change returns the canonical locale to apply.
+    #[test]
+    fn locale_change_applies_only_real_dictionary_changes() {
+        // Already applied (canonical): no allocation/action.
+        assert_eq!(locale_change("en", "en"), None);
+        assert_eq!(locale_change("zh", "zh"), None);
+        assert_eq!(locale_change("pt-BR", "pt-BR"), None);
+        // Already applied, persisted tag is a non-canonical spelling: no-op.
+        assert_eq!(locale_change("zh", "zh-CN"), None);
+        assert_eq!(locale_change("zh", "zh_TW"), None);
+        assert_eq!(locale_change("en", "EN-us"), None);
+        assert_eq!(locale_change("pt-BR", "pt-PT"), None);
+        assert_eq!(locale_change("en", "xx-YY"), None);
+        assert_eq!(locale_change("en", ""), None);
+        // Real changes: the canonical locale to hand to `I18n::set_locale`.
+        assert_eq!(locale_change("en", "zh-CN").as_deref(), Some("zh"));
+        assert_eq!(locale_change("zh", "en").as_deref(), Some("en"));
+        assert_eq!(locale_change("en", "de-DE").as_deref(), Some("de"));
+        assert_eq!(locale_change("zh", "pt-BR").as_deref(), Some("pt-BR"));
+        assert_eq!(locale_change("de", "fr").as_deref(), Some("fr"));
+        // Simulate an import: dictionary is still `en` after a backup with
+        // `zh` was applied to the settings mirror; the helper still detects it.
+        let mut i18n = I18n::new("en");
+        match locale_change(i18n.locale(), "zh") {
+            Some(next) => i18n.set_locale(&next),
+            None => panic!("en -> zh must be detected"),
+        }
+        assert_eq!(i18n.locale(), "zh");
+        assert_eq!(i18n.t("settings.step_size.title"), "步长");
+        // Applying again is a no-op and keeps the Chinese dictionary.
+        assert_eq!(locale_change(i18n.locale(), "zh-CN"), None);
+        assert_eq!(i18n.t("settings.step_size.title"), "步长");
+    }
+
     #[test]
     fn placeholder_substitution_and_language_names() {
         let zh = I18n::new("zh");
@@ -586,12 +678,54 @@ mod tests {
             zh.tf("does.not.exist.{{a}}", &[("b", "x")]),
             "does.not.exist.{{a}}"
         );
-        // Sequential replacement order is preserved: a value inserted for an
-        // earlier arg can itself contain a placeholder resolved by a later arg.
+        // Single-pass: a value inserted for an earlier arg must NOT be
+        // re-expanded by a later arg. User-controlled values (profile/process
+        // names, paths, error text) can legitimately contain `{{...}}`; they are
+        // data, not template placeholders.
         assert_eq!(
             zh.tf("does.not.exist.{{a}}", &[("a", "{{b}}"), ("b", "x")]),
-            "does.not.exist.x"
+            "does.not.exist.{{b}}"
         );
+        // The reverse order must behave identically: args are matched against
+        // the template only, never against substituted values.
+        assert_eq!(
+            zh.tf("does.not.exist.{{a}}", &[("b", "x"), ("a", "{{b}}")]),
+            "does.not.exist.{{b}}"
+        );
+        // A value that looks like a whole placeholder for another key stays
+        // verbatim; surrounding template text is still substituted.
+        assert_eq!(
+            zh.tf("profiles.saved", &[("name", "{{name}} {{count}}")]),
+            "已保存配置 \"{{name}} {{count}}\""
+        );
+        // Unknown placeholders stay literal in the same pass.
+        assert_eq!(
+            zh.tf("does.not.exist.{{unknown}} {{a}}", &[("a", "v")]),
+            "does.not.exist.{{unknown}} v"
+        );
+        // Repeated placeholders in the template are all replaced; first
+        // matching arg wins for duplicate arg names.
+        assert_eq!(
+            zh.tf(
+                "does.not.exist.{{a}}-{{a}}",
+                &[("a", "first"), ("a", "second")]
+            ),
+            "does.not.exist.first-first"
+        );
+        // A known placeholder nested inside an unknown `{{...}}` still resolves
+        // (template compatibility with the old substring replace); the outer
+        // braces stay literal.
+        assert_eq!(
+            zh.tf("does.not.exist.{{a{{b}}}}", &[("b", "X")]),
+            "does.not.exist.{{aX}}"
+        );
+        // Unterminated placeholder at the end is copied verbatim.
+        assert_eq!(
+            zh.tf("does.not.exist.{{a", &[("a", "v")]),
+            "does.not.exist.{{a"
+        );
+        // No args: the template is copied unchanged (placeholders stay literal).
+        assert_eq!(zh.tf("profiles.saved", &[]), zh.t("profiles.saved"));
         // Placeholder substitution works for missing translations too.
         assert_eq!(
             zh.tf("native.hotkey_error", &[("error", "busy")]),

@@ -26,8 +26,8 @@
 #   --config-dir <win>   Scratch config dir (default: <deploy dir>\config)
 #   --seed-config <wsl>  Copy this settings JSON into the scratch config dir before
 #                        launch (start_with_os is forced to false)
-#   --allow-external-config-dir  Allow --config-dir outside the scratch deploy root
-#                        (still refused for the production config dir)
+#   --allow-external-config-dir  Allow --config-dir (script option or app arg) outside
+#                        the scratch deploy root (still refused for the production config dir)
 #   --settle-ms <ms>     wait after the window appears before sampling/capturing (default 2500)
 #   --keep               leave runtime + UI child running after capture (default: stop both)
 #   --no-capture         skip the screenshot step
@@ -61,6 +61,19 @@
 #     before it is stopped.
 #   * `--name` and `--tag` must be single safe path components ([A-Za-z0-9._-], not . or ..);
 #     `--settle-ms` must be a non-negative integer. Invalid values exit 2 before any action.
+#   * Windows paths are canonicalized before validation: Win32 strips trailing dots/spaces
+#     from path components, so `E:\SmoothScrollRust.` -> `E:\SmoothScrollRust`,
+#     `...\config.` -> `...\config`; `..`, device paths (`\\?\...`), drive-relative paths
+#     and drive/UNC roots are rejected/normalized so they cannot bypass the installed-app
+#     or production-config guards. A Windows-side realpath guard (install-path-guard.ps1)
+#     re-checks junctions/symlinks/8.3 aliases before the launch copies anything.
+#     App-args `--config-dir` is held to the scratch-root rule too (unless
+#     `--allow-external-config-dir`) and is rewritten to its canonical form.
+#   * Exit status: 0 only when every requested step succeeded. A missing expected window,
+#     capture failure, missing fresh screenshot, copy failure, stop failure or leftover
+#     runtime/UI PID makes the script exit non-zero (after attempting cleanup).
+#   * `--keep` leaves the runtime/UI child running by design; a missing window or capture
+#     failure still exits non-zero.
 #   * PowerShell process queries escape single quotes in the executable name for WQL (WQL
 #     requires `\'`, not SQL-style `''`); paths are then compared with -ieq in PowerShell.
 
@@ -80,32 +93,85 @@ require_pwsh() {
   fi
 }
 
-# Windows path helpers: validate/resolve user-supplied paths before they reach
-# PowerShell, so `..` segments, the installed app folder or the production config
-# dir can never be targeted through script options.
-win_norm() {
-  python3 -c 'import ntpath,sys; print(ntpath.normpath(sys.argv[1]))' "$1"
+# Windows path helpers. User-supplied paths are canonicalized with Win32
+# component rules (strip trailing dots/spaces, resolve `.`/`..`, reject device
+# paths / drive-relative spellings / reserved device names) before any guard
+# compares them. This closes the `E:\SmoothScrollRust.` / `...\config.` alias
+# bypass; the Windows-side launch preflight (install-path-guard.ps1) then
+# resolves real final paths (junctions/symlinks/8.3 names) before writing.
+win_canon() { # <label> <path>: prints canonical path, or error+exit 1
+  python3 - "$1" "$2" <<'PY'
+import ntpath, re, sys
+label, raw = sys.argv[1], sys.argv[2]
+def fail(msg):
+    print(f"run-on-windows.sh: {label}: {msg}", file=sys.stderr)
+    sys.exit(1)
+p = raw.strip()
+if not p:
+    fail("empty path")
+if p.startswith(("\\\\?\\", "\\\\.\\", "//?/", "//./")):
+    fail(f"Windows device/verbatim paths are not supported (got {raw!r})")
+p = p.replace("/", "\\")
+drive, rest = ntpath.splitdrive(p)
+if not drive:
+    fail(f"must be an absolute Windows path with a drive or UNC share (got {raw!r})")
+if re.fullmatch(r"[A-Za-z]:", drive):
+    if not rest.startswith("\\"):
+        fail(f"drive-relative paths are not allowed (got {raw!r})")
+    prefix = drive[0].upper() + ":"
+else:
+    if not drive.startswith("\\\\") or len(drive.split("\\")) != 4:
+        fail(f"invalid UNC share path (got {raw!r})")
+    prefix = drive
+reserved = {
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 }
-win_is_abs() {
-  [ "$(python3 -c 'import ntpath,sys; print(1 if ntpath.isabs(sys.argv[1]) else 0)' "$1")" = "1" ]
-}
-win_leaf() {
-  python3 -c 'import ntpath,sys; print(ntpath.basename(ntpath.normpath(sys.argv[1])))' "$1"
-}
-win_strictly_under() { # <base> <child>: true when child is strictly inside base
-  python3 -c 'import ntpath,sys
-b=ntpath.normcase(ntpath.normpath(sys.argv[1])); c=ntpath.normcase(ntpath.normpath(sys.argv[2]))
-try: r=ntpath.commonpath([b,c])
-except ValueError: sys.exit(1)
-sys.exit(0 if r==b and c!=b else 1)' "$1" "$2"
+stack = []
+for part in rest.split("\\"):
+    if part in ("", "."):
+        continue
+    if part == "..":
+        if stack:
+            stack.pop()
+        continue
+    clean = part.rstrip(" .")  # Win32 strips trailing dots/spaces on components
+    if not clean:
+        continue
+    if clean != part:
+        print(f"run-on-windows.sh: warning: {label}: normalized Win32 alias component {part!r} -> {clean!r}", file=sys.stderr)
+    if re.search(r'[<>:"|?*]', clean):
+        fail(f"invalid character in path component {part!r}")
+    if clean.upper() in reserved:
+        fail(f"reserved Windows device name in path component {part!r}")
+    stack.append(clean)
+print(prefix + "\\" + "\\".join(stack) if stack else prefix + "\\")
+PY
 }
 win_lower() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
 }
-is_prod_config_path() {
-  local norm
-  norm="$(win_lower "$(win_norm "$1")")"
-  case "$norm" in
+win_strictly_under() { # <canonical base> <canonical child>
+  python3 -c 'import sys
+b=sys.argv[1].rstrip("\\").lower(); c=sys.argv[2].rstrip("\\").lower()
+sys.exit(0 if len(c) > len(b) and c.startswith(b + "\\") else 1)' "$1" "$2"
+}
+win_is_root() { # drive root (E:\) or UNC share root (\\server\share\)
+  local p="${1%\\}"
+  [[ "$p" =~ ^[A-Za-z]:$ ]] && return 0
+  [[ "$p" =~ ^\\\\[^\\]+\\[^\\]+$ ]] && return 0
+  return 1
+}
+win_is_installed_path() { # installed app folder heuristics on a canonical path
+  case "$(win_lower "${1%\\}")" in
+    *\\smoothscrollrust|*\\smoothscrollrust\\*) return 0 ;;
+    [a-z]:\\smoothscroll|[a-z]:\\smoothscroll\\*) return 0 ;;
+  esac
+  return 1
+}
+is_prod_config_path() { # canonical path
+  case "$(win_lower "${1%\\}")" in
     *\\smoothscroll\\smoothscroll\\config|*\\smoothscroll\\smoothscroll\\config\\*) return 0 ;;
   esac
   return 1
@@ -131,6 +197,7 @@ CAPTURE=1
 CONFIG_DIR=""
 SEED_CONFIG=""
 ALLOW_EXTERNAL_CONFIG=0
+FULL_ONLY=0
 declare -a APP_ARGS=()
 
 while [ $# -gt 0 ]; do
@@ -175,11 +242,26 @@ if [ -z "$NAME" ]; then NAME="${EXE_BASENAME%.exe}"; fi
 if [ -z "$TAG" ]; then TAG="$NAME"; fi
 # `--name` selects a deploy subfolder and `--tag` a screenshot filename prefix:
 # both must be safe single path components (no separators, no `.`/`..`).
+# `--name` additionally must not end in `.` (Win32 strips it) or be a reserved
+# device name / the installed-app folder name.
 for pair in "name:$NAME" "tag:$TAG"; do
   kind="${pair%%:*}"; val="${pair#*:}"
   if ! [[ "$val" =~ ^[A-Za-z0-9._-]+$ ]] || [ "$val" = "." ] || [ "$val" = ".." ]; then
     echo "run-on-windows.sh: --$kind must be a safe single path component ([A-Za-z0-9._-], not . or ..): '$val'" >&2
     exit 2
+  fi
+  if [ "$kind" = "name" ]; then
+    case "$(win_lower "$val")" in
+      *.)
+        echo "run-on-windows.sh: --name must not end with '.' (Win32 strips trailing dots; pick a plain folder name): '$val'" >&2
+        exit 2 ;;
+      con|prn|aux|nul|com[1-9]|lpt[1-9]|con.*|prn.*|aux.*|nul.*|com[1-9].*|lpt[1-9].*)
+        echo "run-on-windows.sh: --name must not be a reserved Windows device name: '$val'" >&2
+        exit 2 ;;
+      smoothscrollrust|smoothscroll)
+        echo "run-on-windows.sh: refusing to deploy into the installed app folder; choose another --name: '$val'" >&2
+        exit 2 ;;
+    esac
   fi
 done
 case "$SETTLE_MS" in
@@ -190,29 +272,26 @@ esac
 if [ -z "$DEPLOY_BASE" ]; then
   DEPLOY_BASE="${SMOOTHSCROLL_WIN_DEPLOY_DIR:-E:\\SmoothScrollTest}"
 fi
-if ! win_is_abs "$DEPLOY_BASE"; then
-  echo "run-on-windows.sh: --deploy-dir must be an absolute Windows path (got '$DEPLOY_BASE')" >&2
+DEPLOY_BASE="$(win_canon "--deploy-dir" "$DEPLOY_BASE")" || exit 2
+if win_is_root "$DEPLOY_BASE"; then
+  echo "run-on-windows.sh: --deploy-dir must not be a drive/UNC share root (got '$DEPLOY_BASE'); pass a scratch folder" >&2
   exit 2
 fi
-DEPLOY_BASE="$(win_norm "$DEPLOY_BASE")"
-DEPLOY_DIR="$(win_norm "${DEPLOY_BASE}\\${NAME}")"
-DEPLOY_EXE="$(win_norm "${DEPLOY_DIR}\\${EXE_BASENAME}")"
-SHOTS_WIN="$(win_norm "${DEPLOY_BASE}\\shots")"
+if win_is_installed_path "$DEPLOY_BASE"; then
+  echo "run-on-windows.sh: refusing to deploy into the installed app folder '$DEPLOY_BASE'; choose a scratch --deploy-dir/--name" >&2
+  exit 2
+fi
+DEPLOY_DIR="$(win_canon "--deploy-dir/--name" "${DEPLOY_BASE}\\${NAME}")" || exit 2
+DEPLOY_EXE="$(win_canon "--deploy-dir/--name" "${DEPLOY_DIR}\\${EXE_BASENAME}")" || exit 2
+SHOTS_WIN="$(win_canon "--deploy-dir shots" "${DEPLOY_BASE}\\shots")" || exit 2
 if ! win_strictly_under "$DEPLOY_BASE" "$DEPLOY_DIR" || ! win_strictly_under "$DEPLOY_BASE" "$DEPLOY_EXE"; then
   echo "run-on-windows.sh: resolved deploy dir is not strictly under the scratch root '$DEPLOY_BASE' (got '$DEPLOY_DIR')" >&2
   exit 2
 fi
-lower_base="$(win_lower "$DEPLOY_BASE")"
-case "$lower_base" in
-  *\\smoothscrollrust|*\\smoothscrollrust\\*|[a-z]:\\smoothscroll)
-    echo "run-on-windows.sh: refusing to deploy into the installed app folder '$DEPLOY_BASE'; choose a scratch --deploy-dir/--name" >&2
-    exit 2 ;;
-esac
-case "$(win_lower "$(win_leaf "$DEPLOY_DIR")")" in
-  smoothscrollrust|smoothscroll)
-    echo "run-on-windows.sh: refusing to deploy into the installed app folder '$DEPLOY_DIR'; choose another --deploy-dir/--name" >&2
-    exit 2 ;;
-esac
+if win_is_installed_path "$DEPLOY_DIR" || win_is_installed_path "$DEPLOY_EXE"; then
+  echo "run-on-windows.sh: refusing to deploy into the installed app folder '$DEPLOY_DIR'; choose a scratch --deploy-dir/--name" >&2
+  exit 2
+fi
 EXE_WIN="$(wslpath -w "$EXE")"
 if [ -z "$EXE_WIN" ]; then
   echo "run-on-windows.sh: wslpath -w could not map the exe path '$EXE'" >&2
@@ -223,11 +302,15 @@ if [ -z "$SHOTS_WSL" ]; then
   echo "run-on-windows.sh: warning: wslpath -u could not map '$SHOTS_WIN'; screenshots will stay on Windows" >&2
 fi
 if [ -z "$CONFIG_DIR" ]; then CONFIG_DIR="${DEPLOY_DIR}\\config"; fi
-if ! win_is_abs "$CONFIG_DIR"; then
-  echo "run-on-windows.sh: --config-dir must be an absolute Windows path (got '$CONFIG_DIR')" >&2
+CONFIG_DIR="$(win_canon "--config-dir" "$CONFIG_DIR")" || exit 2
+if win_is_root "$CONFIG_DIR"; then
+  echo "run-on-windows.sh: --config-dir must not be a drive/UNC share root (got '$CONFIG_DIR')" >&2
   exit 2
 fi
-CONFIG_DIR="$(win_norm "$CONFIG_DIR")"
+if win_is_installed_path "$CONFIG_DIR"; then
+  echo "run-on-windows.sh: refusing a --config-dir inside the installed app folder: '$CONFIG_DIR'" >&2
+  exit 2
+fi
 if is_prod_config_path "$CONFIG_DIR"; then
   echo "run-on-windows.sh: refusing to use the production config dir '$CONFIG_DIR'; pass a scratch --config-dir" >&2
   exit 2
@@ -256,23 +339,47 @@ HAS_CONFIG_DIR=0
 for a in ${APP_ARGS[@]+"${APP_ARGS[@]}"}; do
   case "$a" in --config-dir|--config-dir=*) HAS_CONFIG_DIR=1 ;; esac
 done
-# The app-args `--config-dir` bypasses the script option: reject the production
-# config dir there too (and an empty/missing value, which now makes the app
-# exit with an error instead of falling back to production).
+# Validate one app-args `--config-dir` value: canonicalize (Win32 aliases), then
+# apply the same installed/production/scratch-root rules as the script option.
+# Prints the canonical path; errors exit the substitution with status 2.
+validate_app_config_dir() { # <label> <value>
+  local canon
+  canon="$(win_canon "$1" "$2")" || exit 2
+  if win_is_root "$canon"; then
+    echo "run-on-windows.sh: $1 must not be a drive/UNC share root (got '$canon')" >&2
+    exit 2
+  fi
+  if win_is_installed_path "$canon"; then
+    echo "run-on-windows.sh: refusing $1 inside the installed app folder: '$canon'" >&2
+    exit 2
+  fi
+  if is_prod_config_path "$canon"; then
+    echo "run-on-windows.sh: refusing the production config dir in app args: '$canon'" >&2
+    exit 2
+  fi
+  if ! win_strictly_under "$DEPLOY_BASE" "$canon"; then
+    if [ "$ALLOW_EXTERNAL_CONFIG" != "1" ]; then
+      echo "run-on-windows.sh: app-args --config-dir must be inside the scratch root '$DEPLOY_BASE' (use --allow-external-config-dir to override): '$canon'" >&2
+      exit 2
+    fi
+  fi
+  printf '%s' "$canon"
+}
+# The app-args `--config-dir` bypasses the script option: canonicalize it,
+# reject the production config dir/installed folder/roots, apply the
+# scratch-root rule and rewrite the app argument to the canonical path.
 idx=0
 while [ "$idx" -lt "${#APP_ARGS[@]}" ]; do
   arg="${APP_ARGS[$idx]}"
   case "$arg" in
     --config-dir)
       val="${APP_ARGS[$((idx + 1))]:-}"
-      if [ -z "$val" ]; then
-        echo "run-on-windows.sh: --config-dir in app args needs a non-empty value" >&2
+      if [ -z "$val" ] || [[ "$val" == --* ]]; then
+        echo "run-on-windows.sh: --config-dir in app args needs a non-empty value (got '${val:-<missing>}')" >&2
         exit 2
       fi
-      if is_prod_config_path "$val"; then
-        echo "run-on-windows.sh: refusing the production config dir in app args: '$val'" >&2
-        exit 2
-      fi
+      canon="$(validate_app_config_dir '--config-dir in app args' "$val")" || exit 2
+      APP_ARGS[$((idx + 1))]="$canon"
       idx=$((idx + 2)) ;;
     --config-dir=*)
       val="${arg#--config-dir=}"
@@ -280,10 +387,8 @@ while [ "$idx" -lt "${#APP_ARGS[@]}" ]; do
         echo "run-on-windows.sh: --config-dir= in app args needs a non-empty value" >&2
         exit 2
       fi
-      if is_prod_config_path "$val"; then
-        echo "run-on-windows.sh: refusing the production config dir in app args: '$val'" >&2
-        exit 2
-      fi
+      canon="$(validate_app_config_dir '--config-dir in app args' "$val")" || exit 2
+      APP_ARGS[$idx]="--config-dir=$canon"
       idx=$((idx + 1)) ;;
     *) idx=$((idx + 1)) ;;
   esac
@@ -320,6 +425,7 @@ if [ -n "$SEED_CONFIG" ]; then
     echo "run-on-windows.sh: wslpath -w could not map the seed config '$SEED_CONFIG_ABS'" >&2
     exit 1
   fi
+  SEED_WIN="$(win_canon "--seed-config" "$SEED_WIN")" || exit 2
   if is_prod_config_path "$SEED_WIN"; then
     echo "run-on-windows.sh: refusing a --seed-config inside the production config dir: '$SEED_WIN'" >&2
     exit 2
@@ -340,13 +446,24 @@ if [ -z "$ARGS_JSON_WIN" ]; then
 fi
 # Passing structured data via a JSON file path (not env vars) is required:
 # WSL does not forward arbitrary Linux env vars to Windows processes.
+GUARD_PS="$SCRIPT_DIR/install-path-guard.ps1"
+if [ ! -f "$GUARD_PS" ]; then
+  echo "run-on-windows.sh: missing Windows path guard '$GUARD_PS'" >&2
+  exit 1
+fi
+GUARD_PS_WIN="$(wslpath -w "$GUARD_PS")"
+if [ -z "$GUARD_PS_WIN" ]; then
+  echo "run-on-windows.sh: wslpath -w could not map the path guard '$GUARD_PS'" >&2
+  exit 1
+fi
 LAUNCH_CFG="$TMP_DIR/launch-cfg-${NAME}-$$.json"
-python3 - "$LAUNCH_CFG" "$DEPLOY_EXE" "$EXE_WIN" "$CONFIG_DIR" "$SEED_WIN" "$EXPECT_WINDOW" "$SETTLE_MS" "$ARGS_JSON_WIN" <<'PY'
+python3 - "$LAUNCH_CFG" "$DEPLOY_EXE" "$EXE_WIN" "$CONFIG_DIR" "$SEED_WIN" "$EXPECT_WINDOW" "$SETTLE_MS" "$ARGS_JSON_WIN" "$DEPLOY_BASE" "$ALLOW_EXTERNAL_CONFIG" "$GUARD_PS_WIN" <<'PY'
 import json, sys
-out, deploy, src, cfg, seed, expect, settle, args = sys.argv[1:9]
+out, deploy, src, cfg, seed, expect, settle, args, base, allow, guard = sys.argv[1:12]
 with open(out, "w", encoding="utf-8") as f:
     json.dump({"deployExe": deploy, "src": src, "cfgDir": cfg, "seed": seed,
-               "expectWindow": int(expect), "settleMs": int(settle), "argsPath": args}, f)
+               "expectWindow": int(expect), "settleMs": int(settle), "argsPath": args,
+               "deployBase": base, "allowExternal": int(allow), "guardPath": guard}, f)
 PY
 if [ $? -ne 0 ] || [ ! -s "$LAUNCH_CFG" ]; then
   echo "run-on-windows.sh: could not write launch config '$LAUNCH_CFG'" >&2
@@ -373,6 +490,9 @@ $cfgDir = [string]$lc.cfgDir
 $seed = [string]$lc.seed
 $expectWindow = [int]$lc.expectWindow
 $settleMs = [int]$lc.settleMs
+$deployBase = [string]$lc.deployBase
+$allowExternal = ([int]$lc.allowExternal -eq 1)
+$guardPath = [string]$lc.guardPath
 $exeName = [System.IO.Path]::GetFileName($deployExe)
 function ConvertTo-WqlString([string]$value) {
     # WQL string literal: escape backslashes and single quotes with `\`
@@ -384,15 +504,60 @@ function Get-SameExeProcesses {
     @(Get-CimInstance Win32_Process -Filter ("Name=" + (ConvertTo-WqlString $exeName)) -ErrorAction SilentlyContinue |
         Where-Object { $_.ExecutablePath -ieq $deployExe })
 }
-$argList = @()
 $argsPath = [string]$lc.argsPath
-if ($argsPath -and (Test-Path -LiteralPath $argsPath)) {
-    $rawArgs = Get-Content -LiteralPath $argsPath -Raw
-    if ($null -ne $rawArgs -and $rawArgs.Trim() -ne '') {
-        $parsed = $rawArgs | ConvertFrom-Json
-        if ($parsed -is [System.Array]) { $argList = @($parsed) }
-        elseif ($null -ne $parsed) { $argList = @([string]$parsed) }
+if ([string]::IsNullOrWhiteSpace($guardPath) -or -not (Test-Path -LiteralPath $guardPath -PathType Leaf)) {
+    throw "Windows path guard '$guardPath' is missing; refusing to deploy/launch"
+}
+. $guardPath
+if ([string]::IsNullOrWhiteSpace($argsPath) -or -not (Test-Path -LiteralPath $argsPath -PathType Leaf)) {
+    throw "app arguments JSON '$argsPath' is missing; refusing to launch without the scratch --config-dir"
+}
+try {
+    $rawArgs = Get-Content -LiteralPath $argsPath -Raw -ErrorAction Stop
+} catch {
+    throw "could not read app arguments JSON '$argsPath': $($_.Exception.Message)"
+}
+if ($null -eq $rawArgs -or $rawArgs.Trim() -eq '') {
+    throw "app arguments JSON '$argsPath' is empty; refusing to launch without the scratch --config-dir"
+}
+try {
+    $parsed = $rawArgs | ConvertFrom-Json -ErrorAction Stop
+} catch {
+    throw "app arguments JSON '$argsPath' is invalid: $($_.Exception.Message)"
+}
+$argList = @()
+if ($parsed -is [System.Array]) { $argList = @($parsed) }
+elseif ($null -ne $parsed) { $argList = @([string]$parsed) }
+if ($argList.Count -eq 0) {
+    throw "app arguments JSON '$argsPath' contains no arguments; refusing to launch without the scratch --config-dir"
+}
+$appCfgDirs = @()
+$sawConfigDir = $false
+for ($i = 0; $i -lt $argList.Count; $i++) {
+    $a = [string]$argList[$i]
+    if ($a -eq '--config-dir') {
+        if ($i + 1 -ge $argList.Count) { throw "app arguments: --config-dir has no value" }
+        $v = [string]$argList[$i + 1]
+        if ([string]::IsNullOrWhiteSpace($v) -or $v.StartsWith('--')) { throw "app arguments: --config-dir has no valid value" }
+        $sawConfigDir = $true
+        $appCfgDirs += $v
+        $i++
+    } elseif ($a.StartsWith('--config-dir=')) {
+        $v = $a.Substring('--config-dir='.Length)
+        if ([string]::IsNullOrWhiteSpace($v)) { throw "app arguments: --config-dir= has an empty value" }
+        $sawConfigDir = $true
+        $appCfgDirs += $v
     }
+}
+if (-not $sawConfigDir) {
+    throw "app arguments JSON has no --config-dir; refusing to launch (the app would fall back to the production config dir)"
+}
+# Windows-side realpath preflight (resolves junctions/symlinks/8.3 aliases and
+# re-checks installed-app / production-config / scratch-root containment)
+# BEFORE creating directories, copying files or starting the process.
+Assert-SsInstallPaths -DeployBase $deployBase -DeployExe $deployExe -ConfigDir $cfgDir -AllowExternal:$allowExternal -Seed $seed
+foreach ($appCfg in $appCfgDirs) {
+    Assert-SsInstallPaths -DeployBase $deployBase -DeployExe $deployExe -ConfigDir $appCfg -AllowExternal:$allowExternal
 }
 $driveRoot = [System.IO.Path]::GetPathRoot($deployExe)
 if (-not (Test-Path -LiteralPath $driveRoot)) {
@@ -495,39 +660,66 @@ if [ $LAUNCH_RC -ne 0 ]; then
 fi
 CHILD_PID="$(printf '%s\n' "$LAUNCH_OUT" | sed -n 's/^PID=\([0-9][0-9]*\).*/\1/p' | head -1)"
 UI_PID="$(printf '%s\n' "$LAUNCH_OUT" | sed -n 's/^UI_PID=\([0-9][0-9]*\).*/\1/p' | head -1)"
+WINDOW_READY="$(printf '%s\n' "$LAUNCH_OUT" | sed -n 's/^window_ready=\([^ ]*\).*/\1/p' | head -1)"
 [ -z "$UI_PID" ] && UI_PID=0
+[ -z "$WINDOW_READY" ] && WINDOW_READY=False
 if [ -z "$CHILD_PID" ]; then
   echo "run-on-windows.sh: could not read PID from launch output" >&2
   exit 1
 fi
 echo "runtime_pid=$CHILD_PID ui_child_pid=$UI_PID config_dir=$CONFIG_DIR"
 
+FAILED=0
+if [ "$EXPECT_WINDOW" = "1" ] && [ "$WINDOW_READY" != "True" ]; then
+  echo "run-on-windows.sh: expected window did not appear (window_ready=$WINDOW_READY); capture/stop will still run, but the script will exit non-zero" >&2
+  FAILED=1
+fi
+
 # --- 2. capture screenshots (full desktop + cropped window) ---------------------------
 if [ "$CAPTURE" = "1" ]; then
   echo "== capture =="
   CAPTURE_PID="$CHILD_PID"
   if [ "$UI_PID" != "0" ]; then CAPTURE_PID="$UI_PID"; fi
+  # Tray-only/no-window runs ask win-capture for a desktop-only capture; when a
+  # window is expected, win-capture must find it (non-zero rc if it does not).
+  FULL_ONLY=0
+  if [ "$EXPECT_WINDOW" != "1" ]; then FULL_ONLY=1; fi
   CAPTURE_PS_WIN="$(wslpath -w "$SCRIPT_DIR/win-capture.ps1")"
   if [ -z "$CAPTURE_PS_WIN" ]; then
-    echo "run-on-windows.sh: wslpath -w could not map win-capture.ps1; capture skipped" >&2
+    echo "run-on-windows.sh: wslpath -w could not map win-capture.ps1" >&2
     CAP_RC=1
   else
     # -ExePath pins the deployed scratch exe: win-capture.ps1 then verifies the
     # requested PID and candidates by exact executable path, never by name alone.
-    pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$CAPTURE_PS_WIN" \
-        -OutDir "$SHOTS_WIN" -Tag "$TAG" -ProcessId "$CAPTURE_PID" -ExePath "$DEPLOY_EXE" 2>&1
-    CAP_RC=$?
+    if [ "$FULL_ONLY" = "1" ]; then
+      pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$CAPTURE_PS_WIN" \
+          -OutDir "$SHOTS_WIN" -Tag "$TAG" -ProcessId "$CAPTURE_PID" -ExePath "$DEPLOY_EXE" -FullOnly 2>&1
+      CAP_RC=$?
+    else
+      pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$CAPTURE_PS_WIN" \
+          -OutDir "$SHOTS_WIN" -Tag "$TAG" -ProcessId "$CAPTURE_PID" -ExePath "$DEPLOY_EXE" 2>&1
+      CAP_RC=$?
+    fi
   fi
   if [ $CAP_RC -ne 0 ]; then
     echo "run-on-windows.sh: capture failed (rc=$CAP_RC)" >&2
+    FAILED=1
   else
-    for f in "${TAG}-full.png" "${TAG}-window.png"; do
-      if [ -n "$SHOTS_WSL" ] && [ -f "$SHOTS_WSL/$f" ]; then
-        if cp -f "$SHOTS_WSL/$f" "$OUT_DIR/$f"; then
-          echo "copied=$OUT_DIR/$f"
-        else
-          echo "run-on-windows.sh: warning: could not copy $SHOTS_WSL/$f to $OUT_DIR/" >&2
-        fi
+    # win-capture removed stale outputs before capturing, so rc=0 promises
+    # fresh files: full always, window when a window was expected.
+    declare -a EXPECTED_SHOTS=("${TAG}-full.png")
+    if [ "$FULL_ONLY" = "0" ]; then EXPECTED_SHOTS+=("${TAG}-window.png"); fi
+    for f in "${EXPECTED_SHOTS[@]}"; do
+      if [ -z "$SHOTS_WSL" ] || [ ! -f "$SHOTS_WSL/$f" ]; then
+        echo "run-on-windows.sh: expected fresh screenshot missing: ${SHOTS_WSL:-<Windows-only>}/$f" >&2
+        FAILED=1
+        continue
+      fi
+      if cp -f "$SHOTS_WSL/$f" "$OUT_DIR/$f"; then
+        echo "copied=$OUT_DIR/$f"
+      else
+        echo "run-on-windows.sh: could not copy $SHOTS_WSL/$f to $OUT_DIR/" >&2
+        FAILED=1
       fi
     done
   fi
@@ -555,7 +747,15 @@ cat > "$STOP_PS" <<'PSEOF'
 param([string]$ConfigPath)
 $ErrorActionPreference = 'SilentlyContinue'
 $sc = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+if ($null -eq $sc) {
+    "stop_error=missing stop config"
+    exit 2
+}
 $exe = [string]$sc.deployExe
+if ([string]::IsNullOrWhiteSpace($exe)) {
+    "stop_error=missing deployExe in stop config"
+    exit 2
+}
 $rtPid = [int]$sc.rtPid
 $keep = [int]$sc.keep -eq 1
 $exeName = [System.IO.Path]::GetFileName($exe)
@@ -616,8 +816,39 @@ STOP_OUT="$(pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$STOP
 STOP_RC=$?
 rm -f "$STOP_PS" "$STOP_CFG"
 echo "${STOP_OUT:-stop failed (rc=$STOP_RC)}"
+if [ $STOP_RC -ne 0 ]; then
+  echo "run-on-windows.sh: stop step failed (rc=$STOP_RC)" >&2
+  FAILED=1
+elif [ "$KEEP" = "1" ]; then
+  if ! printf '%s\n' "$STOP_OUT" | grep -q '^keeping_pids='; then
+    echo "run-on-windows.sh: stop step produced no keeping_pids line (keep mode)" >&2
+    FAILED=1
+  fi
+else
+  if ! printf '%s\n' "$STOP_OUT" | grep -q 'remaining_pids='; then
+    echo "run-on-windows.sh: stop step produced no remaining_pids line" >&2
+    FAILED=1
+  else
+    REMAINING_PIDS="$(printf '%s\n' "$STOP_OUT" | sed -n 's/.*remaining_pids=\(.*\)$/\1/p' | tail -1)"
+    if [ -n "$REMAINING_PIDS" ]; then
+      echo "run-on-windows.sh: deployed processes still running after stop: $REMAINING_PIDS" >&2
+      FAILED=1
+    fi
+  fi
+fi
 
 echo "== done =="
 echo "deployed exe : $DEPLOY_EXE  (WSL: $EXE)"
 echo "config dir   : $CONFIG_DIR (scratch; autostart reconciliation disabled)"
-echo "screenshots  : $OUT_DIR/${TAG}-full.png, $OUT_DIR/${TAG}-window.png"
+if [ "$CAPTURE" = "1" ] && [ "$FULL_ONLY" = "1" ]; then
+  echo "screenshots  : $OUT_DIR/${TAG}-full.png (desktop only; no window expected)"
+elif [ "$CAPTURE" = "1" ]; then
+  echo "screenshots  : $OUT_DIR/${TAG}-full.png, $OUT_DIR/${TAG}-window.png"
+else
+  echo "screenshots  : (capture skipped with --no-capture)"
+fi
+if [ "$FAILED" -ne 0 ]; then
+  echo "run-on-windows.sh: FAILED — window/capture/stop checks reported errors above" >&2
+  exit 1
+fi
+exit 0

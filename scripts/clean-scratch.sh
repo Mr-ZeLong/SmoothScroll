@@ -7,13 +7,18 @@
 #   * disposable dev/test scratch:            .research/shots, .research/backups,
 #     .research/extracted, .research/spec, .research/env/screenshots,
 #     .research/env/tmp, .research/tmp;
-#   * audit evidence / notes:                 .research/audit-20261224 (kept!),
-#     .research/platform, .research/engine, .research/*.json.
+#   * audit evidence / notes:                 .research/audit-20261224,
+#     .research/audit-20261231 (kept!), .research/platform, .research/engine,
+#     .research/*.json.
 #
 # This script only ever considers the disposable allowlist below. It is a DRY
 # RUN by default: it prints what would be removed and their sizes, then exits.
 # Pass --yes to actually delete the allowlisted directories. It never touches
 # the toolchain, fonts, audit evidence, tracked files, dist/ or target/.
+# Safety: paths are verified with physical resolution (`realpath`); if
+# `.research` or any component of an allowlisted path (e.g. `.research/env`)
+# is a symlink, the path is refused/skipped so a delete can never follow a
+# symlink outside the repository.
 #
 # Usage:
 #   scripts/clean-scratch.sh            # show what would be removed (dry run)
@@ -25,8 +30,8 @@
 # evidence and scripts, but also local probe outputs/backups (OPS-18).
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 SCRATCH="$REPO_ROOT/.research"
 
 usage() {
@@ -54,22 +59,66 @@ CANDIDATES=(
   ".research/env/screenshots"
 )
 
-if [ ! -d "$SCRATCH" ]; then
+if ! command -v realpath >/dev/null 2>&1; then
+  echo "clean-scratch.sh: 'realpath' not found on PATH; refusing to delete without physical-path verification" >&2
+  exit 1
+fi
+
+if [ ! -e "$SCRATCH" ] && [ ! -L "$SCRATCH" ]; then
   echo "clean-scratch.sh: no .research directory at $SCRATCH (nothing to do)"
   exit 0
 fi
+
+# Refuse a symlinked `.research` outright: every allowlisted path below it
+# would resolve outside the repository. The old logical `cd`/`pwd` check
+# followed such a symlink.
+if [ -L "$SCRATCH" ] || [ ! -d "$SCRATCH" ]; then
+  echo "clean-scratch.sh: refusing: '$SCRATCH' is a symlink or not a directory (physical: '$(realpath -m -- "$SCRATCH" 2>/dev/null || echo '?')')" >&2
+  exit 1
+fi
+SCRATCH_PHYS="$(realpath -e -- "$SCRATCH" 2>/dev/null)" || {
+  echo "clean-scratch.sh: could not resolve the physical path of '$SCRATCH'" >&2
+  exit 1
+}
+if [ "$SCRATCH_PHYS" != "$SCRATCH" ]; then
+  echo "clean-scratch.sh: refusing: '.research' resolves to '$SCRATCH_PHYS' instead of '$SCRATCH'" >&2
+  exit 1
+fi
+
+# True when an allowlist entry is safe to consider: no component from
+# `.research` downward is a symlink, and its physical path stays strictly
+# inside the physical `.research` directory.
+candidate_is_safe() {
+  local rel="$1" rest cur part phys
+  local -a parts=()
+  cur="$SCRATCH"
+  rest="${rel#.research/}"
+  IFS='/' read -r -a parts <<< "$rest"
+  for part in "${parts[@]}"; do
+    cur="$cur/$part"
+    if [ -L "$cur" ]; then
+      echo "clean-scratch.sh: skipping '$rel' (symlinked component: '$cur')" >&2
+      return 1
+    fi
+  done
+  phys="$(realpath -m -- "$SCRATCH/$rest" 2>/dev/null)" || {
+    echo "clean-scratch.sh: skipping '$rel' (cannot resolve physical path)" >&2
+    return 1
+  }
+  case "$phys" in
+    "$SCRATCH_PHYS"/*) ;;
+    *)
+      echo "clean-scratch.sh: skipping '$rel' (physical path '$phys' is outside '$SCRATCH_PHYS')" >&2
+      return 1 ;;
+  esac
+  return 0
+}
 
 found=0
 declare -a EXISTING=()
 for rel in "${CANDIDATES[@]}"; do
   path="$REPO_ROOT/$rel"
-  # Allowlist entries are fixed literals under .research/; still verify the
-  # resolved parent is inside the workspace before reporting/removing.
-  parent="$(cd "$(dirname "$path")" 2>/dev/null && pwd || true)"
-  case "$parent" in
-    "$REPO_ROOT"/.research|"$REPO_ROOT"/.research/*) ;;
-    *) echo "clean-scratch.sh: skipping '$rel' (parent outside workspace: '$parent')" >&2; continue ;;
-  esac
+  candidate_is_safe "$rel" || continue
   if [ -e "$path" ] || [ -L "$path" ]; then
     found=$((found + 1))
     EXISTING+=("$rel")
@@ -87,13 +136,19 @@ if [ "$APPLY" != "1" ]; then
   echo
   echo "Dry run: $found director$( [ "$found" -eq 1 ] && echo y || echo ies) listed above were NOT removed."
   echo "Re-run with --yes to delete them. Kept on purpose: .research/env/toolchain, .research/fonts,"
-  echo ".research/env/hello, .research/audit-20261224, dist/ and target/."
+  echo ".research/env/hello, .research/audit-20261224, .research/audit-20261231, dist/ and target/."
   exit 0
 fi
 
 echo
 for rel in "${EXISTING[@]}"; do
   path="$REPO_ROOT/$rel"
+  # Re-verify immediately before deleting: a component could have been swapped
+  # for a symlink between the scan and the delete.
+  if ! candidate_is_safe "$rel"; then
+    echo "clean-scratch.sh: refusing to remove '$rel': path changed since scan (symlink or containment check failed)" >&2
+    exit 1
+  fi
   if rm -rf -- "$path"; then
     echo "removed  $rel"
   else
@@ -102,4 +157,4 @@ for rel in "${EXISTING[@]}"; do
   fi
 done
 echo "clean-scratch.sh: removed $found allowlisted scratch director$( [ "$found" -eq 1 ] && echo y || echo ies)."
-echo "Reminder: .research/audit-20261224 is intentionally kept (audit evidence + scripts + local probe outputs); review it before archiving."
+echo "Reminder: .research/audit-20261224 and .research/audit-20261231 are intentionally kept (audit evidence + scripts + local probe outputs); review them before archiving."

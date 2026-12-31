@@ -47,6 +47,42 @@ pub const MIN_SPEED_CAP_PX_S: f64 = 600.0;
 /// configs reach the limit).
 pub const MAX_SPEED_CAP_PX_S: f64 = 100_000.0;
 
+/// Supported `animation_time_ms` range, shared by `sanitize` (global, profile
+/// and device fields), the engine boundary clamp and the UI sliders.
+///
+/// The engine clamp to `10..=2000` is pinned by the recorded oracle vectors
+/// `legacy_time_T1_clamped_to_10` (T=1 -> 10) and
+/// `legacy_time_T3000_clamped_to_2000` (T=3000 -> 2000), and the UI sliders
+/// already expose `10..=2000`. `sanitize` previously clamped to `50..=1500`,
+/// so hand-edited/Tauri configs with 10-40 ms or 1510-2000 ms were silently
+/// changed on load and the UI slider had unreachable ends; the range is now
+/// unified on the engine/oracle contract.
+pub const MIN_ANIMATION_TIME_MS: f64 = 10.0;
+/// Upper end of the supported `animation_time_ms` range (see
+/// [`MIN_ANIMATION_TIME_MS`]).
+pub const MAX_ANIMATION_TIME_MS: f64 = 2000.0;
+/// Finite fallback for non-finite `animation_time_ms`, shared by `sanitize`
+/// and the engine boundary guard so both always agree (a hand-built
+/// `EffectiveConfig` with a NaN/inf duration cannot wedge the engine).
+pub const ANIMATION_TIME_FALLBACK_MS: f64 = 220.0;
+
+/// Clamp `animation_time_ms` into
+/// [`MIN_ANIMATION_TIME_MS`]..=[`MAX_ANIMATION_TIME_MS`], falling back to
+/// [`ANIMATION_TIME_FALLBACK_MS`] for NaN/±inf.
+///
+/// `sanitize` (global, profile and device fields) and the engine's event
+/// boundary both call this, so the persisted value and the value the engine
+/// executes are always the same. The engine additionally guards hand-built
+/// `EffectiveConfig`s that never went through `sanitize`.
+pub fn sanitize_animation_time_ms(value: f64) -> f64 {
+    clamp_finite(
+        value,
+        MIN_ANIMATION_TIME_MS,
+        MAX_ANIMATION_TIME_MS,
+        ANIMATION_TIME_FALLBACK_MS,
+    )
+}
+
 // The single built-in default feel: the Physics engine at 1 px output
 // precision. A new wheel notch retargets the existing physics state instead of
 // starting a fresh ease-out segment, so velocity ramps and decays continuously
@@ -864,7 +900,7 @@ impl AppSettings {
     pub fn sanitize(&mut self) {
         self.settings_schema_version = CURRENT_SCHEMA_VERSION;
         self.step_size_px = clamp_finite(self.step_size_px, 10.0, 500.0, 144.0);
-        self.animation_time_ms = clamp_finite(self.animation_time_ms, 50.0, 1500.0, 220.0);
+        self.animation_time_ms = sanitize_animation_time_ms(self.animation_time_ms);
         self.acceleration_max = clamp_finite(self.acceleration_max, 1.0, 20.0, 10.0);
         self.max_velocity = clamp_finite(self.max_velocity, 5.0, 50.0, 20.0);
         self.tail_to_head_ratio = clamp_finite(self.tail_to_head_ratio, 1.0, 20.0, 5.0);
@@ -966,7 +1002,7 @@ impl AppSettings {
                 device.speed_multiplier = Some(clamp_finite(v, 0.1, 5.0, 1.0));
             }
             if let Some(v) = device.animation_time_ms {
-                device.animation_time_ms = Some(clamp_finite(v, 50.0, 1500.0, 220.0));
+                device.animation_time_ms = Some(sanitize_animation_time_ms(v));
             }
             if let Some(v) = device.high_res_threshold {
                 device.high_res_threshold = Some(clamp_finite(v, 1.0, 120.0, 30.0));
@@ -1104,7 +1140,7 @@ impl AppSettings {
 
 fn sanitize_profile(profile: &mut ScrollProfile) {
     profile.step_size_px = clamp_finite(profile.step_size_px, 10.0, 500.0, 144.0);
-    profile.animation_time_ms = clamp_finite(profile.animation_time_ms, 50.0, 1500.0, 220.0);
+    profile.animation_time_ms = sanitize_animation_time_ms(profile.animation_time_ms);
     profile.acceleration_max = clamp_finite(profile.acceleration_max, 1.0, 20.0, 10.0);
     profile.max_velocity = clamp_finite(profile.max_velocity, 5.0, 50.0, 20.0);
     profile.tail_to_head_ratio = clamp_finite(profile.tail_to_head_ratio, 1.0, 20.0, 5.0);

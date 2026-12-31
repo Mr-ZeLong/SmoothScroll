@@ -15,6 +15,22 @@
 //!   Callbacks are accepted only when `wParam` equals this launch's random
 //!   icon id (see [`crate::TrayIcon::icon_id`]); other ids are ignored.
 //! * `TaskbarCreated` (Explorer restart) re-adds the icon.
+//! * Broadcast refresh events (`WM_WTSSESSION_CHANGE` unlock, `WM_DISPLAYCHANGE`,
+//!   `WM_POWERBROADCAST` resume) are coalesced **by kind only** with a per-kind
+//!   cooldown (see [`crate::BroadcastCoalescer`]): both resume power payloads
+//!   are one class and alternating/forged payloads cannot bypass the window.
+//! * If the `TaskbarCreated` re-add fails (`NIM_ADD` and `NIM_MODIFY` both fail),
+//!   the message loop ends unexpectedly (`GetMessageW` error), or the host
+//!   thread panics outside the wndproc guard, the host emits
+//!   [`TrayEvent::TrayLost`] so the runtime can replace it.
+//! * `TRAY_TOOLTIP_MESSAGE` is accepted only when `wParam` equals this launch's
+//!   random icon id (`set_tray_tooltip` posts it); forged tooltip posts are
+//!   ignored without a `Shell_NotifyIcon(NIM_MODIFY)` call. `TaskbarCreated`
+//!   re-adds are rate-limited to one attempt per [`TASKBAR_READD_COOLDOWN`] so
+//!   forged broadcasts cannot force repeated shell calls.
+//! * The readiness handshake and `stop()` are bounded: a tray thread blocked in
+//!   a synchronous shell call cannot stall runtime startup or shutdown (the
+//!   host is detached and cleans up after itself when its send/join is gone).
 //! * `TRAY_SHOW_SETTINGS_MESSAGE` emits `OpenSettings`; `TRAY_QUIT_MESSAGE`
 //!   emits `Quit`. Both are accepted only when `wParam` equals the per-launch
 //!   cookie passed to [`spawn_tray_with_cookie_and_instance`]. A mismatched
@@ -63,7 +79,7 @@ use crate::classify::{random_icon_id, window_class};
 use crate::util::{
     init_dpi_awareness, lock, register_window_class, wide, win32_error_text, StopEvent,
 };
-use crate::{TrayEvent, TrayIcon};
+use crate::{BroadcastCoalescer, BroadcastKind, TrayEvent, TrayIcon};
 
 /// Callback message for the classic tray notifications (WM_APP + 0x53).
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 0x53;
@@ -85,6 +101,26 @@ const MAX_LEFT_CLICK_DELAY_MS: u32 = 2000;
 const LEFT_CLICK_MARGIN_MS: u32 = 15;
 /// `NOTIFY_FOR_THIS_SESSION` for `WTSRegisterSessionNotification`.
 const WTS_NOTIFY_FOR_THIS_SESSION: u32 = 0;
+/// How long `spawn_tray_with_cookie_and_instance` waits for the tray thread to
+/// report readiness (window + icon + WTS registration). `Shell_NotifyIconW` is a
+/// synchronous shell call and can take seconds when the taskbar/Explorer is
+/// busy; the handshake is bounded so a slow shell cannot stall runtime startup
+/// or the main loop. On timeout the tray thread is detached and cleans up
+/// itself when its ready send finds the receiver gone.
+const TRAY_READY_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Upper bound for `stop_tray`'s wait for the tray thread to finish cleanup.
+/// The tray wndproc/cleanup performs synchronous `Shell_NotifyIconW` calls; if
+/// the shell is unresponsive the thread is detached instead of hanging shutdown
+/// (the detached thread's random icon id means it can never delete a newer
+/// tray host's icon, and it removes its own window if the shell recovers).
+const TRAY_STOP_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Poll interval while `stop_tray` waits for the tray thread's done event.
+const TRAY_STOP_POLL: Duration = Duration::from_millis(2);
+/// Minimum spacing between two accepted `TaskbarCreated` re-add attempts.
+/// `TaskbarCreated` is a registered message (`0xC000..=0xFFFF`, below no UIPI
+/// block for same-integrity senders), so a forged/repeated broadcast must not
+/// force a `Shell_NotifyIcon` call per message.
+const TASKBAR_READD_COOLDOWN: Duration = Duration::from_millis(1000);
 
 type WtsRegisterSessionFn = unsafe extern "system" fn(HWND, u32) -> i32;
 type WtsUnregisterSessionFn = unsafe extern "system" fn(HWND) -> i32;
@@ -189,14 +225,15 @@ struct TrayState {
     left_click_timer_armed: bool,
     /// True after `WM_LBUTTONDBLCLK` so the trailing `WM_LBUTTONUP` is ignored.
     ignore_next_lbuttonup: bool,
-    /// Duplicate-broadcast guard: `(payload, received_at)` for the last
-    /// display/session/power broadcast. A same-payload storm faster than
-    /// [`BROADCAST_DUPLICATE_WINDOW`] is coalesced (a forged posted broadcast
-    /// cannot force unbounded refresh work); distinct payloads such as
-    /// `PBT_APMRESUMEAUTOMATIC` + `PBT_APMRESUMESUSPEND` are still delivered.
-    last_display_event: Option<(usize, Instant)>,
-    last_session_event: Option<(usize, Instant)>,
-    last_power_event: Option<(usize, Instant)>,
+    /// Last accepted `TaskbarCreated` re-add attempt (kind cooldown; forged
+    /// repeats inside [`TASKBAR_READD_COOLDOWN`] are ignored).
+    last_taskbar_readd: Option<Instant>,
+    /// Kind-only broadcast coalescer: one cooldown per broadcast class. Both
+    /// resume power payloads (`PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`)
+    /// are one class, and payloads/parameters are ignored, so a resumed system
+    /// produces one refresh and a forged alternating-payload storm cannot bypass
+    /// the cooldown (see [`crate::BroadcastCoalescer`]).
+    broadcasts: BroadcastCoalescer,
 }
 
 thread_local! {
@@ -206,6 +243,19 @@ thread_local! {
     /// posted `WM_NCDESTROY` is ignored.
     static TRAY_HOST_TEARDOWN: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Test seam: force the `TaskbarCreated` re-add to take the both-failed path
+/// (a healthy shell makes `NIM_ADD`/`NIM_MODIFY` succeed, so the failure branch
+/// would otherwise be untestable). Never compiled into non-test builds.
+#[cfg(test)]
+static FORCE_TASKBAR_READD_FAILURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Test seam: count `Shell_NotifyIconW(NIM_MODIFY)` calls made for tooltip
+/// updates so the icon-id gate can be verified without inspecting the shell's
+/// tooltip text. Never compiled into non-test builds.
+#[cfg(test)]
+static TOOLTIP_MODIFY_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Destroy the tray host window on the tray thread; marks teardown so the
 /// resulting `WM_NCDESTROY` gets normal default handling.
@@ -266,6 +316,8 @@ fn notify_icon_add(hwnd: HWND, icon: HICON, tip: &str, icon_id: u32) -> Result<(
 }
 
 fn notify_icon_modify_tip(hwnd: HWND, icon: HICON, tip: &str, icon_id: u32) {
+    #[cfg(test)]
+    TOOLTIP_MODIFY_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut nid = make_nid(hwnd, icon, tip, icon_id);
     nid.uFlags = NIF_TIP;
     nid.hIcon = HICON(ptr::null_mut());
@@ -415,32 +467,18 @@ fn send_tray_event(event: TrayEvent) {
     crate::signal_main_wake();
 }
 
-/// Minimum spacing between two broadcasts of the same kind with the same
-/// payload that both produce a tray event.
-const BROADCAST_DUPLICATE_WINDOW: Duration = Duration::from_millis(150);
-
-/// Coalesce duplicate `WM_DISPLAYCHANGE`/`WM_WTSSESSION_CHANGE`/
-/// `WM_POWERBROADCAST` broadcasts: `kind` selects the slot (0 display,
-/// 1 session, 2 power), `payload` is the distinguishing wParam (0 for
-/// display). A repeated identical payload inside the window is ignored.
-fn broadcast_event_allowed(kind: u8, payload: usize, now: Instant) -> bool {
+/// Apply the kind-only broadcast cooldown on the tray thread. `kind` selects
+/// the cooldown slot; the message payload/wParam is deliberately not part of
+/// the key, so different payloads of the same class (`PBT_APMRESUMEAUTOMATIC`
+/// vs `PBT_APMRESUMESUSPEND`, or forged alternating values) coalesce to one
+/// refresh event per cooldown.
+fn broadcast_event_allowed(kind: BroadcastKind) -> bool {
     TRAY_STATE.with(|cell| {
         let mut guard = cell.borrow_mut();
         let Some(state) = guard.as_mut() else {
             return false;
         };
-        let slot = match kind {
-            0 => &mut state.last_display_event,
-            1 => &mut state.last_session_event,
-            _ => &mut state.last_power_event,
-        };
-        if slot.is_some_and(|(last_payload, at)| {
-            last_payload == payload && now.duration_since(at) < BROADCAST_DUPLICATE_WINDOW
-        }) {
-            return false;
-        }
-        *slot = Some((payload, now));
-        true
+        state.broadcasts.allow(kind, Instant::now())
     })
 }
 
@@ -489,15 +527,21 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
         }
         TRAY_TOOLTIP_MESSAGE => {
             // Copy what we need out of the shared state, then call the shell
-            // without holding the RefCell borrow.
+            // without holding the RefCell borrow. `wParam` must equal this
+            // launch's random icon id (`set_tray_tooltip` posts it): a forged
+            // or stale tooltip message is ignored instead of forcing a
+            // synchronous `Shell_NotifyIconW(NIM_MODIFY)` call on the tray
+            // thread.
             let payload = TRAY_STATE.with(|cell| {
-                cell.borrow().as_ref().map(|state| {
-                    (
-                        state.hwnd,
-                        state.icon,
-                        state.icon_id,
-                        lock(&state.tooltips).clone(),
-                    )
+                cell.borrow().as_ref().and_then(|state| {
+                    (wparam.0 as u32 == state.icon_id).then(|| {
+                        (
+                            state.hwnd,
+                            state.icon,
+                            state.icon_id,
+                            lock(&state.tooltips).clone(),
+                        )
+                    })
                 })
             });
             if let Some((state_hwnd, icon, icon_id, tip)) = payload {
@@ -543,7 +587,7 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
         // the tray starts; a post with the unlock code is still honoured).
         WM_WTSSESSION_CHANGE => {
             if wparam.0 as u32 == WTS_SESSION_UNLOCK
-                && broadcast_event_allowed(1, wparam.0, Instant::now())
+                && broadcast_event_allowed(BroadcastKind::Session)
             {
                 send_tray_event(TrayEvent::SessionUnlocked);
             }
@@ -551,7 +595,7 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
         }
         // Display mode/resolution/DPI/monitor topology changed.
         WM_DISPLAYCHANGE => {
-            if broadcast_event_allowed(0, 0, Instant::now()) {
+            if broadcast_event_allowed(BroadcastKind::Display) {
                 send_tray_event(TrayEvent::DisplayChanged);
             }
             return LRESULT(0);
@@ -561,10 +605,13 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
         // left to the default handler and emit nothing.
         WM_POWERBROADCAST => {
             let event = wparam.0 as u32;
-            if (event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND)
-                && broadcast_event_allowed(2, wparam.0, Instant::now())
-            {
-                send_tray_event(TrayEvent::SystemResume);
+            if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
+                // Both resume payloads are one class: the second half of a
+                // genuine resume (or any forged alternating payload) inside the
+                // cooldown is coalesced into the first event.
+                if broadcast_event_allowed(BroadcastKind::Power) {
+                    send_tray_event(TrayEvent::SystemResume);
+                }
                 // Returning TRUE tells the system the app handled the resume.
                 return LRESULT(1);
             }
@@ -577,26 +624,57 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
     // Explorer restarted: re-add the icon (NIM_ADD, or NIM_MODIFY when the shell
     // still has an entry). Read shared state, then call the shell outside the
     // RefCell borrow so a re-entrant message cannot panic on a double borrow.
+    // Re-add attempts are rate-limited: a repeated/forged `TaskbarCreated`
+    // inside [`TASKBAR_READD_COOLDOWN`] is ignored before any shell call.
     let taskbar = TRAY_STATE.with(|cell| {
-        let guard = cell.borrow();
-        guard.as_ref().and_then(|state| {
-            (state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg).then(|| {
-                (
-                    state.hwnd,
-                    state.icon,
-                    state.icon_id,
-                    lock(&state.tooltips).clone(),
-                )
-            })
-        })
+        let mut guard = cell.borrow_mut();
+        let state = guard.as_mut()?;
+        if state.taskbar_created_msg == 0 || msg != state.taskbar_created_msg {
+            return None;
+        }
+        let now = Instant::now();
+        if state
+            .last_taskbar_readd
+            .is_some_and(|at| now.saturating_duration_since(at) < TASKBAR_READD_COOLDOWN)
+        {
+            return None;
+        }
+        state.last_taskbar_readd = Some(now);
+        let payload = (
+            state.hwnd,
+            state.icon,
+            state.icon_id,
+            lock(&state.tooltips).clone(),
+        );
+        Some(payload)
     });
     if let Some((state_hwnd, icon, icon_id, tip)) = taskbar {
         let nid = make_nid(state_hwnd, icon, &tip, icon_id);
-        // SAFETY: valid NOTIFYICONDATAW tied to this thread's window.
-        unsafe {
-            if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        #[cfg(test)]
+        let forced_failure = FORCE_TASKBAR_READD_FAILURE.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let forced_failure = false;
+        let readd_failed = if forced_failure {
+            true
+        } else {
+            // SAFETY: valid NOTIFYICONDATAW tied to this thread's window.
+            unsafe {
+                if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                    // The shell may still have an entry for this icon (e.g. a
+                    // TaskbarCreated broadcast for a taskbar DPI change); NIM_MODIFY
+                    // keeps it. If both fail the icon is gone.
+                    !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+                } else {
+                    false
+                }
             }
+        };
+        if readd_failed {
+            // Both re-add attempts failed (or the shell is still restarting):
+            // the host cannot restore its own icon, so ask the runtime to stop
+            // this host and spawn a fresh one (the runtime logs it and applies
+            // its normal retry cooldown if the respawn also fails).
+            send_tray_event(TrayEvent::TrayLost);
         }
         return LRESULT(0);
     }
@@ -676,6 +754,18 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
 // Tray thread
 // ---------------------------------------------------------------------------
 
+/// Signals the tray host's `done_event` when dropped: runs on every
+/// `run_tray_thread` exit path (normal shutdown, early failure, or panic
+/// unwind), so a bounded `stop_tray` wait never waits for an already-finished
+/// thread.
+struct TrayDoneGuard(Arc<StopEvent>);
+
+impl Drop for TrayDoneGuard {
+    fn drop(&mut self) {
+        self.0.signal();
+    }
+}
+
 fn run_tray_thread(
     icon_rgba: Vec<u8>,
     size: u32,
@@ -686,8 +776,12 @@ fn run_tray_thread(
     class_name: String,
     ready_tx: mpsc::Sender<Result<(u32, isize), String>>,
     stop_event: Arc<StopEvent>,
+    done_event: Arc<StopEvent>,
 ) {
     init_dpi_awareness();
+    // Signals `done_event` on every exit path below (including the early
+    // error returns and a panic unwind).
+    let _done_guard = TrayDoneGuard(done_event);
     // SAFETY: all Win32 resources created here are released on every exit path
     // (NIM_ADD failure, parent-gone, or normal thread shutdown).
     unsafe {
@@ -780,14 +874,21 @@ fn run_tray_thread(
                 left_click_timer_id: random_left_click_timer_id(),
                 left_click_timer_armed: false,
                 ignore_next_lbuttonup: false,
-                last_display_event: None,
-                last_session_event: None,
-                last_power_event: None,
+                last_taskbar_readd: None,
+                broadcasts: BroadcastCoalescer::new(),
             });
         });
 
+        #[cfg(test)]
+        if class_name.contains("slowready") {
+            // Simulate a slow synchronous Shell_NotifyIconW (busy taskbar) so
+            // the readiness timeout can be exercised without a broken shell.
+            thread::sleep(Duration::from_millis(2200));
+        }
+
         if ready_tx.send(Ok((thread_id, hwnd.0 as isize))).is_err() {
-            // Parent disappeared during startup: clean up immediately.
+            // Parent disappeared during startup (or the readiness handshake
+            // timed out and dropped the receiver): clean up immediately.
             let state = TRAY_STATE.with(|cell| cell.borrow_mut().take());
             if let Some(state) = state {
                 destroy_tray_state(state);
@@ -796,6 +897,13 @@ fn run_tray_thread(
         }
         crate::signal_main_wake();
 
+        #[cfg(test)]
+        if class_name.contains("panictray") {
+            // Simulate an unexpected panic outside the wndproc guard (the
+            // wndproc itself catches panics) to exercise TrayLost-on-panic.
+            panic!("forced tray host panic (test)");
+        }
+
         let mut msg = MSG::default();
         loop {
             if stop_event.is_signaled() {
@@ -803,6 +911,10 @@ fn run_tray_thread(
             }
             let ret = GetMessageW(&mut msg, None, 0, 0);
             if ret.0 == -1 {
+                // The thread's message queue is unusable: this host can no
+                // longer deliver tray events. Ask the runtime to replace it
+                // (cleanup still runs below; the icon/window are removed).
+                send_tray_event(TrayEvent::TrayLost);
                 break;
             }
             if ret.0 == 0 {
@@ -821,6 +933,14 @@ fn run_tray_thread(
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+
+        #[cfg(test)]
+        if class_name.contains("slowstop") {
+            // Simulate the tray thread being blocked in a synchronous
+            // Shell_NotifyIcon call during teardown so the bounded `stop_tray`
+            // wait can be exercised without a wedged shell.
+            thread::sleep(Duration::from_millis(2500));
         }
 
         let state = TRAY_STATE.with(|cell| cell.borrow_mut().take());
@@ -857,27 +977,50 @@ pub fn spawn_tray_with_cookie_and_instance(
     let shared_thread = shared_tooltip.clone();
     let stop_event = Arc::new(StopEvent::new()?);
     let thread_stop = Arc::clone(&stop_event);
+    let done_event = Arc::new(StopEvent::new()?);
+    let thread_done = Arc::clone(&done_event);
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, isize), String>>();
     let (event_tx, event_rx) = mpsc::channel::<TrayEvent>();
 
     let join = thread::Builder::new()
         .name("smoothscroll-tray".to_owned())
         .spawn(move || {
-            run_tray_thread(
-                icon_rgba,
-                size,
-                shared_thread,
-                event_tx,
-                cookie,
-                icon_id,
-                class_name,
-                ready_tx,
-                thread_stop,
-            );
+            // The wndproc catches its own panics; a panic anywhere else in the
+            // host thread (outside the wndproc guard) would otherwise leave the
+            // runtime holding a `TrayIcon` whose thread/window/icon are gone.
+            // Tear down any residue and ask the runtime to replace the host.
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_tray_thread(
+                    icon_rgba,
+                    size,
+                    shared_thread,
+                    event_tx,
+                    cookie,
+                    icon_id,
+                    class_name,
+                    ready_tx,
+                    thread_stop,
+                    thread_done,
+                );
+            }))
+            .is_err();
+            if panicked {
+                let state = TRAY_STATE.with(|cell| cell.borrow_mut().take());
+                if let Some(state) = state {
+                    let events = state.events.clone();
+                    destroy_tray_state(state);
+                    let _ = events.send(TrayEvent::TrayLost);
+                    crate::signal_main_wake();
+                }
+            }
         })
         .map_err(|e| format!("failed to spawn tray thread: {e}"))?;
 
-    match ready_rx.recv() {
+    // Bounded readiness handshake: the tray thread runs synchronous shell calls
+    // (`Shell_NotifyIconW(NIM_ADD)`, WTS registration) before reporting ready,
+    // and those can take seconds when Explorer/the taskbar is busy. Never block
+    // runtime startup or the main loop indefinitely on them.
+    match ready_rx.recv_timeout(TRAY_READY_TIMEOUT) {
         Ok(Ok((thread_id, hwnd))) => Ok((
             TrayIcon {
                 hwnd,
@@ -885,6 +1028,7 @@ pub fn spawn_tray_with_cookie_and_instance(
                 icon_id,
                 shared: shared_tooltip,
                 stop_event,
+                done_event,
                 join: Some(join),
             },
             event_rx,
@@ -893,9 +1037,24 @@ pub fn spawn_tray_with_cookie_and_instance(
             let _ = join.join();
             Err(e)
         }
-        Err(_) => {
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
             let _ = join.join();
             Err("tray thread exited before reporting readiness".to_owned())
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Do NOT join: the tray thread may still be blocked inside a slow
+            // synchronous shell call. Dropping `join` (and `ready_rx` here)
+            // detaches it; when it eventually reaches its readiness send the
+            // send fails and the existing receiver-gone path
+            // (`run_tray_thread`) takes TRAY_STATE and destroys the icon/window,
+            // then exits. A later retry spawns a fresh host (new random icon id,
+            // so the detached host can never delete the new icon).
+            drop(ready_rx);
+            drop(join);
+            Err(format!(
+                "tray host did not report readiness within {} ms (slow/unresponsive shell); detached tray thread for cleanup",
+                TRAY_READY_TIMEOUT.as_millis()
+            ))
         }
     }
 }
@@ -909,12 +1068,15 @@ pub(crate) fn set_tray_tooltip(icon: &TrayIcon, tooltip: &str) {
     }
     if icon.hwnd != 0 {
         // SAFETY: posting an internal WM_APP message; no pointers cross threads
-        // (the text travels through `icon.shared`).
+        // (the text travels through `icon.shared`). `wParam` carries the random
+        // per-launch icon id so the tray host only honours tooltip requests
+        // from this host's own `TrayIcon` (forged posts with another id are
+        // ignored).
         let _ = unsafe {
             PostMessageW(
                 Some(HWND(icon.hwnd as *mut c_void)),
                 TRAY_TOOLTIP_MESSAGE,
-                WPARAM(0),
+                WPARAM(icon.icon_id as usize),
                 LPARAM(0),
             )
         };
@@ -924,6 +1086,12 @@ pub(crate) fn set_tray_tooltip(icon: &TrayIcon, tooltip: &str) {
 /// Signal the tray thread's stop event, wake its message loop and join it; the
 /// thread deletes the icon, destroys its window and frees the icon. Idempotent;
 /// never relies on `WM_QUIT`.
+///
+/// The wait is bounded: the tray thread's wndproc/cleanup performs synchronous
+/// `Shell_NotifyIconW` calls, which can block on a hung Explorer. If the thread
+/// does not signal its done event within [`TRAY_STOP_TIMEOUT`] it is detached
+/// (its random icon id and per-thread window state mean it can never delete a
+/// newer tray host's icon; it removes its own window if the shell recovers).
 pub(crate) fn stop_tray(icon: &mut TrayIcon) {
     if let Some(join) = icon.join.take() {
         icon.stop_event.signal();
@@ -933,7 +1101,15 @@ pub(crate) fn stop_tray(icon: &mut TrayIcon) {
             // Failure means the thread already exited.
             let _ = unsafe { PostThreadMessageW(icon.thread_id, WM_NULL, WPARAM(0), LPARAM(0)) };
         }
-        let _ = join.join();
+        let deadline = Instant::now() + TRAY_STOP_TIMEOUT;
+        while !icon.done_event.is_signaled() && Instant::now() < deadline {
+            thread::sleep(TRAY_STOP_POLL);
+        }
+        if icon.done_event.is_signaled() {
+            let _ = join.join();
+        }
+        // Otherwise `join` is dropped here (detached): never hang shutdown on a
+        // tray thread blocked in a synchronous shell call.
         icon.thread_id = 0;
         icon.hwnd = 0;
     }
@@ -949,7 +1125,7 @@ impl Drop for TrayIcon {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindow, PBT_APMSUSPEND};
 
     #[test]
     fn random_click_timer_ids_are_nonzero_and_vary() {
@@ -1055,5 +1231,407 @@ mod tests {
             unsafe { FindWindowW(PCWSTR(class_w.as_ptr()), PCWSTR::null()) }.is_err(),
             "instance tray window class must not be findable after stop"
         );
+    }
+
+    /// Post a message to the tray host window and return whether the post
+    /// succeeded.
+    fn post_to_tray(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> bool {
+        // SAFETY: plain PostMessage to a test-owned tray host window.
+        unsafe {
+            PostMessageW(
+                Some(HWND(hwnd as *mut c_void)),
+                msg,
+                WPARAM(wparam),
+                LPARAM(lparam),
+            )
+        }
+        .is_ok()
+    }
+
+    fn drain_events(rx: &Receiver<TrayEvent>) {
+        while rx.try_recv().is_ok() {}
+    }
+
+    #[test]
+    fn broadcast_refresh_events_coalesce_by_kind_and_ignore_payload() {
+        let instance = format!("testbc{:x}{:x}", std::process::id(), random_icon_id());
+        let cookie: u64 = 0x5343_0000_0000_0000 ^ ((std::process::id() as u64) << 8) ^ 0xB0B0;
+        let (icon, rx) = spawn_tray_with_cookie_and_instance(
+            vec![0u8; 32 * 32 * 4],
+            32,
+            "broadcast coalesce test",
+            cookie,
+            &instance,
+        )
+        .expect("tray host must start for the coalescing test");
+        let hwnd = icon.hwnd;
+        thread::sleep(Duration::from_millis(40));
+        drain_events(&rx);
+
+        // --- power resume: 0x12 + 0x7 (real resume pair) = one event ----------
+        assert!(post_to_tray(
+            hwnd,
+            WM_POWERBROADCAST,
+            PBT_APMRESUMEAUTOMATIC as usize,
+            0
+        ));
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_secs(2)),
+                Ok(TrayEvent::SystemResume)
+            ),
+            "first resume payload must emit SystemResume"
+        );
+        // The second half of the pair (and any forged alternating payload)
+        // must coalesce inside the power cooldown instead of emitting again.
+        for payload in [
+            PBT_APMRESUMESUSPEND as usize,
+            PBT_APMRESUMEAUTOMATIC as usize,
+            PBT_APMRESUMESUSPEND as usize,
+        ] {
+            assert!(post_to_tray(hwnd, WM_POWERBROADCAST, payload, 0));
+            assert!(
+                rx.recv_timeout(Duration::from_millis(120)).is_err(),
+                "alternating power payload must not bypass the kind cooldown"
+            );
+        }
+        // Non-resume power events are ignored (and do not emit).
+        assert!(post_to_tray(
+            hwnd,
+            WM_POWERBROADCAST,
+            PBT_APMSUSPEND as usize,
+            0
+        ));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "non-resume power event must not emit"
+        );
+
+        // --- display: independent kind, burst coalesces ----------------------
+        drain_events(&rx);
+        for _ in 0..5 {
+            assert!(post_to_tray(hwnd, WM_DISPLAYCHANGE, 0, 0));
+        }
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_secs(2)),
+                Ok(TrayEvent::DisplayChanged)
+            ),
+            "display burst must emit one DisplayChanged"
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_millis(180)).is_err(),
+            "display burst inside the cooldown must coalesce to one event"
+        );
+
+        // --- session unlock: independent kind, repeated unlock coalesces -----
+        drain_events(&rx);
+        assert!(post_to_tray(
+            hwnd,
+            WM_WTSSESSION_CHANGE,
+            WTS_SESSION_UNLOCK as usize,
+            0
+        ));
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_secs(2)),
+                Ok(TrayEvent::SessionUnlocked)
+            ),
+            "unlock must emit SessionUnlocked"
+        );
+        assert!(post_to_tray(
+            hwnd,
+            WM_WTSSESSION_CHANGE,
+            WTS_SESSION_UNLOCK as usize,
+            0
+        ));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "repeated unlock inside the cooldown must coalesce"
+        );
+
+        let t0 = Instant::now();
+        icon.stop();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "tray stop took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn taskbar_created_readd_failure_emits_tray_lost() {
+        struct ResetFailureFlag;
+        impl Drop for ResetFailureFlag {
+            fn drop(&mut self) {
+                FORCE_TASKBAR_READD_FAILURE.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let instance = format!("testtb{:x}{:x}", std::process::id(), random_icon_id());
+        let cookie: u64 = 0x5343_0000_0000_0000 ^ ((std::process::id() as u64) << 8) ^ 0x7B7B;
+        let (icon, rx) = spawn_tray_with_cookie_and_instance(
+            vec![0u8; 32 * 32 * 4],
+            32,
+            "taskbar failure test",
+            cookie,
+            &instance,
+        )
+        .expect("tray host must start for the TaskbarCreated-failure test");
+        let hwnd = icon.hwnd;
+        thread::sleep(Duration::from_millis(40));
+        drain_events(&rx);
+
+        let tb_name = wide("TaskbarCreated");
+        // SAFETY: plain RegisterWindowMessageW with a NUL-terminated name.
+        let tb_msg = unsafe { RegisterWindowMessageW(PCWSTR(tb_name.as_ptr())) };
+        assert_ne!(tb_msg, 0, "TaskbarCreated must be registrable");
+
+        let _reset = ResetFailureFlag;
+        FORCE_TASKBAR_READD_FAILURE.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Burst of forged/repeated TaskbarCreated posts: only the first inside
+        // the cooldown may attempt the shell re-add (and, with the forced
+        // failure, emit TrayLost); the rest are ignored before any shell call.
+        for _ in 0..5 {
+            assert!(post_to_tray(hwnd, tb_msg, 0, 0));
+        }
+        let lost = rx.recv_timeout(Duration::from_secs(2));
+        assert!(
+            matches!(lost, Ok(TrayEvent::TrayLost)),
+            "failed TaskbarCreated re-add must emit TrayLost, got {lost:?}"
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "TaskbarCreated burst inside the 1 s cooldown must not trigger a second re-add/TrayLost"
+        );
+        // After the cooldown a later broadcast is accepted again.
+        thread::sleep(Duration::from_millis(1050));
+        assert!(post_to_tray(hwnd, tb_msg, 0, 0));
+        let lost_again = rx.recv_timeout(Duration::from_secs(2));
+        FORCE_TASKBAR_READD_FAILURE.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            matches!(lost_again, Ok(TrayEvent::TrayLost)),
+            "TaskbarCreated after the cooldown must be processed again, got {lost_again:?}"
+        );
+        // The host stays alive until the runtime handles TrayLost (it stops and
+        // respawns the host); the wndproc itself must not tear it down.
+        assert!(
+            unsafe { IsWindow(Some(HWND(hwnd as *mut c_void))) }.as_bool(),
+            "failed re-add must leave teardown to the runtime"
+        );
+
+        let t0 = Instant::now();
+        icon.stop();
+        assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn tooltip_message_requires_icon_id_and_forged_posts_are_ignored() {
+        let instance = format!("testtip{:x}{:x}", std::process::id(), random_icon_id());
+        let cookie: u64 = 0x5343_0000_0000_0000 ^ ((std::process::id() as u64) << 8) ^ 0x71F0;
+        let (icon, rx) = spawn_tray_with_cookie_and_instance(
+            vec![0u8; 32 * 32 * 4],
+            32,
+            "tooltip auth test",
+            cookie,
+            &instance,
+        )
+        .expect("tray host must start for the tooltip-auth test");
+        let hwnd = icon.hwnd;
+        let icon_id = icon.icon_id();
+        thread::sleep(Duration::from_millis(40));
+        drain_events(&rx);
+        TOOLTIP_MODIFY_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // Forged posts with a wrong/zero icon id must not reach the shell.
+        for wrong in [0usize, icon_id.wrapping_add(1) as usize, 0xDEAD_BEEFusize] {
+            assert!(post_to_tray(hwnd, TRAY_TOOLTIP_MESSAGE, wrong, 0));
+        }
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            TOOLTIP_MODIFY_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "forged tooltip posts (wrong wParam) must not trigger Shell_NotifyIcon(NIM_MODIFY)"
+        );
+
+        // The legitimate path (`TrayIcon::set_tooltip`) posts wParam = icon id.
+        icon.set_tooltip("tooltip auth test");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while TOOLTIP_MODIFY_CALLS.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            TOOLTIP_MODIFY_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "set_tooltip must reach the shell exactly once"
+        );
+
+        // A direct post carrying the correct icon id is accepted (same gate as
+        // the internal path); a wrong id right after it is still ignored.
+        assert!(post_to_tray(
+            hwnd,
+            TRAY_TOOLTIP_MESSAGE,
+            icon_id as usize,
+            0
+        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while TOOLTIP_MODIFY_CALLS.load(std::sync::atomic::Ordering::SeqCst) < 2
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            TOOLTIP_MODIFY_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "correct-id tooltip post must be accepted"
+        );
+        assert!(post_to_tray(
+            hwnd,
+            TRAY_TOOLTIP_MESSAGE,
+            icon_id.wrapping_add(1) as usize,
+            0
+        ));
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            TOOLTIP_MODIFY_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "wrong-id tooltip post after a valid one must still be ignored"
+        );
+
+        let t0 = Instant::now();
+        icon.stop();
+        assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn tray_thread_panic_after_ready_emits_tray_lost_and_cleans_up() {
+        let instance = format!("panictray{:x}{:x}", std::process::id(), random_icon_id());
+        let cookie: u64 = 0x5343_0000_0000_0000 ^ ((std::process::id() as u64) << 8) ^ 0x9A9A;
+        let (icon, rx) = spawn_tray_with_cookie_and_instance(
+            vec![0u8; 32 * 32 * 4],
+            32,
+            "panic liveness test",
+            cookie,
+            &instance,
+        )
+        .expect("tray host must report ready before the forced panic");
+        let hwnd = icon.hwnd;
+        let lost = rx.recv_timeout(Duration::from_secs(2));
+        assert!(
+            matches!(lost, Ok(TrayEvent::TrayLost)),
+            "a tray thread panic outside the wndproc guard must emit TrayLost, got {lost:?}"
+        );
+        // The unwinding host's icon/window must have been cleaned up before the
+        // event was emitted, and the runtime's bounded stop must not hang.
+        let class_w = wide(&window_class(&instance));
+        let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+        let mut gone = false;
+        while Instant::now() < cleanup_deadline {
+            // SAFETY: plain FindWindowW on the test's unique instance class.
+            if unsafe { FindWindowW(PCWSTR(class_w.as_ptr()), PCWSTR::null()) }.is_err() {
+                gone = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(gone, "panicked tray host must destroy its window");
+        let t0 = Instant::now();
+        icon.stop();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "stopping a dead tray host took {:?}",
+            t0.elapsed()
+        );
+        // SAFETY: plain window query after cleanup.
+        assert!(!unsafe { IsWindow(Some(HWND(hwnd as *mut c_void))) }.as_bool());
+    }
+
+    #[test]
+    fn readiness_timeout_detaches_slow_tray_thread_and_it_self_cleans() {
+        let instance = format!("slowready{:x}{:x}", std::process::id(), random_icon_id());
+        let cookie: u64 = 0x5343_0000_0000_0000 ^ ((std::process::id() as u64) << 8) ^ 0x5EED;
+        let t0 = Instant::now();
+        let result = spawn_tray_with_cookie_and_instance(
+            vec![0u8; 32 * 32 * 4],
+            32,
+            "slow ready test",
+            cookie,
+            &instance,
+        );
+        let elapsed = t0.elapsed();
+        let err = match result {
+            Err(err) => err,
+            Ok(_) => panic!("slow tray host must time out instead of blocking"),
+        };
+        assert!(
+            err.contains("did not report readiness"),
+            "unexpected readiness error: {err}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(1300) && elapsed < Duration::from_millis(2500),
+            "readiness wait must be bounded near {TRAY_READY_TIMEOUT:?}, took {elapsed:?}"
+        );
+
+        // The detached thread finishes its simulated slow shell call (~2.2 s
+        // after spawn), fails to send readiness, and must destroy its window.
+        let class_w = wide(&window_class(&instance));
+        let cleanup_deadline = Instant::now() + Duration::from_secs(3);
+        let mut gone = false;
+        while Instant::now() < cleanup_deadline {
+            // SAFETY: plain FindWindowW on the test's unique instance class.
+            if unsafe { FindWindowW(PCWSTR(class_w.as_ptr()), PCWSTR::null()) }.is_err() {
+                gone = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            gone,
+            "detached slow tray host must clean up its window after the readiness send fails"
+        );
+    }
+
+    #[test]
+    fn stop_tray_is_bounded_when_thread_is_stuck_in_shell_call() {
+        let instance = format!("slowstop{:x}{:x}", std::process::id(), random_icon_id());
+        let cookie: u64 = 0x5343_0000_0000_0000 ^ ((std::process::id() as u64) << 8) ^ 0x5709;
+        let (icon, _rx) = spawn_tray_with_cookie_and_instance(
+            vec![0u8; 32 * 32 * 4],
+            32,
+            "slow stop test",
+            cookie,
+            &instance,
+        )
+        .expect("tray host must start for the bounded-stop test");
+        let hwnd = icon.hwnd;
+        let t0 = Instant::now();
+        icon.stop();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(1300) && elapsed < Duration::from_millis(2400),
+            "stop must wait at most ~{TRAY_STOP_TIMEOUT:?} for a stuck tray thread, took {elapsed:?}"
+        );
+        // The detached thread is still sleeping in its simulated shell call;
+        // once it finishes it must remove its own window without touching a
+        // newer host. Wait for its cleanup (2.5 s from the loop exit).
+        let class_w = wide(&window_class(&instance));
+        let cleanup_deadline = Instant::now() + Duration::from_secs(3);
+        let mut gone = false;
+        while Instant::now() < cleanup_deadline {
+            // SAFETY: plain FindWindowW on the test's unique instance class.
+            if unsafe { FindWindowW(PCWSTR(class_w.as_ptr()), PCWSTR::null()) }.is_err() {
+                gone = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            gone,
+            "detached tray thread must clean up its own window once the shell call returns"
+        );
+        // SAFETY: plain window query after cleanup.
+        assert!(!unsafe { IsWindow(Some(HWND(hwnd as *mut c_void))) }.as_bool());
     }
 }

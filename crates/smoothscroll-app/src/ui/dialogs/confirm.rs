@@ -15,8 +15,15 @@ impl SmoothApp {
         let action = st.action.clone();
         let mut confirmed = false;
         let mut cancelled = false;
+        // Unlock/reset writes run on the background worker; do not start a
+        // second one while the first is in flight.
+        let busy = self.unlock_in_flight;
         w::modal_dialog(ctx, &p, "smoothscroll_confirm_modal", &title, 410.0, |ui| {
             ui.label(RichText::new(body).font(regular_font(13.0)).color(p.text));
+            if busy {
+                ui.add_space(4.0);
+                w::tiny(ui, &p, self.t_ref("common.loading_settings"));
+            }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if w::secondary_button(ui, &p, self.t_ref("common.cancel"), true) {
@@ -24,9 +31,9 @@ impl SmoothApp {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let clicked = if danger {
-                        w::danger_button(ui, &p, &confirm_label, true)
+                        w::danger_button(ui, &p, &confirm_label, !busy)
                     } else {
-                        w::primary_button(ui, &p, &confirm_label, true)
+                        w::primary_button(ui, &p, &confirm_label, !busy)
                     };
                     if clicked {
                         confirmed = true;
@@ -55,7 +62,9 @@ impl SmoothApp {
                     }
                 });
                 if removed {
-                    self.push_toast(self.t("profiles.deleted"), ToastKind::Ok);
+                    // Persisted edit: only confirm once the debounced save lands
+                    // (immediate in `--ui-only` previews; never under write-lock).
+                    self.toast_after_save(self.t("profiles.deleted"));
                 }
             }
             ConfirmAction::ResetAllSettings => {
@@ -71,18 +80,22 @@ impl SmoothApp {
             ConfirmAction::UnlockReset => {
                 self.unlock_reset();
             }
-            ConfirmAction::ImportBackup(path) => {
-                match crate::config::parse_imported_settings(&path) {
-                    Ok(imported) => {
-                        self.patch(|s| *s = imported);
-                        let msg = self.t("native.import_ok");
-                        self.push_toast(msg, ToastKind::Ok);
-                    }
-                    Err(err) => {
-                        let msg = self.tf("native.import_fail", &[("error", &err)]);
-                        self.push_toast(msg, ToastKind::Error);
-                    }
-                }
+            ConfirmAction::ImportBackup { path, settings } => {
+                // The file was parsed off the frame thread when chosen (P2-5);
+                // confirm applies that validated snapshot without re-reading it.
+                // P2-10 residual: a backup exported before onboarding finished
+                // (`onboarding_completed_at = None`) must not re-open the wizard
+                // in an app that already completed it.
+                let current_onboarding = self.settings().onboarding_completed_at;
+                let next = crate::ui::logic::settings_after_import(settings, current_onboarding);
+                self.patch(|s| *s = next);
+                self.shared
+                    .log(&format!("settings imported from {}", path.display()));
+                // `patch` applies the imported language to the live I18n
+                // dictionary immediately; the success toast is deferred until
+                // the debounced save commits (or the async save lands).
+                let msg = self.t("native.import_ok");
+                self.toast_after_save(msg);
             }
         }
     }

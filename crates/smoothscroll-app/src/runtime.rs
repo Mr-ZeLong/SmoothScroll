@@ -20,7 +20,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{self, AppPaths, SettingsSaveOutcome};
-use crate::engine_worker::{spawn_engine_worker, EngineMsg};
+use crate::engine_worker::{bind_engine_channel, spawn_engine_worker, EngineMsg, EngineTickSink};
 use crate::shared::{RuntimeFile, SecondInstanceRequest, Shared, UiLaunchOptions};
 
 mod health;
@@ -134,6 +134,21 @@ const STALE_TMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const SECOND_INSTANCE_REQUEST_MAX_AGE: Duration = Duration::from_secs(10);
 /// Timeout for acquiring the runtime's parent-liveness lock sentinel.
 const PARENT_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Maximum time a second launch waits for a runtime that is in shutdown
+/// cleanup (its `shutting-down` marker is present) to release the
+/// single-instance mutex before falling back to forwarding a request to it
+/// (audit P2-8). Covers cleanup's bounded steps: pacer stop (up to 2 s),
+/// optional pending-toggle save, and the final log flush (up to 1.5 s).
+const SHUTDOWN_WAIT_MAX: Duration = Duration::from_millis(6000);
+/// Poll interval of the shutdown wait loop.
+const SHUTDOWN_WAIT_STEP: Duration = Duration::from_millis(40);
+/// Brief settle wait when a second launch fails to acquire the instance mutex
+/// but does not see the shutdown marker yet: a runtime that has just decided to
+/// quit writes the marker as the first action of `cleanup`, a fraction of a
+/// millisecond after it stops polling. Waiting this long before choosing the
+/// forwarding path closes that small race without noticeably delaying a normal
+/// second launch.
+const SHUTDOWN_MARKER_SETTLE: Duration = Duration::from_millis(15);
 
 pub fn run(args: Args) -> i32 {
     // An explicit but empty `--config-dir` (or a trailing `--config-dir` with
@@ -186,16 +201,35 @@ pub fn run(args: Args) -> i32 {
     // the config dir, so it can run alongside the installed app and activate
     // its own tray host instead of silently exiting.
     let _instance = if !args.no_single_instance {
-        match platform::acquire_single_instance(&single_instance_name(&paths.config_dir)) {
-            Some(instance) => Some(instance),
-            None => {
+        match acquire_single_instance_or_wait(&paths) {
+            SingleInstanceGuard::Acquired(instance) => Some(instance),
+            SingleInstanceGuard::Forward => {
                 signal_existing_runtime(&paths, &args);
                 return 0;
+            }
+            SingleInstanceGuard::Unavailable(err) => {
+                // A mutex-creation failure is NOT evidence that another
+                // instance is running: never write `second-instance.json` (a
+                // live runtime could consume it, or it would go stale). Log the
+                // condition to the config log and the startup-error fallback,
+                // then start without duplicate-instance protection rather than
+                // failing to start at all (audit P3 single-instance tri-state).
+                let msg = format!(
+                    "single-instance guard unavailable ({err}); starting without duplicate-instance protection"
+                );
+                paths.log(&msg);
+                config::report_startup_error(&paths, &msg);
+                None
             }
         }
     } else {
         None
     };
+    // Any `shutting-down` marker seen now is stale: we hold the single-instance
+    // mutex, so the previous runtime either already exited (the marker outlived
+    // its mutex release, see `cleanup`) or never started. Remove it before this
+    // runtime starts advertising itself (audit P2-8).
+    config::remove_shutting_down_marker(&paths.config_dir);
 
     // Random per-runtime tray cookie: second instances and the UI child read
     // `runtime-cookie` to address this runtime's tray host window. Written
@@ -297,7 +331,9 @@ pub fn run(args: Args) -> i32 {
         }
     }
 
-    let routing = Arc::new(RwLock::new(Arc::new(loaded.settings.clone())));
+    let routing = Arc::new(RwLock::new(Arc::new(RoutingSnapshot::from_settings(
+        loaded.settings.clone(),
+    ))));
     let os_reduce = Arc::new(AtomicBool::new(platform::is_os_reduce_motion()));
     let active = Arc::new(AtomicBool::new(false));
     // UI child PID shared with the mouse-hook callback and foreground polling:
@@ -310,6 +346,8 @@ pub fn run(args: Args) -> i32 {
         args: args.clone(),
         paths,
         shared: shared.clone(),
+        pending_launch: second_instance_options(&args),
+        tick_sink: EngineTickSink::default(),
         routing,
         os_reduce,
         active,
@@ -394,29 +432,64 @@ fn load_shared(paths: &AppPaths, args: &Args) -> (Arc<Shared>, config::LoadedSet
     );
     {
         let mut inner = shared.lock();
-        inner.topmost = args.topmost;
-        inner.no_auto_close = args.no_auto_close;
+        // Launch/navigation flags are only meaningful in the processes that
+        // actually run the UI: the on-demand UI child and the `--ui-only`
+        // preview (their CLI args are the per-spawn options). The resident
+        // runtime keeps its own CLI options as one-shot request data in
+        // `Runtime::pending_launch`, consumed by the first `open_ui_with`, so
+        // they can never stick to later tray opens (audit P2-7).
+        if args.ui_child || args.ui_only {
+            inner.topmost = args.topmost;
+            inner.no_auto_close = args.no_auto_close;
+            inner.initial_scroll = args.scroll;
+            if let Some(tab) = &args.tab {
+                inner.active_tab = crate::shared::Tab::parse(tab);
+            }
+        }
         inner.os_reduce_motion = platform::is_os_reduce_motion();
-        inner.initial_scroll = args.scroll;
         // Preview (`--ui-only`) never persists settings, so it must not touch
         // the registry either; the real runtime/UI child may reconcile only
         // for the default config directory.
         inner.autostart_allowed = !args.ui_only && !config::is_custom_config_dir(&paths.config_dir);
-        if let Some(tab) = &args.tab {
-            inner.active_tab = crate::shared::Tab::parse(tab);
-        }
     }
     (shared, loaded)
+}
+
+/// Hot-path routing snapshot: the settings plus the precomputed routing index
+/// built from exactly those settings. Published together so they can never
+/// disagree; hook callbacks clone the `Arc` under a short read lock and resolve
+/// with `resolve_route_indexed` instead of re-scanning profile/app lists on
+/// every physical wheel (audit F4).
+pub(crate) struct RoutingSnapshot {
+    pub(crate) settings: smoothscroll_core::settings::AppSettings,
+    pub(crate) index: smoothscroll_core::routing::RoutingIndex,
+}
+
+impl RoutingSnapshot {
+    pub(crate) fn from_settings(settings: smoothscroll_core::settings::AppSettings) -> Self {
+        let index = smoothscroll_core::routing::RoutingIndex::from_settings(&settings);
+        Self { settings, index }
+    }
 }
 
 struct Runtime {
     args: Args,
     paths: AppPaths,
     shared: Arc<Shared>,
+    /// One-shot launch options from this process's own CLI (`--tab`,
+    /// `--scroll`, `--topmost`, `--no-auto-close`). Consumed by the first UI
+    /// open (`open_ui_with`) so startup flags never stick to later tray opens
+    /// (audit P2-7).
+    pending_launch: UiLaunchOptions,
+    /// Shared, rebindable handle to the engine worker's tick channel; the pacer
+    /// holds a clone so an engine-worker restart can redirect ticks without
+    /// restarting the pacer (audit P1-1).
+    tick_sink: EngineTickSink,
     /// Hot-path routing snapshot read by the mouse-hook callback: the inner
-    /// `Arc<AppSettings>` is replaced by pointer swap under a short write lock,
-    /// so hook callbacks only clone a pointer under a read lock.
-    routing: Arc<RwLock<Arc<smoothscroll_core::settings::AppSettings>>>,
+    /// `Arc<RoutingSnapshot>` (settings + precomputed routing index) is replaced
+    /// by pointer swap under a short write lock, so hook callbacks only clone a
+    /// pointer under a read lock.
+    routing: Arc<RwLock<Arc<RoutingSnapshot>>>,
     os_reduce: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
     wake: Option<platform::PacerWake>,
@@ -554,13 +627,16 @@ impl Runtime {
                 .log("pacer wake event unavailable; idle gate falls back to 25 ms active polling");
         }
         self.wake = wake.clone();
+        // Hook and pacer must address the same engine channel; the pacer's
+        // closure clones `tick_sink` in `start_pacer` so a later engine-worker
+        // restart can rebind both without restarting the pacer (audit P1-1).
+        bind_engine_channel(&mut self.wheel_tx, &self.tick_sink, wheel_tx);
         self.engine_thread = Some(spawn_engine_worker(
             self.shared.clone(),
             wheel_rx,
             self.active.clone(),
             wake,
         ));
-        self.wheel_tx = Some(wheel_tx.clone());
 
         // --- mouse hook ----------------------------------------------------
         self.install_hook("startup");
@@ -609,6 +685,17 @@ impl Runtime {
     }
 
     pub(super) fn cleanup(&mut self) {
+        // Announce shutdown cleanup before doing anything else: a second launch
+        // that fails to acquire the single-instance mutex sees this marker and
+        // waits (bounded) for the mutex instead of writing a request into a
+        // runtime that has stopped polling (audit P2-8). The marker is NOT
+        // removed here: it must outlive the mutex release at the end of `run`,
+        // and the next runtime removes it after acquiring the mutex.
+        if let Err(err) = config::write_shutting_down_marker(&self.paths.config_dir, self.cookie) {
+            self.paths.log(&format!(
+                "shutdown: could not write shutting-down marker: {err}"
+            ));
+        }
         self.paths.log("shutdown: stopping runtime");
         // Stop the wake path first: no tray/hotkey/UI signal can wake a loop
         // that is no longer running, and any signal after this is a no-op.
@@ -621,6 +708,9 @@ impl Runtime {
         if let Some(pacer) = self.pacer.take() {
             pacer.stop();
         }
+        // No further pacing ticks once the pacer is stopped (also stops a pacer
+        // thread that was detached because it was stuck in DwmFlush).
+        self.tick_sink.clear();
         if let Some(hotkey) = self.hotkey.take() {
             hotkey.stop();
         }
@@ -639,11 +729,21 @@ impl Runtime {
             self.ui_child_pid.store(0, Ordering::Release);
             self.paths.log("ui child terminated");
         }
-        // A pending second-launch request targets this runtime, which is
-        // shutting down: clear it so the next startup does not open a window
-        // for it (a request written concurrently with shutdown is bounded by
-        // the poll's stale-age check).
-        let _ = std::fs::remove_file(&self.paths.second_instance_request);
+        // Ownership: only touch shared control/state files while this launch
+        // still owns `runtime-cookie`. A newer runtime may already have taken
+        // over (e.g. a `--no-single-instance` launch or a direct restart); its
+        // cookie, pending request, snapshot and settings must survive our
+        // cleanup. During normal single-instance shutdown the mutex is held
+        // through this whole function, so `still_owner` is true.
+        let still_owner =
+            config::read_runtime_cookie(&self.paths).is_none_or(|cookie| cookie == self.cookie);
+        if still_owner {
+            // A pending second-launch request targets this runtime, which is
+            // shutting down: clear it so the next startup does not open a window
+            // for it (a request written concurrently with shutdown is bounded by
+            // the poll's stale-age check).
+            let _ = std::fs::remove_file(&self.paths.second_instance_request);
+        }
         // Release the parent-liveness lock only after the UI child is gone, so
         // a child being killed can never observe the lock free and race us.
         if let Some(lock) = self.parent_lock.take() {
@@ -652,10 +752,20 @@ impl Runtime {
         if let Some(file) = self.parent_lock_file.take() {
             let _ = std::fs::remove_file(self.paths.config_dir.join(file));
         }
-        self.clear_runtime_snapshot();
+        if still_owner {
+            self.clear_runtime_snapshot();
+        } else {
+            self.last_runtime_file = None;
+            self.paths.log(
+                "shutdown: another runtime owns the config dir; leaving shared state untouched",
+            );
+        }
         // Flush a pending runtime-owned `enabled` toggle by merging it onto the
         // latest disk settings (UI edits are never overwritten by the runtime).
-        if let Some(desired) = self.pending_enabled.take() {
+        // Skip when a newer runtime owns the config dir.
+        if !still_owner {
+            self.pending_enabled = None;
+        } else if let Some(desired) = self.pending_enabled.take() {
             match config::update_settings(&self.paths, &self.shared.settings(), |s| {
                 s.enabled = desired;
             }) {
@@ -670,7 +780,18 @@ impl Runtime {
                     .log(&format!("shutdown: final toggle save failed: {err}")),
             }
         }
-        config::remove_runtime_cookie(&self.paths);
+        // Only remove the cookie if it still holds this launch's token; a newer
+        // runtime's cookie must not be deleted by our cleanup. When the file is
+        // missing/unparsable (no readable token) and we still own the config
+        // dir, fall back to the unconditional removal so a corrupt cookie cannot
+        // survive cleanup. Re-check that no newer runtime's parseable cookie
+        // appeared between the two calls.
+        if !config::remove_runtime_cookie_if_owned(&self.paths, self.cookie)
+            && still_owner
+            && config::read_runtime_cookie(&self.paths).is_none()
+        {
+            config::remove_runtime_cookie(&self.paths);
+        }
         self.paths.log("shutdown complete");
         // Persist the shutdown lines ("shutdown: stopping runtime", "shutdown
         // complete", pending toggle messages) through the async batch logger
@@ -718,6 +839,129 @@ fn single_instance_name(config_dir: &Path) -> String {
         )
     } else {
         "SmoothScrollNative".to_owned()
+    }
+}
+
+/// What a second launch should do after failing to acquire the single-instance
+/// mutex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SecondLaunchWait {
+    /// A runtime is in shutdown cleanup (its `shutting-down` marker is
+    /// present): wait for it to release the mutex, then start our own runtime.
+    Retry,
+    /// The mutex is held by a live runtime that is not shutting down (or the
+    /// wait budget is exhausted): forward a request to it as before.
+    Forward,
+}
+
+/// What `run()` should do with one single-instance acquisition result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstanceAcquireAction {
+    /// We own the mutex: start the resident runtime normally.
+    StartOwned,
+    /// Another runtime owns the mutex: wait out a shutting-down holder or
+    /// forward a request to the live runtime (then exit 0).
+    WaitOrForward,
+    /// The OS could not create/open the instance mutex: log and start without
+    /// the guard; never treat this as "another instance is running" and never
+    /// write a `second-instance.json` request.
+    StartWithoutGuard,
+}
+
+/// Pure mapping from the platform's three-way acquisition status to the app's
+/// start policy (audit P3 single-instance tri-state consumer). Only
+/// `AlreadyRunning` means a live instance exists; `Error` must not be treated
+/// like `AlreadyRunning` (the pre-tri-state `Option` wrapper collapsed both to
+/// `None`, which silently forwarded/exit-0 on mutex-creation failures).
+fn instance_acquire_action(status: &platform::SingleInstanceAcquire) -> InstanceAcquireAction {
+    match status {
+        platform::SingleInstanceAcquire::Acquired(_) => InstanceAcquireAction::StartOwned,
+        platform::SingleInstanceAcquire::AlreadyRunning => InstanceAcquireAction::WaitOrForward,
+        platform::SingleInstanceAcquire::Error(_) => InstanceAcquireAction::StartWithoutGuard,
+    }
+}
+
+/// Result of the runtime's single-instance guard for a normal launch.
+enum SingleInstanceGuard {
+    /// We own the instance mutex and may start as the resident runtime.
+    Acquired(platform::SingleInstance),
+    /// Another live runtime owns the mutex (or kept it past our shutdown wait
+    /// budget): forward a request to it and exit 0.
+    Forward,
+    /// The OS could not create/open the instance mutex: start without the
+    /// guard; the caller logs the error (config log + fallback startup log).
+    Unavailable(String),
+}
+
+/// Pure wait-loop decision for a second launch that failed to acquire the
+/// single-instance mutex (audit P2-8). Keep retrying while the holder has
+/// announced shutdown cleanup and the bounded wait budget has not elapsed;
+/// otherwise fall back to forwarding a request.
+fn second_launch_wait_step(
+    marker_present: bool,
+    waited: Duration,
+    max_wait: Duration,
+) -> SecondLaunchWait {
+    if marker_present && waited < max_wait {
+        SecondLaunchWait::Retry
+    } else {
+        SecondLaunchWait::Forward
+    }
+}
+
+/// Acquire the single-instance mutex, waiting out a runtime that is in shutdown
+/// cleanup. The shutting-down runtime holds the mutex through `cleanup` and
+/// releases it when `run` returns, so a launch that arrives meanwhile would
+/// otherwise write a request nobody consumes and exit 0 with no runtime left
+/// (audit P2-8). Waiting lets this launch start its own runtime as soon as the
+/// old one exits.
+///
+/// Returns [`SingleInstanceGuard::Forward`] when another live runtime owns the
+/// mutex and is not shutting down (or the bounded `SHUTDOWN_WAIT_MAX` elapsed):
+/// the caller then forwards a request as before. Returns
+/// [`SingleInstanceGuard::Unavailable`] when the OS cannot create/open the
+/// mutex at all (never treated as another instance).
+fn acquire_single_instance_or_wait(paths: &AppPaths) -> SingleInstanceGuard {
+    let name = single_instance_name(&paths.config_dir);
+    let mut started = Instant::now();
+    let mut first_attempt = true;
+    let mut settle_checked = false;
+    loop {
+        let status = platform::acquire_single_instance_status(&name);
+        match instance_acquire_action(&status) {
+            InstanceAcquireAction::StartOwned => {
+                if let platform::SingleInstanceAcquire::Acquired(instance) = status {
+                    return SingleInstanceGuard::Acquired(instance);
+                }
+            }
+            InstanceAcquireAction::StartWithoutGuard => {
+                if let platform::SingleInstanceAcquire::Error(err) = status {
+                    return SingleInstanceGuard::Unavailable(err);
+                }
+            }
+            // AlreadyRunning: another runtime owns the mutex (or the status is
+            // still changing); fall through to the shutdown-wait logic.
+            InstanceAcquireAction::WaitOrForward => {}
+        }
+        if first_attempt {
+            first_attempt = false;
+            started = Instant::now();
+        }
+        let marker_present = config::is_shutting_down(&paths.config_dir);
+        if !marker_present && !settle_checked {
+            // The holder may have just left its main loop and not written the
+            // shutdown marker yet; give it a brief moment before deciding this
+            // is a normal live runtime to forward to.
+            settle_checked = true;
+            std::thread::sleep(SHUTDOWN_MARKER_SETTLE);
+            continue;
+        }
+        if second_launch_wait_step(marker_present, started.elapsed(), SHUTDOWN_WAIT_MAX)
+            == SecondLaunchWait::Forward
+        {
+            return SingleInstanceGuard::Forward;
+        }
+        std::thread::sleep(SHUTDOWN_WAIT_STEP);
     }
 }
 
@@ -776,6 +1020,11 @@ fn second_instance_options(args: &Args) -> UiLaunchOptions {
 /// Exit 0 either way: a second launch must not start a competing runtime on the
 /// same config dir.
 fn signal_existing_runtime(paths: &AppPaths, args: &Args) {
+    if config::is_shutting_down(&paths.config_dir) {
+        paths.log(
+            "second launch: shutting-down marker still present after wait; forwarding request to the running instance",
+        );
+    }
     let request =
         SecondInstanceRequest::from_options(args.tray_panel, &second_instance_options(args));
     if request.write(&paths.second_instance_request) {

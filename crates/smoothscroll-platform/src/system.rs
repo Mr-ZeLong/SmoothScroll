@@ -8,6 +8,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use windows::core::{BOOL, PCWSTR};
+#[cfg(test)]
+use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
     HWND, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
@@ -373,9 +375,9 @@ pub fn open_url(url: &str) -> Result<(), String> {
 // Single instance + tray-host signalling
 // ---------------------------------------------------------------------------
 
-/// Acquire the named single-instance mutex (`Local\SmoothScrollNative_<name>`).
-/// Returns `None` when another process already owns it.
-pub fn acquire_single_instance(name: &str) -> Option<SingleInstance> {
+/// Sanitized mutex name for the single-instance lock:
+/// `Local\SmoothScrollNative_<sanitized name>` (empty names become `default`).
+fn single_instance_mutex_name(name: &str) -> String {
     let safe: String = {
         let cleaned: String = name
             .chars()
@@ -393,21 +395,110 @@ pub fn acquire_single_instance(name: &str) -> Option<SingleInstance> {
             cleaned
         }
     };
-    let mutex_name = wide(&format!("Local\\SmoothScrollNative_{safe}"));
-    // SAFETY: name is NUL-terminated; the returned handle is stored in
-    // SingleInstance and closed in its Drop impl.
-    let handle = unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) }.ok()?;
+    format!("Local\\SmoothScrollNative_{safe}")
+}
+
+/// True only for the documented "the named object already existed" status.
+/// Every other `CreateMutexW` failure is reported as
+/// [`SingleInstanceAcquire::Error`] and must never be treated as "another
+/// instance is running".
+fn is_already_running_error(code: u32) -> bool {
+    code == ERROR_ALREADY_EXISTS.0
+}
+
+/// Error text for a failed `CreateMutexW` (Win32 message + code when known).
+fn create_mutex_error_text(code: u32, fallback: &str) -> String {
+    if code != 0 {
+        format!("CreateMutexW failed: {}", win32_error_text(code))
+    } else if !fallback.is_empty() {
+        format!("CreateMutexW failed: {fallback}")
+    } else {
+        "CreateMutexW failed".to_owned()
+    }
+}
+
+/// Result of [`acquire_single_instance_status`].
+#[derive(Debug)]
+pub enum SingleInstanceAcquire {
+    /// The mutex was created/opened and is held by this process: it is the
+    /// single running instance.
+    Acquired(SingleInstance),
+    /// The mutex already existed (`ERROR_ALREADY_EXISTS`): another instance
+    /// owns the single-instance lock.
+    AlreadyRunning,
+    /// The mutex could not be created/opened for any reason other than
+    /// "already exists" (e.g. access denied or a resource failure). The Win32
+    /// error text is included. Callers must not treat this as "another
+    /// instance is running".
+    Error(String),
+}
+
+/// Test seam: force the `CreateMutexW` failure path so the `Error` mapping can
+/// be exercised without arranging a real access-denied/name collision. Never
+/// compiled into non-test builds.
+#[cfg(test)]
+static FORCE_SINGLE_INSTANCE_CREATE_ERROR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Acquire the named single-instance mutex (`Local\SmoothScrollNative_<name>`,
+/// sanitized) and distinguish "another instance is running" from a mutex
+/// creation failure.
+///
+/// * `Acquired(instance)` — the mutex was created and is held by the returned
+///   guard (closed on drop).
+/// * `AlreadyRunning` — `CreateMutexW` succeeded but reported
+///   `ERROR_ALREADY_EXISTS`; the duplicate handle was closed.
+/// * `Error(text)` — `CreateMutexW` failed for any other reason (access denied,
+///   resource failure, …). The caller must not assume another instance runs.
+pub fn acquire_single_instance_status(name: &str) -> SingleInstanceAcquire {
+    let mutex_name = wide(&single_instance_mutex_name(name));
+    #[cfg(test)]
+    if FORCE_SINGLE_INSTANCE_CREATE_ERROR.load(std::sync::atomic::Ordering::SeqCst) {
+        return SingleInstanceAcquire::Error(create_mutex_error_text(
+            ERROR_ACCESS_DENIED.0,
+            "forced (test)",
+        ));
+    }
+    // SAFETY: name is NUL-terminated; a returned handle is stored in
+    // SingleInstance (closed in its Drop impl) or closed on the failure paths.
+    let handle = match unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) } {
+        Ok(handle) if !handle.0.is_null() => handle,
+        Ok(_) => {
+            // SAFETY: GetLastError has no preconditions.
+            let code = unsafe { GetLastError() }.0;
+            return SingleInstanceAcquire::Error(create_mutex_error_text(code, "returned NULL"));
+        }
+        Err(err) => {
+            // SAFETY: GetLastError immediately after the failed call is the
+            // documented way to read the Win32 error code.
+            let code = unsafe { GetLastError() }.0;
+            return SingleInstanceAcquire::Error(create_mutex_error_text(code, &err.message()));
+        }
+    };
     // SAFETY: GetLastError immediately after CreateMutexW is the documented way
     // to distinguish "created" from "opened existing".
-    let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    if already_exists {
+    let last_error = unsafe { GetLastError() }.0;
+    if is_already_running_error(last_error) {
         // SAFETY: close the duplicate handle we just opened.
         let _ = unsafe { CloseHandle(handle) };
-        return None;
+        return SingleInstanceAcquire::AlreadyRunning;
     }
-    Some(SingleInstance {
+    SingleInstanceAcquire::Acquired(SingleInstance {
         handle: handle.0 as isize,
     })
+}
+
+/// Acquire the named single-instance mutex (`Local\SmoothScrollNative_<name>`).
+///
+/// Legacy wrapper: returns `Some(instance)` only for
+/// [`SingleInstanceAcquire::Acquired`] and `None` for both `AlreadyRunning` and
+/// `Error`. New code should use [`acquire_single_instance_status`] to tell
+/// "another instance is running" apart from a mutex-creation failure.
+pub fn acquire_single_instance(name: &str) -> Option<SingleInstance> {
+    match acquire_single_instance_status(name) {
+        SingleInstanceAcquire::Acquired(instance) => Some(instance),
+        SingleInstanceAcquire::AlreadyRunning | SingleInstanceAcquire::Error(_) => None,
+    }
 }
 
 /// Post `msg` with `cookie` in `wParam` to the running tray host window for
@@ -921,5 +1012,84 @@ mod tests {
         allow_any_foreground();
         activate_raw_window(0, true);
         activate_raw_window(0, false);
+    }
+
+    #[test]
+    fn single_instance_status_distinguishes_acquired_already_running_and_error() {
+        let name = format!("SmoothScrollPlatformTest_{}", unique_suffix("single"));
+
+        // Mapping helpers: only ERROR_ALREADY_EXISTS means "another instance";
+        // other CreateMutexW errors must not be reported as already running.
+        assert!(is_already_running_error(ERROR_ALREADY_EXISTS.0));
+        assert!(!is_already_running_error(ERROR_ACCESS_DENIED.0));
+        assert!(!is_already_running_error(0));
+        assert_eq!(
+            create_mutex_error_text(0, "fallback"),
+            "CreateMutexW failed: fallback"
+        );
+        assert!(create_mutex_error_text(ERROR_ACCESS_DENIED.0, "").contains("Win32 error 5"));
+
+        // Fresh name -> Acquired (guard held).
+        let guard = match acquire_single_instance_status(&name) {
+            SingleInstanceAcquire::Acquired(guard) => guard,
+            other => panic!("first acquire must be Acquired, got {other:?}"),
+        };
+        // While held: status reports AlreadyRunning and the legacy wrapper None.
+        let second = acquire_single_instance_status(&name);
+        assert!(
+            matches!(second, SingleInstanceAcquire::AlreadyRunning),
+            "second acquire while held must be AlreadyRunning, got {second:?}"
+        );
+        assert!(
+            acquire_single_instance(&name).is_none(),
+            "legacy wrapper maps AlreadyRunning to None"
+        );
+        drop(guard);
+
+        // Released -> Acquired again via both APIs.
+        let guard = match acquire_single_instance_status(&name) {
+            SingleInstanceAcquire::Acquired(guard) => guard,
+            other => panic!("acquire after release must be Acquired, got {other:?}"),
+        };
+        assert!(
+            acquire_single_instance(&name).is_none(),
+            "legacy wrapper returns None while held"
+        );
+        drop(guard);
+        let legacy =
+            acquire_single_instance(&name).expect("legacy wrapper returns Some after release");
+        drop(legacy);
+
+        // Forced CreateMutexW failure -> Error with Win32 text (never
+        // AlreadyRunning); the legacy wrapper maps Error to None.
+        struct ResetErrorFlag;
+        impl Drop for ResetErrorFlag {
+            fn drop(&mut self) {
+                FORCE_SINGLE_INSTANCE_CREATE_ERROR
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _reset = ResetErrorFlag;
+        FORCE_SINGLE_INSTANCE_CREATE_ERROR.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = acquire_single_instance_status(&name);
+        let legacy_on_error = acquire_single_instance(&name);
+        FORCE_SINGLE_INSTANCE_CREATE_ERROR.store(false, std::sync::atomic::Ordering::SeqCst);
+        match failed {
+            SingleInstanceAcquire::Error(msg) => {
+                assert!(
+                    msg.contains("CreateMutexW failed"),
+                    "unexpected error text: {msg}"
+                );
+                assert!(
+                    msg.contains("Win32 error 5"),
+                    "error text must include the Win32 error code: {msg}"
+                );
+            }
+            other => panic!("forced CreateMutexW failure must be Error, got {other:?}"),
+        }
+        assert!(
+            legacy_on_error.is_none(),
+            "legacy wrapper maps Error to None"
+        );
     }
 }

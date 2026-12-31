@@ -1,4 +1,11 @@
 //! Backup export/import dialog.
+//!
+//! Export (mkdir + atomic write + fsync), import parsing and unlock/reset writes
+//! run on the background persistence worker (P2-5); the dialog stays responsive
+//! with its action buttons disabled and a busy hint while a job is in flight.
+//! Results arrive asynchronously via `ui/sync.rs` (`finish_export`,
+//! `finish_import`, `finish_unlock_keep`) and update this dialog's status line /
+//! open the confirmation modal / close the dialog on success.
 
 use super::*;
 
@@ -8,6 +15,10 @@ impl SmoothApp {
             return;
         };
         let p = self.p;
+        let export_busy = self.export_busy;
+        let import_busy = self.import_busy;
+        let unlock_busy = self.unlock_in_flight;
+        let any_busy = export_busy || import_busy || unlock_busy;
         let mut export = false;
         let mut import = false;
         let mut close = false;
@@ -18,6 +29,13 @@ impl SmoothApp {
         let title = self.t("backup.title");
         w::modal_dialog(ctx, &p, "smoothscroll_backup_modal", &title, 560.0, |ui| {
             w::muted(ui, &p, self.t_ref("backup.description"));
+            if any_busy {
+                ui.add_space(4.0);
+                // Generic busy hint while a background job is running (no new
+                // i18n keys: reuse the existing localized "loading" string; the
+                // busy action's own button also shows an ellipsis).
+                w::tiny(ui, &p, self.t_ref("common.loading_settings"));
+            }
             ui.add_space(8.0);
             if let Some(lock) = &write_lock {
                 Frame::new()
@@ -55,12 +73,16 @@ impl SmoothApp {
                                 ui,
                                 &p,
                                 self.t_ref("backup.unlock_keep_current"),
-                                true,
+                                !unlock_busy,
                             ) {
                                 unlock_keep = true;
                             }
-                            if w::danger_button(ui, &p, self.t_ref("backup.reset_and_unlock"), true)
-                            {
+                            if w::danger_button(
+                                ui,
+                                &p,
+                                self.t_ref("backup.reset_and_unlock"),
+                                !unlock_busy,
+                            ) {
                                 unlock_reset = true;
                             }
                         });
@@ -79,11 +101,16 @@ impl SmoothApp {
                     400.0,
                     Some(regular_font(12.0)),
                 );
+                let export_label = if export_busy {
+                    format!("{}…", self.t_ref("backup.export"))
+                } else {
+                    self.t_ref("backup.export").to_owned()
+                };
                 if w::primary_button(
                     ui,
                     &p,
-                    self.t_ref("backup.export"),
-                    !st.path_input.trim().is_empty(),
+                    &export_label,
+                    !st.path_input.trim().is_empty() && !any_busy,
                 ) {
                     export = true;
                 }
@@ -102,8 +129,14 @@ impl SmoothApp {
                     400.0,
                     Some(regular_font(12.0)),
                 );
-                let can_import = !st.import_path.trim().is_empty() && write_lock.is_none();
-                if w::secondary_button(ui, &p, self.t_ref("backup.import"), can_import) {
+                let import_label = if import_busy {
+                    format!("{}…", self.t_ref("backup.import"))
+                } else {
+                    self.t_ref("backup.import").to_owned()
+                };
+                let can_import =
+                    !st.import_path.trim().is_empty() && write_lock.is_none() && !any_busy;
+                if w::secondary_button(ui, &p, &import_label, can_import) {
                     import = true;
                 }
             });
@@ -144,8 +177,10 @@ impl SmoothApp {
             }
         }
         if unlock_keep {
+            // Runs on the background worker; the dialog stays open (busy,
+            // buttons disabled) and closes when the success event applies, or
+            // shows the error status if the lock is busy / the write failed.
             self.unlock_keep_current();
-            return;
         }
         if unlock_reset {
             self.confirm = Some(ConfirmState {
@@ -159,50 +194,27 @@ impl SmoothApp {
         }
         if export {
             let path = PathBuf::from(st.path_input.trim());
-            let settings = self.settings();
             let config_dir = self.shared.lock().config_dir.clone();
-            let live_target_msg = self.t("native.export_live_target");
-            let res = (|| -> Result<(), String> {
-                if crate::config::is_live_config_target(&path, &config_dir) {
-                    return Err(live_target_msg.clone());
-                }
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                    }
-                }
-                crate::config::save_settings(&path, &settings).map_err(|e| e.to_string())
-            })();
-            match res {
-                Ok(()) => {
-                    let msg = self.tf(
-                        "native.export_ok",
-                        &[("path", path.to_string_lossy().as_ref())],
-                    );
-                    st.status = Some((true, msg.clone()));
-                    st.import_path = path.to_string_lossy().into_owned();
-                    self.push_toast(msg, ToastKind::Ok);
-                }
-                Err(err) => {
-                    let msg = self.tf("native.export_fail", &[("error", &err)]);
-                    st.status = Some((false, msg.clone()));
-                    self.push_toast(msg, ToastKind::Error);
-                }
+            // The live-target guard is a pure path check; keep it synchronous so
+            // an invalid target never spawns a worker job. The mkdir + atomic
+            // write + fsync run on the worker.
+            if crate::config::is_live_config_target(&path, &config_dir) {
+                let err = self.t("native.export_live_target");
+                let msg = self.tf("native.export_fail", &[("error", &err)]);
+                st.status = Some((false, msg.clone()));
+                self.push_toast(msg, ToastKind::Error);
+            } else {
+                let settings = (*self.settings()).clone();
+                self.start_export(path, settings);
             }
         }
         if import {
             let path = PathBuf::from(st.import_path.trim());
-            match crate::config::parse_imported_settings(&path) {
-                Ok(_) => {
-                    let body = self.t("backup.confirm_import");
-                    self.confirm = Some(ConfirmState {
-                        title: self.t("backup.import"),
-                        body,
-                        confirm_label: self.t("native.confirm"),
-                        danger: false,
-                        action: ConfirmAction::ImportBackup(path),
-                    });
-                }
+            // Fast frame-thread pre-check (regular file, <= 2 MiB) so a wrong or
+            // huge path is rejected before spawning; the worker re-validates and
+            // parses the file off the frame thread (P2-5).
+            match crate::ui::logic::validate_backup_import_path(&path) {
+                Ok(()) => self.start_import_parse(path),
                 Err(err) => {
                     let msg = self.tf("native.import_fail", &[("error", &err)]);
                     st.status = Some((false, msg.clone()));

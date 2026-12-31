@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Check that the bundled fonts cover every non-ASCII glyph the app can render.
+r"""Check that the bundled fonts cover every non-ASCII glyph the app can render.
 
 Scans:
   * assets/i18n/*.json — every embedded locale file (including extra-*.json);
     both keys and string values.
-  * string literals in crates/smoothscroll-app/src/**/*.rs — native-only UI
-    strings / fallbacks / format strings. Comments are skipped; raw strings,
-    byte strings and escape sequences are handled.
+  * string literals and non-ASCII char literals in
+    crates/smoothscroll-app/src/**/*.rs — native-only UI strings / fallbacks /
+    format strings. Comments are skipped; raw/byte strings, `\u{...}` / `\xNN`
+    escapes and non-ASCII char literals are handled.
 
 Coverage is the effective *Proportional* font chain wired in
 crates/smoothscroll-app/src/ui/theme.rs::install_fonts:
@@ -36,6 +37,9 @@ Exit status:
   0  every scanned non-ASCII codepoint is covered (target: 0 missing)
   1  at least one codepoint is uncovered, or an expected font file is missing
   2  usage / setup error (no i18n files, bad --fonts-dir, fontTools missing)
+
+`--self-test` runs the built-in Rust-literal scanner fixtures without reading
+the repository or fonts (0 = pass, 1 = failure).
 """
 
 from __future__ import annotations
@@ -215,12 +219,96 @@ def json_codepoints(path: Path):
     return cps, occurrences
 
 
-def rust_string_literals(source: str):
-    """Yield every Rust string literal (normal, raw, byte, C) in *source*.
+_UNICODE_ESCAPE_RE = re.compile(r"u\{([0-9a-fA-F_]+)\}")
+_HEX_ESCAPE_RE = re.compile(r"x([0-9a-fA-F]{2})")
+_SIMPLE_ESCAPES = {
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "0": "\0",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+}
+_CHAR_LITERAL_RE = re.compile(
+    r"'(?P<body>\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'"
+)
 
-    Comments and char literals/lifetimes are skipped. A tiny hand-written
-    scanner is enough here: anything it misses is a comment, and comments
-    never render.
+
+def decode_rust_escapes(raw: str) -> str:
+    """Decode escapes in a non-raw Rust string/char literal body.
+
+    Handles `\\u{...}` (hex, optional `_` separators), `\\xNN` (decoded when it
+    denotes an ASCII character; higher `\\xNN` bytes only occur in byte strings
+    and are left verbatim because they are bytes, not Unicode codepoints),
+    simple escapes and `\\`-newline continuations. Malformed escapes are kept
+    verbatim instead of raising.
+    """
+    out = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        if raw[i] != "\\":
+            out.append(raw[i])
+            i += 1
+            continue
+        if i + 1 >= n:
+            out.append("\\")
+            break
+        nxt = raw[i + 1]
+        if nxt in _SIMPLE_ESCAPES:
+            out.append(_SIMPLE_ESCAPES[nxt])
+            i += 2
+        elif nxt == "u":
+            m = _UNICODE_ESCAPE_RE.match(raw, i + 1)
+            if m:
+                try:
+                    cp = int(m.group(1).replace("_", ""), 16)
+                    if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+                        raise ValueError("invalid Unicode scalar value")
+                    out.append(chr(cp))
+                except ValueError:
+                    out.append(raw[i : m.end()])
+                i = m.end()
+            else:
+                out.append(raw[i : i + 2])
+                i += 2
+        elif nxt == "x":
+            m = _HEX_ESCAPE_RE.match(raw, i + 1)
+            if m:
+                value = int(m.group(1), 16)
+                if value <= 0x7F:
+                    out.append(chr(value))
+                else:
+                    # e.g. b"\xff": a byte, not a Unicode codepoint.
+                    out.append(raw[i : m.end()])
+                i = m.end()
+            else:
+                out.append(raw[i : i + 2])
+                i += 2
+        elif nxt in ("\n", "\r"):
+            # Rust line continuation: drop the newline and following indent.
+            i += 2
+            if nxt == "\r" and i < n and raw[i] == "\n":
+                i += 1
+            while i < n and raw[i] in " \t\r\n":
+                i += 1
+        else:
+            out.append("\\")
+            out.append(nxt)
+            i += 2
+    return "".join(out)
+
+
+def rust_string_literals(source: str):
+    """Yield the rendered text of every Rust string/char literal in *source*.
+
+    Plain (`"..."`, `c"..."`, `b"..."`) and raw (`r"..."`, `r#"..."#`)
+    strings and char literals (`'x'`, `'条'`, `'\\u{6761}'`) are scanned.
+    Escapes in non-raw strings/chars are decoded via `decode_rust_escapes`;
+    raw strings are yielded verbatim. Comments and lifetimes (`'a`) are
+    skipped. A tiny hand-written scanner is enough here: anything it misses
+    is a comment, and comments never render.
     """
     i = 0
     n = len(source)
@@ -263,14 +351,16 @@ def rust_string_literals(source: str):
                     break
                 else:
                     j += 1
-            yield source[i + 1 : j]
+            yield decode_rust_escapes(source[i + 1 : j])
             i = j + 1
         elif c == "'":
-            # char literal ('x', '\n', '\u{...}') vs lifetime ('a)
-            m = re.match(
-                r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^'\\])'", source[i:]
-            )
-            i += len(m.group(0)) if m else 1
+            # char literal ('x', '\n', '\u{...}', '条') vs lifetime ('a)
+            m = _CHAR_LITERAL_RE.match(source, i)
+            if m:
+                yield decode_rust_escapes(m.group("body"))
+                i = m.end()
+            else:
+                i += 1
         else:
             i += 1
 
@@ -288,6 +378,105 @@ def rust_codepoints(src_root: Path):
         if cps:
             rows.append((path, cps))
     return rows
+
+
+# ---------------------------------------------------------------------------
+# Self-test (embedded fixtures; no repository or font files needed)
+# ---------------------------------------------------------------------------
+
+SELF_TEST_CASES = [
+    # (label, Rust source snippet, expected non-ASCII codepoints)
+    ("plain string literal", 'let s = "滚动条";', {0x6EDA, 0x52A8, 0x6761}),
+    ("escaped unicode string", r'let s = "\u{6761}";', {0x6761}),
+    (
+        "escaped unicode BMP + astral",
+        r'let s = "\u{6EDA}\u{52A8}\u{1F3AE}";',
+        {0x6EDA, 0x52A8, 0x1F3AE},
+    ),
+    (
+        "escaped quotes/backslash before unicode",
+        r'let s = "a\"b\\c\u{6761}";',
+        {0x6761},
+    ),
+    ("escaped backslash blocks unicode escape", r'let s = "\\u{6761}";', set()),
+    ("ASCII hex escapes", r'let s = "\x41\x7f";', set()),
+    ("non-ASCII char literal", "let c = '条';", {0x6761}),
+    ("escaped char literal", r"let c = '\u{6761}';", {0x6761}),
+    ("astral escaped char literal", r"let c = '\u{1F3AE}';", {0x1F3AE}),
+    ("escaped quote char literal", r"let c = '\'';", set()),
+    ("raw string does not decode escapes", r'let s = r"\u{6761}";', set()),
+    (
+        "raw string keeps literal unicode",
+        'let s = r#"a "quoted" 条"#;',
+        {0x6761},
+    ),
+    ("raw byte string does not decode", r'let b = br"\u{6761}";', set()),
+    ("byte escape is not a codepoint", r'let b = b"\xff";', set()),
+    (
+        "comments are skipped",
+        r'''// "条" '\u{6761}' "\u{6761}"
+/* '\u{6761}' "条" */
+let x = 1;''',
+        set(),
+    ),
+    (
+        "lifetimes are not char literals",
+        "fn f<'a>(x: &'a str) -> &'a str { let _ = 'x'; x }",
+        set(),
+    ),
+    ("c string literal", 'let c = c"条";', {0x6761}),
+]
+
+SELF_TEST_DECODE_CASES = [
+    (r"\u{6761}", "条"),
+    (r"\u{1F3AE}", "\U0001F3AE"),
+    (r"\u{6_761}", "条"),
+    (r"\x41\x42", "AB"),
+    (r"\n\t\\\"\0", "\n\t\\\"\0"),
+    ("a\\\n    b", "ab"),
+    ("a\\\r\n    b", "ab"),
+    (r"\x7f", "\x7f"),
+    (r"\xff", r"\xff"),
+    (r"\u{zz}", r"\u{zz}"),
+    (r"\x4", r"\x4"),
+]
+
+
+def self_test() -> int:
+    """Run the built-in scanner fixtures; 0 on pass, 1 on failure."""
+    failures = []
+
+    def non_ascii(source: str) -> set[int]:
+        return {
+            ord(ch)
+            for literal in rust_string_literals(source)
+            for ch in literal
+            if ord(ch) > 0x7F
+        }
+
+    for label, source, expected in SELF_TEST_CASES:
+        found = non_ascii(source)
+        if found != expected:
+            failures.append(
+                f"{label}: expected "
+                f"{sorted(f'U+{cp:04X}' for cp in expected)}, got "
+                f"{sorted(f'U+{cp:04X}' for cp in found)}"
+            )
+    for raw, expected in SELF_TEST_DECODE_CASES:
+        found = decode_rust_escapes(raw)
+        if found != expected:
+            failures.append(f"decode {raw!r}: expected {expected!r}, got {found!r}")
+
+    if failures:
+        print("self-test: FAIL")
+        for failure in failures:
+            print(f"  - {failure}")
+        return 1
+    print(
+        f"self-test: PASS ({len(SELF_TEST_CASES)} scanner fixtures, "
+        f"{len(SELF_TEST_DECODE_CASES)} escape-decoding fixtures)"
+    )
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +511,16 @@ def main(argv=None) -> int:
         action="store_true",
         help="also list every scanned codepoint and which fonts cover it",
     )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="run built-in Rust-literal scanner fixtures and exit "
+        "(no repository/font access)",
+    )
     args = parser.parse_args(argv)
+
+    if args.self_test:
+        return self_test()
 
     root = Path(args.root).resolve()
     fonts_dir = Path(args.fonts_dir).resolve() if args.fonts_dir else root / "assets" / "fonts"

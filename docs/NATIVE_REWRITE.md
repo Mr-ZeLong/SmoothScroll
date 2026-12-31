@@ -1,4 +1,4 @@
-# SmoothScroll Native — Rust implementation (v2.1.2)
+# SmoothScroll Native — Rust implementation (v2.1.3)
 
 A native Rust implementation of SmoothScroll for Windows: a tray runtime built
 on a Win32 low-level mouse hook, `SendInput` wheel emission, tray icon, global
@@ -123,8 +123,8 @@ smoothscroll-app.exe --ui-child …  (on-demand UI, ~78–103 MB WS, exits on cl
 
 Tray icon uses the app's 32×32 RGBA asset; app/UI icons use 64/128 px copies in
 `assets/icons/`. Fonts are bundled Noto subsets, prepended to egui's default
-family tail: Noto Sans CJK SC Regular + Bold (Regular 595,484 B / Bold
-607,464 B, 3,026 glyphs / 1,641 cmap codepoints covering the 14 embedded
+family tail: Noto Sans CJK SC Regular + Bold (Regular 595,976 B / Bold
+607,940 B, 3,028 glyphs / 1,642 cmap codepoints covering the 14 embedded
 locales — including the full Engine V3 page — + UI symbols), Noto Sans
 Devanagari Regular + Bold (~200–206 KB each; U+0900–097F, ZWJ/ZWNJ, dotted
 circle, and every `hi.json` codepoint present in the upstream Deva font, full
@@ -151,10 +151,11 @@ binary also embeds egui's default fonts (`Ubuntu-Light.ttf` UFL 1.0,
 `Hack-Regular.ttf` MIT + Bitstream Vera, `egui-icons.ttf` MIT) and links
 egui/eframe/winit; see `THIRD-PARTY-NOTICES.md` for attributions and full
 licence texts. `scripts/check-font-coverage.py` verifies 0 uncovered
-non-ASCII codepoints (1,499 scanned / 1,494 bundled + 5 egui-default-only)
+non-ASCII codepoints (1,500 scanned / 1,495 bundled + 5 egui-default-only)
 across `assets/i18n/*.json` and `crates/smoothscroll-app/src/**/*.rs` string
-literals; `.research/fonts/glyphs.txt` (1,708 codepoints) is the sorted subset
-input.
+and non-ASCII char literals (`\u{...}` / `\xNN` escapes decoded; `--self-test`
+runs embedded scanner fixtures); `.research/fonts/glyphs.txt` (1,708
+codepoints) is the sorted subset input.
 
 ---
 
@@ -275,7 +276,7 @@ All eight settings tabs from the v1.41 UI are implemented:
   picker (14 locales), modifier passthrough (Ctrl/Alt/clear inertia), quick
   scroll modifier + multiplier, precise scroll multiplier, backup/restore,
   re-run onboarding, reset all settings.
-* **About** — app identity, native badges, version 2.1.2, description, releases
+* **About** — app identity, native badges, version 2.1.3, description, releases
   page, logs folder, backup/restore, "what's new", runtime status (hotkey, hook,
   pacer, profile, OS reduce motion), credits, re-run onboarding, reset.
 * **Tray panel** — current app name + app profile selector + smoothing status,
@@ -494,11 +495,11 @@ and `scripts/windows-env.sh`.
 ```bash
 source scripts/windows-env.sh
 scripts/build-windows.sh             # release -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256)
-env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 124 unit tests + 174 vectors, Linux host
-cargo test -p smoothscroll-platform --lib   # 34 platform tests (Windows; 9 pure also run on Linux host)
+env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 140 unit tests + 174 vectors, Linux host
+cargo test -p smoothscroll-platform --lib   # 56 platform tests (Windows; 13 pure also run on Linux host)
 cargo test -p smoothscroll-probe --locked   # 5 probe tests (+1 ignored live-guard helper)
-cargo test -p smoothscroll-app       # 171 app unit tests (Windows)
-python3 scripts/check-font-coverage.py      # 1,499 codepoints / 0 missing
+cargo test -p smoothscroll-app       # 223 app unit + 15 build-support tests (Windows)
+python3 scripts/check-font-coverage.py      # 1,500 codepoints / 0 missing
 python3 scripts/gen-app-ico.py --check      # assets/icons/app.ico matches the RGBA assets
 cargo build --release -p smoothscroll-probe  # -> target/x86_64-pc-windows-gnu/release/platform_probe.exe
 # deploy/run helper (copies to E:\SmoothScrollTest\<name>, screenshots, memory, stops exact PID):
@@ -521,12 +522,12 @@ callbacks stay effective; +0.35% size vs thin+abort). The bundled toolchain is
 pinned to 1.100.1 and the declared MSRV is 1.95 (eframe/egui 0.38.1). MSRV
 1.95 is verified with rustc/cargo 1.95.0: `cargo check --workspace --all-targets
 --target x86_64-pc-windows-gnu` and a release build of `smoothscroll-app`
-both succeed (the 1.95 binary runs and reports `SmoothScroll 2.1.2 (native
+both succeed (the 1.95 binary runs and reports `SmoothScroll 2.1.3 (native
 Rust)`); regular builds use 1.100.1.
 
 `crates/smoothscroll-app/build.rs` embeds the PE resources: `app.ico`
 (32/64/128 px, generated from the RGBA assets by `scripts/gen-app-ico.py`),
-VERSIONINFO (2.1.2) and the manifest (`asInvoker`, PerMonitorV2,
+VERSIONINFO (2.1.3) and the manifest (`asInvoker`, PerMonitorV2,
 `longPathAware`, supportedOS Windows 10/11 only; the manifest identity version
 follows `CARGO_PKG_VERSION`; `LegalCopyright` is
 `FSL-1.1-Apache-2.0; see LICENSE and THIRD-PARTY-NOTICES.md`). It uses
@@ -882,8 +883,8 @@ way; old install was never modified):
 **UI screenshots** (`docs/screenshots/`, captured at 175 % scaling with the
 real migrated config in Chinese, plus fresh-install onboarding in English):
 Scroll, Engine V3 card, A/B comparison, Apps, tray panel, 2-step onboarding.
-Refreshed from the v2.1.2 release build on an unlocked desktop (v2.1.2
-footer, updated Engine V3/A-B translations and Win hotkey copy);
+Retained from the v2.1.2 release build on an unlocked desktop (v2.1.2
+footer; 2.1.3 UI layout/copy unchanged apart from the version footer);
 `scripts/win-capture.ps1` sets PerMonitorV2 DPI awareness so the crop rect
 matches the physical desktop.
 
@@ -904,7 +905,7 @@ no full `platform_probe`, no GUI screenshots and no real uninstall.
 - **Tests/tooling:** core **124** unit + **174/174** oracle; platform **34**
   Windows / **9** host; probe **5** (+1 ignored helper); app **164/164** in
   both thread modes; `cargo fmt --all -- --check`, workspace `cargo check
-  --all-targets`, core `clippy -D warnings` clean; font coverage **1,499**
+  --all-targets`, core `clippy -D warnings` clean; font coverage **1,500**
   scanned / **0** missing; `gen-app-ico.py --check` ok;
   `setup-windows-build.sh --check` OK (6 pins); `bash -n scripts/*.sh` ok;
   `git diff --check` clean.
@@ -966,7 +967,7 @@ completed:
   build; probe hook-host test isolation.
 - **Tests/tooling:** core **124** + **174/174** oracle; platform **34**
   Windows / **9** host; probe **5** (+1 ignored); app **170/170** both thread
-  modes; fmt/check/core clippy clean; font coverage **1,499 / 0**;
+  modes; fmt/check/core clippy clean; font coverage **1,500 / 0**;
   `gen-app-ico.py --check` / `setup --check` OK; `git diff --check` clean.
 - **Intermediate working-tree build (deployed to the installed path, later
   superseded by the 2.1.2 release below):** 9,859,584 B, SHA-256
@@ -1015,7 +1016,82 @@ completed:
 - **Verification:** app **171/171** both thread modes; core 124 + 174/174
   oracle; platform 34/9; probe 5 (+1 ignored); full `platform_probe` **54/54**
   + `--pacer-only` **5/5** on the unlocked desktop; fmt/check clean; font
-  coverage 1,499/0; `git diff --check` clean.
+  coverage 1,500/0; `git diff --check` clean.
+
+### Round 6 release (2026-12-31): audit-2026-12-31 fixes + v2.1.3
+
+All findings of [`audit-2026-12-31.md`](audit-2026-12-31.md) — including the
+remaining P2 residuals and P3 list — were fixed with regression tests in two
+rounds (see that report's §9/§10):
+
+* **P1:** engine-worker restart rebinds the pacer's shared tick sink; instant /
+  reduce-motion and reversal/coast-brake ring semantics preserve/cancel travel
+  (174/174 oracle unchanged); tray broadcasts coalesce by kind with bounded
+  batches and `TrayLost` recovery; font coverage passes at **1,500 / 0**
+  (U+6761 added, both NotoSansSC subsets rebuilt, scanner hardened).
+* **P2:** absolute-deadline timer pacing (60/160/240 Hz measured ≈
+  59.7/159.7/240 Hz); validated UWP hook-target cache without per-hit title
+  reads + 2 s process revalidation grace; hook stop via
+  `MsgWaitForMultipleObjectsEx` + RAII teardown; cursor-stall liveness requires
+  Raw Input and Raw-only suspicion is confirmed by marker probe/elevated
+  target; tray readiness bounded (1.5 s) and stop bounded; non-durable IPC
+  writes vs durable `settings.json`; live post-input tail guard (5 s) on top
+  of oracle-pinned library bounds (13 s Physics / 32 s ring); per-request
+  launch flags; shutdown marker + second-launch wait; signature returned under
+  the settings lock; UI persistence worker (saves, export, import parse,
+  unlock/reset) with bounded close drain; write-lock edits kept dirty with
+  explicit error and deferred success toasts; onboarding-completed preserved
+  on import; tray→settings `MaxInnerSize` cleared; monitor cache invalidation
+  + cached primary refresh; ops scripts hardened (canonical path guards,
+  stale-artifact removal, failure propagation, symlink-safe clean, stronger
+  uninstaller checks, probe `--log` strictness).
+* **P3:** core routing index (big-config 23.1 µs → 8.4 µs auto / 0.13 µs
+  caller-cached), zero-allocation `EffectiveConfig` motion flags,
+  `step_into` reused output buffer (1.00 → 0 allocs/frame), unified
+  animation-time contract 10..=2000 ms (oracle-pinned), non-finite T fallback;
+  input enumeration backoff/preserve-known/classification TTL; wake
+  immediate-spin backoff; hotkey registered window-scoped with random
+  class/title + id/vk/mod/physical-chord validation; tray tooltip icon-id gate
+  and TaskbarCreated 1 s cooldown; single-instance tri-state; lock-screen
+  unknown-foreground handling; log-flush timeout accounting; autostart
+  reconciliation in the toggle Saved branch; atomic second-instance claim with
+  mtime; pending UI-request forward after child exit; `--ui-only` read-only
+  unlock/reset + effective hotkey status; empty `--config-dir` panic-log guard;
+  strict `parse_ints`; single-pass `tf`; hotkey-recorder focus surrender;
+  `build_support.rs` helper tests now run under `cargo test` (15 tests);
+  UNC verbatim autostart fix; `path_is_windows_app` component boundary.
+
+**Release / deploy (v2.1.3):** workspace/crates `2.1.3`, manifest `2.1.3.0`,
+VERSIONINFO/About/`--version` `2.1.3`; `dist/smoothscroll-native.exe`
+**10,002,944 B**, SHA-256
+`c2b7644d485505b159af35e48a8b2d380d1ab7b2e9dbe3d8bc242e1b336fedd7`.
+Full `platform_probe` **54/54** and `--pacer-only` **5/5** on the unlocked
+desktop with the production runtime stopped; evidence refreshed in
+`docs/evidence/{platform-probe,pacer-gate-probe}.log`. Deployed to
+`E:\SmoothScrollRust\smoothscroll-native.exe` (same hash; old exe backed up
+to `.research/release-2.1.3/installed-before-2.1.3.exe`); scratch-config
+smoke exercised runtime + UI child + second-launch forwarding + clean quit;
+production tray runtime restarted `--minimized` (PID 38424; startup/hook/
+pacer/hotkey logs normal; HKCU Run unchanged). README screenshots remain the
+v2.1.2 captures (2.1.3 UI layout/copy unchanged apart from the footer).
+
+- **Verification (2026-12-31):** core **140** unit + **174/174** oracle;
+  platform **56** Windows / **13** host-pure; app **223** unit + **15**
+  build-support integration tests (both thread modes); probe **5** (+1
+  ignored); `cargo check --workspace --all-targets` 0 warnings; `cargo fmt
+  --check`; core `clippy -D warnings`; font coverage 1,500/0 + `--self-test`;
+  `gen-app-ico.py --check`; ops harness 124/124; full `platform_probe`
+  **54/54**; `--pacer-only` **5/5**.
+- **Deliberate remaining limits:** R06 cross-session same-user double instance
+  (prior user decision; session-local `Local\` objects + user-level config);
+  UWP no-title cache can only be stale in the pathological "old hosted child
+  stays alive + new app reuses exact HWND+PID within 800 ms" case; hook
+  `join()` still waits for a genuinely stuck hook callback (stop event itself
+  always wakes the loop; no detach while `HOOK_ACTIVE` held); UI close with a
+  background persistence job still in flight after the 2 s drain skips a
+  concurrent sync flush; edits made during an in-flight unlock/reset are
+  superseded by the job snapshot; a few low-value per-frame UI allocations
+  remain.
 
 ---
 
@@ -1134,8 +1210,9 @@ completed:
   stale/English `motion_v3` values were fixed. `native.*` strings still live
   only in `extra-en.json`/`extra-zh.json`, so non-en/zh locales show English
   for those native-only keys (pre-existing architecture); `zh` and `en` are
-  complete. The Noto Sans SC subset was rebuilt for 42 new codepoints
-  (3,026 glyphs / 1,641 cmap codepoints; Regular 595,484 B / Bold 607,464 B).
+  complete. The Noto Sans SC subset was rebuilt for 43 new codepoints
+  (3,028 glyphs / 1,642 cmap codepoints; Regular 595,976 B / Bold 607,940 B),
+  including U+6761 `条` added in the 2026-12-31 audit follow-up.
 * **UI a11y/modals.** Dialogs use `egui::Modal` (background blocked, focus/
   scroll trapped, topmost-first Esc); custom toggles/nav/V3 cards/sliders/
   icon buttons expose AccessKit roles, labels and focus rings; `TextEdit`/

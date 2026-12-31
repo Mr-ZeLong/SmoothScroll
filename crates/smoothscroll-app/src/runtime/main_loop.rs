@@ -3,6 +3,25 @@
 
 use super::*;
 
+/// Maximum tray events handled in one main-loop iteration. Any remainder stays
+/// in the channel and is drained on the next iteration without blocking (see
+/// [`wait_ms_with_tray_backlog`]), so a burst can neither stall one iteration
+/// indefinitely nor lose events.
+const MAX_TRAY_EVENTS_PER_TICK: usize = 16;
+
+/// Wait hint for the main wake: when a full tray batch was consumed there may
+/// be more queued events, so return 0 (poll immediately) instead of blocking on
+/// the wake event for up to 300/1000 ms. A batch that was not full leaves the
+/// normal deadline-based wait untouched. The next iteration handles the
+/// remainder; if nothing remains it falls through to the normal wait.
+fn wait_ms_with_tray_backlog(base_wait_ms: u32, tray_batch_full: bool) -> u32 {
+    if tray_batch_full {
+        0
+    } else {
+        base_wait_ms
+    }
+}
+
 impl Runtime {
     pub(super) fn main_loop(&mut self) -> i32 {
         // Seed the current-app snapshot before any UI opens so a tray-panel
@@ -50,11 +69,15 @@ impl Runtime {
             self.poll_second_instance_request();
 
             // --- tray clicks ----------------------------------------------
+            // Bounded batch: at most `MAX_TRAY_EVENTS_PER_TICK` events per
+            // iteration; a full batch means more may be queued and the wait
+            // below becomes non-blocking so the remainder is drained next.
             let tray_events: Vec<TrayEvent> = self
                 .tray_rx
                 .as_ref()
-                .map(|rx| rx.try_iter().collect())
+                .map(|rx| rx.try_iter().take(MAX_TRAY_EVENTS_PER_TICK).collect())
                 .unwrap_or_default();
+            let tray_batch_full = tray_events.len() >= MAX_TRAY_EVENTS_PER_TICK;
             for event in tray_events {
                 match event {
                     TrayEvent::LeftClick => self.toggle_smoothing(),
@@ -66,20 +89,55 @@ impl Runtime {
                         quit = true;
                     }
                     TrayEvent::DisplayChanged => {
+                        if quit {
+                            continue;
+                        }
                         self.paths
                             .log("display change notification; refreshing pacer");
+                        // Drop the 3 s monitor cache before restarting: without
+                        // this, `start_pacer`/`cursor_refresh_hz` could read the
+                        // pre-change refresh rate and restart at the old Hz.
+                        platform::invalidate_monitor_cache();
                         if self.wheel_tx.is_some() {
                             let compositor = self.pacer_compositor;
                             self.start_pacer(compositor);
                         }
                     }
                     TrayEvent::SessionUnlocked => {
+                        if quit {
+                            continue;
+                        }
                         self.session_locked = false;
+                        platform::invalidate_monitor_cache();
                         self.refresh_hook_and_pacer("session unlocked (event)");
                     }
                     TrayEvent::SystemResume => {
+                        if quit {
+                            continue;
+                        }
                         self.session_locked = false;
+                        platform::invalidate_monitor_cache();
                         self.refresh_hook_and_pacer("system resumed");
+                    }
+                    TrayEvent::TrayLost => {
+                        if quit {
+                            continue;
+                        }
+                        // The tray host lost its icon (TaskbarCreated re-add
+                        // failed) or its message loop died. Stop/join it (the
+                        // wait is bounded) and install a fresh host; if the
+                        // respawn fails the normal 5 s retry below takes over.
+                        self.paths
+                            .log("tray host lost its icon or exited; restarting tray host");
+                        if let Some(tray) = self.tray.take() {
+                            tray.stop();
+                        }
+                        self.tray_rx = None;
+                        self.tray_last_retry = Instant::now();
+                        if self.try_spawn_tray() {
+                            self.paths.log("tray icon installed (restarted)");
+                            self.update_tray_tooltip();
+                        }
                     }
                 }
             }
@@ -166,10 +224,37 @@ impl Runtime {
             // hotkey threads and the UI child signal the event after queueing
             // their payload, so those wake the loop immediately; the timeout
             // is only the fallback when no event arrives.
-            let wait_ms = self.next_loop_wait_ms(Instant::now());
+            let base_wait_ms = self.next_loop_wait_ms(Instant::now());
+            let wait_ms = wait_ms_with_tray_backlog(base_wait_ms, tray_batch_full);
             woken = self.wait_for_next_loop_tick(wait_ms);
         }
         self.cleanup();
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_batch_cap_is_bounded_and_nonzero() {
+        assert!(MAX_TRAY_EVENTS_PER_TICK >= 1);
+        assert!(
+            MAX_TRAY_EVENTS_PER_TICK <= 64,
+            "per-iteration tray batch cap must stay small; got {MAX_TRAY_EVENTS_PER_TICK}"
+        );
+    }
+
+    #[test]
+    fn full_tray_batch_makes_the_next_wait_non_blocking() {
+        // Normal state: wait follows the deadline computation (1..=1000 ms).
+        assert_eq!(wait_ms_with_tray_backlog(300, false), 300);
+        assert_eq!(wait_ms_with_tray_backlog(1000, false), 1000);
+        assert_eq!(wait_ms_with_tray_backlog(1, false), 1);
+        // A full batch (possibly more queued): do not block; poll immediately
+        // so the remaining events are drained on the next iteration.
+        assert_eq!(wait_ms_with_tray_backlog(300, true), 0);
+        assert_eq!(wait_ms_with_tray_backlog(1000, true), 0);
     }
 }

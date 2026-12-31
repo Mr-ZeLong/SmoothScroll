@@ -647,12 +647,32 @@ fn unique_tmp_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{base}.tmp-{pid}-{nanos:x}-{seq:x}"))
 }
 
-/// Atomically replace `path` with `bytes`: write a uniquely named sibling temp
-/// file, then rename it over the destination, retrying transient Windows
-/// sharing/antivirus failures. The live destination is **never removed**: if
-/// every rename attempt fails the previous file stays intact and the temp file
-/// is cleaned up. Readers therefore always see either the old or the new file.
+/// Atomically replace `path` with `bytes` (durable): write a uniquely named
+/// sibling temp file, flush it with `sync_all` (`FlushFileBuffers`), then rename
+/// it over the destination, retrying transient Windows sharing/antivirus
+/// failures. The live destination is **never removed**: if every rename attempt
+/// fails the previous file stays intact and the temp file is cleaned up.
+/// Readers therefore always see either the old or the new file.
+///
+/// Use this for `settings.json` (the only file whose durability across power
+/// loss matters). Ephemeral IPC/state files must use
+/// [`write_file_atomic_nodurable`] instead: the fsync costs milliseconds of
+/// blocking on the runtime main loop / UI frame thread for no benefit.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_file_atomic_inner(path, bytes, true)
+}
+
+/// Atomically replace `path` with `bytes` **without** forcing the data to disk
+/// (no `sync_all`). Same old-or-new visibility and rename-retry behaviour as
+/// [`write_file_atomic`], for ephemeral IPC/state files (`ui-runtime.json`,
+/// `ui-request.json`, `second-instance.json`, `runtime-cookie`, `quit-request`)
+/// where only process-crash atomicity is needed and a `FlushFileBuffers` stall
+/// on the runtime main loop (or UI frame thread) is pure overhead (audit P2-5).
+pub fn write_file_atomic_nodurable(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_file_atomic_inner(path, bytes, false)
+}
+
+fn write_file_atomic_inner(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -666,11 +686,14 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             .open(&tmp)?;
         file.write_all(bytes)?;
         file.flush()?;
-        // Make the new contents durable before the atomic rename: otherwise a
-        // power loss / hard reset after the rename can leave the destination
-        // pointing at stale or zero-length data even though the old file was
-        // already replaced.
-        file.sync_all()
+        if durable {
+            // Make the new contents durable before the atomic rename: otherwise
+            // a power loss / hard reset after the rename can leave the
+            // destination pointing at stale or zero-length data even though the
+            // old file was already replaced.
+            file.sync_all()?;
+        }
+        Ok(())
     })();
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);

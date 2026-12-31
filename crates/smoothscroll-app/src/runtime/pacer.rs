@@ -54,10 +54,14 @@ impl Runtime {
         let refresh = raw_hz.clamp(30, 240);
         let active = self.active.clone();
         let wake = self.wake.clone();
-        let wheel_tx = match self.wheel_tx.clone() {
-            Some(tx) => tx,
-            None => return,
-        };
+        // Nothing to drive without an engine channel bound.
+        if !self.tick_sink.is_bound() {
+            return;
+        }
+        // The pacer holds the shared tick sink, not a fixed sender, so an
+        // engine-worker restart can rebind ticks to the new channel without
+        // restarting the pacer (audit P1-1).
+        let tick_sink = self.tick_sink.clone();
         self.paths.log(&format!(
             "pacer start: mode={} refresh_hz={} source={}",
             if compositor { "compositor" } else { "timer" },
@@ -67,7 +71,7 @@ impl Runtime {
         let pacer = platform::spawn_pacer(mode, refresh, Some(active.clone()), wake, move || {
             if active.load(Ordering::Relaxed) {
                 let now = platform::monotonic_ms() as f64;
-                let _ = wheel_tx.send(EngineMsg::Tick(now));
+                let _ = tick_sink.send_tick(now);
             }
         });
         let running = pacer.is_running();

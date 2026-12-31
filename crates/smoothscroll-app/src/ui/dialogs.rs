@@ -22,6 +22,7 @@ use super::widgets as w;
 use super::{SmoothApp, ToastKind};
 use crate::shared::Tab;
 
+use super::jobs::{PersistJob, ResetOutcome, UnlockKeepOutcome};
 use super::logic::cached_running_apps;
 pub use super::logic::{AbState, DemoScenario};
 
@@ -37,7 +38,7 @@ mod profile_editor;
 /// Short settings-lock wait for explicit unlock/reset actions so the frame
 /// thread never stalls for the full 5 s startup budget; on timeout the user gets
 /// an error toast and can retry.
-const DIALOG_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
+pub(crate) const DIALOG_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 
 // ---------------------------------------------------------------------------
 // Onboarding
@@ -267,7 +268,13 @@ pub enum ConfirmAction {
     DeleteProfile(String),
     ResetAllSettings,
     UnlockReset,
-    ImportBackup(PathBuf),
+    /// Import a backup whose file was already parsed off the frame thread
+    /// (P2-5). Carries the parsed snapshot so confirmation never re-reads or
+    /// re-parses the file on the UI thread.
+    ImportBackup {
+        path: PathBuf,
+        settings: AppSettings,
+    },
 }
 
 pub struct ConfirmState {
@@ -284,7 +291,7 @@ pub struct BackupState {
     pub import_path: String,
     /// Last-seen `(path_input, import_path)` so a stale export/import status is
     /// cleared as soon as the user edits either path.
-    seen_paths: (String, String),
+    pub(crate) seen_paths: (String, String),
 }
 
 impl BackupState {
@@ -314,78 +321,57 @@ impl SmoothApp {
     }
 
     pub fn unlock_keep_current(&mut self) {
-        let (settings, config_dir) = {
+        if self.unlock_in_flight {
+            return;
+        }
+        let (settings, config_dir, dirty) = {
             let inner = self.shared.lock();
-            (inner.settings.clone(), inner.config_dir.clone())
+            (
+                inner.settings.clone(),
+                inner.config_dir.clone(),
+                self.client_dirty,
+            )
         };
         let paths = crate::config::AppPaths::resolve(Some(config_dir.to_string_lossy().as_ref()));
-        let Some(_guard) =
-            crate::config::SettingsLock::acquire_timeout(&paths.config_dir, DIALOG_LOCK_TIMEOUT)
-        else {
-            let busy = self.t("native.settings_lock_busy");
-            let msg = self.tf("native.unlock_fail", &[("error", busy.as_str())]);
-            self.push_toast(msg, ToastKind::Error);
+
+        // `--ui-only` preview: strictly read-only. A clean disk file may be
+        // adopted in memory (read-only classify, no settings lock, no write);
+        // a missing/still-locked file keeps the current in-memory settings. The
+        // in-memory write lock is cleared and "unlocked" is confirmed, but
+        // settings.json is never touched from a preview.
+        if crate::ui::logic::unlock_storage_plan(self.direct_save)
+            == crate::ui::logic::UnlockStoragePlan::InMemoryOnly
+        {
+            let next = match classify_settings_for_unlock(&paths.settings) {
+                UnlockDiskState::Clean(disk) => disk,
+                UnlockDiskState::Missing | UnlockDiskState::StillLocked => settings,
+            };
+            self.apply_adopted_settings(next, None, false);
+            self.shared
+                .log("ui-only preview: unlock applied in memory (no disk write)");
             return;
-        };
-        // The write-lock banner can be stale by the time the user clicks "Keep
-        // current & unlock": an external edit may have fixed or deleted the
-        // file within the ~1 s poll window. Re-read the file under the settings
-        // lock and adopt a now-valid disk state instead of overwriting it with
-        // the stale in-memory snapshot; if the file is missing (deleted by the
-        // user) or still yields a write lock, keep the "keep current" behavior
-        // and persist the in-memory settings.
-        match classify_settings_for_unlock(&paths.settings) {
-            UnlockDiskState::Clean(disk) => {
-                let language = disk.language.clone();
-                let theme = disk.theme;
-                {
-                    let mut inner = self.shared.lock();
-                    inner.write_lock = None;
-                    inner.settings = disk.clone();
-                }
-                self.refresh_settings_cache();
-                self.language = language;
-                self.i18n.set_locale(&self.language);
-                self.theme_pref = theme;
-                self.client_base = Some(disk);
-                self.last_settings_sig = crate::config::file_signature(&paths.settings);
-                self.client_dirty = false;
-                self.client_save_failures = 0;
-                self.client_dirty_since = None;
-                self.client_retry_at = None;
-                self.pending_saved_toast = false;
-                self.push_toast(self.t("native.unlocked"), ToastKind::Ok);
-                // Let the tray runtime reload the fixed file / clear its lock
-                // state immediately instead of waiting for its poll.
-                platform::signal_main_wake();
-                return;
-            }
-            UnlockDiskState::Missing | UnlockDiskState::StillLocked => {}
         }
-        match crate::config::save_settings(&paths.settings, &settings) {
-            Ok(()) => {
-                {
-                    let mut inner = self.shared.lock();
-                    inner.write_lock = None;
-                    inner.settings = settings.clone();
-                }
-                self.refresh_settings_cache();
-                self.client_base = Some(settings);
-                self.last_settings_sig = crate::config::file_signature(&paths.settings);
-                self.client_dirty = false;
-                self.client_save_failures = 0;
-                self.client_dirty_since = None;
-                self.client_retry_at = None;
-                self.pending_saved_toast = false;
-                self.push_toast(self.t("native.unlocked"), ToastKind::Ok);
-                // The runtime polls the settings file; wake it so routing /
-                // hotkey / pacer and any lock state follow immediately.
-                platform::signal_main_wake();
-            }
-            Err(err) => {
-                let msg = self.tf("native.unlock_fail", &[("error", &err.to_string())]);
-                self.push_toast(msg, ToastKind::Error);
-            }
+
+        // UI child: the lock acquisition, disk re-classification, optional
+        // merge+save (or save of the in-memory settings for missing/still-locked
+        // files) and fsync all run on the persistence worker (P2-5). The worker
+        // re-reads the disk under the settings lock; nothing is decided on the
+        // frame thread beyond snapshotting the in-memory settings.
+        let base = self.client_base.clone().unwrap_or_else(|| settings.clone());
+        self.unlock_in_flight = true;
+        if !self.jobs.send(PersistJob::UnlockKeep {
+            paths,
+            base,
+            edited: settings,
+            pending_dirty: dirty,
+        }) {
+            self.unlock_in_flight = false;
+            let msg = self.tf(
+                "native.unlock_fail",
+                &[("error", "background worker unavailable")],
+            );
+            self.set_backup_status(false, &msg);
+            self.push_toast(msg, ToastKind::Error);
         }
     }
 
@@ -393,47 +379,173 @@ impl SmoothApp {
     /// write-lock dialog's "Reset and unlock" and the regular "Reset to
     /// default" action (the shared confirmation text promises both). Keeps the
     /// user's language and marks onboarding as completed so the wizard does not
-    /// pop up again; persists under the settings lock so concurrent edits are
-    /// not overwritten and a busy lock reports an error instead of pretending
-    /// the reset was saved.
-    pub fn reset_to_defaults(&mut self, toast_key: &str) {
+    /// pop up again. In the UI child the locked write runs on the persistence
+    /// worker (P2-5); in a `--ui-only` preview the defaults are applied in
+    /// memory only and settings.json is never written.
+    pub fn reset_to_defaults(&mut self, toast_key: &'static str) {
+        if self.unlock_in_flight {
+            return;
+        }
+        let now = SmoothApp::now_unix_ms();
+        let fresh = crate::ui::logic::reset_defaults_snapshot(&self.language, now);
+        if crate::ui::logic::unlock_storage_plan(self.direct_save)
+            == crate::ui::logic::UnlockStoragePlan::InMemoryOnly
+        {
+            self.commit_reset_settings(fresh, None, toast_key, false);
+            self.shared
+                .log("ui-only preview: reset applied in memory (no disk write)");
+            return;
+        }
         let config_dir = self.shared.lock().config_dir.clone();
         let paths = crate::config::AppPaths::resolve(Some(config_dir.to_string_lossy().as_ref()));
-        let mut fresh = AppSettings::default();
-        // Keep the user's language where possible.
-        fresh.language = self.language.clone();
-        fresh.onboarding_completed_at = Some(SmoothApp::now_unix_ms());
-        let Some(_guard) =
-            crate::config::SettingsLock::acquire_timeout(&paths.config_dir, DIALOG_LOCK_TIMEOUT)
-        else {
-            let busy = self.t("native.settings_lock_busy");
-            let msg = self.tf("native.unlock_fail", &[("error", busy.as_str())]);
+        self.reset_toast_key = toast_key;
+        self.unlock_in_flight = true;
+        if !self.jobs.send(PersistJob::Reset { paths, fresh }) {
+            self.unlock_in_flight = false;
+            self.reset_toast_key = "native.saved";
+            let msg = self.tf(
+                "native.unlock_fail",
+                &[("error", "background worker unavailable")],
+            );
+            self.set_backup_status(false, &msg);
             self.push_toast(msg, ToastKind::Error);
-            return;
-        };
-        match crate::config::save_settings(&paths.settings, &fresh) {
-            Ok(()) => {
+        }
+    }
+
+    /// Apply an adopted clean disk state (or a preview in-memory unlock) without
+    /// writing: clear the write lock, replace shared/cached settings, sync
+    /// locale/theme, update the signature when the state came from disk, reset
+    /// save bookkeeping and confirm "unlocked".
+    fn apply_adopted_settings(
+        &mut self,
+        settings: AppSettings,
+        signature: Option<u64>,
+        from_disk: bool,
+    ) {
+        let language = settings.language.clone();
+        let theme = settings.theme;
+        {
+            let mut inner = self.shared.lock();
+            inner.write_lock = None;
+            inner.settings = settings.clone();
+        }
+        self.refresh_settings_cache();
+        self.sync_locale(&language);
+        self.theme_pref = theme;
+        self.client_base = Some(settings);
+        if from_disk {
+            self.last_settings_sig = signature;
+        }
+        self.reset_client_save_state();
+        self.push_toast(self.t("native.unlocked"), ToastKind::Ok);
+        self.backup = None;
+        if self.direct_save {
+            // Let the tray runtime reload the fixed file / clear its lock state
+            // immediately instead of waiting for its poll.
+            platform::signal_main_wake();
+        }
+    }
+
+    /// Apply a committed reset snapshot (background job success or the
+    /// read-only preview path): defaults replace shared/cached settings, the
+    /// write lock is cleared in memory, queued success toasts for discarded
+    /// edits are dropped, and the reset confirmation toast is shown.
+    fn commit_reset_settings(
+        &mut self,
+        settings: AppSettings,
+        signature: Option<u64>,
+        toast_key: &str,
+        wake: bool,
+    ) {
+        let language = settings.language.clone();
+        let theme = settings.theme;
+        {
+            let mut inner = self.shared.lock();
+            inner.settings = settings.clone();
+            inner.write_lock = None;
+        }
+        self.refresh_settings_cache();
+        self.sync_locale(&language);
+        self.theme_pref = theme;
+        self.client_base = Some(settings);
+        if signature.is_some() {
+            self.last_settings_sig = signature;
+        }
+        // Reset discards edits held behind the lock: drop queued success toasts
+        // too, so nothing claims "saved" for discarded edits.
+        self.reset_client_save_state();
+        self.push_toast(self.t(toast_key), ToastKind::Ok);
+        if wake {
+            platform::signal_main_wake();
+        }
+    }
+
+    /// Apply a completed "Keep current & unlock" background outcome.
+    pub(crate) fn finish_unlock_keep(&mut self, outcome: UnlockKeepOutcome) {
+        match outcome {
+            UnlockKeepOutcome::Adopted {
+                settings,
+                signature,
+            } => self.apply_adopted_settings(settings, signature, true),
+            UnlockKeepOutcome::Saved {
+                settings,
+                signature,
+            } => {
+                let language = settings.language.clone();
+                let theme = settings.theme;
                 {
                     let mut inner = self.shared.lock();
-                    inner.settings = fresh.clone();
                     inner.write_lock = None;
+                    inner.settings = settings.clone();
                 }
                 self.refresh_settings_cache();
-                self.theme_pref = fresh.theme;
-                self.client_base = Some(fresh);
-                self.last_settings_sig = crate::config::file_signature(&paths.settings);
-                self.client_dirty = false;
-                self.client_save_failures = 0;
-                self.client_dirty_since = None;
-                self.client_retry_at = None;
-                self.pending_saved_toast = false;
-                self.push_toast(self.t(toast_key), ToastKind::Ok);
-                // Wake the tray runtime so it reloads routing/hotkey/pacer and
-                // reconciles HKCU Run for the reset `start_with_os` preference.
+                self.sync_locale(&language);
+                self.theme_pref = theme;
+                self.client_base = Some(settings);
+                self.last_settings_sig = signature;
+                // Persisting the pending edits commits their queued success
+                // toasts; release them before "unlocked".
+                let pending = self.pending_success_toasts.settle(true);
+                self.reset_client_save_state();
+                for toast in pending {
+                    self.push_toast(toast, ToastKind::Ok);
+                }
+                self.push_toast(self.t("native.unlocked"), ToastKind::Ok);
+                self.backup = None;
                 platform::signal_main_wake();
             }
-            Err(err) => {
-                let msg = self.tf("native.unlock_fail", &[("error", &err.to_string())]);
+            UnlockKeepOutcome::Busy => {
+                let busy = self.t("native.settings_lock_busy");
+                let msg = self.tf("native.unlock_fail", &[("error", busy.as_str())]);
+                self.set_backup_status(false, &msg);
+                self.push_toast(msg, ToastKind::Error);
+            }
+            UnlockKeepOutcome::Failed(err) => {
+                let msg = self.tf("native.unlock_fail", &[("error", err.as_str())]);
+                self.set_backup_status(false, &msg);
+                self.push_toast(msg, ToastKind::Error);
+            }
+        }
+    }
+
+    /// Apply a completed reset background outcome.
+    pub(crate) fn finish_reset(&mut self, outcome: ResetOutcome) {
+        let toast_key = self.reset_toast_key;
+        self.reset_toast_key = "native.saved";
+        match outcome {
+            ResetOutcome::Saved {
+                settings,
+                signature,
+            } => self.commit_reset_settings(settings, signature, toast_key, true),
+            ResetOutcome::Busy => {
+                let busy = self.t("native.settings_lock_busy");
+                let msg = self.tf("native.unlock_fail", &[("error", busy.as_str())]);
+                self.set_backup_status(false, &msg);
+                self.push_toast(msg, ToastKind::Error);
+            }
+            ResetOutcome::Failed(err) => {
+                let msg = self.tf("native.unlock_fail", &[("error", err.as_str())]);
+                self.set_backup_status(false, &msg);
                 self.push_toast(msg, ToastKind::Error);
             }
         }

@@ -1,16 +1,16 @@
-platform_probe start: 2026-12-24 (pid 30040)
+platform_probe start: 2026-12-31 (pid 31388)
 
 == environment ==
 exe=\\wsl.localhost\Ubuntu\home\<user>\projects\SmoothScroll\target\x86_64-pc-windows-gnu\release\platform_probe.exe
-pid=30040
-monotonic_ms=412585601..412585621 (delta=20)
-local_date=2026-12-24
-cursor_position=(3083,1528)
+pid=31388
+monotonic_ms=1003164272..1003164293 (delta=21)
+local_date=2026-12-31
+cursor_position=(2942,1746)
 primary_refresh_hz=160 cursor_refresh_hz=160
 os_reduce_motion=false
 autostart_enabled=false (read-only; not modified by probe)
-[PASS] monotonic_ms advances — 412585601 -> 412585621
-[PASS] local_date_string format — 2026-12-24
+[PASS] monotonic_ms advances — 1003164272 -> 1003164293
+[PASS] local_date_string format — 2026-12-31
 [PASS] refresh rates — primary=160Hz cursor=160Hz
 
 == monitors ==
@@ -18,17 +18,19 @@ autostart_enabled=false (read-only; not modified by probe)
 [PASS] monitors enumerated — 1 monitor(s), 1 primary, all fields sane
 
 == apps ==
-foreground: hwnd=0x100D8 pid=10652 process="explorer.exe" display="Windows 资源管理器" title="" monitor="\\\\.\\DISPLAY1"/"Generic PnP Monitor" height=2160 elevated=false windows_app=false exe=Some("C:\\Windows\\explorer.exe")
-[PASS] foreground_app resolves — pid=10652 process=explorer.exe title=""
-under_cursor: hwnd=0x189407AE pid=36392 process="msedge.exe" display="Microsoft Edge" title="DeepSeek Harness" monitor="\\\\.\\DISPLAY1"/"Generic PnP Monitor" height=2160 elevated=false windows_app=false exe=Some("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe")
-[PASS] app_under_cursor resolves — pid=36392 process=msedge.exe monitor=\\.\DISPLAY1 elevated=false windows_app=false
-[PASS] app_from_hwnd(foreground.hwnd) consistent — pid=10652 process=explorer.exe hwnd=0x100D8
-running_apps: count=4
-[0] display="Microsoft Edge" process=msedge.exe pid=36392 title="DeepSeek Harness" exe="C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
-[1] display="Realtek Audio Console" process=rtkuwp.exe pid=9856 title="Realtek Audio Console" exe="C:\\Program Files\\WindowsApps\\RealtekSemiconductorCorp.RealtekAudioControl_1.51.353.0_x64__dt26b99r8h8gj\\RtkUWP.exe"
-[2] display="Visual Studio Code" process=code.exe pid=11600 title="Preview 01-slices.md - golang_learn [WSL: Ubuntu] - Visual Studio Code" exe="E:\\VSCode\\Code.exe"
-[3] display="设置" process=systemsettings.exe pid=38372 title="设置" exe="C:\\Windows\\ImmersiveControlPanel\\SystemSettings.exe"
-[PASS] list_running_apps sane — count=4 deduped=true sorted=true excludes_self=true
+foreground: hwnd=0xBEC1514 pid=36744 process="msedge.exe" display="Microsoft Edge" title="<redacted>" monitor="\\\\.\\DISPLAY1"/"Generic PnP Monitor" height=2160 elevated=false windows_app=false exe=Some("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe")
+[PASS] foreground_app resolves — pid=36744 process=msedge.exe title="<redacted>"
+under_cursor: hwnd=0xBEC1514 pid=36744 process="msedge.exe" display="Microsoft Edge" title="<redacted>" monitor="\\\\.\\DISPLAY1"/"Generic PnP Monitor" height=2160 elevated=false windows_app=false exe=Some("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe")
+[PASS] app_under_cursor resolves — pid=36744 process=msedge.exe monitor=\\.\DISPLAY1 elevated=false windows_app=false
+[PASS] app_from_hwnd(foreground.hwnd) consistent — pid=36744 process=msedge.exe hwnd=0xBEC1514
+running_apps: count=6
+[0] display="Microsoft Edge" process=msedge.exe pid=36744 title="<redacted>" exe="C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
+[1] display="OpenCode" process=opencode-desktop.exe pid=30504 title="<redacted>" exe="C:\\Users\\<user>\\AppData\\Local\\Programs\\ai.opencode.desktop\\opencode-desktop.exe"
+[2] display="Realtek Audio Console" process=rtkuwp.exe pid=9856 title="<redacted>" exe="C:\\Program Files\\WindowsApps\\RealtekSemiconductorCorp.RealtekAudioControl_1.51.353.0_x64__dt26b99r8h8gj\\RtkUWP.exe"
+[3] display="Visual Studio Code" process=code.exe pid=16868 title="<redacted>" exe="E:\\VSCode\\Code.exe"
+[4] display="Weixin" process=weixin.exe pid=13604 title="<redacted>" exe="E:\\Tencent\\Weixin\\Weixin.exe"
+[5] display="设置" process=systemsettings.exe pid=30780 title="<redacted>" exe="C:\\Windows\\ImmersiveControlPanel\\SystemSettings.exe"
+[PASS] list_running_apps sane — count=6 deduped=true sorted=true excludes_self=true
 
 == input devices ==
 [0] id=vid_27c6&pid_01e0 name="Touchpad (vid_27c6:pid_01e0)" transport=HID
@@ -39,25 +41,25 @@ running_apps: count=4
 == single instance + tray ==
 [PASS] acquire_single_instance — first=true second=false
 [PASS] signal_existing_instance without tray — returned=false (no tray host window yet)
-tray: spawn_tray_with_cookie_and_instance ok (instance="", cookie=0x53430000007598DE, icon_id=0x67AA65F6; RGBA 32x32 icon; stock fallback if CreateIconIndirect failed)
-[PASS] tray host window class — class=SmoothScrollTrayHostNative hwnd=Some("0xB60AD0")
-tray: Shell_NotifyIconGetRect rect=(3087,2076,3143,2160) (informational; overflow may hide it)
-[PASS] tray icon added + non-zero random icon id — icon_id=0x67AA65F6 rect=(3087,2076,3143,2160)
-[PASS] tray cookie: OpenSettings accepted only with matching cookie (wrong cookie ignored) — cookie=0x53430000007598DE wrong_cookie=0x53430000007598DF wrong_posted=true wrong_event=None matched_posted=true event=Some(OpenSettings)
-[PASS] tray cookie: Quit accepted only with matching cookie (wrong cookie ignored) — cookie=0x53430000007598DE wrong_cookie=0x53430000007598DF wrong_posted=true wrong_event=None matched_posted=true event=Some(Quit)
-[PASS] tray callback with wrong icon id ignored — icon_id=0x67AA65F6 wrong_id=0x67AA65F7 event_after_450ms=None
-[PASS] tray left click delayed by system double-click time — dct=500ms early=None event=Some(LeftClick) elapsed=528ms
+tray: spawn_tray_with_cookie_and_instance ok (instance="", cookie=0x53430000007A5CDE, icon_id=0xDFEE67C7; RGBA 32x32 icon; stock fallback if CreateIconIndirect failed)
+[PASS] tray host window class — class=SmoothScrollTrayHostNative hwnd=Some("0x17650CFE")
+tray: Shell_NotifyIconGetRect rect=(3038,2076,3094,2160) (informational; overflow may hide it)
+[PASS] tray icon added + non-zero random icon id — icon_id=0xDFEE67C7 rect=(3038,2076,3094,2160)
+[PASS] tray cookie: OpenSettings accepted only with matching cookie (wrong cookie ignored) — cookie=0x53430000007A5CDE wrong_cookie=0x53430000007A5CDF wrong_posted=true wrong_event=None matched_posted=true event=Some(OpenSettings)
+[PASS] tray cookie: Quit accepted only with matching cookie (wrong cookie ignored) — cookie=0x53430000007A5CDE wrong_cookie=0x53430000007A5CDF wrong_posted=true wrong_event=None matched_posted=true event=Some(Quit)
+[PASS] tray callback with wrong icon id ignored — icon_id=0xDFEE67C7 wrong_id=0xDFEE67C8 event_after_450ms=None
+[PASS] tray left click delayed by system double-click time — dct=500ms early=None event=Some(LeftClick) elapsed=515ms
 [PASS] tray double click (no stray single click) — event=Some(LeftDoubleClick) stray_after_450ms=None
 [PASS] tray slow double click (>250ms, within system DCT) no stray single click — dct=500ms second_click_at=350ms first=Some(LeftDoubleClick) stray_after_450ms=None
-[PASS] tray right click with cursor position — event=Some(RightClick { x: 3083, y: 1528 }) cursor=(3083, 1528)
-[PASS] set_tooltip (NIM_MODIFY) keeps icon alive — rect=(3087,2076,3143,2160)
-[PASS] tray TaskbarCreated re-add — msg=0xC075 rect=(3087,2076,3143,2160)
+[PASS] tray right click with cursor position — event=Some(RightClick { x: 2942, y: 1746 }) cursor=(2942, 1746)
+[PASS] set_tooltip (NIM_MODIFY) keeps icon alive — rect=(3038,2076,3094,2160)
+[PASS] tray TaskbarCreated re-add — msg=0xC075 rect=(3038,2076,3094,2160)
 [PASS] tray WM_DISPLAYCHANGE -> DisplayChanged — event=Some(DisplayChanged)
-[PASS] tray WM_POWERBROADCAST resume (0x12/0x07) -> SystemResume — resume_automatic=Some(SystemResume) resume_suspend=Some(SystemResume)
+[PASS] tray WM_POWERBROADCAST resume coalesced by kind, accepted again after cooldown — resume_automatic=Some(SystemResume) immediate_alternate=None (must be None inside 2s cooldown) after_cooldown_alternate=Some(SystemResume)
 [PASS] tray WM_POWERBROADCAST non-resume ignored — suspend_event=None
 [PASS] tray WM_WTSSESSION_CHANGE unlock -> SessionUnlocked (lock ignored) — unlock_event=Some(SessionUnlocked) lock_event=None
-[PASS] tray stop removes icon+window — window_gone=true signal_after=false icon_get_rect_after_stop=unavailable (未指定的错误) stop=3ms
-[PASS] tray instance classes isolate signalling + per-launch icon ids differ — inst_a=prb7558a inst_b=prb7558b hwnd_a=Some(HWND(0xb70ad0)) hwnd_b=Some(HWND(0x631138)) default_absent=true icon_a=0xD4E020F9 icon_b=0x26913873 cross_wrong_posted=true cross_wrong_events=(None,None) hit_a=true a_event=Some(OpenSettings) b_after_a=None default_posted=false hit_b_quit=true b_quit=Some(Quit) a_after_b=None
+[PASS] tray stop removes icon+window — window_gone=true signal_after=false icon_get_rect_after_stop=unavailable (未指定的错误) stop=4ms
+[PASS] tray instance classes isolate signalling + per-launch icon ids differ — inst_a=prb7a9ca inst_b=prb7a9cb hwnd_a=Some(HWND(0x13890f2c)) hwnd_b=Some(HWND(0x11dc10ee)) default_absent=true icon_a=0x958392F8 icon_b=0x2DBBC1AF cross_wrong_posted=true cross_wrong_events=(None,None) hit_a=true a_event=Some(OpenSettings) b_after_a=None default_posted=false hit_b_quit=true b_quit=Some(Quit) a_after_b=None
 [PASS] SingleInstance release — re-acquired after release=true
 
 == hotkey ==
@@ -72,35 +74,35 @@ tray: Shell_NotifyIconGetRect rect=(3087,2076,3143,2160) (informational; overflo
 hotkey: stopped (join 1ms)
 
 == pacer ==
-pacer: DwmFlush sample avg=6.0ms compositor_throttled=false (an active desktop composes at 1 frame; a locked/idle desktop throttles DwmFlush to hundreds of ms)
-[PASS] pacer timer mode — hz=60 ticks=29 expected≈30 elapsed=500ms rate=58.0Hz ratio=0.97 stop=0ms
+pacer: DwmFlush sample avg=5.7ms compositor_throttled=false (an active desktop composes at 1 frame; a locked/idle desktop throttles DwmFlush to hundreds of ms)
+[PASS] pacer timer mode — hz=60 ticks=30 expected≈30 elapsed=500ms rate=59.9Hz ratio=1.00 stop=0ms
 [PASS] pacer compositor mode — hz=160 ticks=80 expected≈80 elapsed=500ms rate=159.9Hz ratio=1.00 stop=5ms
 
 == pacer idle gate ==
-pacer gate: DwmFlush sample avg=6.1ms compositor_throttled=false
+pacer gate: DwmFlush sample avg=6.2ms compositor_throttled=false
 [PASS] pacer gate compositor: idle quiet, wake runs, stops quiet — hz=160 started=true throttled=false idle_ticks=0 active_ticks=56 (min 3, active_wait=350ms) after_stop=56 late=56 stop=0ms (limit 100ms)
-[PASS] pacer gate timer: idle quiet, wake runs, stops quiet — hz=60 started=true throttled=false idle_ticks=0 active_ticks=20 (min 3, active_wait=350ms) after_stop=21 late=21 stop=0ms (limit 100ms)
+[PASS] pacer gate timer: idle quiet, wake runs, stops quiet — hz=60 started=true throttled=false idle_ticks=0 active_ticks=21 (min 3, active_wait=350ms) after_stop=22 late=22 stop=0ms (limit 100ms)
 
 == pacer compositor fallback retry ==
-[PASS] pacer compositor fallback -> timer -> retry returns to compositor (idle-gated) — hz=160 started=true forced_fail_ms=1200 idle_ticks=0 idle_compositor=true/true fallback_ticks=74 (min 40) in_fallback=true after_retry_ticks=495 back_in_compositor=true after_idle=495 late=495 stop=0ms
+[PASS] pacer compositor fallback -> timer -> retry returns to compositor (idle-gated) — hz=160 started=true forced_fail_ms=1200 idle_ticks=0 idle_compositor=true/true fallback_ticks=76 (min 40) in_fallback=true after_retry_ticks=508 back_in_compositor=true after_idle=508 late=508 stop=0ms
 
 == emit_wheel_post ==
-[PASS] emit_wheel_post vertical — sent=true count=1 msg=0x20A delta=-120 pos=(3083,1528) cursor=(3083,1528)
-[PASS] emit_wheel_post horizontal — sent=true count=1 msg=0x20E delta=120 pos=(3083,1528) cursor=(3083,1528)
+[PASS] emit_wheel_post vertical — sent=true count=1 msg=0x20A delta=-120 pos=(1776,989) cursor=(1776,989)
+[PASS] emit_wheel_post horizontal — sent=true count=1 msg=0x20E delta=120 pos=(1809,963) cursor=(1809,963)
 
 == mouse hook + emit_wheel ==
 [PASS] hook callback telemetry starts at 0 (slow count / max ms) — slow_count=0 max_callback_ms=0
 hook: installed on dedicated thread (WH_MOUSE_LL + Raw Input sink)
-hook event: axis=Vertical delta=120 injected=true extra_info=0x534D4F4F marker=true target=None pos=(3083,1528) device_key=None touchpad=false time_ms=412600855
-[PASS] emit_wheel(Vertical,+120) -> hook sees injected marker, target skipped — sendinput=true observed=true latency=0ms hook_events=0->1 detail=axis=Vertical delta=120 injected=true extra_info=0x534D4F4F marker=true target=None pos=(3083,1528) device_key=None touchpad=false time_ms=412600855
-[PASS] emit_wheel(Vertical,-120) sign preserved — sendinput=true hook_events=1->2 detail=axis=Vertical delta=-120 injected=true extra_info=0x534D4F4F marker=true target=None pos=(3083,1528) device_key=None touchpad=false time_ms=412600856
-[PASS] emit_wheel(Horizontal,-120) + swallow return path — sendinput=true event_seen=true hook_events=2->3 detail=axis=Horizontal delta=-120 injected=true extra_info=0x534D4F4F marker=true target=None pos=(3083,1528) device_key=None touchpad=false time_ms=412600857
-[PASS] hook_event_count increments for non-wheel mouse events (cursor move) — before=3 after=5 (expected >= +2 from two 1px cursor moves; net position unchanged)
-[PASS] probe_mouse_hook_alive() true (same-position marker move; no wheel emitted; counter advances) — alive=true hook_events=5->6 marker_wheel_emitted=false callback_records=0
+hook event: axis=Vertical delta=120 injected=true extra_info=0x534D4F4F marker=true target=None pos=(1963,1003) device_key=None touchpad=false time_ms=1003182052
+[PASS] emit_wheel(Vertical,+120) -> hook sees injected marker, target skipped — sendinput=true observed=true latency=1ms hook_events=70->73 detail=axis=Vertical delta=120 injected=true extra_info=0x534D4F4F marker=true target=None pos=(1963,1003) device_key=None touchpad=false time_ms=1003182052
+[PASS] emit_wheel(Vertical,-120) sign preserved — sendinput=true hook_events=73->75 detail=axis=Vertical delta=-120 injected=true extra_info=0x534D4F4F marker=true target=None pos=(1965,1005) device_key=None touchpad=false time_ms=1003182054
+[PASS] emit_wheel(Horizontal,-120) + swallow return path — sendinput=true event_seen=true hook_events=75->76 detail=axis=Horizontal delta=-120 injected=true extra_info=0x534D4F4F marker=true target=None pos=(1966,1005) device_key=None touchpad=false time_ms=1003182056
+[PASS] hook_event_count increments for non-wheel mouse events (cursor move) — before=76 after=81 (expected >= +2 from two 1px cursor moves; net position unchanged)
+[PASS] probe_mouse_hook_alive() true (same-position marker move; no wheel emitted; counter advances) — alive=true hook_events=81->82 marker_wheel_emitted=false callback_records=0
 [PASS] hook callback telemetry: no slow callbacks (<50ms) in probe, max recorded — slow_count=0 max_callback_ms=0 (threshold 50ms; marker move fast path only)
-[PASS] MouseHook::stop joins promptly and unhooks — stop=1ms
-[PASS] probe_mouse_hook_alive() false after hook stopped — alive=false hook_events=6
-[PASS] MouseHook re-install after stop — second install+stop ok in 5ms; liveness probe=true
+[PASS] MouseHook::stop joins promptly and unhooks — stop=2ms
+[PASS] probe_mouse_hook_alive() false after hook stopped — alive=false hook_events=148
+[PASS] MouseHook re-install after stop — second install+stop ok in 6ms; liveness probe=true
 
 == summary ==
 checks: 54 passed, 0 failed, 0 skipped

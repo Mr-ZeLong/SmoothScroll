@@ -185,6 +185,52 @@ fn clamp_hz(refresh_hz: u32) -> u32 {
     }
 }
 
+/// Frame period for `hz` in nanoseconds (rounded to the nearest nanosecond and
+/// at least 1 ns). For typical refresh rates this matches `1/hz` to well under
+/// one nanosecond per frame.
+fn frame_period(hz: u32) -> Duration {
+    let hz = u64::from(hz.max(1));
+    Duration::from_nanos(((1_000_000_000u64 + hz / 2) / hz).max(1))
+}
+
+/// Convert a remaining wait into a negative relative 100 ns due time for
+/// `SetWaitableTimerEx` (`lpDueTime` is signed: negative means relative).
+///
+/// Rounds up so a sub-100 ns remainder still waits one tick, and never returns
+/// 0 (a zero due time would be an absolute 1601-01-01 time, i.e. already
+/// elapsed, not "now").
+fn relative_due_100ns(remaining: Duration) -> i64 {
+    let nanos = remaining.as_nanos();
+    let units = nanos.saturating_add(99) / 100;
+    let units = units.clamp(1, i64::MAX as u128) as i64;
+    -units
+}
+
+/// Next timer deadline after a wake at `fired_at`: keep the cadence anchored
+/// to the previous deadline (`deadline + period`) so wake latency does not
+/// accumulate, unless the wake is more than one period late; then skip the
+/// missed phase and resync to `fired_at + period` instead of emitting a
+/// catch-up burst.
+fn next_deadline_after_wake(deadline: Instant, fired_at: Instant, period: Duration) -> Instant {
+    if fired_at.saturating_duration_since(deadline) > period {
+        fired_at + period
+    } else {
+        deadline + period
+    }
+}
+
+/// Pre-arm resync: if `now` is already at least one full period past
+/// `deadline` (e.g. a slow `on_tick`, a compositor probe, or preemption), move
+/// the deadline to `now + period` rather than arming an already-expired timer
+/// and catching up in a burst.
+fn deadline_before_arm(deadline: Instant, now: Instant, period: Duration) -> Instant {
+    if now >= deadline + period {
+        now + period
+    } else {
+        deadline
+    }
+}
+
 /// Wait on `stop_event` for at most `ms`; true when stop was signalled.
 fn stop_wait(stop_event: HANDLE, ms: u32) -> bool {
     // SAFETY: valid manual-reset event handle.
@@ -247,6 +293,13 @@ fn compositor_flush(fail_before: Option<Instant>) -> bool {
 /// periodic `DwmFlush` probe succeeded (caller resumes compositor pacing);
 /// `false` when stopped or the timer could not run.
 ///
+/// Pacing is deadline-based: the high-resolution waitable timer is armed for
+/// `next_deadline - now` and each wake advances the deadline by one `period`
+/// (anchored to the previous deadline), so wake/arming latency does not
+/// accumulate into a systematically slow cadence. A wake more than one period
+/// late resyncs instead of bursting; waking from the idle gate re-anchors to
+/// `now + period`.
+///
 /// The compositor probe runs only after the idle gate (never while inactive)
 /// and at most once per [`COMPOSITOR_RETRY_PERIOD`]. A successful probe counts
 /// as that frame's pacing (it waits for one composition and ticks), keeping the
@@ -259,7 +312,7 @@ fn timer_loop<F: FnMut()>(
     retry_compositor: bool,
     fail_before: Option<Instant>,
 ) -> bool {
-    let period_100ns = -(10_000_000i64 / hz as i64).max(1);
+    let period = frame_period(hz);
     // Prefer a high-resolution waitable timer (Windows 10 1803+).
     // SAFETY: optional name/timer attributes are null; the handle is owned by
     // the `TimerHandle` guard for the whole loop.
@@ -275,6 +328,7 @@ fn timer_loop<F: FnMut()>(
         if !timer.0.is_null() {
             let timer = TimerHandle(timer);
             let mut next_retry = Instant::now() + COMPOSITOR_RETRY_PERIOD;
+            let mut next_deadline = Instant::now() + period;
             loop {
                 if stop_requested(stop_event) {
                     return false;
@@ -284,6 +338,9 @@ fn timer_loop<F: FnMut()>(
                         if g.wait(stop_event) {
                             return false;
                         }
+                        // Re-anchor on waking from idle: the deadline from the
+                        // previous motion is stale and must not burst.
+                        next_deadline = Instant::now() + period;
                         continue;
                     }
                 }
@@ -303,7 +360,9 @@ fn timer_loop<F: FnMut()>(
                     }
                     next_retry = Instant::now() + COMPOSITOR_RETRY_PERIOD;
                 }
-                let due = period_100ns;
+                let now = Instant::now();
+                next_deadline = deadline_before_arm(next_deadline, now, period);
+                let due = relative_due_100ns(next_deadline.saturating_duration_since(now));
                 // SAFETY: `due` is a relative 100 ns due time; no APC routine or
                 // wake context is used. `timer.0` stays open for the whole loop.
                 if unsafe { SetWaitableTimerEx(timer.0, &due, 0, None, None, None, 0) }.is_err() {
@@ -318,6 +377,7 @@ fn timer_loop<F: FnMut()>(
                     if stop_requested(stop_event) {
                         return false;
                     }
+                    next_deadline = next_deadline_after_wake(next_deadline, Instant::now(), period);
                     on_tick();
                 } else {
                     // Stop event signalled (WAIT_OBJECT_0 + 1) or wait failed.
@@ -330,7 +390,7 @@ fn timer_loop<F: FnMut()>(
     // Fallback: 1 ms multimedia timer resolution + Sleep. Stop latency is one
     // sleep slice (~1-2 ms plus scheduler granularity).
     let _period = TimePeriod::begin();
-    let period = Duration::from_nanos(1_000_000_000u64 / hz as u64);
+    let period = frame_period(hz);
     let mut next = Instant::now() + period;
     let mut next_retry = Instant::now() + COMPOSITOR_RETRY_PERIOD;
     loop {
@@ -655,6 +715,87 @@ impl Drop for Pacer {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
+
+    /// P2-1: deadline helpers keep the cadence anchored to the previous
+    /// deadline (so wake latency does not accumulate), resync instead of
+    /// bursting when more than one period late, and never arm an already
+    /// expired timer after a slow tick.
+    #[test]
+    fn timer_deadline_helpers_keep_cadence_and_resync_late_frames() {
+        // Rounded frame periods (ns) at the refresh rates measured on Windows.
+        assert_eq!(frame_period(60), Duration::from_nanos(16_666_667));
+        assert_eq!(frame_period(120), Duration::from_nanos(8_333_333));
+        assert_eq!(frame_period(160), Duration::from_nanos(6_250_000));
+        assert_eq!(frame_period(240), Duration::from_nanos(4_166_667));
+        // Degenerate inputs stay safe (caller clamps 0 to 60; helper floors at 1 Hz).
+        assert_eq!(frame_period(1), Duration::from_secs(1));
+        assert_eq!(frame_period(0), Duration::from_secs(1));
+
+        // Relative 100 ns due times: round up, never 0 (0 is an absolute date).
+        assert_eq!(relative_due_100ns(Duration::ZERO), -1);
+        assert_eq!(relative_due_100ns(Duration::from_nanos(1)), -1);
+        assert_eq!(relative_due_100ns(Duration::from_nanos(99)), -1);
+        assert_eq!(relative_due_100ns(Duration::from_nanos(100)), -1);
+        assert_eq!(relative_due_100ns(Duration::from_nanos(101)), -2);
+        assert_eq!(relative_due_100ns(Duration::from_millis(1)), -10_000);
+        assert_eq!(relative_due_100ns(Duration::from_secs(1)), -10_000_000);
+        assert_eq!(relative_due_100ns(Duration::from_secs(u64::MAX)), -i64::MAX);
+
+        // Next deadline after a wake: anchored to the old deadline unless the
+        // wake is more than one full period late.
+        let base = Instant::now();
+        let period = Duration::from_millis(4);
+        let deadline = base + Duration::from_millis(100);
+        // Normal wake (1 ms late): keep the phase.
+        assert_eq!(
+            next_deadline_after_wake(deadline, base + Duration::from_millis(101), period),
+            base + Duration::from_millis(104)
+        );
+        // Exactly one period late is still anchored (not a resync).
+        assert_eq!(
+            next_deadline_after_wake(deadline, base + Duration::from_millis(104), period),
+            base + Duration::from_millis(104)
+        );
+        // More than one period late: skip the missed phase and resync.
+        assert_eq!(
+            next_deadline_after_wake(
+                deadline,
+                base + Duration::from_millis(104) + Duration::from_nanos(1),
+                period
+            ),
+            base + Duration::from_millis(108) + Duration::from_nanos(1)
+        );
+        // Virtual clock slightly before the deadline (timer fired early):
+        // harmless, keeps the cadence anchored.
+        assert_eq!(
+            next_deadline_after_wake(deadline, base + Duration::from_millis(99), period),
+            base + Duration::from_millis(104)
+        );
+
+        // Pre-arm resync: only move the deadline once it is at least a full
+        // period past; earlier lateness is caught up (at most one frame).
+        assert_eq!(
+            deadline_before_arm(deadline, base + Duration::from_millis(99), period),
+            deadline
+        );
+        assert_eq!(deadline_before_arm(deadline, deadline, period), deadline);
+        assert_eq!(
+            deadline_before_arm(
+                deadline,
+                deadline + period - Duration::from_nanos(1),
+                period
+            ),
+            deadline
+        );
+        assert_eq!(
+            deadline_before_arm(deadline, deadline + period, period),
+            deadline + period + period
+        );
+        assert_eq!(
+            deadline_before_arm(deadline, base + Duration::from_millis(110), period),
+            base + Duration::from_millis(114)
+        );
+    }
 
     fn wait_until_not_running(pacer: &Pacer, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;

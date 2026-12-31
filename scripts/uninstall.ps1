@@ -28,11 +28,17 @@
 #   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -KeepAutostart -ExePath 'D:\test\app.exe' -ConfigDir 'D:\test\config' -BackupRoot 'D:\test\backups'
 #   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -ConfigDir 'D:\portable\config' -ExePath 'D:\portable\smoothscroll-native.exe' -RemoveBinary
 #   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -ConfigDir 'D:\test\config' -ExePath 'D:\test\renamed-test.exe' -RemoveBinary -ForceRemoveBinary
+#   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -ConfigDir 'D:\test\stash' -ForceConfigDir -WhatIf
 #
 # Parameters:
 #   -ConfigDir <path>    Config directory (default: %APPDATA%\SmoothScroll\SmoothScroll\config)
-#                        Must look like a SmoothScroll config directory: the default
-#                        path, a folder named `config`, or one containing settings.json/logs.
+#                        Must carry strong SmoothScroll evidence: the default config
+#                        path; OR `settings.json` whose parsed JSON object contains
+#                        `settings_schema_version`; OR `logs\smoothscroll.log`; OR a
+#                        `config` folder directly under a `SmoothScroll` folder.
+#                        A plain folder named `config`, or one that merely contains a
+#                        `logs` folder / unrelated `settings.json`, is refused. Use
+#                        -ForceConfigDir for a non-standard/minimal test config.
 #                        OS/system roots (%SystemRoot%, %ProgramData%), %USERPROFILE% and
 #                        the parent of %USERPROFILE% (e.g. C:\Users) are always refused.
 #   -ExePath <path>      Installed exe (default: path parsed from the HKCU Run entry).
@@ -41,8 +47,13 @@
 #   -BackupRoot <path>   Where to create the uninstall backup (default: sibling of ConfigDir)
 #                        Must resolve outside -ConfigDir (a backup inside the removed
 #                        tree is refused before any action).
-#   -RunValue <name>     HKCU Run value name (default: SmoothScroll; override only for
-#                        isolated tests so the production entry is never touched)
+#   -RunValue <name>     HKCU Run value name (default: SmoothScroll). Only names
+#                        starting with `SmoothScroll` (e.g. SmoothScrollTest for
+#                        isolated tests) are accepted unless -ForceRunValue is passed,
+#                        so an unrelated autostart entry (e.g. OneDrive) is never
+#                        touched by a typo. When the entry exists, its executable must
+#                        be a known SmoothScroll exe name (or be overridden with
+#                        -ForceRunValue) before it is stopped/removed.
 #   -KeepConfig          Do not back up or remove the config directory
 #   -KeepAutostart       Do not remove the HKCU Run entry (process stop stays scoped
 #                        to -ExePath / the Run entry's exe path)
@@ -53,6 +64,13 @@
 #   -ForceRemoveBinary   Explicit override for -RemoveBinary: allow a non-standard
 #                        executable file name (e.g. a renamed portable test build).
 #                        Directories and drive roots are still refused.
+#   -ForceConfigDir      Explicit override for -ConfigDir: accept a directory without
+#                        the SmoothScroll evidence above (isolated/renamed portable
+#                        configs). System/profile roots are still refused and the
+#                        backup-inside-config check still applies.
+#   -ForceRunValue       Explicit override for -RunValue: allow a non-SmoothScroll Run
+#                        value name and skip the matched-exe name check. Only for
+#                        isolated tests on an entry you verified yourself.
 #   -WhatIf              Preview every action without changing anything
 #   -Confirm:$false      Skip the confirmation prompt
 #
@@ -62,6 +80,14 @@
 #
 # Safety:
 #   * The config directory and backup location are validated before any action.
+#   * -ConfigDir needs strong SmoothScroll evidence (default path; settings.json
+#     with settings_schema_version; logs\smoothscroll.log; or SmoothScroll\config
+#     ancestry) unless -ForceConfigDir is passed, so arbitrary folders (e.g. a
+#     project containing logs/) are refused instead of backed up and deleted.
+#   * -RunValue must start with SmoothScroll unless -ForceRunValue is passed; an
+#     existing Run entry whose exe is not a known SmoothScroll executable is not
+#     stopped/removed without -ForceRunValue, so unrelated autostart entries are
+#     left untouched.
 #   * -RemoveBinary refuses an arbitrary path (known exe names only, unless
 #     -ForceRemoveBinary); a bad target aborts before processes are stopped,
 #     the config is touched, or the Run value is removed.
@@ -81,7 +107,9 @@ param(
     [switch]$KeepConfig,
     [switch]$KeepAutostart,
     [switch]$RemoveBinary,
-    [switch]$ForceRemoveBinary
+    [switch]$ForceRemoveBinary,
+    [switch]$ForceConfigDir,
+    [switch]$ForceRunValue
 )
 
 $ErrorActionPreference = 'Stop'
@@ -98,6 +126,17 @@ $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 # dev/scratch builds). -RemoveBinary only deletes one of these unless the
 # caller explicitly passes -ForceRemoveBinary.
 $KnownExeNames = @('smoothscroll-native.exe', 'smoothscroll-app.exe')
+
+# Restrict which Run value names the uninstaller is willing to read/stop/remove.
+# A typo such as `-RunValue OneDrive` must never target an unrelated autostart
+# entry; isolated tests use a SmoothScroll-prefixed value (or -ForceRunValue).
+$RunValue = ([string]$RunValue).Trim()
+if ([string]::IsNullOrWhiteSpace($RunValue)) {
+    throw "Refusing: -RunValue must not be empty"
+}
+if ((-not $ForceRunValue) -and ($RunValue -notmatch '^SmoothScroll[A-Za-z0-9._-]*$')) {
+    throw "Refusing -RunValue '$RunValue': only SmoothScroll* Run value names are handled by default (use -ForceRunValue only for an isolated entry you verified)."
+}
 
 function Get-RunEntry {
     try {
@@ -202,11 +241,26 @@ function Get-TargetProcesses([string]$exe) {
 "== SmoothScroll uninstall =="
 "config dir : $ConfigDir"
 
+$explicitExe = -not [string]::IsNullOrWhiteSpace($ExePath)
 $runEntry = Get-RunEntry
 $runRawExe = Get-ExeFromRunEntry ([string]$runEntry)
 $runExe = ConvertTo-NormalizedPath $runRawExe
 "autostart  : $(if ($runEntry) { "[$runEntry]" } else { '(none)' }) (value: $RunValue)"
 if ($runEntry) { "run exe    : $(if ($runExe) { $runExe } else { '(could not parse a path from the Run entry)' })" }
+if ($runEntry -and -not $ForceRunValue) {
+    $runExeLeaf = ''
+    if ($runExe) { $runExeLeaf = [System.IO.Path]::GetFileName($runExe) }
+    $runEntryKnown = ($runExeLeaf -ne '' -and ($KnownExeNames -contains $runExeLeaf))
+    # The Run entry is acted on when the exe path is derived from it (no
+    # explicit -ExePath) or when the autostart value would be removed.
+    if (-not $runEntryKnown -and ((-not $explicitExe) -or (-not $KeepAutostart))) {
+        $what = if ($runExe) { "points to '$runExe'" } else { "has no parsable executable path" }
+        throw "Refusing Run entry '$RunValue' ($what): it is not a known SmoothScroll executable ($($KnownExeNames -join ', ')). Refusing to stop/derive/remove an unrelated Run entry; pass -ForceRunValue only if you verified it is a SmoothScroll entry."
+    }
+}
+if ($runEntry -and $ForceRunValue) {
+    "override   : -ForceRunValue set (Run entry name/exe name not restricted)"
+}
 $exeSource = ''
 if ($ExePath) {
     $exeSource = '-ExePath'
@@ -273,13 +327,45 @@ if ($isDeniedSystemPath) {
     throw "Refusing to operate on system/user-profile directory '$resolvedCfg' (not a SmoothScroll config directory); pass the app's config directory, e.g. '$defaultCfg'"
 }
 $cfgLeaf = [System.IO.Path]::GetFileName($cfgTrim)
-$cfgLooksLikeConfig =
-    ($defaultCfg -ne '' -and $cfgTrim -ieq $defaultCfg) -or
-    ($cfgLeaf -ieq 'config') -or
-    (Test-Path -LiteralPath (Join-Path $cfgTrim 'settings.json')) -or
-    (Test-Path -LiteralPath (Join-Path $cfgTrim 'logs') -PathType Container)
-if (-not $cfgLooksLikeConfig) {
-    throw "Refusing: '$resolvedCfg' does not look like a SmoothScroll config directory (expected '$defaultCfg', a folder named 'config', or one containing settings.json/logs)"
+# Require strong evidence that this really is a SmoothScroll config directory:
+# a plain `config` folder or any folder with a `logs` directory (e.g. a project
+# tree) is no longer enough to authorize a recursive backup+delete.
+$cfgEvidence = ''
+if ($defaultCfg -ne '' -and $cfgTrim -ieq $defaultCfg) {
+    $cfgEvidence = 'default config directory'
+}
+if ($cfgEvidence -eq '') {
+    $settingsPath = Join-Path $cfgTrim 'settings.json'
+    if (Test-Path -LiteralPath $settingsPath -PathType Leaf) {
+        try {
+            $parsedSettings = Get-Content -LiteralPath $settingsPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ($null -ne $parsedSettings -and ($parsedSettings.PSObject.Properties.Name -contains 'settings_schema_version')) {
+                $cfgEvidence = 'settings.json carries settings_schema_version'
+            }
+        } catch { }
+    }
+}
+if ($cfgEvidence -eq '') {
+    $smoothLog = Join-Path $cfgTrim 'logs\smoothscroll.log'
+    if (Test-Path -LiteralPath $smoothLog -PathType Leaf) {
+        $cfgEvidence = 'logs\smoothscroll.log exists'
+    }
+}
+if ($cfgEvidence -eq '') {
+    $parentLeaf = Split-Path -Leaf (Split-Path -Parent $cfgTrim)
+    if (($cfgLeaf -ieq 'config') -and ($parentLeaf -ieq 'SmoothScroll')) {
+        $cfgEvidence = 'SmoothScroll\config ancestry'
+    }
+}
+if ($cfgEvidence -eq '' -and $ForceConfigDir) {
+    $cfgEvidence = '-ForceConfigDir override'
+}
+if ($cfgEvidence -eq '') {
+    throw "Refusing: '$resolvedCfg' does not contain strong SmoothScroll config evidence (expected the default config path, settings.json with settings_schema_version, logs\smoothscroll.log, or a SmoothScroll\config layout). The directory was NOT backed up or removed; pass -ForceConfigDir only if you are sure it is a SmoothScroll config directory."
+}
+"config check: $cfgEvidence"
+if ($ForceConfigDir -and ($cfgEvidence -eq '-ForceConfigDir override')) {
+    "warning    : -ForceConfigDir override (SmoothScroll config evidence not verified)"
 }
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $backupDir = ''

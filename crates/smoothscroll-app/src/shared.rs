@@ -84,7 +84,9 @@ impl RuntimeFile {
     /// diff against its cache and then passes the same string here, avoiding a
     /// second `serde_json::to_string`.
     pub fn write_json(&self, path: &std::path::Path, json: &str) -> bool {
-        crate::config::write_file_atomic(path, json.as_bytes()).is_ok()
+        // Ephemeral runtime snapshot: atomic visibility is required, power-loss
+        // durability is not; skip the fsync that would stall the main loop.
+        crate::config::write_file_atomic_nodurable(path, json.as_bytes()).is_ok()
     }
 
     pub fn read(path: &std::path::Path) -> Option<Self> {
@@ -99,21 +101,44 @@ impl RuntimeFile {
 /// is left untouched for the next poll. Filesystems without rename support
 /// fall back to read-then-remove.
 fn claim_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    claim_json_file_with_mtime(path).map(|(value, _)| value)
+}
+
+/// Like [`claim_json_file`], but also returns the claimed copy's modification
+/// time. Callers that need a staleness check (the second-instance request) must
+/// judge the *claimed* copy instead of reading the original path's metadata and
+/// removing it afterwards: a fresh request atomically replacing a stale file
+/// between that metadata read and the remove would otherwise be deleted
+/// (audit P3 TOCTOU). A request written to the original path after the rename
+/// still survives untouched for the next poll.
+fn claim_json_file_with_mtime<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Option<(T, Option<std::time::SystemTime>)> {
     let processing = processing_path(path);
-    match std::fs::rename(path, &processing) {
-        Ok(()) => {}
+    let modified = match std::fs::rename(path, &processing) {
+        // Rename preserves the file's mtime; record it on the claimed copy
+        // while it still exists (before the read/remove below).
+        Ok(()) => std::fs::metadata(&processing)
+            .and_then(|meta| meta.modified())
+            .ok(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
         Err(_) => {
+            // Filesystems without rename support: record the mtime before the
+            // read/remove fallback so staleness can still be judged.
+            let modified = std::fs::metadata(path)
+                .and_then(|meta| meta.modified())
+                .ok();
             let text = std::fs::read_to_string(path).ok()?;
             let _ = std::fs::remove_file(path);
-            return serde_json::from_str(&text).ok();
+            let parsed = serde_json::from_str::<T>(&text).ok()?;
+            return Some((parsed, modified));
         }
-    }
+    };
     let parsed = std::fs::read_to_string(&processing)
         .ok()
         .and_then(|text| serde_json::from_str::<T>(&text).ok());
     let _ = std::fs::remove_file(&processing);
-    parsed
+    parsed.map(|value| (value, modified))
 }
 
 fn processing_path(path: &Path) -> PathBuf {
@@ -182,6 +207,55 @@ impl UiLaunchOptions {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
+
+    /// Resolve the effective launch options for one UI open: per-request
+    /// options win over one-shot startup options for `tab`/`scroll`, while
+    /// `topmost`/`no_auto_close` are OR-ed. `pending_startup` is consumed so
+    /// the startup flags apply to the first open only; every later tray /
+    /// second-launch open defaults to a plain window (audit P2-7).
+    /// Non-finite or non-positive `scroll` values are dropped.
+    pub fn resolve(
+        pending_startup: &mut UiLaunchOptions,
+        request: &UiLaunchOptions,
+    ) -> UiLaunchOptions {
+        let startup = std::mem::take(pending_startup);
+        let scroll = request
+            .scroll
+            .or(startup.scroll)
+            .filter(|s| s.is_finite() && *s > 0.0);
+        UiLaunchOptions {
+            tab: request.tab.clone().or(startup.tab),
+            scroll,
+            topmost: request.topmost || startup.topmost,
+            no_auto_close: request.no_auto_close || startup.no_auto_close,
+        }
+    }
+
+    /// CLI arguments that carry these options to a freshly spawned UI child.
+    /// Pure helper so tests can assert that one-shot flags never leak into a
+    /// later spawn (the sticky-flags regression, audit P2-7). `--tab` is always
+    /// passed (default: scroll); `--topmost`, `--no-auto-close` and `--scroll`
+    /// only when requested.
+    pub fn spawn_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.topmost {
+            args.push("--topmost".to_owned());
+        }
+        if self.no_auto_close {
+            args.push("--no-auto-close".to_owned());
+        }
+        args.push("--tab".to_owned());
+        args.push(
+            Tab::parse(self.tab.as_deref().unwrap_or(""))
+                .id()
+                .to_owned(),
+        );
+        if let Some(scroll) = self.scroll.filter(|s| s.is_finite() && *s > 0.0) {
+            args.push("--scroll".to_owned());
+            args.push(scroll.to_string());
+        }
+        args
+    }
 }
 
 /// One-shot request written by a second launch (when the single-instance mutex
@@ -235,7 +309,8 @@ impl SecondInstanceRequest {
         let Ok(json) = serde_json::to_string(self) else {
             return false;
         };
-        crate::config::write_file_atomic(path, json.as_bytes()).is_ok()
+        // One-shot IPC request: non-durable atomic write (audit P2-5).
+        crate::config::write_file_atomic_nodurable(path, json.as_bytes()).is_ok()
     }
 
     /// Read without consuming (tests/diagnostics); production uses [`Self::claim`].
@@ -248,8 +323,17 @@ impl SecondInstanceRequest {
     /// Atomically claim and consume a pending second-launch request (see
     /// [`claim_json_file`]): a second launch writing a new request between the
     /// runtime's read and delete can no longer be lost.
+    #[allow(dead_code)] // kept for tests/compat; production uses `claim_with_mtime`
     pub fn claim(path: &Path) -> Option<Self> {
         claim_json_file(path)
+    }
+
+    /// Atomically claim a pending second-launch request and return the claimed
+    /// copy's modification time, for staleness checks that must not touch the
+    /// original path after a separate metadata read (audit P3 TOCTOU; see
+    /// [`claim_json_file_with_mtime`]).
+    pub fn claim_with_mtime(path: &Path) -> Option<(Self, Option<std::time::SystemTime>)> {
+        claim_json_file_with_mtime(path)
     }
 }
 
@@ -300,7 +384,8 @@ impl UiRequestFile {
         let Ok(json) = serde_json::to_string(self) else {
             return false;
         };
-        crate::config::write_file_atomic(path, json.as_bytes()).is_ok()
+        // One-shot IPC request: non-durable atomic write (audit P2-5).
+        crate::config::write_file_atomic_nodurable(path, json.as_bytes()).is_ok()
     }
 
     /// Read without consuming (tests/diagnostics); production uses [`Self::claim`].
@@ -737,5 +822,179 @@ mod tests {
         assert!(tray.write(&path));
         assert_eq!(SecondInstanceRequest::read(&path), Some(tray));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn launch_options_resolve_consumes_startup_and_prefers_request() {
+        // Startup flags are one-shot: the first open merges them with the
+        // request, later opens are default (audit P2-7).
+        let mut pending = UiLaunchOptions {
+            tab: Some("apps".to_owned()),
+            scroll: Some(120.0),
+            topmost: true,
+            no_auto_close: true,
+        };
+        let first = UiLaunchOptions::resolve(
+            &mut pending,
+            &UiLaunchOptions {
+                tab: Some("devices".to_owned()),
+                scroll: Some(50.0),
+                topmost: false,
+                no_auto_close: false,
+            },
+        );
+        assert_eq!(first.tab.as_deref(), Some("devices"));
+        assert_eq!(first.scroll, Some(50.0));
+        assert!(
+            first.topmost,
+            "startup --topmost still applies to first open"
+        );
+        assert!(
+            first.no_auto_close,
+            "startup --no-auto-close still applies to first open"
+        );
+        assert!(pending.is_default(), "pending startup options are consumed");
+
+        // Second open with default request: no trace of the startup flags.
+        let second = UiLaunchOptions::resolve(&mut pending, &UiLaunchOptions::default());
+        assert!(
+            second.is_default(),
+            "later opens must be default: {second:?}"
+        );
+        assert_eq!(second.spawn_args(), vec!["--tab", "scroll"]);
+
+        // Request scroll wins; request tab None falls back to startup tab.
+        let mut pending = UiLaunchOptions {
+            tab: Some("advanced".to_owned()),
+            scroll: Some(80.0),
+            ..UiLaunchOptions::default()
+        };
+        let merged = UiLaunchOptions::resolve(
+            &mut pending,
+            &UiLaunchOptions {
+                scroll: Some(20.0),
+                ..UiLaunchOptions::default()
+            },
+        );
+        assert_eq!(merged.tab.as_deref(), Some("advanced"));
+        assert_eq!(merged.scroll, Some(20.0));
+        // After consumption a request alone is used.
+        let later = UiLaunchOptions::resolve(
+            &mut pending,
+            &UiLaunchOptions {
+                tab: Some("behavior".to_owned()),
+                ..UiLaunchOptions::default()
+            },
+        );
+        assert_eq!(later.tab.as_deref(), Some("behavior"));
+        assert_eq!(later.scroll, None, "startup --scroll must not stick");
+    }
+
+    #[test]
+    fn spawn_args_encode_only_effective_one_shot_options() {
+        // Default request -> plain window on the default tab; no sticky flags.
+        assert_eq!(
+            UiLaunchOptions::default().spawn_args(),
+            vec!["--tab".to_owned(), "scroll".to_owned()]
+        );
+        // Explicit flags map to the CLI args understood by the UI child.
+        let opts = UiLaunchOptions {
+            tab: Some("game_mode".to_owned()),
+            scroll: Some(42.0),
+            topmost: true,
+            no_auto_close: true,
+        };
+        assert_eq!(
+            opts.spawn_args(),
+            vec![
+                "--topmost".to_owned(),
+                "--no-auto-close".to_owned(),
+                "--tab".to_owned(),
+                "gamemode".to_owned(),
+                "--scroll".to_owned(),
+                "42".to_owned(),
+            ]
+        );
+        // Non-finite / non-positive scroll values never produce a `--scroll`.
+        for bad in [0.0, -5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let opts = UiLaunchOptions {
+                scroll: Some(bad),
+                ..UiLaunchOptions::default()
+            };
+            assert_eq!(
+                opts.spawn_args(),
+                vec!["--tab".to_owned(), "scroll".to_owned()],
+                "bad scroll {bad} must not be forwarded"
+            );
+        }
+        // Unknown tab ids fall back to the default tab instead of leaking.
+        let opts = UiLaunchOptions {
+            tab: Some("not-a-tab".to_owned()),
+            ..UiLaunchOptions::default()
+        };
+        assert_eq!(
+            opts.spawn_args(),
+            vec!["--tab".to_owned(), "scroll".to_owned()]
+        );
+    }
+
+    #[test]
+    fn second_instance_claim_with_mtime_exposes_time_and_preserves_newer_request() {
+        let dir = std::env::temp_dir().join(format!(
+            "smoothscroll-second-claim-mtime-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("second-instance.json");
+
+        // First request: claimed atomically, mtime exposed for the staleness
+        // check on the claimed copy (audit P3 TOCTOU).
+        let first = SecondInstanceRequest {
+            tray_panel: false,
+            tab: Some("apps".to_owned()),
+            scroll: Some(120.0),
+            topmost: false,
+            no_auto_close: false,
+        };
+        assert!(first.write(&path));
+        let (claimed_first, modified_first) =
+            SecondInstanceRequest::claim_with_mtime(&path).expect("first claim");
+        assert_eq!(claimed_first, first);
+        assert!(
+            modified_first.is_some(),
+            "claimed copy must expose its mtime for staleness checks"
+        );
+        assert!(!path.exists(), "claimed request must be consumed");
+
+        // A fresh request written after the claim (e.g. by a second launch
+        // while the runtime was claiming the old file) survives on the original
+        // path and is returned by the next claim; the claim never removes the
+        // original path after a separate metadata read.
+        let second = SecondInstanceRequest {
+            tray_panel: true,
+            tab: Some("advanced".to_owned()),
+            scroll: Some(200.0),
+            topmost: true,
+            no_auto_close: true,
+        };
+        assert!(second.write(&path));
+        let (claimed_second, modified_second) =
+            SecondInstanceRequest::claim_with_mtime(&path).expect("fresh request survives");
+        assert_eq!(claimed_second, second);
+        assert!(modified_second.is_some());
+        assert!(
+            SecondInstanceRequest::claim_with_mtime(&path).is_none(),
+            "consumed request is gone"
+        );
+
+        // No claimed copies are left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".processing-"))
+            .collect();
+        assert!(leftovers.is_empty(), "processing leftovers: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

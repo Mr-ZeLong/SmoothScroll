@@ -6,7 +6,7 @@ use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::paths::AppPaths;
-use super::settings_io::write_file_atomic;
+use super::settings_io::write_file_atomic_nodurable;
 
 /// Generate a random-looking runtime cookie without a rand dependency: mix
 /// wall-clock nanos, PID and stack/heap addresses with splitmix64. Never 0
@@ -36,8 +36,11 @@ pub fn generate_runtime_cookie() -> u64 {
 }
 
 /// Write the runtime cookie atomically (`runtime-cookie`, 16 hex digits).
+/// Non-durable on purpose: the cookie only has to be readable by a concurrently
+/// starting UI child / second launch, and a `FlushFileBuffers` stall at startup
+/// buys nothing (audit P2-5).
 pub fn write_runtime_cookie(paths: &AppPaths, cookie: u64) -> io::Result<()> {
-    write_file_atomic(&paths.runtime_cookie, format!("{cookie:016x}\n").as_bytes())
+    write_file_atomic_nodurable(&paths.runtime_cookie, format!("{cookie:016x}\n").as_bytes())
 }
 
 /// Read the runtime cookie; `None` when missing/unparsable so callers can fall
@@ -48,6 +51,19 @@ pub fn read_runtime_cookie(paths: &AppPaths) -> Option<u64> {
 }
 
 /// Remove the runtime cookie file at shutdown (best effort).
+#[allow(dead_code)] // tests/compat helper; production cleanup uses the ownership-checked variant
 pub fn remove_runtime_cookie(paths: &AppPaths) {
     let _ = fs::remove_file(&paths.runtime_cookie);
+}
+
+/// Remove the runtime cookie file only when it still holds `cookie` (this
+/// runtime's ownership token). If a newer runtime already rewrote the file
+/// (e.g. a `--no-single-instance` launch or a relaunch that took over during
+/// teardown), its cookie must survive our cleanup. Returns true when a
+/// matching cookie was removed.
+pub fn remove_runtime_cookie_if_owned(paths: &AppPaths, cookie: u64) -> bool {
+    if read_runtime_cookie(paths) != Some(cookie) {
+        return false;
+    }
+    fs::remove_file(&paths.runtime_cookie).is_ok()
 }

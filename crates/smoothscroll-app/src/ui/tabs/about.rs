@@ -174,7 +174,12 @@ impl SmoothApp {
                     self.onboarding = Some(super::super::dialogs::OnboardingState::new());
                     self.onboarding_dismissed = false;
                 }
-                if w::danger_button(ui, &p, self.t_ref("settings.reset_to_default"), true) {
+                if w::danger_button(
+                    ui,
+                    &p,
+                    self.t_ref("settings.reset_to_default"),
+                    !self.unlock_in_flight,
+                ) {
                     self.confirm = Some(ConfirmState {
                         title: self.t("settings.reset_to_default"),
                         body: self.t("backup.reset_confirm_prompt"),

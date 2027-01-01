@@ -10,7 +10,7 @@ use smoothscroll_core::settings::AppSettings;
 use smoothscroll_platform::AppTarget;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::config::WriteLockInfo;
@@ -60,6 +60,12 @@ impl Tab {
 pub struct RuntimeFile {
     pub app_process: String,
     pub app_display: String,
+    #[serde(default)]
+    pub app_monitor_device: String,
+    #[serde(default)]
+    pub app_is_elevated: bool,
+    #[serde(default)]
+    pub app_is_windows_app: bool,
     pub hook_ok: bool,
     pub hook_error: Option<String>,
     pub hotkey_ok: bool,
@@ -137,6 +143,53 @@ impl FallbackClaimKey {
 static FALLBACK_CLAIMS: LazyLock<Mutex<HashMap<PathBuf, FallbackClaimKey>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Maximum parse attempts for a retained (rename-failure fallback) request
+/// file that keeps failing to deserialize. After this many attempts the same
+/// unchanged file is not parsed again (bounded CPU/log noise) until its
+/// content/mtime changes.
+const MAX_RETAINED_PARSE_ATTEMPTS: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RetainedParseFailure {
+    key: FallbackClaimKey,
+    attempts: u32,
+    logged: bool,
+    exhausted: bool,
+}
+
+/// Retained fallback files that failed to parse, keyed by path. Lets the
+/// fallback path log an unparsable retained file once and stop retrying parse
+/// on every poll for an unchanged file.
+static RETAINED_PARSE_FAILURES: LazyLock<Mutex<HashMap<PathBuf, RetainedParseFailure>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn clear_fallback_state(path: &Path) {
+    FALLBACK_CLAIMS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(path);
+    RETAINED_PARSE_FAILURES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(path);
+}
+
+fn log_retained_unparsable(path: &Path, attempts: u32) {
+    if let Some(dir) = path.parent() {
+        let log_path = dir.join("logs").join("smoothscroll.log");
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("request");
+        crate::config::log_async(
+            &log_path,
+            &crate::config::log_line(&format!(
+                "ipc: retained unparsable request file {name} (unreadable copy kept; parse attempt {attempts}/{MAX_RETAINED_PARSE_ATTEMPTS}); not delivering partial content"
+            )),
+        );
+    }
+}
+
 fn claim_content_hash(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in bytes {
@@ -193,10 +246,7 @@ where
             // Nothing to claim right now; forget any fallback fingerprint so a
             // later identical request (e.g. after cleanup removed the file) is
             // delivered again.
-            FALLBACK_CLAIMS
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(path);
+            clear_fallback_state(path);
             return None;
         }
         Err(_) => {
@@ -209,18 +259,57 @@ where
             let Ok(text) = std::fs::read_to_string(path) else {
                 // The file vanished/raced with us: forget any remembered
                 // fingerprint so a later identical request is delivered.
-                FALLBACK_CLAIMS
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(path);
+                clear_fallback_state(path);
                 return None;
             };
-            let parsed = serde_json::from_str::<T>(&text).ok()?;
             let key = FallbackClaimKey {
                 modified,
                 len: text.len() as u64,
                 hash: claim_content_hash(text.as_bytes()),
             };
+            {
+                let failures = RETAINED_PARSE_FAILURES
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if failures
+                    .get(path)
+                    .is_some_and(|state| state.exhausted && state.key.matches(key))
+                {
+                    return None;
+                }
+            }
+            let parsed = match serde_json::from_str::<T>(&text) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    let mut failures = RETAINED_PARSE_FAILURES
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let previous = failures
+                        .get(path)
+                        .filter(|state| state.key.matches(key))
+                        .copied();
+                    let attempts = previous.map_or(1, |state| state.attempts.saturating_add(1));
+                    let logged = previous.is_some_and(|state| state.logged);
+                    if !logged {
+                        log_retained_unparsable(path, attempts);
+                    }
+                    let exhausted = attempts >= MAX_RETAINED_PARSE_ATTEMPTS;
+                    failures.insert(
+                        path.to_path_buf(),
+                        RetainedParseFailure {
+                            key,
+                            attempts,
+                            logged: true,
+                            exhausted,
+                        },
+                    );
+                    return None;
+                }
+            };
+            RETAINED_PARSE_FAILURES
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(path);
             {
                 let mut claims = FALLBACK_CLAIMS.lock().unwrap_or_else(|p| p.into_inner());
                 if claims.get(path).is_some_and(|prev| prev.matches(key)) {
@@ -241,11 +330,15 @@ where
         len: text.len() as u64,
         hash: claim_content_hash(text.as_bytes()),
     };
-    let already_delivered = FALLBACK_CLAIMS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(path)
-        .is_some_and(|prev| prev.matches(key));
+    let already_delivered = {
+        let mut claims = FALLBACK_CLAIMS.lock().unwrap_or_else(|p| p.into_inner());
+        let removed = claims.remove(path);
+        RETAINED_PARSE_FAILURES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(path);
+        removed.is_some_and(|prev| prev.matches(key))
+    };
     if already_delivered {
         return None;
     }
@@ -281,6 +374,11 @@ pub enum UiRequestFile {
     Settings {
         #[serde(default, skip_serializing_if = "UiLaunchOptions::is_default")]
         options: UiLaunchOptions,
+        /// Per-write unique sequence number so a rewrite with identical
+        /// payload is still distinct to the rename-failure fallback
+        /// fingerprint; absent/0 in legacy request files.
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        nonce: u64,
     },
     Tray {
         cursor: (i32, i32),
@@ -288,11 +386,37 @@ pub enum UiRequestFile {
         dpi: u32,
         #[serde(default, skip_serializing_if = "UiLaunchOptions::is_default")]
         options: UiLaunchOptions,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        nonce: u64,
     },
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Process-local monotonic sequence mixed with wall-clock nanos/PID so each
+/// IPC request write gets a unique nonce (also across processes).
+fn next_ipc_nonce() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mixed = nanos
+        ^ (u64::from(std::process::id()) << 32)
+        ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ 0xA24B_AED4_963E_E407;
+    if mixed == 0 {
+        1
+    } else {
+        mixed
+    }
 }
 
 /// Optional launch/navigation flags carried by a UI request or a second-launch
@@ -396,6 +520,11 @@ pub struct SecondInstanceRequest {
     pub topmost: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub no_auto_close: bool,
+    /// Per-write unique sequence number (0/absent in legacy files) so two
+    /// identical logical requests are not collapsed into one by the
+    /// rename-failure fallback fingerprint.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub nonce: u64,
 }
 
 impl SecondInstanceRequest {
@@ -406,7 +535,14 @@ impl SecondInstanceRequest {
             scroll: options.scroll,
             topmost: options.topmost,
             no_auto_close: options.no_auto_close,
+            nonce: next_ipc_nonce(),
         }
+    }
+
+    /// Assign a fresh per-write nonce (e.g. before writing a request again).
+    #[allow(dead_code)] // used by tests / callers that re-write a pending request
+    pub fn reseed_nonce(&mut self) {
+        self.nonce = next_ipc_nonce();
     }
 
     pub fn options(&self) -> UiLaunchOptions {
@@ -452,24 +588,48 @@ impl SecondInstanceRequest {
 
 impl UiRequestFile {
     /// Request with default (absent) launch options: the legacy behaviour.
-    /// Production forwarding uses [`Self::from_request_with_options`]; this
-    /// convenience form is kept for tests / compatibility callers.
+    /// Production forwarding uses [`Self::from_request_with_options`] (which
+    /// assigns a fresh per-write nonce); this convenience form is kept for
+    /// tests / compatibility callers and serializes the legacy shape (nonce 0
+    /// is omitted).
     #[allow(dead_code)]
     pub fn from_request(request: &UiRequest) -> Self {
-        Self::from_request_with_options(request, &UiLaunchOptions::default())
+        match request {
+            UiRequest::ShowSettings => Self::Settings {
+                options: UiLaunchOptions::default(),
+                nonce: 0,
+            },
+            UiRequest::ShowTray { cursor, work, dpi } => Self::Tray {
+                cursor: *cursor,
+                work: *work,
+                dpi: *dpi,
+                options: UiLaunchOptions::default(),
+                nonce: 0,
+            },
+        }
     }
 
     pub fn from_request_with_options(request: &UiRequest, options: &UiLaunchOptions) -> Self {
         match request {
             UiRequest::ShowSettings => Self::Settings {
                 options: options.clone(),
+                nonce: next_ipc_nonce(),
             },
             UiRequest::ShowTray { cursor, work, dpi } => Self::Tray {
                 cursor: *cursor,
                 work: *work,
                 dpi: *dpi,
                 options: options.clone(),
+                nonce: next_ipc_nonce(),
             },
+        }
+    }
+
+    /// Assign a fresh per-write nonce so re-writing a retained/pending
+    /// request is distinguishable from an identical earlier copy.
+    pub fn reseed_nonce(&mut self) {
+        match self {
+            Self::Settings { nonce, .. } | Self::Tray { nonce, .. } => *nonce = next_ipc_nonce(),
         }
     }
 
@@ -483,12 +643,13 @@ impl UiRequestFile {
     /// Split the request into the UI action and its optional launch options.
     pub fn into_parts(self) -> (UiRequest, UiLaunchOptions) {
         match self {
-            Self::Settings { options } => (UiRequest::ShowSettings, options),
+            Self::Settings { options, .. } => (UiRequest::ShowSettings, options),
             Self::Tray {
                 cursor,
                 work,
                 dpi,
                 options,
+                ..
             } => (UiRequest::ShowTray { cursor, work, dpi }, options),
         }
     }
@@ -549,6 +710,7 @@ pub struct SharedInner {
     pub ui_ctx: Option<egui::Context>,
     pub ui_request: Option<UiRequest>,
     pub config_dir: PathBuf,
+    #[allow(dead_code)] // kept for compatibility; Shared::log reads the lock-free copy
     pub log_file: PathBuf,
     /// False when this process uses a non-default `--config-dir` override:
     /// HKCU Run autostart belongs to the default config only.
@@ -563,6 +725,9 @@ pub struct SharedInner {
 
 pub struct Shared {
     inner: Mutex<SharedInner>,
+    /// Log destination kept outside `SharedInner` so `Shared::log` never needs
+    /// the main state lock (the UI/engine/hook hot paths log frequently).
+    log_file: PathBuf,
     /// Set when the UI child is woken by the named UI wake event (or an
     /// in-process `wake_ui`): the next frame must refresh its file snapshot
     /// immediately instead of waiting for the 220 ms file-check gate (idle
@@ -589,12 +754,13 @@ impl Shared {
                 ui_ctx: None,
                 ui_request: None,
                 config_dir,
-                log_file,
+                log_file: log_file.clone(),
                 autostart_allowed: true,
                 topmost: false,
                 no_auto_close: false,
                 initial_scroll: 0.0,
             }),
+            log_file,
             ui_wake_pending: AtomicBool::new(false),
         })
     }
@@ -673,9 +839,10 @@ impl Shared {
     /// ~100 ms / 16 KiB, and normal exits call `config::flush_log()` so queued
     /// lines are on disk before the process ends.
     pub fn log(&self, msg: &str) {
-        let path = self.lock().log_file.clone();
-        // Same unified `[unix-ms]` timestamp base/format as `AppPaths::log`.
-        crate::config::log_async(&path, &crate::config::log_line(msg));
+        // Same unified `[unix-ms]` timestamp base/format as `AppPaths::log`;
+        // the log path lives outside `inner` so logging never waits on the
+        // main UI state mutex.
+        crate::config::log_async(&self.log_file, &crate::config::log_line(msg));
     }
 }
 
@@ -750,14 +917,46 @@ mod tests {
         let mut changed = rf.clone();
         changed.os_reduce_motion = true;
         assert_ne!(rf, changed);
+        let mut changed = rf.clone();
+        changed.app_monitor_device = "\\\\.\\DISPLAY2".to_owned();
+        assert_ne!(rf, changed);
+        let mut changed = rf.clone();
+        changed.app_is_elevated = true;
+        assert_ne!(rf, changed);
+        let mut changed = rf.clone();
+        changed.app_is_windows_app = true;
+        assert_ne!(rf, changed);
+    }
+
+    #[test]
+    fn runtime_file_new_app_fields_default_and_roundtrip() {
+        let legacy: RuntimeFile = serde_json::from_str(
+            r#"{"app_process":"notepad.exe","app_display":"Notepad","hook_ok":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.app_monitor_device, "");
+        assert!(!legacy.app_is_elevated);
+        assert!(!legacy.app_is_windows_app);
+        let rf = RuntimeFile {
+            app_process: "app.exe".to_owned(),
+            app_display: "App".to_owned(),
+            app_monitor_device: "\\\\.\\DISPLAY1".to_owned(),
+            app_is_elevated: true,
+            app_is_windows_app: true,
+            ..RuntimeFile::default()
+        };
+        let back: RuntimeFile = serde_json::from_str(&serde_json::to_string(&rf).unwrap()).unwrap();
+        assert_eq!(back, rf);
     }
 
     #[test]
     fn ui_request_file_keeps_legacy_json_shape_when_options_are_default() {
         let settings = UiRequestFile::from_request(&UiRequest::ShowSettings);
+        let settings_value = serde_json::to_value(&settings).unwrap();
         assert_eq!(
-            serde_json::to_value(&settings).unwrap(),
-            serde_json::json!({ "kind": "settings" })
+            settings_value,
+            serde_json::json!({ "kind": "settings" }),
+            "legacy constructor must keep the legacy JSON shape"
         );
         let tray = UiRequestFile::from_request(&UiRequest::ShowTray {
             cursor: (11, 22),
@@ -771,7 +970,20 @@ mod tests {
             value.get("options").is_none(),
             "default options must be omitted: {value}"
         );
-        // Legacy request JSON (written by older builds / before options) decodes.
+        // Production forwarding writes a per-write nonce so byte-identical
+        // rewrites are distinct to the rename-failure fallback (omitted only
+        // for legacy/0 requests).
+        let fresh = UiRequestFile::from_request_with_options(
+            &UiRequest::ShowSettings,
+            &UiLaunchOptions::default(),
+        );
+        let fresh_value = serde_json::to_value(&fresh).unwrap();
+        assert_eq!(fresh_value["kind"], "settings");
+        assert!(
+            fresh_value["nonce"].as_u64().is_some(),
+            "production request must carry a nonce: {fresh_value}"
+        );
+        // Legacy request JSON (written by older builds / before options/nonce) decodes.
         let legacy: UiRequestFile = serde_json::from_str(r#"{"kind":"settings"}"#).unwrap();
         assert!(matches!(legacy.into_request(), UiRequest::ShowSettings));
         let legacy_tray: UiRequestFile =
@@ -877,6 +1089,7 @@ mod tests {
             scroll: Some(120.0),
             topmost: true,
             no_auto_close: true,
+            nonce: 0,
         };
         assert!(req.write(&path));
         let claimed = SecondInstanceRequest::claim(&path).expect("claim");
@@ -904,6 +1117,7 @@ mod tests {
             scroll: Some(120.0),
             topmost: true,
             no_auto_close: true,
+            nonce: 0,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: SecondInstanceRequest = serde_json::from_str(&json).unwrap();
@@ -1069,6 +1283,7 @@ mod tests {
             scroll: Some(120.0),
             topmost: false,
             no_auto_close: false,
+            nonce: 0,
         };
         assert!(first.write(&path));
         let (claimed_first, modified_first) =
@@ -1090,6 +1305,7 @@ mod tests {
             scroll: Some(200.0),
             topmost: true,
             no_auto_close: true,
+            nonce: 0,
         };
         assert!(second.write(&path));
         let (claimed_second, modified_second) =
@@ -1149,6 +1365,7 @@ mod tests {
             scroll: Some(120.0),
             topmost: false,
             no_auto_close: false,
+            nonce: 0,
         };
         assert!(first.write(&path));
         let (claimed, modified) = claim_fallback(&path).expect("fallback delivers the request");
@@ -1174,6 +1391,7 @@ mod tests {
             scroll: Some(200.0),
             topmost: true,
             no_auto_close: true,
+            nonce: 0,
         };
         assert!(second.write(&path));
         let (claimed_second, _) = claim_fallback(&path).expect("rewritten request delivered");
@@ -1197,6 +1415,7 @@ mod tests {
             scroll: None,
             topmost: false,
             no_auto_close: false,
+            nonce: 0,
         };
         assert!(third.write(&path));
         let (claimed_third, _) =
@@ -1218,6 +1437,79 @@ mod tests {
         let (fifth, _) =
             claim_fallback(&path).expect("identical request after missing is delivered");
         assert_eq!(fifth, third);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_claim_distinguishes_identical_logical_requests_by_nonce() {
+        use std::io;
+        let dir = std::env::temp_dir().join(format!(
+            "smoothscroll-fallback-nonce-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("second-instance.json");
+        let forced_failure = |_from: &Path, _to: &Path| -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "forced rename failure (test)",
+            ))
+        };
+        let claim_fallback =
+            |path: &Path| -> Option<(SecondInstanceRequest, Option<std::time::SystemTime>)> {
+                claim_json_file_with_mtime_using::<SecondInstanceRequest, _>(path, forced_failure)
+            };
+        let first = SecondInstanceRequest::from_options(false, &UiLaunchOptions::default());
+        assert!(first.write(&path));
+        let (claimed, _) = claim_fallback(&path).expect("first identical request delivered");
+        assert_eq!(claimed, first);
+        assert!(claim_fallback(&path).is_none(), "same copy deduplicated");
+        // Same logical request written again gets a fresh nonce -> distinct
+        // bytes -> delivered again even through the retained fallback file.
+        let second = SecondInstanceRequest::from_options(false, &UiLaunchOptions::default());
+        assert_ne!(second.nonce, first.nonce);
+        assert!(second.write(&path));
+        let (claimed_second, _) =
+            claim_fallback(&path).expect("re-written identical request delivered via nonce");
+        assert_eq!(claimed_second, second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_retained_unparsable_request_logs_once_and_bounds_parse_retries() {
+        use std::io;
+        let dir = std::env::temp_dir().join(format!(
+            "smoothscroll-fallback-unparsable-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("second-instance.json");
+        std::fs::write(&path, "{ not valid json").unwrap();
+        let forced_failure = |_from: &Path, _to: &Path| -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "forced rename failure (test)",
+            ))
+        };
+        // More polls than the bounded retry limit: still None (never delivers)
+        // and the retained file is left for a future rewrite.
+        for _ in 0..(MAX_RETAINED_PARSE_ATTEMPTS + 2) {
+            assert!(
+                claim_json_file_with_mtime_using::<SecondInstanceRequest, _>(&path, forced_failure)
+                    .is_none()
+            );
+        }
+        assert!(path.is_file());
+        assert!(crate::config::flush_log());
+        let log =
+            std::fs::read_to_string(dir.join("logs").join("smoothscroll.log")).unwrap_or_default();
+        assert_eq!(
+            log.matches("retained unparsable request file").count(),
+            1,
+            "retained unparsable file must be logged once: {log}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

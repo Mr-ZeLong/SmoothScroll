@@ -9,6 +9,7 @@ impl SmoothApp {
         };
         let p = self.p;
         let step = state.step;
+        let replay = state.replay;
         let mut back = false;
         let mut skip = false;
         let mut start = false;
@@ -81,12 +82,11 @@ impl SmoothApp {
             restore = false;
             self.onboarding = None;
             let ts = SmoothApp::now_unix_ms();
-            // Only the explicit "finish" action applies the built-in default
-            // feel (plus the onboarding timestamp); Back → Skip and closing the
-            // window leave the current settings untouched.
+            // First-run finish applies the built-in default feel; replaying
+            // the wizard only marks onboarding complete so custom tuning is
+            // never overwritten by a replay (explicit reset is separate).
             self.patch(|s| {
-                s.apply_default_style();
-                s.onboarding_completed_at = Some(ts);
+                crate::ui::logic::finish_onboarding(s, replay, ts);
             });
             self.toast_saved();
         }
@@ -116,15 +116,18 @@ impl SmoothApp {
         // lines keep moving across frames instead of snapping back each frame.
         // When the wheel is idle the offset eases back toward the start.
         let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.0, 0.1);
+        let was_scrolled = state.scroll_px.abs() > 0.01;
         if scroll.abs() > 0.01 {
             state.scroll_px = (state.scroll_px + scroll * 0.8).clamp(-40.0, 140.0);
-            state.scroll_anim = 1.0;
         } else {
             state.scroll_px *= (1.0 - 3.0 * dt).max(0.0);
             if state.scroll_px.abs() < 0.5 {
                 state.scroll_px = 0.0;
             }
-            state.scroll_anim = (state.scroll_anim - dt * 2.0).max(0.0);
+        }
+        // Keep repainting while the preview is moving or easing back to rest.
+        if scroll.abs() > 0.01 || was_scrolled || state.scroll_px != 0.0 {
+            ui.ctx().request_repaint();
         }
         let scroll_px = state.scroll_px;
         let painter = ui.painter_at(rect);

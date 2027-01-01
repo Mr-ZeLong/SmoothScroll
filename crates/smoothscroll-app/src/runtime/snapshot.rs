@@ -33,6 +33,9 @@ pub(crate) fn apply_runtime_file(shared: &Shared, rt: &RuntimeFile) {
         inner.current_app = Some(platform::AppTarget {
             process_name: rt.app_process.clone(),
             display_name: rt.app_display.clone(),
+            monitor_device: rt.app_monitor_device.clone(),
+            is_elevated: rt.app_is_elevated,
+            is_windows_app: rt.app_is_windows_app,
             ..Default::default()
         });
     }
@@ -54,14 +57,26 @@ impl Runtime {
     pub(super) fn write_runtime_snapshot(&mut self) {
         let rf = {
             let inner = self.shared.lock();
-            let (app_process, app_display) = inner
-                .current_app
-                .as_ref()
-                .map(|a| (a.process_name.clone(), a.display_name.clone()))
-                .unwrap_or_default();
+            let (app_process, app_display, app_monitor_device, app_is_elevated, app_is_windows_app) =
+                inner
+                    .current_app
+                    .as_ref()
+                    .map(|a| {
+                        (
+                            a.process_name.clone(),
+                            a.display_name.clone(),
+                            a.monitor_device.clone(),
+                            a.is_elevated,
+                            a.is_windows_app,
+                        )
+                    })
+                    .unwrap_or_default();
             RuntimeFile {
                 app_process,
                 app_display,
+                app_monitor_device,
+                app_is_elevated,
+                app_is_windows_app,
                 hook_ok: inner.runtime.hook_ok,
                 hook_error: inner.runtime.hook_error.clone(),
                 hotkey_ok: inner.runtime.hotkey_ok,
@@ -77,8 +92,12 @@ impl Runtime {
         if snapshot_unchanged(self.last_runtime_file.as_ref(), &rf, path.exists()) {
             return;
         }
-        let Ok(json) = serde_json::to_string(&rf) else {
-            return;
+        let json = match serde_json::to_string(&rf) {
+            Ok(json) => json,
+            Err(err) => {
+                self.log_snapshot_write_failure(format_args!("snapshot serialize failed: {err}"));
+                return;
+            }
         };
         if rf.write_json(&path, &json) {
             self.last_runtime_file = Some(rf);
@@ -86,6 +105,23 @@ impl Runtime {
             // refreshes current-app/runtime status on its next frame instead
             // of waiting for its idle fallback poll (1 s).
             self.signal_ui_wake();
+        } else {
+            self.log_snapshot_write_failure(format_args!("snapshot write failed"));
+        }
+    }
+
+    /// Rate-limited diagnostic for repeated `ui-runtime.json` write failures
+    /// (the snapshot is retried on the next publish tick because
+    /// `last_runtime_file` is not updated on failure).
+    fn log_snapshot_write_failure(&mut self, detail: std::fmt::Arguments<'_>) {
+        let now = Instant::now();
+        let due = self
+            .last_snapshot_write_failure_log
+            .is_none_or(|last| now.duration_since(last) >= ENGINE_RESPAWN_LOG_INTERVAL);
+        if due {
+            self.last_snapshot_write_failure_log = Some(now);
+            self.paths
+                .log(&format!("ui-runtime snapshot: {detail}; will retry"));
         }
     }
 }

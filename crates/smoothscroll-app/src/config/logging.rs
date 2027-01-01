@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -83,6 +83,9 @@ pub(crate) fn log_line(message: &str) -> String {
 /// the line is appended to the current file), so a concurrent rotation can at
 /// worst drop one older generation, never the live line.
 pub fn append_log_line(path: &Path, line: &str) -> io::Result<()> {
+    if FILE_LOGGING_DISABLED.load(Ordering::Acquire) {
+        return Ok(());
+    }
     append_log_line_rotating(path, line, LOG_MAX_BYTES, LOG_ROTATIONS)
 }
 
@@ -378,6 +381,10 @@ impl DropMarker<'_> {
 /// left. Lines are grouped per path so a batch is appended with one file open
 /// (and one rotation check) even when callers interleave paths; per-path
 /// enqueue order is preserved.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "worker loop closure captures and logger configuration are passed explicitly to keep the thread state local"
+)]
 fn run_worker(
     rx: Receiver<LogMsg>,
     max_bytes: u64,
@@ -506,6 +513,16 @@ fn flush_pending(
 }
 
 static LOGGER: OnceLock<AsyncLogger> = OnceLock::new();
+/// Process-wide switch for read-only previews (`--ui-only`): suppresses all
+/// file logging so the preview never creates `<config_dir>/logs/` (or any other
+/// file in a config dir it is only inspecting).
+static FILE_LOGGING_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Disable (or re-enable) async file logging for this process. Used by the
+/// read-only `--ui-only` preview before any log line is emitted.
+pub fn set_file_logging_disabled(disabled: bool) {
+    FILE_LOGGING_DISABLED.store(disabled, Ordering::Release);
+}
 
 fn logger() -> &'static AsyncLogger {
     LOGGER.get_or_init(|| {
@@ -526,6 +543,9 @@ fn logger() -> &'static AsyncLogger {
 /// stalling. Lines are appended in enqueue order per path; a later
 /// [`flush_log`] call guarantees all lines enqueued before it are on disk.
 pub fn log_async(path: &Path, line: &str) {
+    if FILE_LOGGING_DISABLED.load(Ordering::Acquire) {
+        return;
+    }
     logger().log(path, line);
 }
 
@@ -536,6 +556,9 @@ pub fn log_async(path: &Path, line: &str) {
 /// and it returns `true` immediately. Call at normal exits (runtime cleanup,
 /// UI child/preview return, process exit) so queued lines are not lost.
 pub fn flush_log() -> bool {
+    if FILE_LOGGING_DISABLED.load(Ordering::Acquire) {
+        return true;
+    }
     match LOGGER.get() {
         Some(logger) => logger.flush(),
         None => true,

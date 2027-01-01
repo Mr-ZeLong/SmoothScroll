@@ -681,12 +681,16 @@ struct AxisState {
     batch_magnitude: f64,
     /// Whether the current batch is using the Physics profile.
     batch_physics: bool,
+    /// Whether any event in the current ring batch came from the high-res
+    /// input path. The WASM high-res path pins its capped ring output to the
+    /// remaining target (the oracle vectors); wheel/touchpad Legacy/Pulse
+    /// batches follow the natural per-step eased demand instead.
+    batch_high_res: bool,
     /// Signed final integer target of the batch.
     final_target: i64,
     /// Signed cumulative output emitted on this axis.
     emitted: i64,
     max_speed_cap: Option<f64>,
-    last_step_ms: Option<f64>,
     phys: Option<PhysState>,
     /// Legacy emission quantizer carry (signed; one baseline quantum per
     /// segment is added at event creation).
@@ -715,10 +719,10 @@ impl Default for AxisState {
             quantum: 1,
             batch_magnitude: 0.0,
             batch_physics: false,
+            batch_high_res: false,
             final_target: 0,
             emitted: 0,
             max_speed_cap: None,
-            last_step_ms: None,
             phys: None,
             legacy_residual: 0.0,
             accel: AccelState::default(),
@@ -1221,6 +1225,18 @@ impl AxisState {
         if eff.screen_span_scale && eff.screen_span_factor != 1.0 {
             distance *= eff.screen_span_factor;
         }
+        // Whole-notch output rounds each event's target to complete 120-unit
+        // notches. Do this *before* the pending-limit clamp so the clamp bounds
+        // the actual queued target (rounding after the clamp could round a
+        // clamped remainder back up past the pending limit). A zero target
+        // stays zero and the clamped value is floored back onto the notch grid
+        // below; an event that loses its notch is ignored rather than opening
+        // a zero-travel batch.
+        let whole_notch_rounding = eff.output.whole_notch && !eff.instant;
+        if whole_notch_rounding && distance > 0.0 {
+            let qf = q as f64;
+            distance = ((distance / qf).round().max(1.0)) * qf;
+        }
 
         // High-res overflow guard (f5 l44 check around target accumulation):
         // if pending + this event's target would exceed 14400 units in
@@ -1309,6 +1325,10 @@ impl AxisState {
             } else {
                 available
             };
+            if whole_notch_rounding {
+                let qf = q as f64;
+                distance = (distance / qf).floor().max(0.0) * qf;
+            }
             if !d_base.is_finite() || d_base > distance {
                 d_base = distance;
             }
@@ -1518,19 +1538,17 @@ impl AxisState {
 
         let instant = eff.instant;
         let quantum = if instant { 1 } else { q };
-        let qf = quantum as f64;
-        // Whole-notch output rounds each detent to complete 120-unit notches;
-        // Legacy/V3 quantisation is applied to the cumulative target instead so
-        // fractional physics/acceleration distances round only at flush time.
-        // A zero distance (only possible when the pending-target bound
-        // clamped this event's contribution to 0) must stay zero: forcing the
-        // one-notch minimum there would add 120 units per dropped event and
-        // let queued travel creep past the bound on repeated extreme events.
-        let distance = if quantum == 120 && distance > 0.0 {
-            ((distance / qf).round().max(1.0)) * qf
-        } else {
-            distance
-        };
+        // Legacy/V3 quantisation is applied to the cumulative target instead of
+        // per event so fractional physics/acceleration distances round only at
+        // flush time. Whole-notch distances were rounded before the
+        // pending-limit clamp above.
+        if distance <= 0.0 && phys_carry == 0 {
+            // The pending-limit clamp (or whole-notch notch floor) reduced
+            // this event's contribution to zero: ignore it instead of pushing
+            // a zero-travel segment (which would keep the pacer active and
+            // make the coast brake treat a phantom batch as active).
+            return;
+        }
 
         let batch_empty = self.segments.is_empty();
         // A legacy detent whose whole target equals one quantum (e.g. a -10
@@ -1572,6 +1590,7 @@ impl AxisState {
             self.quantum = quantum;
             self.batch_magnitude = phys_carry_mag;
             self.batch_physics = physics_chosen;
+            self.batch_high_res = p.source == InputSource::HighResWheel;
             self.max_speed_cap = effective_speed_cap(eff.max_speed_px_s);
             self.cap_carry = 0.0;
             self.legacy_residual = if physics_chosen {
@@ -1580,16 +1599,30 @@ impl AxisState {
                 dirf * quantum as f64 + phys_carry as f64
             };
             self.segments.clear();
-        } else if phys_carry != 0 {
-            // Defensive: carries only originate from a physics batch, where
-            // the ring is empty; never drop travel if that ever changes.
-            self.batch_magnitude += phys_carry_mag;
-            self.legacy_residual += phys_carry as f64;
+        } else {
+            if p.source == InputSource::HighResWheel {
+                self.batch_high_res = true;
+            }
+            if phys_carry != 0 {
+                // Defensive: carries only originate from a physics batch, where
+                // the ring is empty; never drop travel if that ever changes.
+                self.batch_magnitude += phys_carry_mag;
+                self.legacy_residual += phys_carry as f64;
+            }
         }
         self.batch_magnitude += seg.distance;
         self.segments.push(seg);
 
         self.final_target = self.base + self.batch_sign as i64 * self.flush_magnitude();
+        // A sub-quantum event can leave flush_magnitude() == 0: no travel was
+        // ever emitted (base == emitted) and none is queued (final_target ==
+        // emitted). Drop the batch immediately rather than keeping a
+        // zero-output active segment alive for the full animation duration
+        // (which kept `has_pending()`/pacer active and let the coast brake
+        // treat the phantom direction as active and drop a real reversal).
+        if self.final_target == self.emitted && self.base == self.emitted && self.phys.is_none() {
+            self.reset_batch();
+        }
     }
 
     fn flush_magnitude(&self) -> i64 {
@@ -1670,13 +1703,13 @@ impl AxisState {
         self.batch_sign = 0.0;
         self.batch_magnitude = 0.0;
         self.batch_physics = false;
+        self.batch_high_res = false;
         self.final_target = self.emitted;
         self.quantum = 1;
         self.cap_carry = 0.0;
     }
 
     fn step(&mut self, now: f64, dt_ms: f64) -> Option<i32> {
-        self.last_step_ms = Some(now);
         // Legacy velocity estimate decays with the frame clock (oracle
         // axis+168), not just at event boundaries.
         if self.accel.velocity != 0.0 && dt_ms > 0.0 {
@@ -1911,8 +1944,19 @@ impl AxisState {
                         } else {
                             raw.max(remaining)
                         }
-                    } else {
+                    } else if self.batch_high_res || self.quantum >= 120 {
+                        // Oracle-pinned high-res WASM path and whole-notch
+                        // banking keep the rate limiter driven by the
+                        // remaining target (see `hr_legacy_cap1000_*` vectors
+                        // and the whole-notch whole-notches contract).
                         remaining
+                    } else {
+                        // Wheel/touchpad Legacy/Pulse cap the natural per-step
+                        // eased demand (`target_total - emitted`), not the
+                        // whole remaining target: the latter emitted the batch
+                        // at cap rate from the first frame instead of following
+                        // its easing curve.
+                        target_total - self.emitted
                     };
                     // Whole-notch mode keeps capped output on whole 120-unit
                     // boundaries by banking the rate budget until a notch is

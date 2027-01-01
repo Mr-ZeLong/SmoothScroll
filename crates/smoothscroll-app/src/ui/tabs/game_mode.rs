@@ -63,13 +63,13 @@ impl SmoothApp {
         ui.add_space(12.0);
         w::section_label(ui, &p, self.t_ref("game_mode.known_games"));
         w::card(ui, &p, |ui| {
-            let known = settings.game_mode_known_apps.clone();
+            let known = &settings.game_mode_known_apps;
             let mut remove: Option<String> = None;
             ScrollArea::vertical()
                 .max_height(200.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    for game in &known {
+                    for game in known {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(display_process_name(game))
@@ -113,8 +113,8 @@ impl SmoothApp {
             ui.add_space(4.0);
             let q = self.game_query.trim().to_ascii_lowercase();
             let mut add: Option<String> = None;
+            let mut shown = 0usize;
             if !q.is_empty() {
-                let mut shown = 0usize;
                 for app in running_apps.iter() {
                     let hay =
                         format!("{} {}", app.display_name, app.process_name).to_ascii_lowercase();
@@ -122,24 +122,32 @@ impl SmoothApp {
                         && !known.iter().any(|g| {
                             canonical_process_key(g) == canonical_process_key(&app.process_name)
                         })
+                        && shown < 6
                     {
-                        if shown < 6 {
-                            shown += 1;
-                            let label = format!("+ {}", display_process_name(&app.process_name));
-                            if w::link_button(ui, &p, &label) {
-                                add = Some(app.process_name.clone());
-                            }
+                        shown += 1;
+                        let label = format!("+ {}", display_process_name(&app.process_name));
+                        if w::link_button(ui, &p, &label) {
+                            add = Some(app.process_name.clone());
                         }
                     }
                 }
-                if w::secondary_button(ui, &p, &format!("+ {}", self.t_ref("common.add")), true) {
-                    // Resolve a running app's display name to its real
-                    // `process_name`; otherwise normalize the typed name to a
-                    // lowercase `.exe` key (UI-9).
-                    add = resolve_game_query(&self.game_query, &running_apps);
-                }
-                if shown == 0 && running_apps.is_empty() && refreshing {
+            }
+            if w::secondary_button(
+                ui,
+                &p,
+                &format!("+ {}", self.t_ref("common.add")),
+                !q.is_empty(),
+            ) {
+                // Resolve a running app's display name to its real
+                // `process_name`; otherwise normalize the typed name to a
+                // lowercase `.exe` key (UI-9).
+                add = resolve_game_query(&self.game_query, &running_apps);
+            }
+            if !q.is_empty() && shown == 0 {
+                if running_apps.is_empty() && refreshing {
                     w::tiny(ui, &p, self.t_ref("game_mode.loading"));
+                } else {
+                    w::tiny(ui, &p, self.t_ref("game_mode.empty_state"));
                 }
             }
             if add.is_none() && enter_pressed {

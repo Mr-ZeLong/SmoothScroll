@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::ui::logic::{force_refresh_running_apps, running_apps_frame, BG_REFRESH_REPAINT};
+use eframe::egui::Key;
 use std::time::Instant;
 
 impl SmoothApp {
@@ -33,10 +34,15 @@ impl SmoothApp {
             |ui| {
                 w::muted(ui, &p, self.t_ref("excluded.dialog.desc"));
                 ui.add_space(8.0);
+                let mut query_enter = false;
                 ui.horizontal(|ui| {
                     let hint = self.t("excluded.dialog.filter");
                     let aria = self.t("native.a11y_filter_apps");
-                    w::text_input(ui, &mut st.query, &hint, &aria, None, 340.0, None);
+                    let query_resp =
+                        w::text_input(ui, &mut st.query, &hint, &aria, None, 340.0, None);
+                    if query_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        query_enter = true;
+                    }
                     if w::link_button(ui, &p, self.t_ref("apppicker.refresh")) {
                         refresh = true;
                     }
@@ -44,6 +50,7 @@ impl SmoothApp {
                 ui.add_space(4.0);
                 let q = st.query.trim().to_ascii_lowercase();
                 let mut shown = 0usize;
+                let mut first_match: Option<String> = None;
                 ScrollArea::vertical()
                     .max_height(170.0)
                     .auto_shrink([false, true])
@@ -60,6 +67,9 @@ impl SmoothApp {
                                 }
                             }
                             shown += 1;
+                            if first_match.is_none() {
+                                first_match = Some(canonical_process_key(&app.process_name));
+                            }
                             let label = if app.display_name.trim().is_empty()
                                 || app.display_name.eq_ignore_ascii_case(&app.process_name)
                             {
@@ -84,10 +94,15 @@ impl SmoothApp {
                         }
                     });
                 ui.add_space(6.0);
+                let mut manual_enter = false;
                 ui.horizontal(|ui| {
                     let hint = self.t("excluded.dialog.manual");
                     let aria = self.t("native.process_name");
-                    w::text_input(ui, &mut st.manual, &hint, &aria, None, 280.0, None);
+                    let manual_resp =
+                        w::text_input(ui, &mut st.manual, &hint, &aria, None, 280.0, None);
+                    if manual_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        manual_enter = true;
+                    }
                     if w::primary_button(
                         ui,
                         &p,
@@ -97,6 +112,15 @@ impl SmoothApp {
                         add = Some(canonical_process_key(&st.manual));
                     }
                 });
+                // Enter in the manual field adds the typed process; Enter in
+                // the search field adds the only matching running app.
+                if manual_enter && !st.manual.trim().is_empty() {
+                    add = Some(canonical_process_key(&st.manual));
+                } else if query_enter && st.manual.trim().is_empty() && shown == 1 {
+                    if let Some(app) = first_match {
+                        add = Some(app);
+                    }
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if w::secondary_button(ui, &p, self.t_ref("excluded.dialog.cancel"), true) {

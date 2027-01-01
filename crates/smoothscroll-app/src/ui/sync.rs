@@ -475,24 +475,32 @@ impl SmoothApp {
 
     fn finish_export(&mut self, path: PathBuf, result: Result<(), String>) {
         let path_display = path.to_string_lossy().into_owned();
+        let still_matches = self
+            .backup
+            .as_ref()
+            .is_some_and(|st| logic::backup_path_matches(&st.path_input, &path));
         match result {
             Ok(()) => {
                 let msg = self.tf("native.export_ok", &[("path", path_display.as_str())]);
-                if let Some(st) = self.backup.as_mut() {
-                    st.status = Some((true, msg.clone()));
-                    // Prefill the import path only when it still holds the
-                    // exported path target (the user may have edited either
-                    // field while the export was running).
-                    if st.path_input.trim() == path_display {
-                        st.import_path = path_display.clone();
+                if still_matches {
+                    if let Some(st) = self.backup.as_mut() {
+                        st.status = Some((true, msg.clone()));
+                        // Prefill the import path only when it still holds the
+                        // exported path target (the user may have edited either
+                        // field while the export was running).
+                        if st.path_input.trim() == path_display {
+                            st.import_path = path_display.clone();
+                        }
+                        st.seen_paths = (st.path_input.clone(), st.import_path.clone());
                     }
-                    st.seen_paths = (st.path_input.clone(), st.import_path.clone());
                 }
                 self.push_toast(msg, ToastKind::Ok);
             }
             Err(err) => {
                 let msg = self.tf("native.export_fail", &[("error", err.as_str())]);
-                self.set_backup_status(false, &msg);
+                if still_matches {
+                    self.set_backup_status(false, &msg);
+                }
                 self.push_toast(msg, ToastKind::Error);
             }
         }
@@ -501,7 +509,11 @@ impl SmoothApp {
     fn finish_import(&mut self, path: PathBuf, result: Result<AppSettings, String>) {
         match result {
             Ok(imported) => {
-                if self.backup.is_some() {
+                let still_matches = self
+                    .backup
+                    .as_ref()
+                    .is_some_and(|st| logic::backup_path_matches(&st.import_path, &path));
+                if still_matches {
                     // Keep the backup dialog open underneath (as before); the
                     // confirm modal renders above it and the actual import
                     // applies the already-parsed snapshot without re-reading.
@@ -517,13 +529,20 @@ impl SmoothApp {
                         },
                     });
                 } else {
-                    self.shared
-                        .log("ui child: backup parsed after the dialog closed; discarded");
+                    self.shared.log(
+                        "ui child: backup parsed after the dialog closed or path changed; discarded",
+                    );
                 }
             }
             Err(err) => {
                 let msg = self.tf("native.import_fail", &[("error", err.as_str())]);
-                self.set_backup_status(false, &msg);
+                let still_matches = self
+                    .backup
+                    .as_ref()
+                    .is_some_and(|st| logic::backup_path_matches(&st.import_path, &path));
+                if still_matches {
+                    self.set_backup_status(false, &msg);
+                }
                 self.push_toast(msg, ToastKind::Error);
             }
         }
@@ -670,28 +689,51 @@ impl SmoothApp {
         }
 
         // A write-locked file that becomes clean again (user restored or
-        // replaced it) while local edits are held behind the lock: release the
-        // lock so the pending edits are merged onto the now-valid disk state and
-        // saved. Without this a dirty UI child never re-reads a still-existing
-        // file (the reload branch below requires `!client_dirty`), so the edits
-        // would stay stranded until the user pressed "Keep current & unlock".
-        if self.client_dirty
-            && set_sig != self.last_settings_sig
-            && self.shared.lock().write_lock.is_some()
-        {
+        // replaced it) must release the lock even if the restored bytes have
+        // the exact same signature as the locked file. Always classify while
+        // locked instead of gating on `set_sig != last_settings_sig`.
+        let locked = self.shared.lock().write_lock.is_some();
+        if write_locked_file_needs_classification(locked, set_sig) {
             if let Some(loaded) = crate::config::load_settings_for_poll(&paths.settings, &paths) {
-                self.last_settings_sig = set_sig;
-                let repaired = loaded.write_lock.is_none();
-                {
-                    let mut inner = self.shared.lock();
-                    inner.write_lock = loaded.write_lock;
-                }
-                if repaired {
+                if loaded.write_lock.is_none() {
+                    self.last_settings_sig = set_sig;
                     self.locked_edit_notified = false;
-                    self.shared.log(
-                        "ui child: write-locked settings file is clean again; saving pending edits",
-                    );
-                    ctx.request_repaint();
+                    if self.client_dirty {
+                        // Pending edits are held: clear the lock so the save
+                        // driver merges them onto the now-valid disk state.
+                        {
+                            let mut inner = self.shared.lock();
+                            inner.write_lock = None;
+                        }
+                        self.shared.log(
+                            "ui child: write-locked settings file is clean again; saving pending edits",
+                        );
+                        ctx.request_repaint();
+                    } else {
+                        // No pending edits: adopt the restored clean file.
+                        self.client_base = Some(loaded.settings.clone());
+                        let (changed, language, theme) = {
+                            let mut inner = self.shared.lock();
+                            let changed =
+                                inner.settings != loaded.settings || inner.write_lock.is_some();
+                            inner.settings = loaded.settings;
+                            inner.write_lock = None;
+                            (
+                                changed,
+                                inner.settings.language.clone(),
+                                inner.settings.theme,
+                            )
+                        };
+                        self.sync_locale(&language);
+                        self.theme_pref = theme;
+                        if changed {
+                            self.reset_client_save_state();
+                            self.shared.log(
+                                "ui child: write-locked settings file is clean again; adopted disk state",
+                            );
+                            ctx.request_repaint();
+                        }
+                    }
                 }
             }
         }
@@ -799,6 +841,13 @@ impl SmoothApp {
     }
 }
 
+/// While a write lock is active and a settings file exists, classify it on
+/// every poll regardless of whether its content signature changed: a restored
+/// byte-identical clean file keeps the same signature as the locked file.
+fn write_locked_file_needs_classification(locked: bool, file_sig: Option<u64>) -> bool {
+    locked && file_sig.is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -831,5 +880,17 @@ mod tests {
             CLIENT_IDLE_POLL_INTERVAL > CLIENT_POLL_INTERVAL,
             "the idle fallback repaint must be slower than the 220 ms check gate"
         );
+    }
+    #[test]
+    fn write_locked_file_is_classified_even_with_identical_signature() {
+        let sig = Some(0xdead_beef_u64);
+        // Same signature as the locked file must still trigger classification
+        // (restoring a byte-identical clean file clears the lock).
+        assert!(write_locked_file_needs_classification(true, sig));
+        assert!(write_locked_file_needs_classification(true, Some(1)));
+        // Missing file is handled by the delete-recovery branch.
+        assert!(!write_locked_file_needs_classification(true, None));
+        // No lock: regular reload path uses signature comparison.
+        assert!(!write_locked_file_needs_classification(false, sig));
     }
 }

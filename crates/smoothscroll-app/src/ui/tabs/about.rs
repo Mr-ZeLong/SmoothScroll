@@ -146,12 +146,9 @@ impl SmoothApp {
                 if i > 0 {
                     w::hsep(ui, &p);
                 }
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(k).font(regular_font(12.0)).color(p.muted));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(v).font(regular_font(12.0)).color(p.text));
-                    });
-                });
+                // Long values (hooks errors, profile names) wrap beneath the
+                // label at the minimum window width instead of overflowing.
+                w::info_row(ui, &p, k, v, 12.0, 12.0);
             }
         });
         ui.add_space(12.0);
@@ -175,7 +172,7 @@ impl SmoothApp {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if w::secondary_button(ui, &p, self.t_ref("native.replay_onboarding"), true) {
-                    self.onboarding = Some(super::super::dialogs::OnboardingState::new());
+                    self.onboarding = Some(super::super::dialogs::OnboardingState::replay());
                     self.onboarding_dismissed = false;
                 }
                 if w::danger_button(

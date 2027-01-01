@@ -36,7 +36,8 @@ default font or a missing bundled asset font is reported and fails the check.
 Exit status:
   0  every scanned non-ASCII codepoint is covered (target: 0 missing)
   1  at least one codepoint is uncovered, or an expected font file is missing
-  2  usage / setup error (no i18n files, bad --fonts-dir, fontTools missing)
+  2  usage / setup error (no i18n files, bad --fonts-dir, fontTools missing;
+     install fontTools with `uv tool install fonttools` or run via uvx)
 
 `--self-test` runs the built-in Rust-literal scanner fixtures without reading
 the repository or fonts (0 = pass, 1 = failure).
@@ -54,14 +55,9 @@ import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
-try:
-    from fontTools.ttLib import TTFont
-except ImportError:  # pragma: no cover - environment error
-    print(
-        "error: fontTools is required (install with: pip install fonttools / python3-fonttools)",
-        file=sys.stderr,
-    )
-    sys.exit(2)
+# fontTools is imported lazily inside main() after argument parsing so
+# --help and --self-test work on machines where fontTools is not installed.
+TTFont = None
 
 # ---------------------------------------------------------------------------
 # Font manifest (keep in sync with assets/fonts and theme.rs::install_fonts)
@@ -521,6 +517,18 @@ def main(argv=None) -> int:
 
     if args.self_test:
         return self_test()
+
+    global TTFont
+    try:
+        from fontTools.ttLib import TTFont as _TTFont
+    except ImportError:
+        print(
+            "error: fontTools is required (install with: uv tool install fonttools; "
+            "or run with: uvx --with fonttools python3 scripts/check-font-coverage.py)",
+            file=sys.stderr,
+        )
+        return 2
+    TTFont = _TTFont
 
     root = Path(args.root).resolve()
     fonts_dir = Path(args.fonts_dir).resolve() if args.fonts_dir else root / "assets" / "fonts"

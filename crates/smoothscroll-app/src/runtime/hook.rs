@@ -83,6 +83,10 @@ impl Runtime {
 
 /// Runs on the low-level hook thread. Must stay fast and never leak the raw
 /// physical event unless it is explicitly captured.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "hook callback receives shared runtime state and channel handles directly to avoid allocation on the low-level hook thread"
+)]
 fn hook_callback(
     event: RawWheelEvent,
     routing: &Arc<RwLock<Arc<RoutingSnapshot>>>,

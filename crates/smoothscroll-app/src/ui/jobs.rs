@@ -108,6 +108,10 @@ pub enum UnlockKeepOutcome {
 
 /// Outcome of a reset-to-defaults job.
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the saved settings snapshot is returned by value to avoid extra copying"
+)]
 pub enum ResetOutcome {
     Saved {
         settings: AppSettings,
@@ -118,6 +122,10 @@ pub enum ResetOutcome {
 }
 
 /// Event delivered back to the egui frame thread.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "events carry full settings snapshots by value so the frame thread can apply them without reloading from disk"
+)]
 pub enum PersistEvent {
     /// Save outcome plus the exact edited snapshot the job was built from. The
     /// frame thread needs it to tell "newer local edits arrived while saving"
@@ -409,9 +417,11 @@ mod tests {
     fn worker_runs_export_and_import_parse_in_order() {
         let (dir, _paths) = temp_paths("worker-roundtrip");
         let export_path = dir.join("backups").join("nested").join("export.json");
-        let mut settings = AppSettings::default();
-        settings.enabled = false;
-        settings.step_size_px = 123.0;
+        let settings = AppSettings {
+            enabled: false,
+            step_size_px: 123.0,
+            ..AppSettings::default()
+        };
         let mut worker = PersistWorker::new(egui::Context::default());
 
         assert!(worker.send(PersistJob::Export {
@@ -478,14 +488,18 @@ mod tests {
     #[test]
     fn worker_save_merges_onto_latest_disk_and_returns_signature() {
         let (dir, paths) = temp_paths("worker-save-merge");
-        let mut disk = AppSettings::default();
-        disk.enabled = false; // runtime toggled smoothing off meanwhile
-        disk.step_size_px = 300.0;
+        let disk = AppSettings {
+            enabled: false, // runtime toggled smoothing off meanwhile
+            step_size_px: 300.0,
+            ..AppSettings::default()
+        };
         crate::config::save_settings(&paths.settings, &disk).expect("seed disk settings");
 
         let base = AppSettings::default();
-        let mut edited = AppSettings::default();
-        edited.step_size_px = 123.0; // the only UI edit (base -> edited)
+        let edited = AppSettings {
+            step_size_px: 123.0, // the only UI edit (base -> edited)
+            ..AppSettings::default()
+        };
         let mut worker = PersistWorker::new(egui::Context::default());
         assert!(worker.send(PersistJob::Save {
             paths: paths.clone(),
@@ -528,13 +542,17 @@ mod tests {
     fn worker_save_event_returns_the_edited_snapshot_it_was_built_from() {
         let (dir, paths) = temp_paths("worker-save-snapshot");
         // Disk: runtime toggled enabled off + external theme change.
-        let mut disk = AppSettings::default();
-        disk.enabled = false;
-        disk.theme = smoothscroll_core::settings::Theme::Dark;
+        let disk = AppSettings {
+            enabled: false,
+            theme: smoothscroll_core::settings::Theme::Dark,
+            ..AppSettings::default()
+        };
         crate::config::save_settings(&paths.settings, &disk).expect("seed disk settings");
         let base = AppSettings::default();
-        let mut edited = AppSettings::default();
-        edited.step_size_px = 77.0;
+        let edited = AppSettings {
+            step_size_px: 77.0,
+            ..AppSettings::default()
+        };
         let mut worker = PersistWorker::new(egui::Context::default());
         assert!(worker.send(PersistJob::Save {
             paths: paths.clone(),
@@ -572,12 +590,16 @@ mod tests {
     fn worker_unlock_keep_adopts_merges_or_saves() {
         // -- clean disk, no pending edits -> Adopted ---------------------------------
         let (dir, paths) = temp_paths("worker-unlock-adopt");
-        let mut disk = AppSettings::default();
-        disk.step_size_px = 300.0;
+        let disk = AppSettings {
+            step_size_px: 300.0,
+            ..AppSettings::default()
+        };
         crate::config::save_settings(&paths.settings, &disk).expect("seed disk");
         let base = AppSettings::default();
-        let mut edited = AppSettings::default();
-        edited.step_size_px = 123.0;
+        let edited = AppSettings {
+            step_size_px: 123.0,
+            ..AppSettings::default()
+        };
         let mut worker = PersistWorker::new(egui::Context::default());
         assert!(worker.send(PersistJob::UnlockKeep {
             paths: paths.clone(),
@@ -599,9 +621,11 @@ mod tests {
 
         // -- clean disk, pending edits -> merge + save ------------------------------
         let (dir, paths) = temp_paths("worker-unlock-merge");
-        let mut disk = AppSettings::default();
-        disk.enabled = false;
-        disk.step_size_px = 300.0;
+        let disk = AppSettings {
+            enabled: false,
+            step_size_px: 300.0,
+            ..AppSettings::default()
+        };
         crate::config::save_settings(&paths.settings, &disk).expect("seed disk");
         let mut worker = PersistWorker::new(egui::Context::default());
         assert!(worker.send(PersistJob::UnlockKeep {
@@ -630,8 +654,10 @@ mod tests {
         // -- missing disk file -> save in-memory settings ---------------------------
         let (dir, paths) = temp_paths("worker-unlock-missing");
         let mut worker = PersistWorker::new(egui::Context::default());
-        let mut memory = AppSettings::default();
-        memory.step_size_px = 456.0;
+        let memory = AppSettings {
+            step_size_px: 456.0,
+            ..AppSettings::default()
+        };
         assert!(worker.send(PersistJob::UnlockKeep {
             paths: paths.clone(),
             base: AppSettings::default(),
@@ -653,11 +679,13 @@ mod tests {
     #[test]
     fn worker_reset_saves_fresh_snapshot() {
         let (dir, paths) = temp_paths("worker-reset");
-        let mut fresh = AppSettings::default();
-        fresh.language = "zh".to_owned();
-        fresh.onboarding_completed_at = Some(123);
-        fresh.enabled = false;
-        fresh.step_size_px = 77.0;
+        let fresh = AppSettings {
+            language: "zh".to_owned(),
+            onboarding_completed_at: Some(123),
+            enabled: false,
+            step_size_px: 77.0,
+            ..AppSettings::default()
+        };
         let mut worker = PersistWorker::new(egui::Context::default());
         assert!(worker.send(PersistJob::Reset {
             paths: paths.clone(),

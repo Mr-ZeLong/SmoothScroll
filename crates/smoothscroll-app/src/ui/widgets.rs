@@ -26,10 +26,30 @@ pub fn tiny(ui: &mut Ui, p: &Palette, text: &str) {
     ui.label(RichText::new(text).font(regular_font(11.0)).color(p.faint));
 }
 
+thread_local! {
+    /// Last upper-cased section heading. Section labels are static UI strings,
+    /// so caching the last conversion avoids re-allocating the uppercase text
+    /// (often non-ASCII, e.g. Cyrillic/Devanagari) on every frame.
+    static LAST_UPPER: std::cell::RefCell<(String, String)> =
+        const { std::cell::RefCell::new((String::new(), String::new())) };
+}
+
+fn cached_uppercase(text: &str) -> String {
+    LAST_UPPER.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 == text {
+            return cache.1.clone();
+        }
+        let upper = text.to_uppercase();
+        *cache = (text.to_owned(), upper.clone());
+        upper
+    })
+}
+
 pub fn section_label(ui: &mut Ui, p: &Palette, text: &str) -> egui::Response {
     ui.add_space(4.0);
     let resp = ui.label(
-        RichText::new(text.to_uppercase())
+        RichText::new(cached_uppercase(text))
             .font(bold_font(10.5))
             .color(p.faint),
     );
@@ -84,11 +104,23 @@ pub fn modal_dialog<R>(
         .backdrop_color(Color32::from_black_alpha(if dark { 110 } else { 60 }))
         .show(ctx, |ui| {
             ui.set_width(width);
+            let mut builder = egui::UiBuilder::new().accessibility_role(egui::Role::Dialog);
             if !title.is_empty() {
-                ui.label(RichText::new(title).font(bold_font(15.5)).color(p.text));
-                ui.add_space(8.0);
+                builder = builder.accessibility_label(title);
             }
-            add(ui)
+            ui.scope_builder(builder, |ui| {
+                if !title.is_empty() {
+                    let heading = ui.add(egui::Label::new(
+                        RichText::new(title).font(bold_font(15.5)).color(p.text),
+                    ));
+                    heading.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Heading, true, title)
+                    });
+                    ui.add_space(8.0);
+                }
+                add(ui)
+            })
+            .inner
         });
     (resp.inner, resp.is_top_modal)
 }
@@ -124,6 +156,18 @@ pub fn status_pill(ui: &mut Ui, p: &Palette, on: bool, text: &str) {
         });
 }
 
+/// Paint a clear 2 px keyboard-focus ring outside `rect`. Uses the high-
+/// contrast text token so it stays distinct from the accent fill, hover fill
+/// and the button's own 1 px border in both light and dark palettes.
+fn paint_focus_ring(ui: &Ui, rect: egui::Rect, color: Color32) {
+    ui.painter().rect_stroke(
+        rect.expand(2.0),
+        CornerRadius::same(10),
+        Stroke::new(2.0, color),
+        egui::StrokeKind::Outside,
+    );
+}
+
 pub fn primary_button(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> bool {
     let btn = egui::Button::new(
         RichText::new(text)
@@ -133,7 +177,11 @@ pub fn primary_button(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> bo
     .fill(p.accent)
     .corner_radius(9)
     .min_size(Vec2::new(0.0, 34.0));
-    ui.add_enabled(enabled, btn).clicked()
+    let resp = ui.add_enabled(enabled, btn);
+    if enabled && resp.has_focus() {
+        paint_focus_ring(ui, resp.rect, p.text);
+    }
+    resp.clicked()
 }
 
 fn secondary_button_response(
@@ -193,7 +241,26 @@ pub fn danger_button_aria(ui: &mut Ui, p: &Palette, text: &str, aria: &str, enab
 pub fn link_button(ui: &mut Ui, p: &Palette, text: &str) -> bool {
     let btn = egui::Button::new(RichText::new(text).font(regular_font(12.5)).color(p.accent))
         .frame(false);
-    ui.add(btn).clicked()
+    let resp = ui.add(btn);
+    if resp.has_focus() {
+        paint_focus_ring(ui, resp.rect, p.accent);
+    }
+    resp.clicked()
+}
+
+/// Link button with a short visible label but a longer accessible name and
+/// hover description (for actions whose accessible text names the target,
+/// e.g. "Reset step size for <device>").
+pub fn link_button_aria(ui: &mut Ui, p: &Palette, text: &str, aria: &str) -> bool {
+    let btn = egui::Button::new(RichText::new(text).font(regular_font(12.5)).color(p.accent))
+        .frame(false);
+    let resp = ui.add(btn);
+    let resp = resp.on_hover_text(aria);
+    if resp.has_focus() {
+        paint_focus_ring(ui, resp.rect, p.accent);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, aria));
+    resp.clicked()
 }
 
 /// Icon-only link button (e.g. the "×" remove links): keeps the compact text
@@ -205,7 +272,11 @@ pub fn icon_link_button(ui: &mut Ui, p: &Palette, glyph: &str, aria: &str) -> bo
             .color(p.accent),
     )
     .frame(false);
-    let resp = ui.add(btn).on_hover_text(aria);
+    let resp = ui.add(btn);
+    let resp = resp.on_hover_text(aria);
+    if resp.has_focus() {
+        paint_focus_ring(ui, resp.rect, p.accent);
+    }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, aria));
     resp.clicked()
 }
@@ -477,13 +548,13 @@ fn segmented_plan(ui: &Ui, options: &[&str]) -> SegmentedPlan {
     let mut rows: Vec<Vec<usize>> = Vec::new();
     let mut row: Vec<usize> = Vec::new();
     let mut row_width = 0.0;
-    for i in 0..n {
+    for (i, &width) in widths.iter().enumerate() {
         let gap = if row.is_empty() { 0.0 } else { SEG_GAP };
-        if !row.is_empty() && row_width + gap + widths[i] > inner_available {
+        if !row.is_empty() && row_width + gap + width > inner_available {
             rows.push(std::mem::take(&mut row));
-            row_width = widths[i];
+            row_width = width;
         } else {
-            row_width += gap + widths[i];
+            row_width += gap + width;
         }
         row.push(i);
     }
@@ -761,6 +832,10 @@ pub fn select_row<T: PartialEq + Clone>(
 /// If `current` is not one of `options` the first option's label is shown
 /// instead of a bare "—", so a non-canonical or unknown persisted value still
 /// reads as a real value.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "small immediate-mode widget helper mirrors egui's explicit context/palette/accessibility inputs"
+)]
 pub fn select<T: PartialEq + Clone>(
     ui: &mut Ui,
     _p: &Palette,
@@ -824,6 +899,10 @@ pub fn text_input(
 
 /// Custom-ish slider row with label, value readout, reset button and
 /// description. Returns true when the value changed.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "small immediate-mode widget helper passes explicit layout, label, range and value metadata"
+)]
 pub fn slider_row(
     ui: &mut Ui,
     p: &Palette,
@@ -891,6 +970,56 @@ pub fn slider_row(
     changed
 }
 
+/// Info/summary row: label on the left, value on the right. Long values (error
+/// text, paths, profile names) wrap under the label instead of overflowing the
+/// card at the 900x600 minimum width.
+pub fn info_row(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    value: &str,
+    label_size: f32,
+    value_size: f32,
+) {
+    let full = ui.available_width();
+    let gap = ui.spacing().item_spacing.x;
+    let label_w = text_width(ui, label, regular_font(label_size));
+    let value_w = text_width(ui, value, regular_font(value_size));
+    if label_w + gap + value_w > full + 0.5 {
+        ui.vertical(|ui| {
+            ui.set_max_width(full);
+            ui.label(
+                RichText::new(label)
+                    .font(regular_font(label_size))
+                    .color(p.muted),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(value)
+                        .font(regular_font(value_size))
+                        .color(p.text),
+                )
+                .wrap(),
+            );
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(label)
+                    .font(regular_font(label_size))
+                    .color(p.muted),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(value)
+                        .font(regular_font(value_size))
+                        .color(p.text),
+                );
+            });
+        });
+    }
+}
+
 pub fn hsep(ui: &mut Ui, p: &Palette) {
     ui.add_space(2.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
@@ -938,7 +1067,7 @@ pub fn curve_preview(
     let mut points = Vec::with_capacity(samples.len());
     for (i, v) in samples.iter().enumerate() {
         let x = inner.left() + inner.width() * i as f32 / (samples.len() - 1).max(1) as f32;
-        let y = inner.bottom() - inner.height() * (*v as f32).clamp(0.0, 1.0);
+        let y = inner.bottom() - inner.height() * (*v).clamp(0.0, 1.0);
         points.push(egui::pos2(x, y));
     }
     painter.add(egui::Shape::line(points, Stroke::new(2.2, p.accent)));
@@ -1019,16 +1148,17 @@ pub fn motion_options_ui(
             opts.physics = false;
         }
     }
-    if let Some(v) = toggle_row(
+    // The engine always cancels remaining travel on reversal; the stored
+    // `cancel_on_reversal` flag is inert. Show it forced on and non-editable
+    // instead of letting edits suggest they change behavior.
+    let _ = toggle_row(
         ui,
         p,
         &t("motion_v3.reversal"),
         Some(&t("motion_v3.reversal_desc")),
-        opts.cancel_on_reversal,
         true,
-    ) {
-        opts.cancel_on_reversal = v;
-    }
+        false,
+    );
     if let Some(v) = toggle_row(
         ui,
         p,
@@ -1270,12 +1400,14 @@ mod tests {
             .nodes
             .iter()
             .filter_map(|(_, node)| {
-                (node.role() == egui::Role::RadioButton).then(|| {
-                    (
+                if node.role() == egui::Role::RadioButton {
+                    Some((
                         node.label().unwrap_or_default().to_owned(),
                         matches!(node.toggled(), Some(egui::accesskit::Toggled::True)),
-                    )
-                })
+                    ))
+                } else {
+                    None
+                }
             })
             .collect();
         radios.sort();
@@ -1371,7 +1503,8 @@ mod tests {
         for &loc in LOCALES {
             let i18n = I18n::new(loc);
             // shift+wheel, wheel output mode, reduce motion, language, easing.
-            let rows: Vec<(String, String, Vec<(String, String)>, f32, String)> = vec![
+            type RowSpec = (String, String, Vec<(String, String)>, f32, String);
+            let rows: Vec<RowSpec> = vec![
                 (
                     i18n.t("settings.shift_wheel_conversion.title"),
                     i18n.t("settings.shift_wheel_conversion.desc"),
@@ -1630,5 +1763,134 @@ mod tests {
                 used.height()
             );
         }
+    }
+    fn has_thick_stroke(out: &egui::FullOutput, min_width: f32, color: Color32) -> bool {
+        out.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                egui::Shape::Rect(r)
+                    if r.stroke.width >= min_width && r.stroke.color == color
+            )
+        })
+    }
+
+    /// Focus visibility: a keyboard-focused primary button and link button
+    /// paint a >= 2 px high-contrast ring distinct from the filled/hover look.
+    #[test]
+    fn focused_buttons_paint_visible_focus_ring() {
+        use egui::{Event, Key, Modifiers};
+        let p = theme::palette(true);
+        let screen = screen(360.0, 160.0);
+        for primary in [true, false] {
+            let ctx = test_ctx();
+            let run = |raw: RawInput| -> egui::FullOutput {
+                ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        if primary {
+                            let _ = primary_button(ui, &p, "Save", true);
+                        } else {
+                            let _ = link_button(ui, &p, "Refresh");
+                        }
+                    });
+                })
+            };
+            let out = run(RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            });
+            out.drop_without_applying_deltas();
+            // Tab focuses the only focusable widget, then re-render with focus.
+            let out = run(RawInput {
+                screen_rect: Some(screen),
+                events: vec![Event::Key {
+                    key: Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            });
+            out.drop_without_applying_deltas();
+            let out = run(RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            });
+            let color = if primary { p.text } else { p.accent };
+            assert!(
+                has_thick_stroke(&out, 2.0, color),
+                "focused {} button must paint a 2px focus ring (primary={primary})",
+                if primary { "primary" } else { "link" }
+            );
+            out.drop_without_applying_deltas();
+        }
+    }
+
+    /// Long values in info rows wrap under the label at narrow widths instead
+    /// of overflowing the card (About/Scroll runtime rows).
+    #[test]
+    fn info_row_wraps_long_value_inside_column() {
+        let ctx = test_ctx();
+        let p = theme::palette(true);
+        let label = "Profile";
+        let value = "A very long profile name / hook error message that cannot fit on one line at 320 px width";
+        for width in [320.0_f32, 587.0_f32] {
+            let ((), used) = run_in_column(&ctx, width, |ui| {
+                info_row(ui, &p, label, value, 12.0, 12.0);
+            });
+            assert!(
+                used.width() <= width + 0.5,
+                "info_row at {width}px overflowed to {:.1}px",
+                used.width()
+            );
+            assert!(
+                used.height() > 24.0,
+                "long value must wrap onto multiple lines at {width}px (height {:.1})",
+                used.height()
+            );
+        }
+    }
+
+    /// Modal dialogs expose the title as a Heading and the container as a
+    /// Dialog to AccessKit.
+    #[test]
+    fn modal_dialog_exposes_dialog_and_heading_roles() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let p = theme::palette(true);
+        theme::apply_style(&ctx, &p, true);
+        // AccessKit computes incremental updates; run two passes so the modal
+        // area's subtree is reported after the first pass creates the layer.
+        let mut update = None;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen(900.0, 600.0)),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        w_modal_for_test(ui.ctx(), &p);
+                    });
+                },
+            );
+            update = out.platform_output.accesskit_update.take();
+            out.drop_without_applying_deltas();
+        }
+        let update = update.expect("accesskit tree update");
+        let has_heading = update.nodes.iter().any(|(_, node)| {
+            node.role() == egui::Role::Heading && node.label() == Some("Test title")
+        });
+        let has_dialog = update.nodes.iter().any(|(_, node)| {
+            node.role() == egui::Role::Dialog && node.label() == Some("Test title")
+        });
+        assert!(has_heading, "modal title must have Role::Heading");
+        assert!(has_dialog, "modal container must have Role::Dialog");
+    }
+
+    fn w_modal_for_test(ctx: &egui::Context, p: &Palette) {
+        modal_dialog(ctx, p, "test_modal", "Test title", 300.0, |ui| {
+            ui.label("Body");
+        });
     }
 }

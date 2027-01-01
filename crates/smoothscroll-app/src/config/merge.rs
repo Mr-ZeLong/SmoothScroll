@@ -8,7 +8,7 @@ use smoothscroll_core::settings::AppSettings;
 
 use super::lock::SettingsLock;
 use super::paths::AppPaths;
-use super::settings_io::{file_signature, load_settings_for_poll, save_settings, WriteLockInfo};
+use super::settings_io::{load_settings_for_poll, save_settings_with_signature, WriteLockInfo};
 
 /// Merge a UI edit (`base` → `edited`) onto the latest settings read from disk.
 /// Fields the UI did not change keep `latest` (e.g. the runtime's `enabled`
@@ -84,6 +84,10 @@ fn merge_json_diff(
 
 /// Result of a merged read-modify-write of `settings.json`.
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the saved settings snapshot is returned by value to avoid an extra heap allocation on the common success path"
+)]
 pub enum SettingsSaveOutcome {
     Saved {
         settings: AppSettings,
@@ -179,13 +183,9 @@ where
     let mut merged = latest;
     update(&mut merged);
     merged.sanitize();
-    save_settings(&paths.settings, &merged)?;
-    // Compute the signature while `_guard` is still held: every settings
-    // writer takes `SettingsLock`, so the file cannot change under us between
-    // the save and this read. `0` is only a fallback for a file that cannot be
-    // read immediately after a successful write; the next poll then sees a
-    // signature mismatch and reloads harmlessly.
-    let signature = file_signature(&paths.settings).unwrap_or(0);
+    // The signature is computed from the exact bytes written while `_guard`
+    // is still held: no extra file read/hash after the save (audit P2-9).
+    let signature = save_settings_with_signature(&paths.settings, &merged)?;
     Ok(SettingsSaveOutcome::Saved {
         settings: merged,
         signature,

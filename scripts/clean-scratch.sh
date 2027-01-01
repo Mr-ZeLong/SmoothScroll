@@ -3,13 +3,15 @@
 #
 # The local research workspace (.research/, gitignored) holds a mix of:
 #   * needed for rebuilds/font regeneration:  .research/env/toolchain (1.8 GB),
-#     .research/fonts (32 MB), .research/env/hello;
+#     .research/fonts (32 MB), .research/env/hello, .research/engine;
 #   * disposable dev/test scratch:            .research/shots, .research/backups,
 #     .research/extracted, .research/spec, .research/env/screenshots,
 #     .research/env/tmp, .research/tmp;
-#   * audit evidence / notes:                 .research/audit-20261224,
-#     .research/audit-20261231 (kept!), .research/platform, .research/engine,
-#     .research/*.json.
+#   * kept audit evidence / release backups:  .research/audit-20261224,
+#     .research/audit-20261231, .research/audit-20261231-r2,
+#     .research/release-2.1.3, .research/release-2.1.4, .research/release-2.1.5;
+#   * other kept local notes/scratch:         .research/platform, .research/i18n-work,
+#     .research/ops-docs-test, .research/*.json.
 #
 # This script only ever considers the disposable allowlist below. It is a DRY
 # RUN by default: it prints what would be removed and their sizes, then exits.
@@ -58,6 +60,33 @@ CANDIDATES=(
   ".research/env/tmp"
   ".research/env/screenshots"
 )
+
+# Explicitly kept (never removed; listed in the retention message when present).
+KEPT_DIRS=(
+  ".research/env/toolchain"
+  ".research/fonts"
+  ".research/env/hello"
+  ".research/engine"
+  ".research/audit-20261224"
+  ".research/audit-20261231"
+  ".research/audit-20261231-r2"
+  ".research/release-2.1.3"
+  ".research/release-2.1.4"
+  ".research/release-2.1.5"
+  ".research/i18n-work"
+  ".research/ops-docs-test"
+  ".research/platform"
+)
+
+kept_dirs_message() {
+  local rel out=""
+  for rel in "${KEPT_DIRS[@]}"; do
+    if [ -e "$REPO_ROOT/$rel" ] || [ -L "$REPO_ROOT/$rel" ]; then
+      out="${out:+$out, }$rel"
+    fi
+  done
+  printf '%s' "${out:-'(none present)'}"
+}
 
 if ! command -v realpath >/dev/null 2>&1; then
   echo "clean-scratch.sh: 'realpath' not found on PATH; refusing to delete without physical-path verification" >&2
@@ -135,8 +164,8 @@ fi
 if [ "$APPLY" != "1" ]; then
   echo
   echo "Dry run: $found director$( [ "$found" -eq 1 ] && echo y || echo ies) listed above were NOT removed."
-  echo "Re-run with --yes to delete them. Kept on purpose: .research/env/toolchain, .research/fonts,"
-  echo ".research/env/hello, .research/audit-20261224, .research/audit-20261231, dist/ and target/."
+  echo "Re-run with --yes to delete them. Kept on purpose: $(kept_dirs_message), .research/*.json,"
+  echo "tracked files, dist/ and target/."
   exit 0
 fi
 
@@ -157,4 +186,4 @@ for rel in "${EXISTING[@]}"; do
   fi
 done
 echo "clean-scratch.sh: removed $found allowlisted scratch director$( [ "$found" -eq 1 ] && echo y || echo ies)."
-echo "Reminder: .research/audit-20261224 and .research/audit-20261231 are intentionally kept (audit evidence + scripts + local probe outputs); review them before archiving."
+echo "Reminder: .research/audit-* and .research/release-* are intentionally kept (audit evidence, scripts, local probe outputs and release backups); review them before archiving."

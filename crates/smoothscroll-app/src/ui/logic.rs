@@ -31,6 +31,36 @@ pub struct TrayGeom {
 pub const TRAY_W: f32 = 384.0;
 pub const TRAY_H: f32 = 492.0;
 
+/// Logical work-area size (`width`, `height`) for a tray geometry, applying
+/// the same 100%-floored DPI scale as `tray_position`.
+fn logical_work_size(geom: &TrayGeom) -> (f32, f32) {
+    let scale = (geom.dpi as f32 / 96.0).max(1.0);
+    (geom.work.2 as f32 / scale, geom.work.3 as f32 / scale)
+}
+
+/// Compact tray panel size capped to the available work area (with an 8 px
+/// margin on each side) so small displays never place most of the panel
+/// off-screen. The panel content scrolls when the cap is smaller than the
+/// historical 492 px height.
+pub fn tray_size_for_geom(geom: &TrayGeom) -> Vec2 {
+    let (ww, wh) = logical_work_size(geom);
+    Vec2::new(
+        TRAY_W.min((ww - 16.0).max(200.0)),
+        TRAY_H.min((wh - 16.0).max(200.0)),
+    )
+}
+
+/// Settings window minimum size, lowering the height (and width only if the
+/// work area is narrower than the 900 px default) so a small monitor can still
+/// show the window. Normal work areas keep the historical 900x600 minimum.
+pub fn settings_min_size_for_geom(geom: &TrayGeom) -> Vec2 {
+    let (ww, wh) = logical_work_size(geom);
+    Vec2::new(
+        900.0_f32.min((ww - 16.0).max(200.0)),
+        600.0_f32.min((wh - 16.0).max(180.0)),
+    )
+}
+
 /// Logical (egui-point) position for the tray panel near the click, clamped
 /// to the monitor work area.
 pub fn tray_position(geom: &TrayGeom, size: Vec2) -> Pos2 {
@@ -106,8 +136,44 @@ pub fn resolve_dark_pref(theme: Theme, system: Option<egui::Theme>) -> bool {
     }
 }
 
+/// Resolved theme selection: dark flag for egui's base visuals and whether the
+/// high-contrast palette is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedTheme {
+    pub dark: bool,
+    pub high_contrast: bool,
+}
+
+/// Pure theme selection given the persisted preference, OS theme and Windows
+/// high-contrast flag. Windows high-contrast overrides an explicit Light/Dark
+/// preference (accessibility setting wins); it uses the black high-contrast
+/// palette with dark base visuals. Non-HC behavior is unchanged.
+pub fn resolve_theme_with(
+    theme: Theme,
+    system: Option<egui::Theme>,
+    high_contrast: bool,
+) -> ResolvedTheme {
+    if high_contrast {
+        ResolvedTheme {
+            dark: true,
+            high_contrast: true,
+        }
+    } else {
+        ResolvedTheme {
+            dark: resolve_dark_pref(theme, system),
+            high_contrast: false,
+        }
+    }
+}
+
+/// Resolve the active theme, including Windows high-contrast detection.
+pub fn resolve_theme(theme: Theme, ctx: &egui::Context) -> ResolvedTheme {
+    resolve_theme_with(theme, ctx.system_theme(), platform::high_contrast_active())
+}
+
+#[allow(dead_code)]
 pub fn resolve_dark(theme: Theme, ctx: &egui::Context) -> bool {
-    resolve_dark_pref(theme, ctx.system_theme())
+    resolve_theme(theme, ctx).dark
 }
 
 // ---------------------------------------------------------------------------
@@ -141,15 +207,14 @@ pub fn accelerator_key_name(key: Key) -> Option<String> {
                 } else {
                     return None;
                 }
-            } else if let Some(rest) = other.strip_prefix('F') {
+            } else {
+                let rest = other.strip_prefix('F')?;
                 let n: u8 = rest.parse().ok()?;
                 if (1..=24).contains(&n) {
                     other.to_owned()
                 } else {
                     return None;
                 }
-            } else {
-                return None;
             }
         }
     };
@@ -212,6 +277,24 @@ pub fn recorded_accelerator(
     }
     parts.push(key_name);
     Ok(parts.join("+"))
+}
+
+/// Whether a completed export/import job for `finished` still corresponds to
+/// the dialog's current path input. Used to discard stale status text when the
+/// user edited the path while the background job was in flight.
+pub fn backup_path_matches(input: &str, finished: &std::path::Path) -> bool {
+    let trimmed = input.trim();
+    !trimmed.is_empty() && std::path::Path::new(trimmed) == finished
+}
+
+/// Apply the onboarding wizard's Finish action. Only a first-run finish
+/// applies the built-in default feel; replaying the wizard from About/Behavior
+/// must not overwrite custom tuning — it just marks onboarding completed.
+pub fn finish_onboarding(settings: &mut AppSettings, replay: bool, now_ms: i64) {
+    if !replay {
+        settings.apply_default_style();
+    }
+    settings.onboarding_completed_at = Some(now_ms);
 }
 
 // ---------------------------------------------------------------------------
@@ -437,10 +520,11 @@ pub fn unlock_storage_plan(direct_save: bool) -> UnlockStoragePlan {
 /// onboarding complete so the wizard does not pop up again. Shared by the
 /// background reset job and the read-only `--ui-only` in-memory reset.
 pub fn reset_defaults_snapshot(language: &str, now_unix_ms: i64) -> AppSettings {
-    let mut fresh = AppSettings::default();
-    fresh.language = language.to_owned();
-    fresh.onboarding_completed_at = Some(now_unix_ms);
-    fresh
+    AppSettings {
+        language: language.to_owned(),
+        onboarding_completed_at: Some(now_unix_ms),
+        ..AppSettings::default()
+    }
 }
 
 /// Onboarding completion state after importing a backup: a backup exported
@@ -706,6 +790,7 @@ impl DemoScenario {
         DemoScenario::Flick,
     ];
 
+    #[cfg(test)]
     pub fn key(self) -> &'static str {
         match self {
             DemoScenario::Single => "demo_single",
@@ -2076,10 +2161,11 @@ mod tests {
     }
 
     fn settings_with(enabled: bool, step: f64) -> AppSettings {
-        let mut s = AppSettings::default();
-        s.enabled = enabled;
-        s.step_size_px = step;
-        s
+        AppSettings {
+            enabled,
+            step_size_px: step,
+            ..AppSettings::default()
+        }
     }
 
     /// P1-A: an edit pending while the runtime's tray/hotkey toggle writes
@@ -2094,10 +2180,10 @@ mod tests {
         // `poll_client_files` skips the runtime write while dirty: shared is stale.
         assert!(m.shared.enabled);
         assert!(m.save_once(), "merged snapshot adopted; no follow-up save");
-        assert_eq!(m.disk.enabled, false, "runtime toggle preserved on disk");
+        assert!(!m.disk.enabled, "runtime toggle preserved on disk");
         assert_eq!(m.disk.step_size_px, 50.0);
-        assert_eq!(
-            m.shared.enabled, false,
+        assert!(
+            !m.shared.enabled,
             "in-memory state adopted the merged value"
         );
         assert!(!m.dirty);
@@ -2122,16 +2208,13 @@ mod tests {
         );
         // First save wrote the snapshot edit merged with the runtime toggle.
         assert_eq!(m.disk.step_size_px, 50.0);
-        assert_eq!(m.disk.enabled, false);
+        assert!(!m.disk.enabled);
         // In-memory: newer edit + the merged runtime toggle (not the stale true).
         assert_eq!(m.shared.step_size_px, 60.0);
-        assert_eq!(m.shared.enabled, false);
+        assert!(!m.shared.enabled);
         assert!(m.dirty);
         assert!(m.save_once());
-        assert_eq!(
-            m.disk.enabled, false,
-            "follow-up save must not revert enabled"
-        );
+        assert!(!m.disk.enabled, "follow-up save must not revert enabled");
         assert_eq!(m.disk.step_size_px, 60.0);
         assert!(!m.dirty);
     }
@@ -2145,15 +2228,17 @@ mod tests {
         m.edit(|s| s.step_size_px = 50.0);
         // User replaces the locked file with a clean backup; the clean-again
         // poll branch clears write_lock but does NOT reload shared/base.
-        let mut restored = AppSettings::default();
-        restored.enabled = false;
-        restored.step_size_px = 120.0;
-        restored.language = "zh".to_owned();
-        restored.theme = Theme::Dark;
+        let restored = AppSettings {
+            enabled: false,
+            step_size_px: 120.0,
+            language: "zh".to_owned(),
+            theme: Theme::Dark,
+            ..AppSettings::default()
+        };
         m.disk = restored;
         assert!(m.save_once(), "merged snapshot adopted");
         assert_eq!(m.disk.step_size_px, 50.0, "pending edit applied");
-        assert_eq!(m.disk.enabled, false, "restored enabled kept");
+        assert!(!m.disk.enabled, "restored enabled kept");
         assert_eq!(m.disk.language, "zh", "restored language kept");
         assert_eq!(m.disk.theme, Theme::Dark, "restored theme kept");
         assert_eq!(m.shared.language, "zh");
@@ -2168,10 +2253,7 @@ mod tests {
         m.edit(|s| s.step_size_px = 50.0);
         m.runtime_toggle(false);
         assert!(m.close_flush(), "close retry loop converges");
-        assert_eq!(
-            m.disk.enabled, false,
-            "runtime toggle survives the close flush"
-        );
+        assert!(!m.disk.enabled, "runtime toggle survives the close flush");
         assert_eq!(m.disk.step_size_px, 50.0);
         assert!(!m.dirty);
     }
@@ -2205,7 +2287,7 @@ mod tests {
         current.step_size_px = 60.0; // newer local edit
         match save_commit_plan(&edited, &saved, &current) {
             SaveCommitPlan::Replay { settings } => {
-                assert_eq!(settings.enabled, false, "merged non-UI field kept");
+                assert!(!settings.enabled, "merged non-UI field kept");
                 assert_eq!(settings.step_size_px, 60.0, "local edit replayed");
             }
             other => panic!("expected Replay, got {other:?}"),
@@ -2251,10 +2333,12 @@ mod tests {
         assert_eq!(onboarding_after_import(None, Some(200)), Some(200));
         assert_eq!(onboarding_after_import(None, None), None);
 
-        let mut backup = AppSettings::default();
-        backup.step_size_px = 333.0;
-        backup.onboarding_completed_at = None;
-        backup.language = "de".to_owned();
+        let backup = AppSettings {
+            step_size_px: 333.0,
+            onboarding_completed_at: None,
+            language: "de".to_owned(),
+            ..AppSettings::default()
+        };
         let merged = settings_after_import(backup.clone(), Some(999));
         assert_eq!(merged.onboarding_completed_at, Some(999));
         assert_eq!(merged.step_size_px, 333.0, "other imported fields applied");
@@ -2380,6 +2464,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::assertions_on_constants,
+        reason = "asserts the compile-time backup import size cap stays within its safety bound"
+    )]
     fn backup_import_size_cap_is_enforced_before_reading() {
         assert!(backup_import_size_error(0).is_ok());
         assert!(backup_import_size_error(MAX_BACKUP_IMPORT_BYTES).is_ok());
@@ -2557,8 +2645,10 @@ mod tests {
 
     #[test]
     fn simulate_ignores_disabled_setting() {
-        let mut settings = AppSettings::default();
-        settings.enabled = false;
+        let settings = AppSettings {
+            enabled: false,
+            ..AppSettings::default()
+        };
         let reference = simulate(&settings, DemoScenario::Single, true, true);
         let advanced = simulate(&settings, DemoScenario::Single, false, true);
         assert!(reference.total.abs() > 0.0);
@@ -3284,5 +3374,97 @@ mod tests {
             !Arc::ptr_eq(&first, &refreshed),
             "after TTL must re-enumerate into a fresh snapshot"
         );
+    }
+    #[test]
+    fn tray_size_caps_to_small_work_area_and_keeps_default_on_normal_screens() {
+        let normal = TrayGeom {
+            cursor: (0, 0),
+            work: (0, 0, 1920, 1080),
+            dpi: 96,
+        };
+        assert_eq!(tray_size_for_geom(&normal), Vec2::new(TRAY_W, TRAY_H));
+        let small = TrayGeom {
+            cursor: (0, 0),
+            work: (0, 0, 300, 320),
+            dpi: 96,
+        };
+        let size = tray_size_for_geom(&small);
+        assert_eq!(size.x, 284.0);
+        assert_eq!(size.y, 304.0);
+        // High-DPI work area is converted to logical px before clamping.
+        let hidpi_small = TrayGeom {
+            cursor: (0, 0),
+            work: (0, 0, 600, 600),
+            dpi: 192,
+        };
+        let size = tray_size_for_geom(&hidpi_small);
+        assert_eq!(size, Vec2::new(284.0, 284.0));
+        // Settings minimum shrinks on a small work area but keeps 900x600 when
+        // there is room.
+        assert_eq!(settings_min_size_for_geom(&normal), Vec2::new(900.0, 600.0));
+        assert_eq!(settings_min_size_for_geom(&small), Vec2::new(284.0, 304.0));
+        assert_eq!(
+            settings_min_size_for_geom(&TrayGeom {
+                cursor: (0, 0),
+                work: (0, 0, 1000, 500),
+                dpi: 96,
+            }),
+            Vec2::new(900.0, 484.0)
+        );
+    }
+
+    #[test]
+    fn onboarding_finish_applies_defaults_only_on_first_run() {
+        use smoothscroll_core::settings::AppSettings;
+        let mut settings = AppSettings {
+            step_size_px: 300.0,
+            animation_time_ms: 777.0,
+            horizontal_smoothness: false,
+            ..AppSettings::default()
+        };
+        let custom = settings.clone();
+        crate::ui::logic::finish_onboarding(&mut settings, true, 1234);
+        let mut expected = custom.clone();
+        expected.onboarding_completed_at = Some(1234);
+        assert_eq!(settings, expected, "replay must preserve custom tuning");
+        assert_eq!(settings.onboarding_completed_at, Some(1234));
+
+        let mut fresh = custom.clone();
+        crate::ui::logic::finish_onboarding(&mut fresh, false, 5678);
+        assert_eq!(fresh.onboarding_completed_at, Some(5678));
+        assert_ne!(fresh.step_size_px, 300.0);
+        assert!(
+            (fresh.step_size_px - smoothscroll_core::settings::DEFAULT_STYLE_STEP_PX).abs() < 1e-9
+        );
+    }
+    #[test]
+    fn backup_path_matches_requires_same_nonempty_path() {
+        use std::path::Path;
+        let p = Path::new("/tmp/backup.json");
+        assert!(backup_path_matches(" /tmp/backup.json ", p));
+        assert!(backup_path_matches("/tmp/backup.json", p));
+        assert!(!backup_path_matches("", p));
+        assert!(!backup_path_matches("/tmp/other.json", p));
+    }
+    #[test]
+    fn resolve_theme_with_high_contrast_overrides_all_preferences() {
+        use crate::ui::logic::resolve_theme_with;
+        for theme in [Theme::Light, Theme::Dark, Theme::System] {
+            for system in [None, Some(egui::Theme::Light), Some(egui::Theme::Dark)] {
+                let hc = resolve_theme_with(theme, system, true);
+                assert!(hc.dark, "HC uses dark base visuals");
+                assert!(
+                    hc.high_contrast,
+                    "HC flag preserved for {theme:?}/{system:?}"
+                );
+                let normal = resolve_theme_with(theme, system, false);
+                assert!(!normal.high_contrast);
+                assert_eq!(
+                    normal.dark,
+                    crate::ui::logic::resolve_dark_pref(theme, system),
+                    "non-HC path unchanged"
+                );
+            }
+        }
     }
 }

@@ -5,12 +5,184 @@ use eframe::egui::{
     self, Align, Color32, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2,
 };
 use smoothscroll_core::routing;
-use smoothscroll_core::settings::{display_process_name, AppSettings, PROFILE_DISABLED};
+use smoothscroll_core::settings::{
+    canonical_process_key, display_process_name, AppMonitorProfile, AppSettings, MonitorProfile,
+    WheelOutputMode, PROFILE_DISABLED,
+};
 use smoothscroll_platform::AppTarget;
 
 use super::theme::{bold_font, regular_font};
 use super::widgets as w;
 use super::SmoothApp;
+
+/// Which binding scope resolved the current app's effective profile. Used by
+/// the tray picker to edit the matching binding instead of silently editing an
+/// app-wide override that a monitor override would mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayProfileScope {
+    Global,
+    App,
+    AppMonitor,
+    Monitor,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrayProfileResolution {
+    /// Profile id, `PROFILE_DISABLED`, or empty for the global default.
+    value: String,
+    scope: TrayProfileScope,
+}
+
+fn valid_profile_ref(settings: &AppSettings, id: &str) -> bool {
+    let id = id.trim();
+    id == PROFILE_DISABLED || settings.profile_by_id(id).is_some()
+}
+
+/// Effective profile binding for `(process, monitor)`, mirroring
+/// `routing::resolve_profile_choice`'s precedence (app+monitor > app >
+/// monitor > global), with the scope that produced it.
+fn resolve_tray_profile(
+    settings: &AppSettings,
+    process_name: &str,
+    monitor_device: &str,
+) -> TrayProfileResolution {
+    let key = canonical_process_key(process_name);
+    if !key.is_empty() && !monitor_device.is_empty() {
+        if let Some(b) = settings.app_monitor_profiles.iter().find(|p| {
+            canonical_process_key(&p.process_name) == key
+                && p.device_name.eq_ignore_ascii_case(monitor_device)
+        }) {
+            if valid_profile_ref(settings, &b.profile_id) {
+                return TrayProfileResolution {
+                    value: b.profile_id.trim().to_owned(),
+                    scope: TrayProfileScope::AppMonitor,
+                };
+            }
+        }
+    }
+    if !key.is_empty() {
+        let app_value = settings
+            .app_profiles
+            .get(&key)
+            .map(String::as_str)
+            .or_else(|| {
+                settings
+                    .app_profiles
+                    .iter()
+                    .find(|(k, _)| canonical_process_key(k) == key)
+                    .map(|(_, v)| v.as_str())
+            });
+        if let Some(v) = app_value {
+            if valid_profile_ref(settings, v) {
+                return TrayProfileResolution {
+                    value: v.trim().to_owned(),
+                    scope: TrayProfileScope::App,
+                };
+            }
+        }
+    }
+    if !monitor_device.is_empty() {
+        if let Some(m) = settings
+            .monitor_profiles
+            .iter()
+            .find(|m| m.device_name.eq_ignore_ascii_case(monitor_device))
+        {
+            if valid_profile_ref(settings, &m.profile_id) {
+                return TrayProfileResolution {
+                    value: m.profile_id.trim().to_owned(),
+                    scope: TrayProfileScope::Monitor,
+                };
+            }
+        }
+    }
+    TrayProfileResolution {
+        value: String::new(),
+        scope: TrayProfileScope::Global,
+    }
+}
+
+fn tray_monitor_label(settings: &AppSettings, app: &AppTarget) -> String {
+    if !app.monitor_friendly.trim().is_empty() {
+        return app.monitor_friendly.clone();
+    }
+    if !app.monitor_device.trim().is_empty() {
+        if let Some(m) = settings
+            .monitor_profiles
+            .iter()
+            .find(|m| m.device_name.eq_ignore_ascii_case(&app.monitor_device))
+        {
+            if !m.friendly_name.trim().is_empty() {
+                return m.friendly_name.clone();
+            }
+        }
+        return app.monitor_device.clone();
+    }
+    String::new()
+}
+
+/// Apply a picker selection to the scope it actually resolved from. Empty
+/// selection removes that scope's override (falling back to lower precedence).
+fn apply_tray_profile_selection(
+    settings: &mut AppSettings,
+    process_name: &str,
+    monitor_device: &str,
+    monitor_friendly: &str,
+    scope: TrayProfileScope,
+    selection: &str,
+) {
+    match scope {
+        TrayProfileScope::AppMonitor => {
+            if selection.is_empty() {
+                settings.remove_app_monitor_profile(process_name, monitor_device);
+            } else if let Some(existing) = settings.app_monitor_profiles.iter_mut().find(|b| {
+                canonical_process_key(&b.process_name) == canonical_process_key(process_name)
+                    && b.device_name.eq_ignore_ascii_case(monitor_device)
+            }) {
+                existing.profile_id = selection.to_owned();
+                if existing.friendly_name.trim().is_empty() && !monitor_friendly.trim().is_empty() {
+                    existing.friendly_name = monitor_friendly.to_owned();
+                }
+            } else {
+                settings.app_monitor_profiles.push(AppMonitorProfile {
+                    process_name: canonical_process_key(process_name),
+                    device_name: monitor_device.to_owned(),
+                    friendly_name: monitor_friendly.to_owned(),
+                    profile_id: selection.to_owned(),
+                    ..Default::default()
+                });
+            }
+        }
+        TrayProfileScope::Monitor => {
+            if selection.is_empty() {
+                settings
+                    .monitor_profiles
+                    .retain(|m| !m.device_name.eq_ignore_ascii_case(monitor_device));
+            } else if let Some(m) = settings
+                .monitor_profiles
+                .iter_mut()
+                .find(|m| m.device_name.eq_ignore_ascii_case(monitor_device))
+            {
+                m.profile_id = selection.to_owned();
+            } else {
+                settings.monitor_profiles.push(MonitorProfile {
+                    device_name: monitor_device.to_owned(),
+                    friendly_name: monitor_friendly.to_owned(),
+                    profile_id: selection.to_owned(),
+                    ..Default::default()
+                });
+            }
+        }
+        // App and Global selections edit the app-wide binding (Global -> App
+        // creates an override for this app; empty removes it).
+        TrayProfileScope::App | TrayProfileScope::Global => {
+            if selection.is_empty() {
+                settings.remove_app_profile(process_name);
+            } else {
+                settings.set_app_profile(process_name, selection);
+            }
+        }
+    }
+}
 
 impl SmoothApp {
     pub(crate) fn tray_panel_ui(&mut self, ui: &mut Ui) {
@@ -18,6 +190,28 @@ impl SmoothApp {
         let settings = self.settings();
         let ctx = ui.ctx().clone();
         let current = self.shared.lock().current_app.clone();
+        let autostart_allowed = self.shared.lock().autostart_allowed;
+        let last_autostart_error = self.last_autostart_error.clone();
+        let profile_resolution = current
+            .as_ref()
+            .map(|a| resolve_tray_profile(&settings, &a.process_name, &a.monitor_device))
+            .unwrap_or(TrayProfileResolution {
+                value: String::new(),
+                scope: TrayProfileScope::Global,
+            });
+        let scope_label = current
+            .as_ref()
+            .and_then(|a| match profile_resolution.scope {
+                TrayProfileScope::AppMonitor => Some(self.tf(
+                    "tray.current_app.scope_app_monitor",
+                    &[("monitor", tray_monitor_label(&settings, a).as_str())],
+                )),
+                TrayProfileScope::Monitor => Some(self.tf(
+                    "tray.current_app.scope_monitor",
+                    &[("monitor", tray_monitor_label(&settings, a).as_str())],
+                )),
+                _ => None,
+            });
 
         Frame::new()
             .fill(p.sidebar)
@@ -166,11 +360,9 @@ impl SmoothApp {
                                 PROFILE_DISABLED.to_owned(),
                                 self.t("tray.profile_disabled"),
                             ));
-                            let current_pid = app_process
-                                .as_ref()
-                                .and_then(|proc| settings.app_profile_entry(proc))
-                                .map(|s| s.to_owned())
-                                .unwrap_or_default();
+                            // Effective resolved profile (app+monitor > app >
+                            // monitor > global), not just `app_profile_entry`.
+                            let current_pid = profile_resolution.value.clone();
                             let enabled = app_process.is_some();
                             if let Some(sel) = w::select(
                                 ui,
@@ -182,19 +374,26 @@ impl SmoothApp {
                                 190.0,
                                 enabled,
                             ) {
-                                if let Some(proc) = app_process.clone() {
+                                if let Some(app) = current.as_ref() {
+                                    let proc = app.process_name.clone();
+                                    let monitor = app.monitor_device.clone();
+                                    let friendly = tray_monitor_label(&settings, app);
+                                    let scope = profile_resolution.scope;
                                     self.patch(|s| {
-                                        if sel.is_empty() {
-                                            s.remove_app_profile(&proc);
-                                        } else {
-                                            s.set_app_profile(&proc, &sel);
-                                        }
+                                        apply_tray_profile_selection(
+                                            s, &proc, &monitor, &friendly, scope, &sel,
+                                        );
                                     });
-                                    self.list_version = self.list_version.wrapping_add(1);
                                 }
                             }
                         });
                     });
+                    if let Some(label) = &scope_label {
+                        ui.add_space(-3.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(label).font(regular_font(10.5)).color(p.muted));
+                        });
+                    }
                 });
                 ui.add_space(10.0);
 
@@ -213,15 +412,23 @@ impl SmoothApp {
                     ui.add_space(2.0);
                     w::hsep(ui, &p);
                     ui.add_space(2.0);
+                    let autostart_desc = if autostart_allowed {
+                        None
+                    } else {
+                        Some(self.t_ref("native.autostart_default_only"))
+                    };
                     if let Some(v) = w::toggle_row(
                         ui,
                         &p,
                         self.t_ref("native.start_with_windows"),
-                        None,
+                        autostart_desc,
                         settings.start_with_os,
-                        true,
+                        autostart_allowed,
                     ) {
                         self.set_autostart(v);
+                    }
+                    if let Some(err) = &last_autostart_error {
+                        ui.label(RichText::new(err).font(regular_font(10.5)).color(p.red));
                     }
                 });
                 ui.add_space(10.0);
@@ -325,15 +532,23 @@ fn current_app_smoothing_active(
     if !device_forced && settings.is_excluded(&app.process_name) {
         return false;
     }
-    // App+monitor > app > monitor > global bindings.
-    match routing::resolve_profile_choice(settings, &app.process_name, &app.monitor_device) {
-        routing::ProfileChoice::Disabled | routing::ProfileChoice::MonitorDisabled
-            if !device_forced =>
-        {
-            false
-        }
-        _ => true,
-    }
+    // App+monitor > app > monitor > global bindings, including the effective
+    // output mode (global or profile/monitor overlay). Raw output passes plain
+    // wheels through, so smoothing is not active even though configured
+    // conversions may still be captured.
+    let output_mode =
+        match routing::resolve_profile_choice(settings, &app.process_name, &app.monitor_device) {
+            routing::ProfileChoice::Disabled | routing::ProfileChoice::MonitorDisabled
+                if !device_forced =>
+            {
+                return false;
+            }
+            routing::ProfileChoice::Profile(profile) => profile.wheel_output_mode,
+            routing::ProfileChoice::Global
+            | routing::ProfileChoice::Disabled
+            | routing::ProfileChoice::MonitorDisabled => settings.wheel_output_mode,
+        };
+    output_mode != WheelOutputMode::Raw
 }
 
 #[cfg(test)]
@@ -531,9 +746,10 @@ mod tests {
     /// decision over the whole matrix of app-routing settings, so the badge
     /// cannot drift from `smoothscroll_core::routing::resolve_route`.
     ///
-    /// Output-mode policy (`Raw`, which still captures configured conversions)
-    /// and axis/modifier/touchpad-specific passes are intentionally outside
-    /// the app-level badge, so the matrix keeps Smooth pulses / Whole notches.
+    /// The matrix includes every output mode (Raw included): for a plain wheel
+    /// with no conversions, Raw passes through and must clear the badge too.
+    /// Axis/modifier/touchpad-specific passes remain outside the app-level
+    /// badge.
     #[test]
     fn tray_current_app_state_matches_resolve_route_for_plain_wheel() {
         use smoothscroll_core::mode::{Axis, InputSource};
@@ -555,6 +771,7 @@ mod tests {
                                                     for output in [
                                                         WheelOutputMode::SmoothPulses,
                                                         WheelOutputMode::PreserveWholeNotches,
+                                                        WheelOutputMode::Raw,
                                                     ] {
                                                         let process = if is_game {
                                                             "cs2.exe"
@@ -562,12 +779,14 @@ mod tests {
                                                             "chrome.exe"
                                                         };
                                                         let key = canonical_process_key(process);
-                                                        let mut s = AppSettings::default();
-                                                        s.enabled = enabled;
-                                                        s.game_mode_enabled = game_mode;
-                                                        s.auto_disable_windows_apps = auto_disable;
-                                                        s.force_enable_all_apps = force_all;
-                                                        s.wheel_output_mode = output;
+                                                        let mut s = AppSettings {
+                                                            enabled,
+                                                            game_mode_enabled: game_mode,
+                                                            auto_disable_windows_apps: auto_disable,
+                                                            force_enable_all_apps: force_all,
+                                                            wheel_output_mode: output,
+                                                            ..AppSettings::default()
+                                                        };
                                                         s.profiles.push(profile("fast", "Fast"));
                                                         if excluded {
                                                             s.excluded_apps
@@ -649,6 +868,171 @@ mod tests {
         assert!(
             checked >= 1000,
             "expected a broad routing matrix, only checked {checked} combinations"
+        );
+    }
+    /// Raw output mode (global or selected by an app/monitor profile) passes
+    /// plain wheels through, so the tray must report smoothing off even though
+    /// the app is not disabled or excluded.
+    #[test]
+    fn tray_current_app_state_reflects_effective_raw_output_mode() {
+        let chrome = app("chrome.exe", "\\\\.\\DISPLAY1", false);
+        let mut s = AppSettings::default();
+        s.profiles.push(profile("raw", "Raw"));
+        s.profiles.last_mut().unwrap().wheel_output_mode = WheelOutputMode::Raw;
+        s.profiles.push(profile("fast", "Fast"));
+
+        // Global Raw.
+        s.wheel_output_mode = WheelOutputMode::Raw;
+        assert!(!current_app_smoothing_active(&s, &chrome, None));
+
+        // Global smooth but app profile Raw.
+        s.wheel_output_mode = WheelOutputMode::SmoothPulses;
+        s.app_profiles.insert("chrome".to_owned(), "raw".to_owned());
+        assert!(!current_app_smoothing_active(&s, &chrome, None));
+        s.app_profiles
+            .insert("chrome".to_owned(), "fast".to_owned());
+        assert!(current_app_smoothing_active(&s, &chrome, None));
+
+        // Monitor profile Raw applies on that monitor only.
+        s.app_profiles.clear();
+        s.monitor_profiles.push(MonitorProfile {
+            device_name: "\\\\.\\DISPLAY1".to_owned(),
+            profile_id: "raw".to_owned(),
+            ..Default::default()
+        });
+        assert!(!current_app_smoothing_active(&s, &chrome, None));
+        assert!(current_app_smoothing_active(
+            &s,
+            &app("chrome.exe", "\\\\.\\DISPLAY2", false),
+            None
+        ));
+
+        // App profile smooth beats monitor Raw; app+monitor Raw beats app.
+        s.app_profiles
+            .insert("chrome".to_owned(), "fast".to_owned());
+        assert!(current_app_smoothing_active(&s, &chrome, None));
+        s.app_monitor_profiles.push(AppMonitorProfile {
+            process_name: "chrome".to_owned(),
+            device_name: "\\\\.\\DISPLAY1".to_owned(),
+            profile_id: "raw".to_owned(),
+            ..Default::default()
+        });
+        assert!(!current_app_smoothing_active(&s, &chrome, None));
+    }
+
+    /// The tray picker must show the effective resolved profile (including
+    /// monitor-only and app+monitor bindings) and edit the matching scope
+    /// instead of silently changing an app-wide binding that is masked.
+    #[test]
+    fn tray_profile_resolution_and_edit_follow_effective_scope() {
+        let mut s = AppSettings::default();
+        s.profiles.push(profile("fast", "Fast"));
+        s.profiles.push(profile("slow", "Slow"));
+        let app = app("chrome.exe", "\\\\.\\DISPLAY1", false);
+
+        assert_eq!(
+            resolve_tray_profile(&s, &app.process_name, &app.monitor_device),
+            TrayProfileResolution {
+                value: String::new(),
+                scope: TrayProfileScope::Global
+            }
+        );
+
+        // App binding.
+        s.app_profiles
+            .insert("chrome".to_owned(), "fast".to_owned());
+        assert_eq!(
+            resolve_tray_profile(&s, &app.process_name, &app.monitor_device),
+            TrayProfileResolution {
+                value: "fast".to_owned(),
+                scope: TrayProfileScope::App
+            }
+        );
+
+        // Monitor-only binding applies when there is no app binding.
+        s.app_profiles.clear();
+        s.monitor_profiles.push(monitor_binding("slow"));
+        assert_eq!(
+            resolve_tray_profile(&s, &app.process_name, &app.monitor_device),
+            TrayProfileResolution {
+                value: "slow".to_owned(),
+                scope: TrayProfileScope::Monitor
+            }
+        );
+
+        // App+monitor wins over both.
+        s.app_profiles
+            .insert("chrome".to_owned(), "fast".to_owned());
+        s.app_monitor_profiles.push(AppMonitorProfile {
+            process_name: "chrome".to_owned(),
+            device_name: "\\\\.\\DISPLAY1".to_owned(),
+            profile_id: "slow".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(
+            resolve_tray_profile(&s, &app.process_name, &app.monitor_device),
+            TrayProfileResolution {
+                value: "slow".to_owned(),
+                scope: TrayProfileScope::AppMonitor
+            }
+        );
+
+        // Editing the app+monitor scope updates that binding, leaving app and
+        // monitor bindings intact; clearing removes only that scope.
+        apply_tray_profile_selection(
+            &mut s,
+            &app.process_name,
+            &app.monitor_device,
+            "Display 1",
+            TrayProfileScope::AppMonitor,
+            "fast",
+        );
+        assert_eq!(s.app_monitor_profiles[0].profile_id, "fast");
+        assert_eq!(
+            s.app_profiles.get("chrome").map(String::as_str),
+            Some("fast")
+        );
+        assert_eq!(s.monitor_profiles[0].profile_id, "slow");
+        apply_tray_profile_selection(
+            &mut s,
+            &app.process_name,
+            &app.monitor_device,
+            "Display 1",
+            TrayProfileScope::AppMonitor,
+            "",
+        );
+        assert!(s.app_monitor_profiles.is_empty());
+        assert_eq!(
+            s.app_profiles.get("chrome").map(String::as_str),
+            Some("fast")
+        );
+        assert_eq!(s.monitor_profiles[0].profile_id, "slow");
+
+        // Editing the monitor scope updates only the monitor binding.
+        apply_tray_profile_selection(
+            &mut s,
+            &app.process_name,
+            &app.monitor_device,
+            "Display 1",
+            TrayProfileScope::Monitor,
+            "fast",
+        );
+        assert_eq!(s.monitor_profiles[0].profile_id, "fast");
+        assert_eq!(
+            s.app_profiles.get("chrome").map(String::as_str),
+            Some("fast")
+        );
+
+        // Unknown/invalid profile refs fall through to the next precedence.
+        s.app_monitor_profiles.push(AppMonitorProfile {
+            process_name: "chrome".to_owned(),
+            device_name: "\\\\.\\DISPLAY1".to_owned(),
+            profile_id: "missing".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(
+            resolve_tray_profile(&s, &app.process_name, &app.monitor_device).scope,
+            TrayProfileScope::App
         );
     }
 }

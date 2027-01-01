@@ -229,6 +229,12 @@ function Assert-SsInstallPaths {
     }
     if ($Seed -ne '') {
         $realSeed = Get-SsRealPath $Seed
+        if (Test-SsIsRootPath $realSeed) {
+            throw "path guard: seed config resolves to a drive/share root '$realSeed'; refusing"
+        }
+        if (Test-SsInstalledPath $realSeed) {
+            throw "path guard: seed config resolves into the installed SmoothScroll app folder '$realSeed'; refusing"
+        }
         if (Test-SsProdConfigPath $realSeed) {
             throw "path guard: seed config resolves inside the production config directory '$realSeed'; refusing"
         }

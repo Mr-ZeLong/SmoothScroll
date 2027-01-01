@@ -28,19 +28,20 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
-    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    GetAsyncKeyState, GetLastInputInfo, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
+    LASTINPUTINFO, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -84,19 +85,19 @@ fn chord_modifiers(parsed: &ParsedHotkey) -> (HOT_KEY_MODIFIERS, u32) {
     let mut mods = MOD_NOREPEAT;
     let mut match_mods = 0u32;
     if parsed.ctrl {
-        mods = mods | MOD_CONTROL;
+        mods |= MOD_CONTROL;
         match_mods |= MOD_CONTROL.0;
     }
     if parsed.alt {
-        mods = mods | MOD_ALT;
+        mods |= MOD_ALT;
         match_mods |= MOD_ALT.0;
     }
     if parsed.shift {
-        mods = mods | MOD_SHIFT;
+        mods |= MOD_SHIFT;
         match_mods |= MOD_SHIFT.0;
     }
     if parsed.win {
-        mods = mods | MOD_WIN;
+        mods |= MOD_WIN;
         match_mods |= MOD_WIN.0;
     }
     (mods, match_mods & HOTKEY_MOD_MASK)
@@ -117,14 +118,25 @@ const HOTKEY_SET_TIMEOUT_MS: u32 = 2000;
 /// its ready send, the send fails (the receiver was dropped) and it unregisters/
 /// destroys its window on the way out (PS-10, mirrors the tray handshake).
 const HOTKEY_READY_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Upper bound for `stop_hotkey`'s wait before detaching a wedged hotkey
+/// thread (mirrors tray/pacer).
+const HOTKEY_STOP_TIMEOUT: Duration = Duration::from_millis(2000);
+/// Poll interval while `stop_hotkey` waits for the thread to finish.
+const HOTKEY_STOP_POLL: Duration = Duration::from_millis(2);
+/// Recent physical input window: if `GetLastInputInfo` reports user input
+/// within this many milliseconds, a matched `WM_HOTKEY` is accepted even when
+/// the registered modifiers/trigger key are no longer down at handling time
+/// (Sticky Keys, On-Screen Keyboard, very fast taps).
+const RECENT_INPUT_WINDOW_MS: u32 = 250;
 
 struct HotkeyState {
     /// Hidden message-only control window (random per-launch class; not found
     /// by `FindWindowW`/`EnumWindows`; the `WM_HOTKEY` and `set` target).
     hwnd: HWND,
     events: Sender<()>,
-    /// Per-launch random id used for `RegisterHotKey` and `WM_HOTKEY` matching.
-    hotkey_id: i32,
+    /// Shared current active hotkey id used for `RegisterHotKey` and
+    /// `WM_HOTKEY` matching; swapped on a successful registration change.
+    hotkey_id: Arc<AtomicI32>,
     registered: bool,
     /// Virtual-key code + modifier bits of the currently registered
     /// accelerator; a window-targeted `WM_HOTKEY` must carry both (and the id)
@@ -140,11 +152,34 @@ impl HotkeyState {
     /// `MOD_NOREPEAT` masked out).
     fn matches(&self, id: i32, vk: u32, low_word_mods: u32) -> bool {
         self.registered
-            && self.hotkey_id == id
+            && self.hotkey_id.load(Ordering::Acquire) == id
             && self
                 .registered_match
                 .is_some_and(|m| m.vk == vk && (low_word_mods & HOTKEY_MOD_MASK) == m.mods)
     }
+}
+
+/// Pure recent-input predicate: true when `last_tick` is within `window_ms`
+/// behind `now_tick` (wrapping-safe across the 49.7-day tick wrap).
+fn input_recent(last_tick: u32, now_tick: u32, window_ms: u32) -> bool {
+    now_tick.wrapping_sub(last_tick) <= window_ms
+}
+
+/// True when the session reports physical user input within
+/// [`RECENT_INPUT_WINDOW_MS`] (via `GetLastInputInfo`). Returns false if the
+/// query fails; idle time beyond the window is rejected.
+fn recent_physical_input() -> bool {
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: `info` is a correctly sized LASTINPUTINFO out-struct.
+    if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+        return false;
+    }
+    // SAFETY: GetTickCount has no preconditions.
+    let now = unsafe { GetTickCount() };
+    input_recent(info.dwTime, now, RECENT_INPUT_WINDOW_MS)
 }
 
 /// Physical key-state confirmation for a matched `WM_HOTKEY`.
@@ -166,10 +201,17 @@ impl HotkeyState {
 ///   accelerators `parse_hotkey` accepts): the virtual key itself must be
 ///   physically down (`key_down` from `GetAsyncKeyState(vk) & 0x8000`).
 ///
+/// `recent_input` is true when `GetLastInputInfo` reports physical user input
+/// within [`RECENT_INPUT_WINDOW_MS`]. It is an additional acceptance path so
+/// Sticky Keys / On-Screen Keyboard / very fast taps (where the modifiers or
+/// trigger key have already been injected/released by the time the message is
+/// handled) are not rejected; a forged post while the user is idle remains
+/// rejected.
+///
 /// `MOD_NOREPEAT` (registration-only) and any unknown bits in `required_mods`
 /// are masked out. A real chord injected with `SendInput` (the probe's trigger)
 /// is real input and passes while the keys are held; a forged `PostMessage`
-/// while no chord is held is rejected.
+/// while no chord is held and no recent input exists is rejected.
 fn physical_chord_held(
     required_mods: u32,
     ctrl: bool,
@@ -177,7 +219,11 @@ fn physical_chord_held(
     shift: bool,
     win: bool,
     key_down: bool,
+    recent_input: bool,
 ) -> bool {
+    if recent_input {
+        return true;
+    }
     let required = required_mods & HOTKEY_MOD_MASK;
     if required == 0 {
         return key_down;
@@ -216,6 +262,10 @@ struct PendingHotkeySet {
     cookie: u64,
     accelerator: String,
     result: Option<Result<(), String>>,
+    /// Set under `HOTKEY_REQUEST` when the caller's `SendMessageTimeout`
+    /// expired and reported failure; the wndproc must skip such a request so
+    /// it can never apply a change after failure was reported.
+    cancelled: bool,
 }
 
 static HOTKEY_REQUEST: Mutex<Option<PendingHotkeySet>> = Mutex::new(None);
@@ -236,11 +286,39 @@ fn unregister_on_thread(state: &mut HotkeyState) {
     // SAFETY: window-scoped hotkey on the owning (hotkey) thread's own window;
     // unregistering an absent id is harmless.
     unsafe {
-        let _ = UnregisterHotKey(Some(state.hwnd), state.hotkey_id);
+        let _ = UnregisterHotKey(Some(state.hwnd), state.hotkey_id.load(Ordering::Acquire));
     }
     state.registered = false;
     state.registered_match = None;
     state.current = None;
+}
+
+/// Documented application hotkey id range (`0xBFFF` max).
+const HOTKEY_ID_MIN: i32 = 1;
+const HOTKEY_ID_MAX: i32 = 0xBFFF;
+
+/// Deterministic fallback when the random attempts collide with `avoid`: stay
+/// strictly inside `1..=0xBFFF` and distinct from `avoid` (so `avoid == 0xBFFF`
+/// wraps to `1`, never `0xC000`).
+fn fallback_hotkey_id(avoid: i32) -> i32 {
+    if (HOTKEY_ID_MIN..HOTKEY_ID_MAX).contains(&avoid) {
+        avoid + 1
+    } else {
+        HOTKEY_ID_MIN
+    }
+}
+
+/// A fresh random hotkey id distinct from `avoid` (the currently active id),
+/// so the replacement registration can be created while the old one remains
+/// active.
+fn fresh_hotkey_id(avoid: i32) -> i32 {
+    for _ in 0..16 {
+        let id = random_hotkey_id();
+        if id != avoid {
+            return id;
+        }
+    }
+    fallback_hotkey_id(avoid)
 }
 
 fn register_on_thread(state: &mut HotkeyState, accelerator: &str) -> Result<(), String> {
@@ -257,46 +335,44 @@ fn register_on_thread(state: &mut HotkeyState, accelerator: &str) -> Result<(), 
             "invalid hotkey accelerator '{accelerator}' (expected e.g. Ctrl+Alt+S; use an empty value to disable)"
         ));
     };
-
-    let previous = state.current.clone();
-    unregister_on_thread(state);
     let (_, match_mods) = chord_modifiers(&parsed);
     let match_spec = HotkeyMatch {
         vk: parsed.vk,
         mods: match_mods,
     };
-    match register_parsed(state.hwnd, state.hotkey_id, &parsed) {
+    // Re-registering the exact chord already active is a no-op (the old
+    // registration stays live; Windows would otherwise report the chord as
+    // already registered under a second id).
+    if state.registered && state.registered_match == Some(match_spec) {
+        state.current = Some(trimmed.to_owned());
+        return Ok(());
+    }
+
+    // Swap without a gap: register the new accelerator on a fresh random id
+    // while the old registration remains active. On failure the old
+    // registration is completely untouched; on success the old id is
+    // unregistered and the active id/match are swapped atomically.
+    let active_id = state.hotkey_id.load(Ordering::Acquire);
+    let new_id = fresh_hotkey_id(active_id);
+    match register_parsed(state.hwnd, new_id, &parsed) {
         Ok(()) => {
+            if state.registered && active_id != new_id {
+                // SAFETY: window-scoped hotkey on this thread's own window.
+                unsafe {
+                    let _ = UnregisterHotKey(Some(state.hwnd), active_id);
+                }
+            }
+            state.hotkey_id.store(new_id, Ordering::Release);
             state.registered = true;
             state.registered_match = Some(match_spec);
             state.current = Some(trimmed.to_owned());
             Ok(())
         }
         Err(e) => {
-            // A failed change must not silently disable the user's existing
-            // hotkey: try to restore the previous accelerator.
-            let mut restored: Option<String> = None;
-            if let Some(prev) = previous.as_deref() {
-                if let Some(prev_parsed) = parse_hotkey(prev) {
-                    if register_parsed(state.hwnd, state.hotkey_id, &prev_parsed).is_ok() {
-                        state.registered = true;
-                        state.registered_match = Some(HotkeyMatch {
-                            vk: prev_parsed.vk,
-                            mods: chord_modifiers(&prev_parsed).1,
-                        });
-                        state.current = Some(prev.to_owned());
-                        restored = Some(prev.to_owned());
-                    }
-                }
-            }
-            if restored.is_none() {
-                state.registered = false;
-                state.registered_match = None;
-                state.current = None;
-            }
-            let suffix = match restored {
-                Some(prev) => format!("; kept previous hotkey '{prev}'"),
-                None => String::new(),
+            // Keep the previous registration (if any) untouched.
+            let suffix = match state.current.as_deref() {
+                Some(prev) if state.registered => format!("; kept previous hotkey '{prev}'"),
+                _ => String::new(),
             };
             Err(format!(
                 "failed to register hotkey '{trimmed}': {} (0x{:08X}){suffix}",
@@ -366,7 +442,16 @@ fn hotkey_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 // set while the virtual key is physically down.
                 let key_down =
                     (unsafe { GetAsyncKeyState(required.vk as i32) } as u16 & 0x8000) != 0;
-                if !physical_chord_held(required.mods, ctrl, alt, shift, win, key_down) {
+                let recent_input = recent_physical_input();
+                if !physical_chord_held(
+                    required.mods,
+                    ctrl,
+                    alt,
+                    shift,
+                    win,
+                    key_down,
+                    recent_input,
+                ) {
                     return false;
                 }
                 // If the receiver was dropped, keep the registration but drop
@@ -392,18 +477,20 @@ fn hotkey_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         HOTKEY_SET_MESSAGE => {
             let cookie = wparam.0 as u64;
-            let accelerator = {
-                let slot = lock(&HOTKEY_REQUEST);
-                match slot.as_ref() {
-                    Some(pending) if pending.cookie == cookie => Some(pending.accelerator.clone()),
-                    // Unknown/stale cookie (forged message or timed-out request):
-                    // ignore without touching any pointer or state.
-                    _ => None,
-                }
-            };
-            let Some(accelerator) = accelerator else {
+            // Hold `HOTKEY_REQUEST` across the state change: a caller whose
+            // SendMessageTimeout expired cancels/removes the pending request
+            // under the same lock, so it can never observe a late result and
+            // the wndproc can never apply a change after failure was reported.
+            let mut slot = lock(&HOTKEY_REQUEST);
+            let Some(pending) = slot.as_mut() else {
                 return LRESULT(0);
             };
+            if pending.cookie != cookie || pending.cancelled {
+                // Unknown/stale cookie or a request cancelled by the caller
+                // after a timeout: ignore without touching any pointer/state.
+                return LRESULT(0);
+            }
+            let accelerator = pending.accelerator.clone();
             let outcome = HOTKEY_STATE.with(|cell| {
                 let mut guard = cell.borrow_mut();
                 match guard.as_mut() {
@@ -411,12 +498,7 @@ fn hotkey_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     None => Err("hotkey thread is not ready".to_owned()),
                 }
             });
-            let mut slot = lock(&HOTKEY_REQUEST);
-            if let Some(pending) = slot.as_mut() {
-                if pending.cookie == cookie {
-                    pending.result = Some(outcome);
-                }
-            }
+            pending.result = Some(outcome);
             return LRESULT(0);
         }
         _ => {}
@@ -438,7 +520,7 @@ fn run_hotkey_thread(
     events: Sender<()>,
     ready_tx: mpsc::Sender<Result<(u32, isize), String>>,
     stop_event: Arc<StopEvent>,
-    hotkey_id: i32,
+    hotkey_id: Arc<AtomicI32>,
     thread_id_slot: Arc<AtomicU32>,
 ) {
     // SAFETY: GetCurrentThreadId has no preconditions.
@@ -545,7 +627,7 @@ fn run_hotkey_thread(
         if ready_tx.send(Ok((thread_id, hwnd.0 as isize))).is_err() {
             let state = HOTKEY_STATE.with(|cell| cell.borrow_mut().take());
             if let Some(state) = state {
-                let _ = UnregisterHotKey(Some(state.hwnd), state.hotkey_id);
+                let _ = UnregisterHotKey(Some(state.hwnd), state.hotkey_id.load(Ordering::Acquire));
                 destroy_hotkey_window(state.hwnd);
             }
             return;
@@ -586,7 +668,7 @@ fn run_hotkey_thread(
         let state = HOTKEY_STATE.with(|cell| cell.borrow_mut().take());
         if let Some(state) = state {
             // Window-scoped unregistration runs on the hotkey thread.
-            let _ = UnregisterHotKey(Some(state.hwnd), state.hotkey_id);
+            let _ = UnregisterHotKey(Some(state.hwnd), state.hotkey_id.load(Ordering::Acquire));
             destroy_hotkey_window(state.hwnd);
         }
     }
@@ -598,7 +680,7 @@ fn unavailable_hotkey() -> HotkeyService {
     HotkeyService {
         hwnd: 0,
         thread_id: 0,
-        hotkey_id: 0,
+        hotkey_id: Arc::new(AtomicI32::new(0)),
         stop_event: Arc::new(StopEvent::unavailable()),
         join: None,
     }
@@ -616,7 +698,8 @@ pub fn spawn_hotkey() -> (HotkeyService, Receiver<()>) {
         Err(_) => return (unavailable_hotkey(), events_rx),
     };
     let thread_stop = Arc::clone(&stop_event);
-    let hotkey_id = random_hotkey_id();
+    let hotkey_id = Arc::new(AtomicI32::new(random_hotkey_id()));
+    let thread_hotkey_id = Arc::clone(&hotkey_id);
     // Thread id published by the hotkey thread before its window work; lets a
     // ready-timeout detach wake a thread that already entered `GetMessageW`.
     let thread_id_slot = Arc::new(AtomicU32::new(0));
@@ -628,7 +711,7 @@ pub fn spawn_hotkey() -> (HotkeyService, Receiver<()>) {
                 events_tx,
                 ready_tx,
                 thread_stop,
-                hotkey_id,
+                thread_hotkey_id,
                 thread_id_slot_thread,
             );
         }) {
@@ -688,6 +771,7 @@ pub(crate) fn set_hotkey(service: &HotkeyService, accelerator: &str) -> Result<(
             cookie,
             accelerator: accelerator.to_owned(),
             result: None,
+            cancelled: false,
         });
     }
     // SAFETY: synchronous window message carrying only a numeric cookie; the
@@ -705,17 +789,32 @@ pub(crate) fn set_hotkey(service: &HotkeyService, accelerator: &str) -> Result<(
         )
     };
     let mut slot = lock(&HOTKEY_REQUEST);
-    let result = slot.take().and_then(|pending| {
-        (pending.cookie == cookie)
-            .then_some(pending.result)
-            .flatten()
-    });
+    let result = {
+        let mut outcome: Option<Result<(), String>> = None;
+        let mut matched = false;
+        if let Some(pending) = slot.as_mut() {
+            if pending.cookie == cookie {
+                matched = true;
+                outcome = pending.result.take();
+                if outcome.is_none() {
+                    // Timed out / not processed: cancel under the request lock
+                    // so the wndproc skips it if the message surfaces later.
+                    pending.cancelled = true;
+                }
+            }
+        }
+        if matched {
+            *slot = None;
+        }
+        outcome
+    };
     result.unwrap_or_else(|| Err("hotkey request timed out or was not processed".to_owned()))
 }
 
 /// Signal the hotkey thread's stop event, wake its message loop and join it.
 /// The thread unregisters any active hotkey and destroys its hidden control
-/// window before exiting. Idempotent; never relies on `WM_QUIT`.
+/// window before exiting. Idempotent; never relies on `WM_QUIT`. The join is
+/// bounded ([`HOTKEY_STOP_TIMEOUT`]): a wedged thread is detached.
 pub(crate) fn stop_hotkey(service: &mut HotkeyService) {
     if let Some(join) = service.join.take() {
         service.stop_event.signal();
@@ -725,10 +824,18 @@ pub(crate) fn stop_hotkey(service: &mut HotkeyService) {
             // Failure means the thread already exited.
             let _ = unsafe { PostThreadMessageW(service.thread_id, WM_NULL, WPARAM(0), LPARAM(0)) };
         }
-        let _ = join.join();
+        let deadline = Instant::now() + HOTKEY_STOP_TIMEOUT;
+        while !join.is_finished() && Instant::now() < deadline {
+            thread::sleep(HOTKEY_STOP_POLL);
+        }
+        if join.is_finished() {
+            let _ = join.join();
+        }
+        // Otherwise the join handle is dropped (detached): the stop event is
+        // already signaled, so the thread cleans up as soon as it wakes.
         service.thread_id = 0;
         service.hwnd = 0;
-        service.hotkey_id = 0;
+        service.hotkey_id.store(0, Ordering::Release);
     }
 }
 
@@ -812,11 +919,37 @@ mod tests {
     }
 
     #[test]
+    fn fresh_hotkey_id_fallback_stays_in_application_range() {
+        assert_eq!(fallback_hotkey_id(0xBFFF), 1, "must not wrap to 0xC000");
+        assert_eq!(fallback_hotkey_id(0xBFFE), 0xBFFF);
+        assert_eq!(fallback_hotkey_id(1), 2);
+        assert_eq!(fallback_hotkey_id(0), 1);
+        assert_eq!(fallback_hotkey_id(-5), 1);
+        for avoid in [0, 1, 2, 0xBFFD, 0xBFFE, 0xBFFF, 0xC000, -1] {
+            let id = fallback_hotkey_id(avoid);
+            assert!(
+                (1..=0xBFFF).contains(&id),
+                "fallback id {id:#x} out of range for avoid {avoid:#x}"
+            );
+            assert_ne!(id, avoid, "fallback must differ from avoid {avoid:#x}");
+        }
+        for _ in 0..64 {
+            let id = fresh_hotkey_id(0xBFFF);
+            assert!((1..=0xBFFF).contains(&id), "fresh id {id:#x} out of range");
+            assert_ne!(id, 0xBFFF);
+        }
+    }
+
+    #[test]
     fn unavailable_hotkey_reports_not_available_and_set_fails() {
         let service = unavailable_hotkey();
         assert!(
             !service.is_available(),
             "a hotkey service whose thread failed to start must report unavailable"
+        );
+        assert!(
+            !service.is_running(),
+            "an unavailable hotkey service must not report a running thread"
         );
         assert!(service.set("Ctrl+Alt+S").is_err());
         assert!(service.set("").is_err());
@@ -876,32 +1009,50 @@ mod tests {
         // trigger key may already be released.
         let ctrl_alt = MOD_CONTROL.0 | MOD_ALT.0;
         assert!(physical_chord_held(
-            ctrl_alt, true, true, false, false, false
+            ctrl_alt, true, true, false, false, false, false
         ));
-        assert!(physical_chord_held(ctrl_alt, true, true, true, true, false));
-        assert!(!physical_chord_held(
-            ctrl_alt, true, false, false, false, true
-        ));
-        assert!(!physical_chord_held(
-            ctrl_alt, false, true, false, false, true
+        assert!(physical_chord_held(
+            ctrl_alt, true, true, true, true, false, false
         ));
         assert!(!physical_chord_held(
-            ctrl_alt, false, false, false, false, true
+            ctrl_alt, true, false, false, false, true, false
+        ));
+        assert!(!physical_chord_held(
+            ctrl_alt, false, true, false, false, true, false
+        ));
+        assert!(!physical_chord_held(
+            ctrl_alt, false, false, false, false, true, false
         ));
 
         // Ctrl+Alt+Shift+Win: every registered modifier is required.
         let all = MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_WIN.0;
-        assert!(physical_chord_held(all, true, true, true, true, false));
-        assert!(!physical_chord_held(all, true, true, true, false, true));
-        assert!(!physical_chord_held(all, true, true, false, true, true));
-        assert!(!physical_chord_held(all, true, false, true, true, true));
-        assert!(!physical_chord_held(all, false, true, true, true, true));
+        assert!(physical_chord_held(
+            all, true, true, true, true, false, false
+        ));
+        assert!(!physical_chord_held(
+            all, true, true, true, false, true, false
+        ));
+        assert!(!physical_chord_held(
+            all, true, true, false, true, true, false
+        ));
+        assert!(!physical_chord_held(
+            all, true, false, true, true, true, false
+        ));
+        assert!(!physical_chord_held(
+            all, false, true, true, true, true, false
+        ));
 
         // Bare F-key chord (no modifiers): the virtual key itself must be down.
-        assert!(physical_chord_held(0, false, false, false, false, true));
-        assert!(!physical_chord_held(0, false, false, false, false, false));
+        assert!(physical_chord_held(
+            0, false, false, false, false, true, false
+        ));
+        assert!(!physical_chord_held(
+            0, false, false, false, false, false, false
+        ));
         // Extra modifiers down do not substitute for the key itself.
-        assert!(!physical_chord_held(0, true, true, true, true, false));
+        assert!(!physical_chord_held(
+            0, true, true, true, true, false, false
+        ));
 
         // MOD_NOREPEAT / unknown bits are masked out: Ctrl-only + NOREPEAT
         // requires just Ctrl.
@@ -909,6 +1060,7 @@ mod tests {
         assert!(physical_chord_held(
             ctrl_norepeat,
             true,
+            false,
             false,
             false,
             false,
@@ -920,8 +1072,32 @@ mod tests {
             true,
             true,
             true,
-            true
+            true,
+            false
         ));
+
+        // Recent physical input (Sticky Keys/OSK/fast taps) is an additional
+        // acceptance path even when no chord key is down at handling time.
+        assert!(physical_chord_held(
+            ctrl_alt, false, false, false, false, false, true
+        ));
+        assert!(physical_chord_held(
+            0, false, false, false, false, false, true
+        ));
+        // Recent-input predicate window boundaries (wrapping-safe).
+        assert!(input_recent(1_000, 1_000, RECENT_INPUT_WINDOW_MS));
+        assert!(input_recent(
+            1_000,
+            1_000 + RECENT_INPUT_WINDOW_MS,
+            RECENT_INPUT_WINDOW_MS
+        ));
+        assert!(!input_recent(
+            1_000,
+            1_000 + RECENT_INPUT_WINDOW_MS + 1,
+            RECENT_INPUT_WINDOW_MS
+        ));
+        assert!(input_recent(u32::MAX - 10, 5, 100));
+        assert!(!input_recent(u32::MAX - 300, 5, RECENT_INPUT_WINDOW_MS));
 
         // `chord_modifiers` returns registration modifiers (with MOD_NOREPEAT)
         // and match bits without it.
@@ -930,6 +1106,75 @@ mod tests {
         assert_ne!(reg_mods.0 & MOD_NOREPEAT.0, 0);
         assert_eq!(match_mods & MOD_NOREPEAT.0, 0);
         assert_eq!(match_mods, MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0);
+    }
+
+    /// A failed swap (the new accelerator is already registered by another
+    /// service) must leave the previous registration and its active id
+    /// untouched, and the old accelerator must still fire.
+    #[test]
+    fn failed_hotkey_swap_keeps_previous_registration_active() {
+        let _spawn_lock = SPAWN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (service, rx) = spawn_hotkey();
+        let (other, _other_rx) = spawn_hotkey();
+        assert!(service.is_available(), "primary hotkey host must start");
+        assert!(other.is_available(), "secondary hotkey host must start");
+        let candidates = [
+            "Ctrl+Alt+Shift+F6",
+            "Ctrl+Alt+Shift+F5",
+            "Ctrl+Alt+Shift+F4",
+            "Ctrl+Alt+Shift+F3",
+            "Ctrl+Alt+Shift+F2",
+            "Ctrl+Alt+Shift+F1",
+        ];
+        let mut first = None;
+        for candidate in candidates {
+            if service.set(candidate).is_ok() {
+                first = Some(candidate);
+                break;
+            }
+        }
+        let first = first.expect("at least one candidate must register on the primary service");
+        let mut second = None;
+        for candidate in candidates {
+            if candidate != first && other.set(candidate).is_ok() {
+                second = Some(candidate);
+                break;
+            }
+        }
+        let second =
+            second.expect("at least one other candidate must register on the second service");
+
+        let old_id = service.hotkey_id.load(Ordering::Acquire);
+        let old_parsed = parse_hotkey(first).expect("old accelerator parses");
+        let old_vk = old_parsed.vk;
+        let (_, old_mods) = chord_modifiers(&old_parsed);
+
+        // The second service owns `second`, so the primary's swap must fail
+        // without disturbing its old registration.
+        assert!(
+            service.set(second).is_err(),
+            "swapping to an accelerator owned by another service must fail"
+        );
+        assert_eq!(
+            service.hotkey_id.load(Ordering::Acquire),
+            old_id,
+            "failed swap must keep the previous active hotkey id"
+        );
+
+        struct BypassPhysical;
+        impl Drop for BypassPhysical {
+            fn drop(&mut self) {
+                HOTKEY_TEST_BYPASS_PHYSICAL.store(false, Ordering::SeqCst);
+            }
+        }
+        let _bypass = BypassPhysical;
+        HOTKEY_TEST_BYPASS_PHYSICAL.store(true, Ordering::SeqCst);
+        post_window_hotkey(HWND(service.hwnd as *mut c_void), old_id, old_vk, old_mods);
+        rx.recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|e| panic!("previous hotkey must stay active after failed swap: {e}"));
+
+        other.stop();
+        service.stop();
     }
 
     #[test]
@@ -942,12 +1187,19 @@ mod tests {
             service.is_available(),
             "hotkey host must report available after a successful spawn"
         );
+        assert!(
+            service.is_running(),
+            "hotkey thread must report running after a successful spawn"
+        );
         assert_ne!(service.hwnd, 0, "hotkey host must start");
         assert_ne!(service.thread_id, 0, "hotkey thread id must be reported");
-        assert_ne!(service.hotkey_id, 0, "hotkey id must be allocated");
+        assert_ne!(
+            service.hotkey_id.load(Ordering::Acquire),
+            0,
+            "hotkey id must be allocated"
+        );
         let hwnd = HWND(service.hwnd as *mut c_void);
         let thread_id = service.thread_id;
-        let hotkey_id = service.hotkey_id;
 
         // The host window is message-only with a random per-launch class and
         // title: it is not enumerated by `EnumWindows`, has no fixed/predictable
@@ -1022,6 +1274,10 @@ mod tests {
                 errors.join("; ")
             )
         });
+        // A successful registration swap may allocate a fresh random id, so
+        // read the active id after `set` returns.
+        let hotkey_id = service.hotkey_id.load(Ordering::Acquire);
+        assert_ne!(hotkey_id, 0, "active hotkey id must be allocated after set");
         let parsed = parse_hotkey(accel).expect("test accelerator parses");
         let vk = parsed.vk;
         let (_, match_mods) = chord_modifiers(&parsed);
@@ -1165,7 +1421,11 @@ mod tests {
             .unwrap_or_else(|e| panic!("window WM_HOTKEY after forged traffic must fire: {e}"));
 
         // Normal stop still works: unregisters, destroys the control window and
-        // joins promptly.
+        // joins promptly. `is_running` reports the live/dead state.
+        assert!(
+            service.is_running(),
+            "hotkey thread must report running before stop"
+        );
         let t0 = Instant::now();
         service.stop();
         assert!(

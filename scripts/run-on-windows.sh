@@ -28,7 +28,7 @@
 #                        E:\SmoothScrollTest — machine-specific default; override on other
 #                        machines or the launch step fails with a clear drive message)
 #   --out-dir <wsl>      WSL dir to copy screenshots into (default: <repo>/.research/env/screenshots)
-#   --config-dir <win>   Scratch config dir (default: <deploy dir>\config)
+#   --config-dir <win>   Scratch config dir (default: <deploy base>\<name>\config)
 #   --seed-config <wsl>  Copy this settings JSON into the scratch config dir before
 #                        launch (start_with_os is forced to false)
 #   --allow-external-config-dir  Allow --config-dir (script option or app arg) outside
@@ -65,8 +65,10 @@
 #     This script only stops processes whose ExecutablePath equals the deployed scratch exe;
 #     the runtime PID parsed from the launch step is re-verified against that exact path
 #     before it is stopped.
-#   * `--name` and `--tag` must be single safe path components ([A-Za-z0-9._-], not . or ..);
-#     `--settle-ms` must be a non-negative integer. Invalid values exit 2 before any action.
+#   * `--name` and `--tag` must be single safe path components ([A-Za-z0-9._-], not . or ..)
+#     and `--tag` must not start with '-'; `--settle-ms` must be a non-negative integer.
+#     `--out-dir` is canonicalized and checked against the installed/production/system/user
+#     path denials too. Invalid values exit 2 before any action.
 #   * Windows paths are canonicalized before validation: Win32 strips trailing dots/spaces
 #     from path components, so `E:\SmoothScrollRust.` -> `E:\SmoothScrollRust`,
 #     `...\config.` -> `...\config`; `..`, device paths (`\\?\...`), drive-relative paths
@@ -203,6 +205,48 @@ is_denied_system_or_user_path() { # canonical path: Windows/ProgramData/ProgramF
   return 1
 }
 
+# Canonicalize --out-dir (WSL path) and hold it to the same installed / production
+# config / system+user directory denials as deploy/config paths. The Windows-side
+# spelling comes from wslpath -w, so /mnt/c/... and symlinked Windows trees map to
+# their real Windows path before the checks.
+validate_out_dir() { # <wsl path>; prints canonical WSL path or exits 2
+  local raw="$1" abs win
+  case "$raw" in
+    /*) abs="$raw" ;;
+    *) abs="$(pwd)/$raw" ;;
+  esac
+  if command -v realpath >/dev/null 2>&1; then
+    abs="$(realpath -m -- "$abs" 2>/dev/null || printf '%s' "$abs")"
+  fi
+  if [ "$abs" = "/" ]; then
+    echo "run-on-windows.sh: refusing --out-dir '$raw': filesystem root is not a screenshot target" >&2
+    exit 2
+  fi
+  win="$(wslpath -w "$abs" 2>/dev/null || true)"
+  if [ -z "$win" ]; then
+    echo "run-on-windows.sh: --out-dir '$raw' could not be mapped to a Windows path for validation; refusing" >&2
+    exit 2
+  fi
+  win="$(win_canon "--out-dir" "$win")" || exit 2
+  if win_is_root "$win"; then
+    echo "run-on-windows.sh: refusing --out-dir at a drive/UNC share root ('$win')" >&2
+    exit 2
+  fi
+  if win_is_installed_path "$win"; then
+    echo "run-on-windows.sh: refusing --out-dir inside the installed app folder ('$win')" >&2
+    exit 2
+  fi
+  if is_prod_config_path "$win"; then
+    echo "run-on-windows.sh: refusing --out-dir in the production app-data/config directory ('$win')" >&2
+    exit 2
+  fi
+  if is_denied_system_or_user_path "$win"; then
+    echo "run-on-windows.sh: refusing --out-dir in a system/user directory ('$win')" >&2
+    exit 2
+  fi
+  printf '%s' "$abs"
+}
+
 usage() {
   awk 'NR > 1 { if (/^#/) { sub(/^# ?/, ""); print; next } exit }' "${BASH_SOURCE[0]}"
 }
@@ -276,6 +320,10 @@ for pair in "name:$NAME" "tag:$TAG"; do
     echo "run-on-windows.sh: --$kind must be a safe single path component ([A-Za-z0-9._-], not . or ..): '$val'" >&2
     exit 2
   fi
+  if [ "$kind" = "tag" ] && [[ "$val" == -* ]]; then
+    echo "run-on-windows.sh: --tag must not start with '-' (it is passed as a PowerShell argument value): '$val'" >&2
+    exit 2
+  fi
   if [ "$kind" = "name" ]; then
     case "$(win_lower "$val")" in
       *.)
@@ -295,6 +343,11 @@ case "$SETTLE_MS" in
     echo "run-on-windows.sh: --settle-ms must be a non-negative integer (got '$SETTLE_MS')" >&2
     exit 2 ;;
 esac
+OUT_DIR="$(validate_out_dir "$OUT_DIR")" || exit 2
+if [ -z "$OUT_DIR" ]; then
+  echo "run-on-windows.sh: invalid --out-dir" >&2
+  exit 2
+fi
 if [ -z "$DEPLOY_BASE" ]; then
   DEPLOY_BASE="${SMOOTHSCROLL_WIN_DEPLOY_DIR:-E:\\SmoothScrollTest}"
 fi
@@ -476,6 +529,10 @@ if [ -n "$SEED_CONFIG" ]; then
     exit 1
   fi
   SEED_WIN="$(win_canon "--seed-config" "$SEED_WIN")" || exit 2
+  if win_is_installed_path "$SEED_WIN"; then
+    echo "run-on-windows.sh: refusing a --seed-config inside the installed app folder: '$SEED_WIN'" >&2
+    exit 2
+  fi
   if is_prod_config_path "$SEED_WIN"; then
     echo "run-on-windows.sh: refusing a --seed-config inside the production config dir: '$SEED_WIN'" >&2
     exit 2
@@ -536,7 +593,9 @@ param([string]$ConfigPath)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
-$PSStyle.OutputRendering = 'PlainText'
+if ($null -ne (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue)) {
+    $PSStyle.OutputRendering = 'PlainText'
+}
 $lc = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
 $deployExe = [string]$lc.deployExe
 $src = [string]$lc.src

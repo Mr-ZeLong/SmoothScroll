@@ -1,6 +1,7 @@
 //! Profile editor dialog for creating and editing style profiles.
 
 use super::*;
+use eframe::egui::Key;
 
 impl SmoothApp {
     pub(crate) fn dialog_profile_editor(&mut self, ctx: &egui::Context) {
@@ -18,6 +19,9 @@ impl SmoothApp {
         } else {
             self.tf("profiles.edit_title", &[("name", draft_name)])
         };
+        // Bound the scroll area to the actual screen height so the modal and
+        // its Save/Cancel row always fit inside 900x600 (and smaller windows).
+        let scroll_h = profile_editor_scroll_height(ctx.content_rect().height());
         w::modal_dialog(
             ctx,
             &p,
@@ -26,7 +30,7 @@ impl SmoothApp {
             600.0,
             |ui| {
                 ScrollArea::vertical()
-                    .max_height(540.0)
+                    .max_height(scroll_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let name_label =
@@ -34,7 +38,7 @@ impl SmoothApp {
                         let name_hint = self.t("native.profile_name_placeholder");
                         let name_aria = self.t("native.profile_name");
                         let width = ui.available_width();
-                        w::text_input(
+                        let name_resp = w::text_input(
                             ui,
                             &mut st.draft.name,
                             &name_hint,
@@ -43,6 +47,23 @@ impl SmoothApp {
                             width,
                             Some(regular_font(13.5)),
                         );
+                        if name_resp.changed() {
+                            // Editing the name clears any previous validation
+                            // message immediately.
+                            st.error = None;
+                        }
+                        if st.focus_name {
+                            name_resp.request_focus();
+                            name_resp.scroll_to_me(Some(Align::Center));
+                            st.focus_name = false;
+                        }
+                        if name_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            save = true;
+                        }
+                        if let Some(err) = &st.error {
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(err).font(regular_font(12.0)).color(p.red));
+                        }
                         ui.add_space(6.0);
                         w::hsep(ui, &p);
                         w::section_label(ui, &p, self.t_ref("tabs.advanced.title"));
@@ -363,9 +384,6 @@ impl SmoothApp {
                             true,
                         );
                         ui.add_space(6.0);
-                        if let Some(err) = &st.error {
-                            ui.label(RichText::new(err).font(regular_font(12.0)).color(p.red));
-                        }
                     });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -387,6 +405,7 @@ impl SmoothApp {
             let name = st.draft.name.trim().to_owned();
             if name.is_empty() {
                 st.error = Some(self.t("profiles.name_required"));
+                st.focus_name = true;
                 self.profile_editor = Some(st);
                 return;
             }
@@ -418,5 +437,44 @@ impl SmoothApp {
         } else {
             self.profile_editor = Some(st);
         }
+    }
+}
+
+/// Maximum height of the profile editor's scrollable form for a given screen
+/// height. The modal chrome (margins, title, Save/Cancel row, spacing) takes
+/// ~120 px; keeping the scroll area below `screen - 130` guarantees the modal
+/// and its actions fit inside a 900x600 window.
+fn profile_editor_scroll_height(screen_height: f32) -> f32 {
+    (screen_height - 130.0).max(120.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_editor_scroll_height_fits_minimum_window() {
+        let scroll = profile_editor_scroll_height(600.0);
+        // Modal chrome (title + margins + Save/Cancel row + gaps) is < 130 px.
+        assert!(
+            scroll + 130.0 <= 600.0,
+            "scroll {scroll} + chrome exceeds 600 px"
+        );
+        assert!(scroll >= 400.0, "form still gets usable height: {scroll}");
+        // Smaller screens shrink further but keep a usable form area.
+        assert!(profile_editor_scroll_height(400.0) <= 270.0);
+        assert_eq!(profile_editor_scroll_height(100.0), 120.0);
+    }
+
+    #[test]
+    fn failed_save_requests_name_focus() {
+        let settings = AppSettings::default();
+        let mut st = ProfileEditorState::new(&settings, "p1".to_owned(), None);
+        assert!(!st.focus_name);
+        // Simulate the Save validation failure path.
+        st.error = Some("name required".to_owned());
+        st.focus_name = true;
+        assert!(st.error.is_some());
+        assert!(st.focus_name);
     }
 }

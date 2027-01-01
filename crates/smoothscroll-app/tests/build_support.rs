@@ -162,6 +162,18 @@ mod build_support_tests {
     }
 
     #[test]
+    fn real_app_manifest_version_matches_package_version() {
+        let current = manifest_identity_version(REAL_MANIFEST)
+            .expect("tracked assets/windows/app.manifest must have an <assemblyIdentity version>");
+        let expected = manifest_version(env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            current, expected,
+            "assets/windows/app.manifest identity version {current} must stay in sync with \
+             Cargo.toml/CARGO_PKG_VERSION {expected}; update the tracked manifest"
+        );
+    }
+
+    #[test]
     fn real_app_manifest_rewrites_only_identity_version() {
         let current = manifest_identity_version(REAL_MANIFEST)
             .expect("tracked assets/windows/app.manifest must have an <assemblyIdentity version>");
@@ -227,7 +239,7 @@ mod build_support_tests {
     #[test]
     fn sdk_version_sort_is_numeric_not_lexicographic() {
         let mut versions = vec!["10.0.9999.0", "10.0.10000.0", "10.0.26100.0", "garbage"];
-        versions.sort_by(|a, b| version_sort_key(b).cmp(&version_sort_key(a)));
+        versions.sort_by_key(|v| std::cmp::Reverse(version_sort_key(v)));
         assert_eq!(
             versions,
             vec!["10.0.26100.0", "10.0.10000.0", "10.0.9999.0", "garbage"]

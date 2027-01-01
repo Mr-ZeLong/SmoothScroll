@@ -64,6 +64,10 @@ pub struct Args {
     /// (`runtime-parent-<cookie>.lock`) when the runtime holds it; the UI child
     /// watchdog uses the lock instead of the reused-PID-prone PID check.
     pub parent_lock: Option<String>,
+    /// Internal: file name of the per-cookie UI-closing marker
+    /// (`ui-closing-<cookie>.marker`) the UI child watchdog checks so a
+    /// graceful close still happens when the parent-liveness lock is missing.
+    pub ui_closing: Option<String>,
     pub cursor: (i32, i32),
     pub work: (i32, i32, i32, i32),
     pub dpi: u32,
@@ -199,6 +203,17 @@ const SHUTDOWN_WAIT_STEP: Duration = Duration::from_millis(40);
 /// forwarding path closes that small race without noticeably delaying a normal
 /// second launch.
 const SHUTDOWN_MARKER_SETTLE: Duration = Duration::from_millis(15);
+/// Second-launch forwarding handshake (audit R-3): after writing
+/// `second-instance.json`, poll briefly for the live runtime to claim it
+/// (file gone, no shutdown marker). If the holder enters shutdown cleanup
+/// (marker appears) or releases the mutex, withdraw our own request and retry
+/// acquiring/starting so the request is never swallowed by old cleanup. Poll
+/// fast (10 ms) so a live runtime returns as soon as the request is consumed.
+const SECOND_LAUNCH_ACK_MAX: Duration = Duration::from_secs(2);
+const SECOND_LAUNCH_ACK_POLL: Duration = Duration::from_millis(10);
+/// A worker that ran at least this long before exiting resets the consecutive
+/// unexpected-exit crash-loop counter.
+const ENGINE_STABLE_RUNTIME: Duration = Duration::from_secs(60);
 
 pub fn run(args: Args) -> i32 {
     // An explicit but empty `--config-dir` (or a trailing `--config-dir` with
@@ -261,42 +276,53 @@ pub fn run(args: Args) -> i32 {
     // custom `--config-dir` (scratch/portable run) gets its own mutex keyed by
     // the config dir, so it can run alongside the installed app and activate
     // its own tray host instead of silently exiting.
-    let _instance = if !args.no_single_instance {
-        match acquire_single_instance_or_wait(&paths) {
-            SingleInstanceGuard::Acquired(instance) => Some(instance),
-            SingleInstanceGuard::Forward => {
-                signal_existing_runtime(&paths, &args);
-                return 0;
-            }
-            SingleInstanceGuard::Unavailable(err) => {
-                // A mutex-creation failure is NOT evidence that another
-                // instance is running: never write `second-instance.json` (a
-                // live runtime could consume it, or it would go stale). Log the
-                // condition to the config log and the startup-error fallback,
-                // then start without duplicate-instance protection rather than
-                // failing to start at all (audit P3 single-instance tri-state).
-                let msg = format!(
-                    "single-instance guard unavailable ({err}); starting without duplicate-instance protection"
-                );
-                paths.log(&msg);
-                config::report_startup_error(&paths, &msg);
-                None
+    let mut _instance_guard = None;
+    let mut owns_instance_mutex = false;
+    if !args.no_single_instance {
+        loop {
+            match acquire_single_instance_or_wait(&paths) {
+                SingleInstanceGuard::Acquired(instance) => {
+                    _instance_guard = Some(instance);
+                    owns_instance_mutex = true;
+                    break;
+                }
+                SingleInstanceGuard::Forward => match signal_existing_runtime(&paths, &args) {
+                    SecondLaunchOutcome::Forwarded => return 0,
+                    // The old runtime shut down / released the mutex while we
+                    // were forwarding: withdraw our request and retry as a
+                    // fresh runtime so the launch is never lost.
+                    SecondLaunchOutcome::RetryAcquire => continue,
+                },
+                SingleInstanceGuard::Unavailable(err) => {
+                    // A mutex-creation failure is NOT evidence that another
+                    // instance is running: never write `second-instance.json` (a
+                    // live runtime could consume it, or it would go stale). Log the
+                    // condition to the config log and the startup-error fallback,
+                    // then start without duplicate-instance protection rather than
+                    // failing to start at all (audit P3 single-instance tri-state).
+                    let msg = format!(
+                        "single-instance guard unavailable ({err}); starting without duplicate-instance protection"
+                    );
+                    paths.log(&msg);
+                    config::report_startup_error(&paths, &msg);
+                    break;
+                }
             }
         }
-    } else {
-        None
-    };
-    // Any `shutting-down` marker seen now is stale: we hold the single-instance
-    // mutex, so the previous runtime either already exited (the marker outlived
-    // its mutex release, see `cleanup`) or never started. Remove it before this
-    // runtime starts advertising itself (audit P2-8).
-    config::remove_shutting_down_marker(&paths.config_dir);
+    }
+    // Any `shutting-down` marker seen now is stale ONLY when this launch
+    // actually acquired the single-instance mutex: `--no-single-instance`
+    // launches and `StartWithoutGuard` launches do not own the instance and
+    // must not delete a live runtime's marker (audit P2-8 ownership).
+    if owns_instance_mutex {
+        config::remove_shutting_down_marker(&paths.config_dir);
+    }
 
     // Random per-runtime tray cookie: second instances and the UI child read
     // `runtime-cookie` to address this runtime's tray host window. Written
     // after the single-instance mutex so a second launch never overwrites it.
     let runtime_cookie = config::generate_runtime_cookie();
-    match config::write_runtime_cookie(&paths, runtime_cookie) {
+    match config::write_runtime_cookie_replacing_stale(&paths, runtime_cookie) {
         Ok(()) => {}
         Err(err) => paths.log(&format!("runtime cookie: write failed: {err}")),
     }
@@ -321,6 +347,15 @@ pub fn run(args: Args) -> i32 {
         }
     };
     let parent_lock_file = parent_lock.as_ref().map(|_| parent_lock_name);
+    // Clean up the parent-liveness sentinel (and this launch's cookie) if a
+    // panic unwinds the pre-runtime setup below before the normal catch_unwind
+    // guard around `start_runtime`/`main_loop` is installed.
+    let mut startup_guard = StartupFilesGuard::new(
+        &paths,
+        runtime_cookie,
+        parent_lock_file.clone(),
+        parent_lock,
+    );
     // A snapshot/request left by a previous session is stale; the runtime
     // rewrites ui-runtime only while a UI child is alive and ui-request only
     // when forwarding to a live child.
@@ -395,7 +430,9 @@ pub fn run(args: Args) -> i32 {
     let routing = Arc::new(RwLock::new(Arc::new(RoutingSnapshot::from_settings(
         loaded.settings.clone(),
     ))));
-    let os_reduce = Arc::new(AtomicBool::new(platform::is_os_reduce_motion()));
+    // Reuse the reduce-motion sample taken when `Shared` was created (or set
+    // by the UI child/preview) instead of querying the OS a second time.
+    let os_reduce = Arc::new(AtomicBool::new(shared.lock().os_reduce_motion));
     let active = Arc::new(AtomicBool::new(false));
     // UI child PID shared with the mouse-hook callback and foreground polling:
     // the on-demand UI is a separate process with the same exe name, so its PID
@@ -407,6 +444,7 @@ pub fn run(args: Args) -> i32 {
     // (the poll would then skip that change forever). Migration/legacy rewrites
     // after the read make the next poll reload once harmlessly.
     let settings_sig = loaded.signature;
+    let parent_lock = startup_guard.take_parent_lock();
 
     let mut runtime = Runtime {
         args: args.clone(),
@@ -472,7 +510,13 @@ pub fn run(args: Args) -> i32 {
         last_hook_pacer_refresh: now_minus(Duration::from_secs(10)),
         last_display_change_state: None,
         last_engine_spawn_failure_log: None,
+        last_snapshot_write_failure_log: None,
+        last_second_instance_poll: None,
+        engine_exit_count: 0,
+        last_engine_exit_log: None,
+        engine_started_at: now_minus(ENGINE_STABLE_RUNTIME),
     };
+    startup_guard.disarm();
 
     // Catch a panic in startup or the main loop (audit R-5): run the minimal
     // panic cleanup (log, shutdown marker, cookie/snapshot, parent lock so an
@@ -529,7 +573,6 @@ fn load_shared(paths: &AppPaths, args: &Args) -> (Arc<Shared>, config::LoadedSet
                 inner.active_tab = crate::shared::Tab::parse(tab);
             }
         }
-        inner.os_reduce_motion = platform::is_os_reduce_motion();
         // Preview (`--ui-only`) never persists settings, so it must not touch
         // the registry either; the real runtime/UI child may reconcile only
         // for the default config directory.
@@ -675,6 +718,21 @@ struct Runtime {
     last_display_change_state: Option<pacer::DisplayRefreshState>,
     /// Last time an engine-worker (re)spawn failure was logged (rate limit).
     last_engine_spawn_failure_log: Option<Instant>,
+    /// Last time a `ui-runtime.json` serialize/write failure was logged (rate
+    /// limit; the next publish tick retries).
+    last_snapshot_write_failure_log: Option<Instant>,
+    /// Wall-clock time of the last main-loop second-instance poll. Cleanup may
+    /// delete a pending request only when it predates both the shutting-down
+    /// marker and this poll (requests written after the last poll are kept for
+    /// the next runtime / withdrawing second launch).
+    last_second_instance_poll: Option<SystemTime>,
+    /// Consecutive unexpected engine-worker exits (crash-loop tracking).
+    engine_exit_count: u32,
+    /// Last time an unexpected engine-worker exit was logged (rate limit).
+    last_engine_exit_log: Option<Instant>,
+    /// When the current engine worker was spawned (long stable runs reset the
+    /// consecutive-crash counter on the next exit).
+    engine_started_at: Instant,
 }
 
 impl Runtime {
@@ -685,30 +743,25 @@ impl Runtime {
         // wake is installed process-wide: tray/hotkey threads signal it after
         // enqueueing their channel events, and the UI child opens the same
         // named event for its save/reset/quit signals.
-        let main_wake = platform::WakeEvent::open_or_create(&config::main_wake_event_name(
-            &self.paths.config_dir,
-            self.cookie,
-        ));
+        let main_wake = wake::open_wake_or_log(
+            &config::main_wake_event_name(&self.paths.config_dir, self.cookie),
+            &self.paths,
+            "main",
+            "runtime loop relies on timed waits (300/1000 ms)",
+        );
         match &main_wake {
             Some(event) => {
                 platform::set_main_wake(Some(event.clone()));
                 self.main_wake = Some(event.clone());
             }
-            None => {
-                platform::set_main_wake(None);
-                self.paths.log(
-                    "main wake event unavailable; runtime loop relies on timed waits (300/1000 ms)",
-                );
-            }
+            None => platform::set_main_wake(None),
         }
-        let ui_wake = platform::WakeEvent::open_or_create(&config::ui_wake_event_name(
-            &self.paths.config_dir,
-            self.cookie,
-        ));
-        if ui_wake.is_none() {
-            self.paths
-                .log("ui wake event unavailable; UI child relies on its 1 s idle file poll");
-        }
+        let ui_wake = wake::open_wake_or_log(
+            &config::ui_wake_event_name(&self.paths.config_dir, self.cookie),
+            &self.paths,
+            "ui",
+            "UI child relies on its 1 s idle file poll",
+        );
         self.ui_wake = ui_wake;
 
         let settings = self.shared.settings();
@@ -733,6 +786,7 @@ impl Runtime {
         match spawn_engine_worker(self.shared.clone(), wheel_rx, self.active.clone(), wake) {
             Ok(handle) => {
                 self.engine_thread = Some(handle);
+                self.engine_started_at = Instant::now();
                 bind_engine_channel(&mut self.wheel_tx, &self.tick_sink, wheel_tx);
             }
             Err(err) => {
@@ -790,25 +844,51 @@ impl Runtime {
     }
 
     pub(super) fn cleanup(&mut self) {
+        // Ownership must be decided BEFORE writing the shutting-down marker: a
+        // newer runtime may already own `runtime-cookie` (e.g. a
+        // `--no-single-instance` launch or direct restart), and our cleanup
+        // must neither advertise its shutdown nor delete its control files
+        // (audit P2-8 ownership).
+        let still_owner =
+            config::read_runtime_cookie(&self.paths).is_none_or(|cookie| cookie == self.cookie);
         // Announce shutdown cleanup before doing anything else: a second launch
         // that fails to acquire the single-instance mutex sees this marker and
         // waits (bounded) for the mutex instead of writing a request into a
         // runtime that has stopped polling (audit P2-8). The marker is NOT
         // removed here: it must outlive the mutex release at the end of `run`,
         // and the next runtime removes it after acquiring the mutex.
-        if let Err(err) = config::write_shutting_down_marker(&self.paths.config_dir, self.cookie) {
-            self.paths.log(&format!(
-                "shutdown: could not write shutting-down marker: {err}"
-            ));
-        }
         // Marker mtime bounds which pending second-launch request belongs to
-        // this dying runtime: only requests written BEFORE the marker are
-        // cleared; a request written after it belongs to a next-generation
-        // launch waiting for the mutex (audit R-3).
-        let marker_mtime =
-            std::fs::metadata(config::shutting_down_marker_path(&self.paths.config_dir))
-                .and_then(|meta| meta.modified())
-                .ok();
+        // this dying runtime: only requests proven to predate both the marker
+        // and our last poll are cleared (audit R-3).
+        let marker_mtime = if still_owner {
+            match config::write_shutting_down_marker(&self.paths.config_dir, self.cookie) {
+                Ok(()) => {
+                    std::fs::metadata(config::shutting_down_marker_path(&self.paths.config_dir))
+                        .and_then(|meta| meta.modified())
+                        .ok()
+                }
+                Err(err) => {
+                    self.paths.log(&format!(
+                        "shutdown: could not write shutting-down marker: {err}"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        // Per-cookie UI-closing marker: lets the UI child watchdog start its
+        // graceful close/save path even when the parent-liveness lock was
+        // unavailable (the watchdog could not see our process exit in time
+        // otherwise; audit R-7). Written before the parent lock is released.
+        let closing_marker_name = config::ui_closing_marker_name(self.cookie);
+        if self.ui_child.is_some() {
+            if let Err(err) = config::write_ui_closing_marker(&self.paths.config_dir, self.cookie) {
+                self.paths.log(&format!(
+                    "shutdown: could not write UI closing marker {closing_marker_name}: {err}"
+                ));
+            }
+        }
         self.paths.log("shutdown: stopping runtime");
         // Stop the wake path first: no tray/hotkey/UI signal can wake a loop
         // that is no longer running, and any signal after this is a no-op.
@@ -846,24 +926,16 @@ impl Runtime {
         if let Some(handle) = self.engine_thread.take() {
             let _ = handle.join();
         }
-        // Graceful UI child close (audit R-7): the released parent lock makes
-        // the child watchdog flush pending edits and close its window. Wait a
-        // bounded time for it to exit; only kill/reap if it is still alive
-        // after `UI_GRACEFUL_CLOSE_WAIT`. This wait is part of the bounded
-        // cleanup budget behind SHUTDOWN_WAIT_MAX.
+        // Graceful UI child close (audit R-7): the released parent lock (and
+        // the per-cookie UI-closing marker) make the child watchdog flush
+        // pending edits and close its window. Wait a bounded time for it to
+        // exit even when the parent-liveness lock was unavailable; only
+        // kill/reap if it is still alive after `UI_GRACEFUL_CLOSE_WAIT`. This
+        // wait is part of the bounded cleanup budget behind SHUTDOWN_WAIT_MAX.
         if let Some(mut child) = self.ui_child.take() {
             let started = Instant::now();
-            let mut exited: Option<std::process::ExitStatus> = match child.try_wait() {
-                Ok(status) => status,
-                Err(_) => None,
-            };
-            // The watchdog only sees the released parent lock when the
-            // sentinel was handed to the child (`--parent-lock`); without it
-            // the child falls back to a PID check that cannot see our death
-            // until the process exits, so waiting for a graceful close would
-            // only delay shutdown. It may still have exited on its own (user
-            // closed the window), which the initial try_wait above catches.
-            if exited.is_none() && self.parent_lock_file.is_some() {
+            let mut exited: Option<std::process::ExitStatus> = child.try_wait().unwrap_or_default();
+            if exited.is_none() {
                 loop {
                     match child.try_wait() {
                         Ok(Some(status)) => {
@@ -899,32 +971,32 @@ impl Runtime {
             }
             self.ui_child_pid.store(0, Ordering::Release);
         }
-        // The child is gone: remove the parent-liveness sentinel file now.
+        // The child is gone: remove the parent-liveness sentinel and this
+        // launch's per-cookie UI-closing marker now.
         if let Some(file) = self.parent_lock_file.take() {
             let _ = std::fs::remove_file(self.paths.config_dir.join(file));
         }
+        config::remove_ui_closing_marker(&self.paths.config_dir, self.cookie);
         // Ownership: only touch shared control/state files while this launch
         // still owns `runtime-cookie`. A newer runtime may already have taken
         // over (e.g. a `--no-single-instance` launch or a direct restart); its
-        // cookie, pending request, snapshot and settings must survive our
-        // cleanup. During normal single-instance shutdown the mutex is held
-        // through this whole function, so `still_owner` is true.
-        let still_owner =
-            config::read_runtime_cookie(&self.paths).is_none_or(|cookie| cookie == self.cookie);
+        // pending request, snapshot and settings must survive our cleanup.
         if still_owner {
-            // A pending second-launch request that existed BEFORE this runtime
-            // announced shutdown targets a runtime that has stopped polling:
-            // clear it so the next startup does not open a window for it. A
-            // request written after the marker belongs to a second launch that
-            // saw the shutdown marker and is waiting to become the next runtime
-            // (or will start one); deleting it there would swallow that launch
-            // (audit R-3). On coarse-timestamp filesystems equal mtimes keep the
-            // request (the next runtime's 10 s staleness check bounds it).
+            // Only delete a pending request we can PROVE predates both our
+            // shutting-down marker and our last poll: a request written after
+            // the last poll belongs to a second launch responding to our
+            // shutdown (it either waits to become the next runtime or withdraws
+            // it on its own handshake); deleting it would swallow that launch
+            // (audit R-3). Equal/missing mtimes keep the request.
             let request = &self.paths.second_instance_request;
             let request_mtime = std::fs::metadata(request)
                 .and_then(|meta| meta.modified())
                 .ok();
-            if cleanup_should_remove_second_instance_request(request_mtime, marker_mtime) {
+            if cleanup_should_remove_second_instance_request(
+                request_mtime,
+                marker_mtime,
+                self.last_second_instance_poll,
+            ) {
                 let _ = std::fs::remove_file(request);
             }
         }
@@ -964,18 +1036,11 @@ impl Runtime {
                 )),
             }
         }
-        // Only remove the cookie if it still holds this launch's token; a newer
-        // runtime's cookie must not be deleted by our cleanup. When the file is
-        // missing/unparsable (no readable token) and we still own the config
-        // dir, fall back to the unconditional removal so a corrupt cookie cannot
-        // survive cleanup. Re-check that no newer runtime's parseable cookie
-        // appeared between the two calls.
-        if !config::remove_runtime_cookie_if_owned(&self.paths, self.cookie)
-            && still_owner
-            && config::read_runtime_cookie(&self.paths).is_none()
-        {
-            config::remove_runtime_cookie(&self.paths);
-        }
+        // Leave `runtime-cookie` in place: a check-then-remove is not atomic,
+        // so a concurrently starting runtime (`--no-single-instance` / direct
+        // restart) could write its cookie between our check and remove and be
+        // left without one. The next runtime always overwrites the cookie on
+        // startup; if that startup write fails it removes the stale file.
         self.paths.log("shutdown complete");
         // Persist the shutdown lines ("shutdown: stopping runtime", "shutdown
         // complete", pending toggle messages) through the async batch logger
@@ -995,15 +1060,27 @@ impl Runtime {
             "runtime panicked in startup/main loop: {message}; running minimal panic cleanup"
         ));
         self.paths.log("shutdown: stopping runtime (panic cleanup)");
-        if let Err(err) = config::write_shutting_down_marker(&self.paths.config_dir, self.cookie) {
-            self.paths.log(&format!(
-                "panic cleanup: could not write shutting-down marker: {err}"
-            ));
-        }
-        let marker_mtime =
-            std::fs::metadata(config::shutting_down_marker_path(&self.paths.config_dir))
-                .and_then(|meta| meta.modified())
-                .ok();
+        // Ownership before marker: never announce shutdown for / delete shared
+        // state of a newer runtime that already owns `runtime-cookie`.
+        let still_owner =
+            config::read_runtime_cookie(&self.paths).is_none_or(|cookie| cookie == self.cookie);
+        let marker_mtime = if still_owner {
+            match config::write_shutting_down_marker(&self.paths.config_dir, self.cookie) {
+                Ok(()) => {
+                    std::fs::metadata(config::shutting_down_marker_path(&self.paths.config_dir))
+                        .and_then(|meta| meta.modified())
+                        .ok()
+                }
+                Err(err) => {
+                    self.paths.log(&format!(
+                        "panic cleanup: could not write shutting-down marker: {err}"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         platform::set_main_wake(None);
         self.main_wake = None;
         self.ui_wake = None;
@@ -1016,18 +1093,50 @@ impl Runtime {
         if let Some(file) = self.parent_lock_file.take() {
             let _ = std::fs::remove_file(self.paths.config_dir.join(file));
         }
-        let still_owner =
-            config::read_runtime_cookie(&self.paths).is_none_or(|cookie| cookie == self.cookie);
+        // No per-cookie closing marker is left behind on the panic path; the
+        // released parent lock (or PID death fallback) closes a live child.
+        config::remove_ui_closing_marker(&self.paths.config_dir, self.cookie);
         if still_owner {
+            // Flush a pending runtime-owned `enabled` toggle (same bounded
+            // lock wait as normal cleanup) instead of dropping it on panic.
+            if let Some(desired) = self.pending_enabled.take() {
+                match config::update_settings_timeout(
+                    &self.paths,
+                    &self.shared.settings(),
+                    |s| {
+                        s.enabled = desired;
+                    },
+                    CLEANUP_TOGGLE_SAVE_TIMEOUT,
+                ) {
+                    Ok(SettingsSaveOutcome::Saved { .. }) => {
+                        self.paths.log("panic cleanup: pending toggle flushed")
+                    }
+                    Ok(SettingsSaveOutcome::WriteLocked { .. }) => self
+                        .paths
+                        .log("panic cleanup: pending toggle skipped (write-locked)"),
+                    Err(err) => self.paths.log(&format!(
+                        "panic cleanup: final toggle save failed (bounded wait): {err}"
+                    )),
+                }
+            }
             let request = &self.paths.second_instance_request;
             let request_mtime = std::fs::metadata(request)
                 .and_then(|meta| meta.modified())
                 .ok();
-            if cleanup_should_remove_second_instance_request(request_mtime, marker_mtime) {
+            if cleanup_should_remove_second_instance_request(
+                request_mtime,
+                marker_mtime,
+                self.last_second_instance_poll,
+            ) {
                 let _ = std::fs::remove_file(request);
             }
             self.clear_runtime_snapshot();
+        } else {
+            self.pending_enabled = None;
         }
+        // Panic cleanup is the exceptional path: remove our cookie only while
+        // it is still ours (or when the file is missing/unparsable and we still
+        // own the config dir) so the next runtime starts from a clean token.
         if !config::remove_runtime_cookie_if_owned(&self.paths, self.cookie)
             && still_owner
             && config::read_runtime_cookie(&self.paths).is_none()
@@ -1093,22 +1202,139 @@ fn now_minus(duration: Duration) -> Instant {
 
 /// Whether cleanup should delete a pending `second-instance.json` (audit R-3).
 ///
-/// Only a request written strictly BEFORE the shutting-down marker belongs to
-/// this dying runtime (it has stopped polling, so the request would otherwise
-/// fire on a later launch). A request with a mtime at/after the marker was
-/// written by a next-generation second launch that saw the shutdown marker and
-/// is waiting to become the new runtime: keep it. Missing mtimes (marker write
-/// failed, metadata unavailable) also keep the request — the next runtime's
-/// 10 s staleness check bounds how long a leftover can live. Equal mtimes are
-/// kept for coarse-timestamp filesystems (FAT/exFAT), where a request written
-/// right after the marker can share the marker's timestamp.
+/// Only a request the dying runtime can PROVE predates both its shutting-down
+/// marker and its last main-loop poll is deleted: such a request belongs to a
+/// runtime that has stopped polling (it existed before our last poll and would
+/// otherwise fire on a later launch). A request with a mtime at/after either
+/// timestamp was written by a next-generation second launch that saw the
+/// marker or arrived after the last poll; keep it (the next runtime / the
+/// second launch's own handshake handles it). Missing mtimes (marker write
+/// failed, metadata unavailable, or never polled) also keep the request — the
+/// next runtime's 10 s staleness check bounds how long a leftover can live.
+/// Equal mtimes are kept for coarse-timestamp filesystems (FAT/exFAT).
 fn cleanup_should_remove_second_instance_request(
     request_mtime: Option<SystemTime>,
     marker_mtime: Option<SystemTime>,
+    last_poll_mtime: Option<SystemTime>,
 ) -> bool {
-    match (request_mtime, marker_mtime) {
-        (Some(request), Some(marker)) => request < marker,
+    match (request_mtime, marker_mtime, last_poll_mtime) {
+        (Some(request), Some(marker), Some(poll)) => request < marker && request < poll,
         _ => false,
+    }
+}
+
+/// Result of forwarding a second launch to an existing runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SecondLaunchOutcome {
+    /// The live runtime claimed the request (or the legacy tray fallback ran):
+    /// this process exits 0.
+    Forwarded,
+    /// The old runtime shut down/released the mutex while we were forwarding:
+    /// our request was withdrawn (or belongs to nobody) and this launch should
+    /// retry acquiring the single-instance mutex and start its own runtime.
+    RetryAcquire,
+}
+
+/// Decision for one poll of the second-launch forwarding handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandshakeStep {
+    /// The live runtime consumed our request (file gone, mutex still held, no
+    /// shutdown marker): forwarding succeeded.
+    Consumed,
+    /// The holder entered shutdown cleanup, released the mutex, or our request
+    /// disappeared without a live holder: withdraw our request and retry as a
+    /// new runtime.
+    RetryAcquire,
+    /// Wait budget exhausted while a live holder still exists and our request
+    /// is still pending: leave it for the runtime to consume later.
+    TimedOut,
+    /// Everyone still looks alive; keep polling until the budget expires.
+    KeepWaiting,
+}
+
+/// Pure forwarding-handshake policy. The second launch polls quickly after
+/// writing `second-instance.json` so a live runtime returns as soon as it
+/// claims the request, while a dying runtime's late shutdown marker (or mutex
+/// release) tells the second launch to withdraw its own request and start a
+/// new runtime instead of letting old cleanup delete the request.
+fn second_launch_handshake_step(
+    request_present: bool,
+    marker_present: bool,
+    mutex_held: bool,
+    waited: Duration,
+    max_wait: Duration,
+) -> HandshakeStep {
+    if marker_present || !mutex_held {
+        HandshakeStep::RetryAcquire
+    } else if !request_present {
+        HandshakeStep::Consumed
+    } else if waited >= max_wait {
+        HandshakeStep::TimedOut
+    } else {
+        HandshakeStep::KeepWaiting
+    }
+}
+
+/// Remove `second-instance.json` only if it still holds our own request nonce
+/// (never delete a newer launch's replacement request).
+fn withdraw_own_second_instance_request(path: &Path, nonce: u64) -> bool {
+    match SecondInstanceRequest::read(path) {
+        Some(existing) if existing.nonce == nonce => std::fs::remove_file(path).is_ok(),
+        _ => false,
+    }
+}
+
+/// Pre-runtime panic guard: if setup between cookie/parent-lock creation and
+/// the main `catch_unwind` panics, release the lock and remove the sentinel
+/// and our cookie so no stale runtime files are left behind.
+struct StartupFilesGuard {
+    paths: AppPaths,
+    cookie: u64,
+    parent_lock_file: Option<String>,
+    parent_lock: Option<platform::FileLock>,
+    armed: bool,
+}
+
+impl StartupFilesGuard {
+    fn new(
+        paths: &AppPaths,
+        cookie: u64,
+        parent_lock_file: Option<String>,
+        parent_lock: Option<platform::FileLock>,
+    ) -> Self {
+        Self {
+            paths: paths.clone(),
+            cookie,
+            parent_lock_file,
+            parent_lock,
+            armed: true,
+        }
+    }
+
+    fn take_parent_lock(&mut self) -> Option<platform::FileLock> {
+        self.parent_lock.take()
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StartupFilesGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(lock) = self.parent_lock.take() {
+            drop(lock);
+        }
+        if let Some(file) = self.parent_lock_file.take() {
+            let _ = std::fs::remove_file(self.paths.config_dir.join(file));
+        }
+        config::remove_ui_closing_marker(&self.paths.config_dir, self.cookie);
+        if config::read_runtime_cookie(&self.paths) == Some(self.cookie) {
+            let _ = std::fs::remove_file(&self.paths.runtime_cookie);
+        }
     }
 }
 
@@ -1314,41 +1540,124 @@ fn second_instance_options(args: &Args) -> UiLaunchOptions {
 ///
 /// Exit 0 either way: a second launch must not start a competing runtime on the
 /// same config dir.
-fn signal_existing_runtime(paths: &AppPaths, args: &Args) {
-    if config::is_shutting_down(&paths.config_dir) {
+fn signal_existing_runtime(paths: &AppPaths, args: &Args) -> SecondLaunchOutcome {
+    let marker_at_start = config::is_shutting_down(&paths.config_dir);
+    if marker_at_start {
         paths.log(
             "second launch: shutting-down marker still present after wait; forwarding request to the running instance",
         );
     }
     let request =
         SecondInstanceRequest::from_options(args.tray_panel, &second_instance_options(args));
-    if request.write(&paths.second_instance_request) {
-        paths.log("second launch: request forwarded to the running runtime");
-        if let Some(cookie) = config::read_runtime_cookie(paths) {
-            if let Some(wake) = platform::WakeEvent::open_or_create(&config::main_wake_event_name(
-                &paths.config_dir,
-                cookie,
-            )) {
-                wake.signal();
-            }
+    if !request.write(&paths.second_instance_request) {
+        paths.log("second launch: could not write request file; falling back to tray activation");
+        if config::is_shutting_down(&paths.config_dir) {
+            paths.log(
+                "second launch: shutting-down marker present and request write failed; retrying as new runtime",
+            );
+            return SecondLaunchOutcome::RetryAcquire;
         }
-        return;
+        let instance = config::tray_instance_key(&paths.config_dir);
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        loop {
+            if let Some(cookie) = config::read_runtime_cookie(paths) {
+                if platform::signal_existing_instance_with_cookie_and_instance(cookie, &instance) {
+                    return SecondLaunchOutcome::Forwarded;
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        paths.log(
+            "second launch: running instance not reachable (runtime-cookie missing/stale or tray host window not found); exiting",
+        );
+        return SecondLaunchOutcome::Forwarded;
     }
-    paths.log("second launch: could not write request file; falling back to tray activation");
-    let instance = config::tray_instance_key(&paths.config_dir);
-    let deadline = Instant::now() + Duration::from_millis(1500);
+    paths.log("second launch: request forwarded to the running runtime");
+    if let Some(cookie) = config::read_runtime_cookie(paths) {
+        if let Some(wake) = platform::WakeEvent::open_or_create(&config::main_wake_event_name(
+            &paths.config_dir,
+            cookie,
+        )) {
+            wake.signal();
+        }
+    }
+    // Handshake: poll briefly for the live runtime to claim the request (`file
+    // gone` while it still holds the mutex). If the runtime starts shutdown
+    // cleanup (shutting-down marker appears) or releases the mutex, withdraw
+    // our own request and retry acquiring the mutex so the request is never
+    // swallowed by old cleanup (audit R-3). Normal live runtimes consume the
+    // request quickly (wake event / <=1 s main loop), so polling at 10 ms adds
+    // no noticeable latency once it is consumed.
+    let instance_name = single_instance_name(&paths.config_dir);
+    let started = Instant::now();
     loop {
-        if let Some(cookie) = config::read_runtime_cookie(paths) {
-            if platform::signal_existing_instance_with_cookie_and_instance(cookie, &instance) {
-                return;
+        let marker_present = config::is_shutting_down(&paths.config_dir);
+        let request_present = paths.second_instance_request.is_file();
+        let probed_at_timeout = started.elapsed() >= SECOND_LAUNCH_ACK_MAX;
+        // Avoid probing/acquiring the mutex every poll in the common live case;
+        // only probe when the request vanished, the marker appeared, or the
+        // wait budget is about to expire.
+        let mutex_held = if marker_present {
+            true
+        } else if !request_present || probed_at_timeout {
+            match instance_acquire_action(&platform::acquire_single_instance_status(&instance_name))
+            {
+                // Acquired(_) guard is dropped here; RetryAcquire re-acquires
+                // it cleanly through the normal wait/start path.
+                InstanceAcquireAction::StartOwned => false,
+                _ => true,
             }
+        } else {
+            true
+        };
+        match second_launch_handshake_step(
+            request_present,
+            marker_present,
+            mutex_held,
+            started.elapsed(),
+            SECOND_LAUNCH_ACK_MAX,
+        ) {
+            HandshakeStep::Consumed => {
+                paths.log("second launch: request consumed by running runtime");
+                return SecondLaunchOutcome::Forwarded;
+            }
+            HandshakeStep::RetryAcquire => {
+                if marker_present && mutex_held && marker_at_start {
+                    // We already waited the full shutdown budget and the old
+                    // holder has not released the mutex: avoid an unbounded
+                    // retry loop, keep the legacy forward fallback.
+                    paths.log(
+                        "second launch: shutting-down runtime did not release mutex; leaving request for it",
+                    );
+                    return SecondLaunchOutcome::Forwarded;
+                }
+                let withdrawn = request_present
+                    && withdraw_own_second_instance_request(
+                        &paths.second_instance_request,
+                        request.nonce,
+                    );
+                paths.log(if marker_present {
+                    "second launch: runtime is shutting down; withdrawing request and retrying as new runtime"
+                } else {
+                    "second launch: instance mutex became available; withdrawing request and retrying as new runtime"
+                });
+                if request_present && !withdrawn {
+                    paths.log(
+                        "second launch: could not withdraw request (file changed/unreadable); leaving it for the next runtime",
+                    );
+                }
+                return SecondLaunchOutcome::RetryAcquire;
+            }
+            HandshakeStep::TimedOut => {
+                paths.log(
+                    "second launch: request still pending after handshake timeout; leaving it for the running runtime",
+                );
+                return SecondLaunchOutcome::Forwarded;
+            }
+            HandshakeStep::KeepWaiting => std::thread::sleep(SECOND_LAUNCH_ACK_POLL),
         }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
     }
-    paths.log(
-        "second launch: running instance not reachable (runtime-cookie missing/stale or tray host window not found); exiting",
-    );
 }

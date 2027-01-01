@@ -34,7 +34,7 @@ impl Runtime {
         // with 5..60 s backoff (audit P3 hotkey unavailable retry). A failed
         // registration against an available service (accelerator temporarily
         // taken, etc.) stays retryable.
-        let service_available = hotkey.is_available();
+        let service_available = hotkey.is_available() && hotkey.is_running();
         let result = if !service_available {
             Err(HOTKEY_SERVICE_UNAVAILABLE_ERROR.to_owned())
         } else if effective {
@@ -209,43 +209,32 @@ impl Runtime {
         // The file is back: any earlier missing observation no longer counts
         // toward a deletion confirmation.
         config::reset_missing_write_locked_confirmation(&self.paths.settings);
-        // Fast content-signature check first (not mtime: FAT/exFAT 2 s / 10 ms,
-        // SMB shares and same-tick rewrites can keep the mtime unchanged while
-        // the contents changed). Unchanged polls only hash the file; the JSON
-        // is parsed only when the signature changed.
-        let Some(sig) = config::file_signature(&self.paths.settings) else {
-            return;
-        };
-        if Some(sig) == self.settings_sig {
-            return;
-        }
-        // Load the changed file. `load_settings_for_poll` returns None for
-        // transient read errors and for an unconfirmed first parse/non-UTF8
-        // failure (the next poll retries without advancing `settings_sig`); a
-        // confirmed corrupt file carries the write lock and the signature of
-        // its bytes.
-        let Some(loaded) = config::load_settings_for_poll(&self.paths.settings, &self.paths) else {
+        // Single read + content-signature check (not mtime: FAT/exFAT 2 s /
+        // 10 ms, SMB shares and same-tick rewrites can keep the mtime unchanged
+        // while the contents changed). Unchanged polls return before JSON
+        // parsing; a changed file is parsed from the same text we hashed.
+        // `load_settings_for_poll_if_changed` returns None for transient read
+        // errors and for an unconfirmed first parse/non-UTF8 failure (the next
+        // poll retries without advancing `settings_sig`); a confirmed corrupt
+        // file carries the write lock and the signature of its bytes.
+        let Some(loaded) = config::load_settings_for_poll_if_changed(
+            &self.paths.settings,
+            &self.paths,
+            self.settings_sig,
+        ) else {
             return;
         };
         // Prefer the signature of the exact text the load read (same-source,
-        // audit R-4): if a writer replaced the file between the hash above and
-        // the load, the in-memory settings correspond to `loaded.signature`,
-        // not to `sig`; caching `sig` would only cause one harmless extra
-        // reload on the next poll, whereas a newer signature must never be
-        // paired with older settings. `sig` is the fallback if the load
-        // reports none.
-        self.settings_sig = loaded.signature.or(Some(sig));
+        // audit R-4): if a writer replaced the file between the read and here,
+        // the in-memory settings correspond to `loaded.signature`.
+        self.settings_sig = loaded.signature.or(self.settings_sig);
         let mut settings = loaded.settings;
         let write_lock = loaded.write_lock;
         let locked = write_lock.is_some();
-        if locked {
-            // A renderer/runtime reload found a corrupt/newer-schema file: drop
-            // any pending toggle retry instead of fighting the write lock.
-            self.pending_enabled = None;
-            self.dirty = false;
-            self.dirty_since = None;
-        } else if let Some(pending) = self.pending_enabled {
-            // Keep the optimistic runtime toggle visible until its retry lands.
+        // Keep a pending runtime toggle visible (and retrying) even while the
+        // disk file is write-locked: when the lock clears (unlock/reset/delete),
+        // the retry merges the toggle onto the latest disk settings.
+        if let Some(pending) = self.pending_enabled {
             settings.enabled = pending;
         }
         let (changed, prev_start_with_os) = {
@@ -350,7 +339,11 @@ impl Runtime {
                 self.signal_ui_wake();
             }
             Ok(SettingsSaveOutcome::WriteLocked { write_lock }) => {
-                // Disk is write-locked: keep the toggle in memory only.
+                // Disk is write-locked: keep the toggle in memory AND pending,
+                // retrying with backoff until the lock clears (unlock/reset/
+                // delete) instead of dropping it. Wake the UI so its status
+                // pill/toggle converges to the optimistic in-memory value and
+                // write-lock state.
                 let mut settings = fallback;
                 settings.enabled = desired;
                 settings.sanitize();
@@ -361,13 +354,16 @@ impl Runtime {
                 }
                 self.publish_routing(settings);
                 self.update_tray_tooltip();
-                self.pending_enabled = None;
-                self.dirty = false;
-                self.dirty_since = None;
-                self.save_failures = 0;
+                self.save_failures = self.save_failures.saturating_add(1);
+                let backoff = config::save_retry_backoff(self.save_failures);
                 self.paths.log(&format!(
-                    "toggle smoothing -> {desired} (in-memory only; settings file is write-locked)"
+                    "toggle smoothing -> {desired} (in-memory only; settings file is write-locked); retrying in {} ms",
+                    backoff.as_millis()
                 ));
+                self.pending_enabled = Some(desired);
+                self.dirty = true;
+                self.dirty_since = Some(Instant::now() + backoff);
+                self.signal_ui_wake();
             }
             Err(err) => {
                 // Optimistic in-memory flip; a retry merges the toggle onto the
@@ -391,6 +387,10 @@ impl Runtime {
                 self.pending_enabled = Some(desired);
                 self.dirty = true;
                 self.dirty_since = Some(Instant::now() + backoff);
+                // Optimistic toggle state changed in memory even though the
+                // save failed; wake the UI so it converges on the pending
+                // value instead of waiting for its idle poll.
+                self.signal_ui_wake();
             }
         }
     }

@@ -196,9 +196,10 @@ cargo build --release
   `eframe = { workspace = true, features = ["glow", "default_fonts"] }`, i.e. the glow
   renderer, **without** `system_fonts`; therefore Chinese text requires loading a CJK
   font explicitly (see §8.3) — otherwise CJK glyphs render as tofu/blank.
-* Root `[profile.release]` is `opt-level=3, lto="thin", codegen-units=1, panic="abort",
-  strip=true`. That is fine with the GNU target; `lto="thin"` + `codegen-units=1` makes
-  release builds noticeably slower than hello's profile (hello: `lto=false`,
+* Root `[profile.release]` is `opt-level=3, lto="fat", codegen-units=1, panic="unwind",
+  strip=true` (measured +0.35% size vs thin+abort; unwind keeps the `catch_unwind`
+  guards effective). That is fine with the GNU target; fat LTO + `codegen-units=1`
+  makes release builds noticeably slower than hello's profile (hello: `lto=false`,
   `codegen-units=16`). For quick local iterations use `cargo build` (dev profile,
   `[profile.dev.package."*"] opt-level = 3`) or `cargo check`; only use
   `cargo build --release` for the final artifact.
@@ -435,16 +436,19 @@ Works for any exe up to tens of MB (hello 12–21 MB copies in well under a seco
 > (Documents/Desktop/Downloads/Pictures/Music/Videos/OneDrive/`AppData\Roaming`,
 > profile roots; `%TEMP%` stays usable) — on the bash side **and** in the Windows
 > realpath guard (`install-path-guard.ps1`, which also resolves junctions/symlinks/8.3
-> aliases). `--allow-external-config-dir` only relaxes the scratch-root containment,
-> never those denials.
+> aliases). `--out-dir` gets the same denials, `--seed-config` also refuses the
+> installed folder, `--tag` may not start with `-`, and the generated launch script
+> guards `$PSStyle` for PowerShell 7.0/7.1. `--allow-external-config-dir` only
+> relaxes the scratch-root containment, never those denials.
 
 ```bash
 scripts/run-on-windows.sh <exe-wsl-path> [options] [-- <app args...>]
 #   --name <name>        deploy subfolder / process name (default: exe basename w/o .exe)
-#   --tag <tag>          screenshot prefix (default: name)
+#   --tag <tag>          screenshot prefix (default: name; safe component, no leading '-')
 #   --deploy-dir <win>   scratch Windows root (default: $SMOOTHSCROLL_WIN_DEPLOY_DIR or E:\SmoothScrollTest)
-#   --out-dir <wsl>      where PNGs are copied (default <repo>/.research/env/screenshots)
-#   --config-dir <win>   scratch config dir (default <deploy-dir>\<name>\config)
+#   --out-dir <wsl>      where PNGs are copied (default <repo>/.research/env/screenshots;
+#                        canonicalized and held to installed/prod/system/user denials)
+#   --config-dir <win>   scratch config dir (default <deploy-base>\<name>\config)
 #   --seed-config <wsl>  seed settings JSON (start_with_os forced false; requires the script-managed config dir)
 #   --allow-external-config-dir  config dir outside the scratch root (still refused for prod/installed/system dirs)
 #   --settle-ms <ms>     delay after the window appears before sampling/capture (default 2500)
@@ -522,8 +526,10 @@ pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(wslpath -w scri
     -OutDir 'E:\SmoothScrollTest\shots' -Tag hello-glow -ProcessId <pid>
 ```
 
-* Uses `System.Windows.Forms.Screen.PrimaryScreen.Bounds` + `Graphics.CopyFromScreen`
-  (physical pixels: 3840×2160) → `E:\SmoothScrollTest\shots\<tag>-full.png`.
+* Uses `System.Windows.Forms.SystemInformation.VirtualScreen` (the union of all
+  monitors; equal to `PrimaryScreen.Bounds` on a single-monitor setup) +
+  `Graphics.CopyFromScreen` (physical pixels: 3840×2160) →
+  `E:\SmoothScrollTest\shots\<tag>-full.png`.
 * Crops to the process's main window (`GetWindowRect(MainWindowHandle)`) →
   `E:\SmoothScrollTest\shots\<tag>-window.png` (hello: 1984×1464). The crop is what you
   want for legible visual verification; the full desktop proves it's on the real desktop.
@@ -616,10 +622,10 @@ can be called from Rust too if you need it before winit initializes.
   profile) → `cargo build --release` only for packaging. `cargo check` still needs the
   linker? No — check does not link (fast). `cargo build` for the app itself links with
   GNU gcc (fast, ~0.1–1 s).
-* **Release profile cost:** root `[profile.release]` `lto = "thin"` + `codegen-units = 1`
-  + `strip = true` is the slow part for the real app; consider `lto = "off"` /
-  `codegen-units = 16` in a `[profile.release-dev]` or via `--config` for fast local
-  release testing:
+* **Release profile cost:** root `[profile.release]` `lto = "fat"` + `codegen-units = 1`
+  + `strip = true` + `panic = "unwind"` is the slow part for the real app; consider
+  `lto = "off"` / `codegen-units = 16` in a `[profile.release-dev]` or via `--config`
+  for fast local release testing:
   `cargo build --release --config 'profile.release.lto=false' --config 'profile.release.codegen-units=16'`.
 * **sccache (optional):** prebuilt `sccache` is not installed. It can be installed
   without sudo (`cargo install sccache --locked` or a GitHub release binary) and enabled

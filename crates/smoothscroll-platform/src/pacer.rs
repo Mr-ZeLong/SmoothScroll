@@ -6,8 +6,12 @@
 //! and within a couple of milliseconds in timer mode. The join is bounded: if
 //! the thread does not acknowledge within [`STOP_JOIN_TIMEOUT_MS`] (e.g. DWM
 //! stopped composing while the pacer was inside `DwmFlush`), the thread is
-//! detached and its event handles are intentionally leaked so a blocked call
-//! can never deadlock shutdown or a pacer restart.
+//! detached. The stop/done event handles are owned by a shared `Arc`
+//! ([`PacerEvents`]) held by both the `Pacer` handle and the pacer thread's
+//! exit guard; on detach the handle drops its reference and the detached
+//! thread releases the last reference (closing both handles) when it exits, so
+//! a blocked call can never deadlock shutdown or a pacer restart and the
+//! handles are not leaked.
 //!
 //! If `DwmFlush` fails twice (DWM composition unavailable, e.g. some VMs/RDP
 //! sessions), compositor mode falls back to the high-resolution timer and keeps
@@ -26,10 +30,12 @@
 //! not be created, the pacer degrades to a low-rate idle poll of the active flag
 //! ([`IDLE_POLL_MS`]) and still never calls `DwmFlush`/timer waits while idle.
 //!
-//! Test seam: `SMOOTHSCROLL_TEST_FORCE_COMPOSITOR_FAIL_MS` (read once per
-//! compositor pacer thread; unset in production) makes `DwmFlush` count as
-//! failing for that many milliseconds so `platform_probe --pacer-only` can
-//! exercise the fallback + retry path while the real DWM is healthy.
+//! Test seam (probe-only `test-seams` feature): `SMOOTHSCROLL_TEST_FORCE_COMPOSITOR_FAIL_MS`
+//! (read once per compositor pacer thread) makes `DwmFlush` count as failing
+//! for that many milliseconds so `platform_probe --pacer-only` can exercise the
+//! fallback + retry path while the real DWM is healthy. Release builds ignore
+//! the environment variable entirely (the feature is enabled only by the
+//! platform probe crate).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,12 +70,52 @@ const STOP_JOIN_TIMEOUT_MS: u32 = 2000;
 /// `DwmFlush` again while motion is active. A successful probe returns to
 /// compositor pacing; idle-gated periods never probe.
 const COMPOSITOR_RETRY_PERIOD: Duration = Duration::from_secs(2);
-/// Test-only env seam: an integer "N" makes the first N ms of a compositor
-/// pacer thread behave as if `DwmFlush` fails, so the timer fallback and its
-/// compositor retry can be exercised deterministically without disabling DWM.
-/// Read once per compositor pacer thread; unset in production (a missing or
-/// malformed value is ignored).
+/// Test-only env seam (probe-only `test-seams` feature): an integer "N" makes the first N ms
+/// of a compositor pacer thread behave as if `DwmFlush` fails, so the timer
+/// fallback and its compositor retry can be exercised deterministically without
+/// disabling DWM. Read once per compositor pacer thread; a missing or malformed
+/// value is ignored and builds without the feature never honor it.
+#[cfg(feature = "test-seams")]
 const TEST_FORCE_COMPOSITOR_FAIL_ENV: &str = "SMOOTHSCROLL_TEST_FORCE_COMPOSITOR_FAIL_MS";
+
+/// Shared owner of the pacer's stop and done kernel event handles.
+///
+/// The `Pacer` handle and the pacer thread's `DoneGuard` each hold an `Arc`
+/// clone. Normal stop joins the thread and both owners drop, closing the
+/// handles. On a bounded stop timeout the `Pacer` handle drops its clone (the
+/// thread is detached), and the detached thread closes the handles when it
+/// eventually exits; the handles are never leaked while the thread is alive
+/// and are closed as soon as it finishes.
+pub(crate) struct PacerEvents {
+    stop: isize,
+    done: isize,
+}
+
+impl PacerEvents {
+    fn stop_handle(&self) -> HANDLE {
+        HANDLE(self.stop as *mut c_void)
+    }
+
+    fn done_handle(&self) -> HANDLE {
+        HANDLE(self.done as *mut c_void)
+    }
+}
+
+impl Drop for PacerEvents {
+    fn drop(&mut self) {
+        // SAFETY: these are the two unnamed events created in `spawn_pacer`,
+        // owned by this Arc and closed exactly once on the last drop (after the
+        // pacer thread has exited or been detached with its own Arc gone).
+        unsafe {
+            if self.stop != 0 {
+                let _ = CloseHandle(self.stop_handle());
+            }
+            if self.done != 0 {
+                let _ = CloseHandle(self.done_handle());
+            }
+        }
+    }
+}
 
 /// Test-only seam: when set, the next pacer thread panics at startup so the
 /// exit/panic state-clearing path (`DoneGuard`) is exercised deterministically
@@ -276,13 +322,22 @@ impl Drop for TimePeriod {
     }
 }
 
-/// Forced-failure deadline for the test seam; `None` in production.
+/// Forced-failure deadline for the test seam; honored only when the probe-only
+/// `test-seams` feature is enabled, always `None` otherwise (even if the env
+/// var is set).
 fn forced_failure_until() -> Option<Instant> {
-    std::env::var(TEST_FORCE_COMPOSITOR_FAIL_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|ms| *ms > 0)
-        .map(|ms| Instant::now() + Duration::from_millis(ms))
+    #[cfg(feature = "test-seams")]
+    {
+        std::env::var(TEST_FORCE_COMPOSITOR_FAIL_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .map(|ms| Instant::now() + Duration::from_millis(ms))
+    }
+    #[cfg(not(feature = "test-seams"))]
+    {
+        None
+    }
 }
 
 /// True when DWM composition completed a frame (`DwmFlush` succeeded), or when
@@ -555,10 +610,7 @@ where
     // `Some(active)` without a wake event still yields a gate (low-rate poll),
     // so a missing event never silently reverts to an ungated DwmFlush loop.
     // `active: None` is the explicitly ungated form used by the platform probe.
-    let gate = match active {
-        Some(active) => Some(Gate { active, wake }),
-        None => None,
-    };
+    let gate = active.map(|active| Gate { active, wake });
     // SAFETY: unnamed manual-reset, initially non-signalled event; closed in
     // stop_pacer or on spawn failure.
     let stop_event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
@@ -577,6 +629,11 @@ where
     };
     let raw_event = stop_event.0 as isize;
     let raw_done = done_event.0 as isize;
+    let events = Arc::new(PacerEvents {
+        stop: raw_event,
+        done: raw_done,
+    });
+    let thread_events = Arc::clone(&events);
     // Seed from the requested mode: a successful compositor spawn reports
     // "compositor active" immediately (even while idle-gated); the thread
     // flips it to false only when it actually enters timer fallback.
@@ -591,12 +648,13 @@ where
     let join = match thread::Builder::new()
         .name("smoothscroll-pacer".to_owned())
         .spawn(move || {
-            // SAFETY: `raw_event`/`raw_done` are the handles created above; they
-            // stay open until `stop_pacer` has joined this thread (or are
-            // intentionally leaked if the thread is detached after a timeout).
-            let stop_event = HANDLE(raw_event as *mut c_void);
+            // `thread_events` owns the stop/done handles for this thread's
+            // lifetime; its Arc is cloned into `DoneGuard` so the handles stay
+            // valid until this thread has fully exited (even on a detached
+            // stop where the Pacer handle dropped its own clone).
+            let stop_event = thread_events.stop_handle();
             struct DoneGuard {
-                raw: isize,
+                events: Arc<PacerEvents>,
                 running: Arc<AtomicBool>,
                 compositor_active: Arc<AtomicBool>,
             }
@@ -608,13 +666,13 @@ where
                     // state after the thread exits or unwinds from a panic.
                     self.running.store(false, Ordering::Release);
                     self.compositor_active.store(false, Ordering::Release);
-                    // SAFETY: the done event stays valid for the thread's whole
-                    // lifetime (closed only after the thread has acknowledged).
-                    let _ = unsafe { SetEvent(HANDLE(self.raw as *mut c_void)) };
+                    // SAFETY: `events` keeps the done event valid until this
+                    // guard (and its Arc) drops after the signal.
+                    let _ = unsafe { SetEvent(self.events.done_handle()) };
                 }
             }
             let _done = DoneGuard {
-                raw: raw_done,
+                events: thread_events,
                 running: thread_running,
                 compositor_active: guard_compositor_active,
             };
@@ -629,17 +687,14 @@ where
         }) {
         Ok(join) => join,
         Err(_) => {
-            // SAFETY: both events were created above and are no longer needed.
-            unsafe {
-                let _ = CloseHandle(stop_event);
-                let _ = CloseHandle(done_event);
-            }
+            // SAFETY: both events were created above and are owned by `events`,
+            // which is dropped here (closing both) since the thread never ran.
+            drop(events);
             return dead_pacer();
         }
     };
     Pacer {
-        stop_event: raw_event,
-        done_event: raw_done,
+        events: Some(events),
         running,
         compositor_active,
         join: Some(join),
@@ -648,71 +703,59 @@ where
 
 fn dead_pacer() -> Pacer {
     Pacer {
-        stop_event: 0,
-        done_event: 0,
+        events: None,
         running: Arc::new(AtomicBool::new(false)),
         compositor_active: Arc::new(AtomicBool::new(false)),
         join: None,
     }
 }
 
-/// Signal the event, wait (bounded) for the thread to exit, join it and close
-/// the events. Idempotent.
+/// Signal the event, wait (bounded) for the thread to exit, join it and release
+/// the shared event-handle owner. Idempotent.
 ///
 /// If the thread does not exit within [`STOP_JOIN_TIMEOUT_MS`] (blocked in
 /// `DwmFlush` because DWM stopped composing), the join handle is dropped (the
-/// thread is detached) and the stop/done event handles are deliberately leaked:
-/// the blocked thread may still touch them after waking, so closing them early
-/// could hand it a reused handle. Shutdown and pacer restarts therefore never
-/// hang on a stuck compositor call.
+/// thread is detached) and this handle's `Arc<PacerEvents>` clone is dropped;
+/// the detached thread's `DoneGuard` still holds a clone and closes the event
+/// handles when the thread eventually exits, so they are never leaked and a
+/// reused handle can never be observed by the blocked call. Shutdown and pacer
+/// restarts therefore never hang on a stuck compositor call.
 pub(crate) fn stop_pacer(pacer: &mut Pacer) {
     if let Some(join) = pacer.join.take() {
-        let raw = pacer.stop_event;
-        let raw_done = pacer.done_event;
-        if raw != 0 {
-            // SAFETY: handle was created in spawn_pacer and not yet closed.
-            let _ = unsafe { SetEvent(HANDLE(raw as *mut c_void)) };
-        }
-        let exited = if raw_done != 0 {
-            // SAFETY: the done event is valid until this call closes it; the
-            // thread only signals it on exit (or while it is being detached).
-            unsafe {
-                WaitForSingleObject(HANDLE(raw_done as *mut c_void), STOP_JOIN_TIMEOUT_MS)
-                    == WAIT_OBJECT_0
+        let events = pacer.events.take();
+        if let Some(events) = events {
+            // SAFETY: the handle is valid while our Arc clone is held.
+            let _ = unsafe { SetEvent(events.stop_handle()) };
+            let exited = unsafe {
+                WaitForSingleObject(events.done_handle(), STOP_JOIN_TIMEOUT_MS) == WAIT_OBJECT_0
+            };
+            if exited {
+                // Join before dropping our Arc: the thread has finished (its
+                // DoneGuard dropped its Arc) so this is the last owner and both
+                // handles are closed here.
+                let _ = join.join();
+                drop(events);
+            } else {
+                // Detach. Dropping our Arc leaves the thread's DoneGuard as the
+                // owner; it closes the handles when the blocked call returns.
+                drop(join);
+                drop(events);
             }
         } else {
-            true
-        };
-        if exited {
-            let _ = join.join();
-            if raw != 0 {
-                // SAFETY: thread has exited; close the event handle exactly once.
-                let _ = unsafe { CloseHandle(HANDLE(raw as *mut c_void)) };
+            // No event owner but a join handle (defensive): bounded join.
+            let deadline = Instant::now() + Duration::from_millis(STOP_JOIN_TIMEOUT_MS as u64);
+            while !join.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
             }
-            if raw_done != 0 {
-                // SAFETY: thread has exited; close the done event exactly once.
-                let _ = unsafe { CloseHandle(HANDLE(raw_done as *mut c_void)) };
+            if join.is_finished() {
+                let _ = join.join();
+            } else {
+                drop(join);
             }
-        } else {
-            // Thread is stuck (e.g. DwmFlush waiting for a composition that DWM
-            // is no longer producing). Detach and leak the event handles so the
-            // blocked call cannot deadlock shutdown or a pacer restart; the
-            // thread exits on its own once the blocking call returns and sees
-            // the stop event.
-            drop(join);
         }
-        pacer.stop_event = 0;
-        pacer.done_event = 0;
-    } else if pacer.stop_event != 0 {
-        // Defensive: no join handle but a live event (should not happen).
-        // SAFETY: close the event handle exactly once.
-        let _ = unsafe { CloseHandle(HANDLE(pacer.stop_event as *mut c_void)) };
-        pacer.stop_event = 0;
-        if pacer.done_event != 0 {
-            // SAFETY: close the done event handle exactly once.
-            let _ = unsafe { CloseHandle(HANDLE(pacer.done_event as *mut c_void)) };
-            pacer.done_event = 0;
-        }
+    } else {
+        // Defensive: no join handle but a live event owner (should not happen).
+        drop(pacer.events.take());
     }
 }
 

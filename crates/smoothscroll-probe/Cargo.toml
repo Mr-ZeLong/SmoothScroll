@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 smoothscroll-core.workspace = true
-smoothscroll-platform.workspace = true
+smoothscroll-platform = { workspace = true, features = ["test-seams"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

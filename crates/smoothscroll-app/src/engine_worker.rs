@@ -3,6 +3,7 @@
 
 use smoothscroll_core::engine::{EngineOutput, ScrollEngine};
 use smoothscroll_core::routing::{InputSource, RouteDecision};
+use smoothscroll_core::settings::QuickScrollModifier;
 use smoothscroll_platform as platform;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -107,12 +108,25 @@ pub fn spawn_engine_worker(
         .spawn(move || run(shared, rx, active, wake))
 }
 
+/// Clears the shared `active` flag on every worker exit path, including a
+/// panic unwind or an early channel disconnect. Without it a dead worker left
+/// `active=true`, keeping the pacer's idle gate open (continuous DwmFlush /
+/// timer wakeups) until the health tick noticed the finished thread.
+struct ActiveGuard(Arc<AtomicBool>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 fn run(
     shared: Arc<Shared>,
     rx: Receiver<EngineMsg>,
     active: Arc<AtomicBool>,
     wake: Option<platform::PacerWake>,
 ) {
+    let _active_guard = ActiveGuard(active.clone());
     let mut engine = ScrollEngine::new();
     let mut last_step_ms: f64 = 0.0;
     // Timestamp of the most recent `Wheel` message: the live post-input tail
@@ -124,6 +138,10 @@ fn run(
     // cancel the motion; seeded from the physical state at each motion start.
     let mut prev_modifier_down: Option<bool> = None;
     let mut clear_on_press = false;
+    // Neutralized-modifier mask for the active quick-scroll job (0 = normal
+    // emit). Computed once per `EngineMsg::Wheel` so paced output frames do not
+    // re-read settings; cleared when the motion ends.
+    let mut quick_mask: u32 = 0;
     let mut out_frames = 0u32;
     let mut out_total = 0i64;
     // Reused output buffer: `step_into` clears and refills it, so steady-state
@@ -154,14 +172,20 @@ fn run(
                     &job.decision.effective,
                     job.decision.source,
                 );
+                // Compute the quick-scroll neutralization mask once per Wheel
+                // job from the current setting; normal/zoom decisions keep
+                // emitting with the plain `emit_wheel` path.
+                let job_settings = shared.settings();
+                quick_mask = if job.decision.flags.quick_scroll {
+                    quick_scroll_neutralize_mask(job_settings.quick_scroll_modifier)
+                } else {
+                    0
+                };
                 if !running {
                     last_step_ms = job.at_ms;
                     running = true;
                     prev_modifier_down = Some(any_modifier_down());
-                    clear_on_press = shared
-                        .settings()
-                        .modifier_passthrough
-                        .clear_inertia_on_press;
+                    clear_on_press = job_settings.modifier_passthrough.clear_inertia_on_press;
                 }
                 active.store(true, Ordering::Release);
                 // Wake the idle pacer after publishing `active`; the auto-reset
@@ -205,6 +229,7 @@ fn run(
                     running = false;
                     active.store(false, Ordering::Release);
                     prev_modifier_down = None;
+                    quick_mask = 0;
                     out_frames = 0;
                     out_total = 0;
                     let log_now = platform::monotonic_ms();
@@ -223,6 +248,7 @@ fn run(
                         running = false;
                         active.store(false, Ordering::Release);
                         prev_modifier_down = None;
+                        quick_mask = 0;
                         out_frames = 0;
                         out_total = 0;
                         if trace {
@@ -241,7 +267,12 @@ fn run(
                 }
                 for out in &outputs {
                     out_total += out.delta as i64;
-                    if !platform::emit_wheel(out.axis, out.delta) {
+                    let emitted = if quick_mask != 0 {
+                        platform::emit_wheel_neutralized(out.axis, out.delta, quick_mask)
+                    } else {
+                        platform::emit_wheel(out.axis, out.delta)
+                    };
+                    if !emitted {
                         send_failures = send_failures.saturating_add(1);
                         unreported_send_failures = unreported_send_failures.saturating_add(1);
                         let now_ms = platform::monotonic_ms();
@@ -262,6 +293,7 @@ fn run(
                     running = false;
                     active.store(false, Ordering::Release);
                     prev_modifier_down = None;
+                    quick_mask = 0;
                     if trace && out_frames > 0 {
                         shared.log(&format!(
                             "motion done total={} frames={} last_tick={:.1}",
@@ -312,6 +344,18 @@ fn should_report_send_failures(last_report_ms: Option<u64>, now_ms: u64, unrepor
             .is_none_or(|last| now_ms.saturating_sub(last) >= SEND_FAILURE_LOG_INTERVAL_MS)
 }
 
+/// Map the configured quick-scroll chord to the platform neutralized-wheel
+/// modifier mask (0 = no modifiers to neutralize / plain wheel output).
+pub(crate) fn quick_scroll_neutralize_mask(modifier: QuickScrollModifier) -> u32 {
+    match modifier {
+        QuickScrollModifier::None => 0,
+        QuickScrollModifier::Ctrl => platform::NEUTRALIZE_CTRL,
+        QuickScrollModifier::Alt => platform::NEUTRALIZE_ALT,
+        QuickScrollModifier::Shift => platform::NEUTRALIZE_SHIFT,
+        QuickScrollModifier::CtrlAlt => platform::NEUTRALIZE_CTRL | platform::NEUTRALIZE_ALT,
+    }
+}
+
 /// True when any physical modifier (Ctrl/Alt/Shift/Win) is currently down.
 fn any_modifier_down() -> bool {
     let (ctrl, alt, shift, win) = platform::current_modifier_state();
@@ -350,6 +394,49 @@ mod tests {
         ));
         // Monotonic clock regression must neither panic nor report early.
         assert!(!should_report_send_failures(Some(100), 50, 3));
+    }
+
+    #[test]
+    fn quick_scroll_modifier_maps_to_neutralize_mask() {
+        assert_eq!(quick_scroll_neutralize_mask(QuickScrollModifier::None), 0);
+        assert_eq!(
+            quick_scroll_neutralize_mask(QuickScrollModifier::Ctrl),
+            platform::NEUTRALIZE_CTRL
+        );
+        assert_eq!(
+            quick_scroll_neutralize_mask(QuickScrollModifier::Alt),
+            platform::NEUTRALIZE_ALT
+        );
+        assert_eq!(
+            quick_scroll_neutralize_mask(QuickScrollModifier::Shift),
+            platform::NEUTRALIZE_SHIFT
+        );
+        assert_eq!(
+            quick_scroll_neutralize_mask(QuickScrollModifier::CtrlAlt),
+            platform::NEUTRALIZE_CTRL | platform::NEUTRALIZE_ALT
+        );
+        // The constants are the documented distinct single-bit masks and
+        // CtrlAlt is their OR.
+        assert_eq!(platform::NEUTRALIZE_CTRL, 1);
+        assert_eq!(platform::NEUTRALIZE_ALT, 2);
+        assert_eq!(platform::NEUTRALIZE_SHIFT, 4);
+        assert_ne!(platform::NEUTRALIZE_CTRL, platform::NEUTRALIZE_ALT);
+        assert_ne!(platform::NEUTRALIZE_CTRL, platform::NEUTRALIZE_SHIFT);
+        assert_ne!(platform::NEUTRALIZE_ALT, platform::NEUTRALIZE_SHIFT);
+    }
+
+    #[test]
+    fn active_guard_clears_active_on_drop_even_unwinding() {
+        let active = Arc::new(AtomicBool::new(true));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ActiveGuard(active.clone());
+            panic!("worker panic");
+        }));
+        assert!(result.is_err());
+        assert!(
+            !active.load(Ordering::Acquire),
+            "engine worker Drop guard must clear active on panic unwind"
+        );
     }
 
     #[test]

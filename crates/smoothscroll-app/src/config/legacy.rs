@@ -83,10 +83,16 @@ pub fn drop_legacy_persisted_keys(paths: &AppPaths, loaded: &LoadedSettings) -> 
                     .ok()
                     .is_some_and(|value| value.get("touchpad_acceleration_factor").is_some());
                 if has_legacy_key {
-                    if let Ok(json) = serde_json::to_string_pretty(&loaded.settings) {
-                        if write_file_atomic(&paths.settings, json.as_bytes()).is_ok() {
-                            cleanup.settings_rewritten = true;
-                        }
+                    match serde_json::to_string_pretty(&loaded.settings) {
+                        Ok(json) => match write_file_atomic(&paths.settings, json.as_bytes()) {
+                            Ok(()) => cleanup.settings_rewritten = true,
+                            Err(err) => paths.log(&format!(
+                                "legacy cleanup: could not rewrite settings.json: {err}"
+                            )),
+                        },
+                        Err(err) => paths.log(&format!(
+                            "legacy cleanup: could not serialize settings.json: {err}"
+                        )),
                     }
                 }
             }

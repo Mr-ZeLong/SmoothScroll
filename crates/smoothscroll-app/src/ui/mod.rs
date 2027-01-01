@@ -22,9 +22,7 @@ use crate::shared::{Shared, Tab, UiRequest};
 use dialogs::OnboardingState;
 use theme::Palette;
 
-pub use logic::{
-    accelerator_key_name, resolve_dark, settings_position, tray_position, TrayGeom, TRAY_H, TRAY_W,
-};
+pub use logic::{accelerator_key_name, settings_position, tray_position, TrayGeom, TRAY_H, TRAY_W};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiMode {
@@ -44,6 +42,33 @@ pub struct Toast {
     pub born: Instant,
 }
 
+/// Maximum number of non-error toasts kept on screen; error toasts are never
+/// evicted to make room for another message.
+const MAX_TOASTS: usize = 4;
+
+/// How long a toast stays visible before fading out. Errors live much longer
+/// than success notices so they can be read (and are never silently replaced).
+pub fn toast_lifetime_secs(kind: ToastKind) -> f32 {
+    match kind {
+        ToastKind::Ok => 4.2,
+        ToastKind::Error => 12.0,
+    }
+}
+
+/// Decide whether a new toast should be pushed: when the stack is at capacity,
+/// drop the oldest non-error (Ok) toast first. Returns false only when a new
+/// Ok toast would have to evict an error.
+fn evict_for_new_toast(toasts: &mut Vec<Toast>, kind: ToastKind) -> bool {
+    if toasts.len() < MAX_TOASTS {
+        return true;
+    }
+    if let Some(pos) = toasts.iter().position(|t| t.kind == ToastKind::Ok) {
+        toasts.remove(pos);
+        return true;
+    }
+    kind != ToastKind::Ok
+}
+
 pub const SETTINGS_W: f32 = 1040.0;
 pub const SETTINGS_H: f32 = 720.0;
 
@@ -60,17 +85,31 @@ const UI_REPAINT_DATA_INTERVAL: Duration = Duration::from_millis(800);
 const UI_REPAINT_SETTINGS_INTERVAL: Duration = Duration::from_millis(1000);
 const UI_REPAINT_TRAY_INTERVAL: Duration = Duration::from_millis(800);
 
+/// Cached wrapped description galleys/height for the Engine V3 mode cards,
+/// keyed by locale, available width and palette mode so the cards do not
+/// re-run text layout every frame.
+pub struct V3GalleyCache {
+    pub locale: String,
+    pub width: f32,
+    pub dark: bool,
+    pub high_contrast: bool,
+    pub galleys: Vec<Arc<egui::Galley>>,
+    pub desc_h: f32,
+}
+
 pub struct SmoothApp {
     pub shared: Arc<Shared>,
     pub i18n: I18n,
     pub p: Palette,
     pub dark: bool,
+    /// Windows high-contrast palette active (black/white/yellow); overrides
+    /// the persisted Light/Dark/System preference while enabled.
+    pub high_contrast: bool,
     pub language: String,
     pub theme_pref: Theme,
     pub mode: UiMode,
     pub tab: Tab,
     pub toasts: Vec<Toast>,
-    pub toast_seq: u64,
     pub onboarding: Option<OnboardingState>,
     pub onboarding_dismissed: bool,
     pub profile_editor: Option<dialogs::ProfileEditorState>,
@@ -93,12 +132,11 @@ pub struct SmoothApp {
     pub focus_seen: bool,
     pub first_frame: bool,
     pub quit_requested: bool,
-    pub spawned_at: Instant,
+    pub v3_galley_cache: Option<V3GalleyCache>,
     pub game_query: String,
     pub last_hotkey_error: Option<String>,
     pub last_autostart_error: Option<String>,
     pub new_profile_seq: u32,
-    pub list_version: u32,
     pub vertical_query: String,
     pub logo: Option<egui::TextureHandle>,
     pub pending_scroll: Option<f32>,
@@ -166,9 +204,14 @@ impl SmoothApp {
     ) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         let settings = shared.settings();
-        let dark = resolve_dark(settings.theme, &cc.egui_ctx);
-        let p = theme::palette(dark);
-        theme::apply_style(&cc.egui_ctx, &p, dark);
+        let resolved = logic::resolve_theme(settings.theme, &cc.egui_ctx);
+        let dark = resolved.dark;
+        let p = theme::palette_for(dark, resolved.high_contrast);
+        if resolved.high_contrast {
+            theme::apply_style_with_high_contrast(&cc.egui_ctx, &p, dark, true);
+        } else {
+            theme::apply_style(&cc.egui_ctx, &p, dark);
+        }
         shared.set_ui_ctx(cc.egui_ctx.clone());
         let (mode, tray_geom, initial_tab) = match request {
             UiRequest::ShowTray { cursor, work, dpi } => (
@@ -217,12 +260,12 @@ impl SmoothApp {
             i18n,
             p,
             dark,
+            high_contrast: resolved.high_contrast,
             language: settings.language.clone(),
             theme_pref: settings.theme,
             mode,
             tab: initial_tab,
             toasts: Vec::new(),
-            toast_seq: 0,
             onboarding,
             onboarding_dismissed: false,
             profile_editor: None,
@@ -239,12 +282,11 @@ impl SmoothApp {
             focus_seen: false,
             first_frame: true,
             quit_requested: false,
-            spawned_at: Instant::now(),
+            v3_galley_cache: None,
             game_query: String::new(),
             last_hotkey_error: None,
             last_autostart_error: None,
             new_profile_seq: 0,
-            list_version: 0,
             vertical_query: String::new(),
             logo,
             pending_scroll,
@@ -278,15 +320,16 @@ impl SmoothApp {
     }
 
     pub fn push_toast(&mut self, text: impl Into<String>, kind: ToastKind) {
+        if !evict_for_new_toast(&mut self.toasts, kind) {
+            // Keep every error toast visible instead of displacing one with a
+            // transient success message.
+            return;
+        }
         self.toasts.push(Toast {
             text: text.into(),
             kind,
             born: Instant::now(),
         });
-        self.toast_seq = self.toast_seq.wrapping_add(1);
-        if self.toasts.len() > 4 {
-            self.toasts.remove(0);
-        }
     }
 
     /// Show the "Saved" toast. In the UI child the save is debounced and can
@@ -400,16 +443,25 @@ impl SmoothApp {
         self.settings_cache = latest;
     }
 
+    #[allow(dead_code)]
     pub fn effective_dark(&self, ctx: &egui::Context) -> bool {
-        resolve_dark(self.theme_pref, ctx)
+        logic::resolve_theme(self.theme_pref, ctx).dark
     }
 
     pub fn apply_theme(&mut self, ctx: &egui::Context, force: bool) {
-        let dark = self.effective_dark(ctx);
-        if force || dark != self.dark {
+        // Detect high contrast on each sync so toggling Windows HC mode while
+        // the window is open switches palette immediately.
+        let resolved = logic::resolve_theme(self.theme_pref, ctx);
+        let dark = resolved.dark;
+        if force || dark != self.dark || resolved.high_contrast != self.high_contrast {
             self.dark = dark;
-            self.p = theme::palette(dark);
-            theme::apply_style(ctx, &self.p, dark);
+            self.high_contrast = resolved.high_contrast;
+            self.p = theme::palette_for(dark, resolved.high_contrast);
+            if resolved.high_contrast {
+                theme::apply_style_with_high_contrast(ctx, &self.p, dark, true);
+            } else {
+                theme::apply_style(ctx, &self.p, dark);
+            }
         }
     }
 
@@ -512,7 +564,6 @@ impl SmoothApp {
         }
         self.mode = UiMode::TrayPanel;
         self.focus_seen = false;
-        self.spawned_at = Instant::now();
         for cmd in tray_viewport_commands(self.tray_geom.as_ref()) {
             ctx.send_viewport_cmd(cmd);
         }
@@ -655,11 +706,12 @@ impl SmoothApp {
 
     pub fn render_toasts(&mut self, ctx: &egui::Context) {
         self.toasts
-            .retain(|t| t.born.elapsed() < Duration::from_millis(4200));
+            .retain(|t| t.born.elapsed().as_secs_f32() < toast_lifetime_secs(t.kind));
         if self.toasts.is_empty() {
             return;
         }
         let p = self.p;
+        let has_error = self.toasts.iter().any(|t| t.kind == ToastKind::Error);
         egui::Area::new(egui::Id::unique("smoothscroll_toasts"))
             // Toasts are non-interactive feedback and must stay readable above
             // modal dialogs and their dimmed backdrop (modals use the Foreground
@@ -667,13 +719,28 @@ impl SmoothApp {
             .order(egui::Order::Tooltip)
             .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
             .interactable(false)
+            .role(if has_error {
+                egui::Role::Alert
+            } else {
+                egui::Role::Status
+            })
             .show(ctx, |ui| {
+                // Live-region semantics for screen readers: errors assert, while
+                // ordinary saved/ok notices announce politely.
+                ui.ctx().accesskit_node_builder(ui.scope_id(), |node| {
+                    node.set_live(if has_error {
+                        egui::accesskit::Live::Assertive
+                    } else {
+                        egui::accesskit::Live::Polite
+                    });
+                });
                 ui.set_max_width(420.0);
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::RIGHT), |ui| {
                     for toast in self.toasts.iter().rev() {
                         let age = toast.born.elapsed().as_secs_f32();
-                        let alpha = if age > 3.7 {
-                            ((4.2 - age) / 0.5).clamp(0.0, 1.0)
+                        let life = toast_lifetime_secs(toast.kind);
+                        let alpha = if age > life - 0.5 {
+                            ((life - age) / 0.5).clamp(0.0, 1.0)
                         } else {
                             (age / 0.18).clamp(0.0, 1.0)
                         };
@@ -804,7 +871,11 @@ pub(crate) fn settings_viewport_commands(
         // Clear the tray panel's fixed max before applying the settings min/inner
         // size; keep the order documented by the unit test.
         egui::ViewportCommand::MaxInnerSize(Vec2::INFINITY),
-        egui::ViewportCommand::MinInnerSize(Vec2::new(900.0, 600.0)),
+        egui::ViewportCommand::MinInnerSize(
+            tray_geom
+                .map(logic::settings_min_size_for_geom)
+                .unwrap_or(Vec2::new(900.0, 600.0)),
+        ),
         egui::ViewportCommand::InnerSize(Vec2::new(SETTINGS_W, SETTINGS_H)),
         egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal),
         egui::ViewportCommand::Title("SmoothScroll".to_owned()),
@@ -824,7 +895,9 @@ pub(crate) fn settings_viewport_commands(
 /// undecorated, non-resizable, pinned to the tray size (min = max = inner),
 /// always-on-top and positioned near the tray click.
 pub(crate) fn tray_viewport_commands(tray_geom: Option<&TrayGeom>) -> Vec<egui::ViewportCommand> {
-    let size = Vec2::new(TRAY_W, TRAY_H);
+    let size = tray_geom
+        .map(logic::tray_size_for_geom)
+        .unwrap_or(Vec2::new(TRAY_W, TRAY_H));
     let pos = tray_geom.map(|g| tray_position(g, size));
     let mut commands = vec![
         egui::ViewportCommand::Decorations(false),
@@ -862,7 +935,7 @@ fn build_options(request: &UiRequest) -> eframe::NativeOptions {
                 dpi: *dpi,
             };
             centered = false;
-            let size = Vec2::new(TRAY_W, TRAY_H);
+            let size = logic::tray_size_for_geom(&geom);
             let pos = tray_position(&geom, size);
             viewport = viewport
                 .with_decorations(false)
@@ -1035,7 +1108,13 @@ impl eframe::App for SmoothApp {
                 egui::CentralPanel::default()
                     .frame(Frame::new().fill(p.sidebar))
                     .show(ui, |ui| {
-                        self.tray_panel_ui(ui);
+                        // Small work areas cap the tray window height; keep all
+                        // content reachable with a vertical scroll area.
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                self.tray_panel_ui(ui);
+                            });
                     });
             }
             UiMode::Settings => {
@@ -1067,7 +1146,6 @@ impl eframe::App for SmoothApp {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1331,6 +1409,89 @@ mod tests {
         assert!(
             !run_button(&ctx, space()),
             "after surrender, Space must not click the Record button"
+        );
+    }
+    /// Task 8: on a tiny work area the tray window (and settings minimum height)
+    /// must cap to the work area instead of overflowing the screen, while the
+    /// normal 1920x1080 geometry keeps the historical sizes.
+    #[test]
+    fn tray_and_settings_sizes_cap_to_small_work_area() {
+        let tiny = TrayGeom {
+            cursor: (100, 100),
+            work: (0, 0, 320, 300),
+            dpi: 96,
+        };
+        let cmds = tray_viewport_commands(Some(&tiny));
+        let expected = Vec2::new(304.0, 284.0);
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::InnerSize(s) if *s == expected)));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            egui::ViewportCommand::MinInnerSize(s) if *s == expected
+        )));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            egui::ViewportCommand::MaxInnerSize(s) if *s == expected
+        )));
+
+        let settings = settings_viewport_commands(Some(&tiny));
+        // Tiny work area also shrinks the settings minimum to fit.
+        let settings_min = Vec2::new(304.0, 284.0);
+        assert!(settings.iter().any(|c| matches!(
+            c,
+            egui::ViewportCommand::MinInnerSize(s) if *s == settings_min
+        )));
+        // Normal geometry unchanged.
+        let normal = sample_geom();
+        assert!(tray_viewport_commands(Some(&normal)).iter().any(
+            |c| matches!(c, egui::ViewportCommand::InnerSize(s) if *s == Vec2::new(TRAY_W, TRAY_H))
+        ));
+        assert!(settings_viewport_commands(Some(&normal))
+            .iter()
+            .any(|c| matches!(
+                c,
+                egui::ViewportCommand::MinInnerSize(s) if *s == Vec2::new(900.0, 600.0)
+            )));
+    }
+    fn toast(text: &str, kind: ToastKind) -> Toast {
+        Toast {
+            text: text.to_owned(),
+            kind,
+            born: Instant::now(),
+        }
+    }
+
+    /// Error toasts stay visible much longer than success toasts, and a full
+    /// stack never silently drops an error to make room for another toast.
+    #[test]
+    fn toast_retention_keeps_errors_and_expires_ok_sooner() {
+        assert!(
+            toast_lifetime_secs(ToastKind::Error) > toast_lifetime_secs(ToastKind::Ok),
+            "errors must live longer than success toasts"
+        );
+        let mut stack = vec![
+            toast("err1", ToastKind::Error),
+            toast("ok1", ToastKind::Ok),
+            toast("err2", ToastKind::Error),
+            toast("err3", ToastKind::Error),
+        ];
+        assert!(evict_for_new_toast(&mut stack, ToastKind::Error));
+        assert!(
+            stack.iter().all(|t| t.kind == ToastKind::Error),
+            "the Ok toast is evicted first"
+        );
+        assert_eq!(stack.len(), 3);
+        stack.push(toast("err4", ToastKind::Error));
+        assert_eq!(stack.len(), 4);
+        // Full stack of errors + a new Ok: do not displace an error with a
+        // transient Ok message.
+        assert!(!evict_for_new_toast(&mut stack, ToastKind::Ok));
+        // All errors + a new error: keep growing (bounded by expiry, not silent drop).
+        assert!(evict_for_new_toast(&mut stack, ToastKind::Error));
+        assert_eq!(
+            stack.iter().filter(|t| t.kind == ToastKind::Error).count(),
+            4
         );
     }
 }

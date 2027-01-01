@@ -787,14 +787,16 @@ fn quick_scroll_modifier_options_resolve_before_zoom_and_passthrough() {
     assert!(!d.flags.precise_scroll);
     assert_eq!(d.axis, Axis::Vertical);
     assert!((d.effective.speed_scale - 5.0).abs() < 1e-9);
-    // With ConvertToHorizontal, the conversion still applies alongside quick.
+    // Shift quick scroll is a plain vertical gesture: ConvertToHorizontal (and
+    // vertical-to-horizontal conversion) must not compose with it.
     s.shift_wheel_behavior = ShiftWheelBehavior::ConvertToHorizontal;
     let d = resolve_both(&s, &shift);
     assert!(d.capture);
-    assert!(d.flags.shift_converted);
     assert!(d.flags.quick_scroll);
-    assert_eq!(d.axis, Axis::Horizontal);
-    assert_eq!(d.delta, -120.0);
+    assert!(!d.flags.shift_converted);
+    assert!(!d.flags.vertical_to_horizontal);
+    assert_eq!(d.axis, Axis::Vertical);
+    assert_eq!(d.delta, 120.0);
     assert!((d.effective.speed_scale - 5.0).abs() < 1e-9);
 
     // quick = Ctrl+Alt: applies on Ctrl+Alt even with both passthroughs on
@@ -2117,4 +2119,170 @@ fn routing_index_mismatched_settings_does_not_panic() {
         super::resolve_profile_choice_indexed(&shrunk, &index, "app0.exe", r"\\.\DISPLAY1"),
         ProfileChoice::Global
     ));
+}
+
+#[test]
+fn forced_device_skips_disabled_bindings_to_next_matching_profile() {
+    let mut s = settings_with_v3();
+    let mut app_profile = ScrollProfile::default();
+    app_profile.id = "p_app".into();
+    app_profile.name = "App".into();
+    app_profile.step_size_px = 200.0;
+    let mut mon_profile = ScrollProfile::default();
+    mon_profile.id = "p_mon".into();
+    mon_profile.name = "Monitor".into();
+    mon_profile.step_size_px = 300.0;
+    let mut appmon_profile = ScrollProfile::default();
+    appmon_profile.id = "p_appmon".into();
+    appmon_profile.name = "AppMon".into();
+    appmon_profile.step_size_px = 400.0;
+    s.profiles
+        .extend([app_profile, mon_profile, appmon_profile]);
+
+    // App+monitor disabled outranks an app profile for a normal device.
+    s.set_app_profile("chrome.exe", "p_app");
+    s.monitor_profiles.push(MonitorProfile {
+        device_name: r"\\.\DISPLAY1".into(),
+        friendly_name: "Primary".into(),
+        profile_id: "p_mon".into(),
+        ..Default::default()
+    });
+    s.app_monitor_profiles.push(AppMonitorProfile {
+        process_name: "chrome".into(),
+        device_name: r"\\.\DISPLAY1".into(),
+        friendly_name: "Primary".into(),
+        profile_id: PROFILE_DISABLED.into(),
+        ..Default::default()
+    });
+    let disabled = resolve_both(&s, &base_input());
+    assert!(!disabled.capture);
+    assert_eq!(disabled.pass, Some(PassReason::AppProfileDisabled));
+
+    // A force-enabled device skips the disabled app+monitor binding and uses
+    // the next matching profile (app binding), not Global.
+    s.device_profiles.push(DeviceProfile {
+        device_key: "vid_046d&pid_c52b".into(),
+        name: "Mouse".into(),
+        enabled: Some(true),
+        ..DeviceProfile::default()
+    });
+    let forced = resolve_both(&s, &base_input());
+    assert!(forced.capture);
+    assert_eq!(forced.effective.step_size_px, 200.0, "app profile");
+
+    // A disabled app binding is skipped too: the monitor profile applies.
+    s.set_app_profile("chrome.exe", PROFILE_DISABLED);
+    let forced = resolve_both(&s, &base_input());
+    assert!(forced.capture);
+    assert_eq!(forced.effective.step_size_px, 300.0, "monitor profile");
+
+    // All disabled bindings skipped -> Global defaults (step 144).
+    s.monitor_profiles[0].profile_id = PROFILE_DISABLED.into();
+    let forced = resolve_both(&s, &base_input());
+    assert!(forced.capture);
+    assert_eq!(forced.effective.step_size_px, 144.0, "global fallback");
+
+    // Multiple matching app+monitor entries: forced skips the disabled first
+    // entry and takes the next matching profile; normal resolution keeps the
+    // first (disabled) binding.
+    s.monitor_profiles.clear();
+    s.set_app_profile("chrome.exe", "p_app");
+    s.app_monitor_profiles.push(AppMonitorProfile {
+        process_name: "chrome".into(),
+        device_name: r"\\.\DISPLAY1".into(),
+        friendly_name: "Primary".into(),
+        profile_id: "p_appmon".into(),
+        ..Default::default()
+    });
+    let forced = resolve_both(&s, &base_input());
+    assert!(forced.capture);
+    assert_eq!(forced.effective.step_size_px, 400.0, "next app+monitor");
+
+    let mut normal = s.clone();
+    normal.device_profiles.clear();
+    let d = resolve_both(&normal, &base_input());
+    assert!(!d.capture);
+    assert_eq!(d.pass, Some(PassReason::AppProfileDisabled));
+}
+
+#[test]
+fn shift_quick_scroll_bypasses_shift_and_vertical_to_horizontal_conversion() {
+    let mut shift = base_input();
+    shift.modifiers.shift = true;
+
+    // Shift quick + ConvertToHorizontal: captured vertical quick scroll.
+    let mut s = settings_with_v3();
+    s.quick_scroll_modifier = QuickScrollModifier::Shift;
+    s.quick_scroll_multiplier = 5.0;
+    s.shift_wheel_behavior = ShiftWheelBehavior::ConvertToHorizontal;
+    let d = resolve_both(&s, &shift);
+    assert!(d.capture);
+    assert!(d.flags.quick_scroll);
+    assert!(!d.flags.shift_converted);
+    assert!(!d.flags.vertical_to_horizontal);
+    assert_eq!(d.axis, Axis::Vertical);
+    assert_eq!(d.delta, 120.0);
+    assert!((d.effective.speed_scale - 5.0).abs() < 1e-9);
+
+    // Shift quick + global vertical_to_horizontal app list: still vertical.
+    s.vertical_to_horizontal_apps = vec!["chrome.exe".into()];
+    let d = resolve_both(&s, &shift);
+    assert!(d.capture);
+    assert!(d.flags.quick_scroll);
+    assert!(!d.flags.shift_converted);
+    assert!(!d.flags.vertical_to_horizontal);
+    assert_eq!(d.axis, Axis::Vertical);
+    assert_eq!(d.delta, 120.0);
+
+    // Shift quick + profile vertical_to_horizontal flag: still vertical.
+    let mut s_profile = settings_with_v3();
+    s_profile.quick_scroll_modifier = QuickScrollModifier::Shift;
+    s_profile.quick_scroll_multiplier = 5.0;
+    s_profile.shift_wheel_behavior = ShiftWheelBehavior::ConvertToHorizontal;
+    let mut p = ScrollProfile::default();
+    p.id = "p_v2h".into();
+    p.name = "V2H".into();
+    p.vertical_to_horizontal = true;
+    p.horizontal_smoothness = true;
+    s_profile.profiles.push(p);
+    s_profile.set_app_profile("chrome.exe", "p_v2h");
+    let d = resolve_both(&s_profile, &shift);
+    assert!(d.capture);
+    assert!(d.flags.quick_scroll);
+    assert!(!d.flags.shift_converted);
+    assert!(!d.flags.vertical_to_horizontal);
+    assert_eq!(d.axis, Axis::Vertical);
+    assert_eq!(d.delta, 120.0);
+
+    // Normal Shift without quick scroll still converts (both mechanisms).
+    let mut normal = settings_with_v3();
+    normal.shift_wheel_behavior = ShiftWheelBehavior::ConvertToHorizontal;
+    let d = resolve_both(&normal, &shift);
+    assert!(d.capture);
+    assert!(!d.flags.quick_scroll);
+    assert!(d.flags.shift_converted);
+    assert_eq!(d.axis, Axis::Horizontal);
+    assert_eq!(d.delta, -120.0);
+
+    let mut normal_v2h = settings_with_v3();
+    normal_v2h.vertical_to_horizontal_apps = vec!["chrome.exe".into()];
+    let d = resolve_both(&normal_v2h, &shift);
+    assert!(d.capture);
+    assert!(!d.flags.quick_scroll);
+    assert!(!d.flags.shift_converted);
+    assert!(d.flags.vertical_to_horizontal);
+    assert_eq!(d.axis, Axis::Horizontal);
+    assert_eq!(d.delta, -120.0);
+
+    // A quick modifier that does not match the held chord (Ctrl quick while
+    // Shift is held) does not suppress conversion.
+    let mut ctrl_quick = settings_with_v3();
+    ctrl_quick.quick_scroll_modifier = QuickScrollModifier::Ctrl;
+    ctrl_quick.shift_wheel_behavior = ShiftWheelBehavior::ConvertToHorizontal;
+    let d = resolve_both(&ctrl_quick, &shift);
+    assert!(d.capture);
+    assert!(!d.flags.quick_scroll);
+    assert!(d.flags.shift_converted);
+    assert_eq!(d.axis, Axis::Horizontal);
+    assert_eq!(d.delta, -120.0);
 }

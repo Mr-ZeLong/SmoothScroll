@@ -81,10 +81,11 @@ Options:
   --allow-injected           Accept injected wheel events (testing)
   --no-single-instance       Do not activate a running instance (testing)
   --ui-only                  Run the settings UI in-process as a read-only preview
-                             (never migrates or backs up config files)
+                             (no config backups, migrations or log files written)
   --ui-child                 Internal: run as the on-demand UI child process
   --parent-pid <pid>         Internal: runtime PID for the UI child watchdog
   --parent-lock <file>       Internal: parent-liveness lock sentinel file name
+  --ui-closing <file>        Internal: per-cookie UI close-request marker file name
 
 A second launch while a runtime is already running forwards these options
 (`--tab`, `--tray-panel`, `--topmost`, `--no-auto-close`, `--scroll`) to the
@@ -218,6 +219,13 @@ fn parse_args_from(raw: &[String]) -> Result<Args, String> {
                 }
                 args.parent_lock = Some(value.to_owned());
             }
+            "--ui-closing" => {
+                let value = take_value(raw, &mut i, "--ui-closing")?;
+                if value.trim().is_empty() {
+                    return Err("option '--ui-closing' requires a non-empty value".to_owned());
+                }
+                args.ui_closing = Some(value.to_owned());
+            }
             "--cursor" => {
                 let value = take_value(raw, &mut i, "--cursor")?;
                 let a = parse_ints::<2>(value, "--cursor")?;
@@ -288,6 +296,13 @@ fn parse_args_from(raw: &[String]) -> Result<Args, String> {
                     return Err("option '--parent-lock' requires a non-empty value".to_owned());
                 }
                 args.parent_lock = Some(value.to_owned());
+            }
+            other if other.starts_with("--ui-closing=") => {
+                let value = &other["--ui-closing=".len()..];
+                if value.trim().is_empty() {
+                    return Err("option '--ui-closing' requires a non-empty value".to_owned());
+                }
+                args.ui_closing = Some(value.to_owned());
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option '{other}'"));

@@ -434,17 +434,38 @@ impl SmoothApp {
             // line of the English Physics/Adaptive descriptions and even more
             // in de/fr/ru/hi (UI-1). All four cards share the tallest height so
             // the Grid row stays aligned.
-            let desc_galleys: Vec<std::sync::Arc<egui::Galley>> = modes
-                .iter()
-                .map(|(_, _, desc)| {
-                    ui.painter()
-                        .layout(desc.clone(), regular_font(9.8), p.muted, card_w - 20.0)
-                })
-                .collect();
-            let desc_h = desc_galleys
-                .iter()
-                .map(|g| g.size().y)
-                .fold(0.0f32, f32::max);
+            let text_w = (card_w - 20.0).max(1.0);
+            let cache_hit = self.v3_galley_cache.as_ref().is_some_and(|c| {
+                c.locale == self.i18n.locale()
+                    && (c.width - text_w).abs() < 0.01
+                    && c.dark == self.dark
+                    && c.high_contrast == self.high_contrast
+            });
+            if !cache_hit {
+                let galleys: Vec<std::sync::Arc<egui::Galley>> = modes
+                    .iter()
+                    .map(|(_, _, desc)| {
+                        ui.painter()
+                            .layout(desc.clone(), regular_font(9.8), p.muted, text_w)
+                    })
+                    .collect();
+                let desc_h = galleys.iter().map(|g| g.size().y).fold(0.0f32, f32::max);
+                self.v3_galley_cache = Some(super::super::V3GalleyCache {
+                    locale: self.i18n.locale().to_owned(),
+                    width: text_w,
+                    dark: self.dark,
+                    high_contrast: self.high_contrast,
+                    galleys,
+                    desc_h,
+                });
+            }
+            let (desc_h, desc_galleys) = {
+                let cache = self
+                    .v3_galley_cache
+                    .as_ref()
+                    .expect("V3 galley cache populated above");
+                (cache.desc_h, cache.galleys.clone())
+            };
             let card_h = v3_card_height(desc_h);
             egui::Grid::new("v3_modes")
                 .num_columns(cols)
@@ -623,16 +644,16 @@ impl SmoothApp {
                 }
             }
             ui.add_space(6.0);
-            if let Some(v) = w::toggle_row(
+            // Inert setting: the engine always cancels remaining travel on
+            // reversal, so show it forced on and non-editable.
+            let _ = w::toggle_row(
                 ui,
                 &p,
                 self.t_ref("motion_v3.reversal"),
                 Some(self.t_ref("motion_v3.reversal_desc")),
-                settings.motion_options.cancel_on_reversal,
                 true,
-            ) {
-                self.patch(|s| s.motion_options.cancel_on_reversal = v);
-            }
+                false,
+            );
             if let Some(v) = w::toggle_row(
                 ui,
                 &p,
@@ -696,33 +717,37 @@ impl SmoothApp {
                 );
             });
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if w::secondary_button(ui, &p, self.t_ref("native.reset_v3"), true) {
-                    self.patch(|s| {
-                        // Match the built-in default feel: Fine output, no
-                        // Adaptive/flick/cadence, Physics on, compositor pacing on.
-                        // Keep unknown/forward-compatible motion fields across
-                        // the reset so S-1 data round-trips through this action.
-                        let extra = std::mem::take(&mut s.motion_options.extra);
-                        s.motion_options = MotionOptions {
-                            precision: Precision::Unit,
-                            physics: true,
-                            extra,
-                            ..MotionOptions::default()
-                        };
-                        s.suspend_v3_motion = false;
-                        s.compositor_pacing = true;
-                        s.easing_mode = EasingMode::QuinticOut;
-                        s.animation_easing = true;
-                    });
-                    self.toast_saved();
-                }
-                ui.label(
+            // Stack the description under the reset button so the long
+            // translated description cannot clip at the 900x600 minimum width.
+            if w::secondary_button(ui, &p, self.t_ref("native.reset_v3"), true) {
+                self.patch(|s| {
+                    // Match the built-in default feel: Fine output, no
+                    // Adaptive/flick/cadence, Physics on, compositor pacing on.
+                    // Keep unknown/forward-compatible motion fields across
+                    // the reset so S-1 data round-trips through this action.
+                    let extra = std::mem::take(&mut s.motion_options.extra);
+                    s.motion_options = MotionOptions {
+                        precision: Precision::Unit,
+                        physics: true,
+                        extra,
+                        ..MotionOptions::default()
+                    };
+                    s.suspend_v3_motion = false;
+                    s.compositor_pacing = true;
+                    s.easing_mode = EasingMode::QuinticOut;
+                    s.animation_easing = true;
+                });
+                self.toast_saved();
+            }
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
                     RichText::new(self.t("motion_v3.description"))
                         .font(regular_font(11.0))
                         .color(p.muted),
-                );
-            });
+                )
+                .wrap(),
+            );
         });
     }
 
@@ -742,15 +767,18 @@ impl SmoothApp {
             ui.add_space(6.0);
             // Scenario selector + advanced toggle.
             let scenarios = DemoScenario::ALL;
-            let labels: Vec<String> = scenarios
-                .iter()
-                .map(|s| self.t(&format!("motion_v3.{}", s.key())))
-                .collect();
+            const SCENARIO_KEYS: [&str; 4] = [
+                "motion_v3.demo_single",
+                "motion_v3.demo_rolling",
+                "motion_v3.demo_reversal",
+                "motion_v3.demo_flick",
+            ];
+            let labels: Vec<&str> = SCENARIO_KEYS.iter().map(|key| self.t_ref(key)).collect();
             let sel = scenarios
                 .iter()
                 .position(|s| *s == self.ab.scenario)
                 .unwrap_or(1);
-            let label_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+            let label_refs: Vec<&str> = labels;
             let scenario_group = self.t("motion_v3.scenario");
             ui.label(
                 RichText::new(self.t("motion_v3.scenario"))

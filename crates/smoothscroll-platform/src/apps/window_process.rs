@@ -5,8 +5,8 @@
 
 use super::monitor::{monitor_for_hm, monitor_for_point, monitor_for_window, primary_refresh_hz};
 use super::uwp::{
-    find_core_window_child, find_uwp_core_window, lookup_uwp_target, record_uwp_target,
-    UWP_CACHE_TTL_MS,
+    begin_hook_uwp_refresh, find_core_window_child, find_uwp_core_window, lookup_uwp_target,
+    record_uwp_target, UWP_CACHE_TTL_MS,
 };
 use super::{display_cache_generation, fill_generation_current};
 use crate::classify::{
@@ -252,6 +252,10 @@ static UWP_TARGET_CACHE: Mutex<Option<CachedUwpTarget>> = Mutex::new(None);
 /// safety rules unit-testable without Win32: a re-hosted frame's previous
 /// child is gone or its window/PID changed, so it cannot be served from the
 /// cache. No frame-title read is involved (see [`CachedUwpTarget`]).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "cache-hit predicate keeps every cached field and caller check explicit for re-host safety"
+)]
 fn uwp_target_cache_hit(
     cached: &CachedUwpTarget,
     root_key: isize,
@@ -530,7 +534,7 @@ fn file_description(path: &str) -> Option<String> {
                 let mut chars: Vec<u16> = Vec::new();
                 // `val_len` is in characters for string values; cap defensively
                 // so a malformed block cannot make this loop read endlessly.
-                let max = (val_len as usize).max(1).min(1024);
+                let max = (val_len as usize).clamp(1, 1024);
                 for i in 0..max {
                     let c = ptr::read_unaligned((val_ptr as *const u16).add(i));
                     if c == 0 {
@@ -616,6 +620,58 @@ fn process_identity_check(
     }
 }
 
+/// Whether `candidate` may replace `existing` in [`PROCESS_CACHE`].
+///
+/// Never overwrite a newer entry (`existing.at_ms > candidate.at_ms`, or a
+/// newer validation timestamp for the same process identity) and never
+/// downgrade a display-resolved entry to a slim one for the same process
+/// identity. A different process identity (PID reused, newer `creation_time`)
+/// may replace an older entry.
+fn process_entry_may_replace(existing: &ProcessMeta, candidate: &ProcessMeta) -> bool {
+    if existing.at_ms > candidate.at_ms {
+        return false;
+    }
+    if existing.creation_time == candidate.creation_time {
+        if existing.display_resolved && !candidate.display_resolved {
+            return false;
+        }
+        if existing.validated_at_ms > candidate.validated_at_ms {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when a cached process entry is past the fallback cache TTL since its
+/// last validation/build (used for cache eviction; `validated_at_ms` is
+/// refreshed by creation-time validation).
+fn process_meta_expired(meta: &ProcessMeta, now: u64) -> bool {
+    let anchored = meta.validated_at_ms.max(meta.at_ms);
+    now.saturating_sub(anchored) >= PROCESS_CACHE_TTL_MS
+}
+
+/// Make room in the process metadata cache without wiping every entry:
+/// drop expired entries first, then evict the oldest entry (by `at_ms`) one at
+/// a time until below `limit`. Called when the cache has reached its limit.
+fn evict_process_cache(map: &mut HashMap<u32, Arc<ProcessMeta>>, now: u64, limit: usize) {
+    if map.len() < limit {
+        return;
+    }
+    map.retain(|_, meta| !process_meta_expired(meta, now));
+    while map.len() >= limit {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, meta)| meta.at_ms)
+            .map(|(pid, _)| *pid);
+        match oldest {
+            Some(pid) => {
+                map.remove(&pid);
+            }
+            None => break,
+        }
+    }
+}
+
 /// Cached identity lookup with PID-reuse validation:
 /// * entry has a creation time -> it must still be readable and equal; the
 ///   check re-opens the process at most once per
@@ -671,11 +727,46 @@ fn process_meta_cache_lookup(
         validated_at_ms,
         ..(*cached).clone()
     });
+    // Publish only if the entry we read is still the current map entry (same
+    // identity/generation): never overwrite a newer or display-resolved entry
+    // another caller installed while we were resolving.
     let mut guard = lock(&PROCESS_CACHE);
-    if let Some(map) = guard.as_mut() {
-        map.insert(pid, upgraded.clone());
+    match guard.as_mut() {
+        Some(map) => {
+            let current = map.get(&pid).cloned();
+            match current {
+                Some(current) if Arc::ptr_eq(&current, &cached) => {
+                    map.insert(pid, upgraded.clone());
+                    Some(upgraded)
+                }
+                Some(current) => {
+                    if current.creation_time == cached.creation_time {
+                        if current.display_resolved || !resolve_display {
+                            return Some(current);
+                        }
+                        if process_entry_may_replace(&current, &upgraded) {
+                            map.insert(pid, upgraded.clone());
+                            return Some(upgraded);
+                        }
+                    }
+                    // Identity changed or the current entry is better: do not
+                    // overwrite; let the caller rebuild against the current entry.
+                    None
+                }
+                None => {
+                    evict_process_cache(map, now, PROCESS_CACHE_LIMIT);
+                    map.insert(pid, upgraded.clone());
+                    Some(upgraded)
+                }
+            }
+        }
+        None => {
+            let mut map = HashMap::new();
+            map.insert(pid, upgraded.clone());
+            *guard = Some(map);
+            Some(upgraded)
+        }
     }
-    Some(upgraded)
 }
 
 /// Resolve process metadata for `pid`. `resolve_display` controls whether the
@@ -735,9 +826,20 @@ fn process_meta(pid: u32, resolve_display: bool) -> Option<Arc<ProcessMeta>> {
 
     let mut guard = lock(&PROCESS_CACHE);
     let map = guard.get_or_insert_with(HashMap::new);
-    if map.len() >= PROCESS_CACHE_LIMIT {
-        map.clear();
+    let existing = map.get(&pid).cloned();
+    if let Some(existing) = existing {
+        if !process_entry_may_replace(&existing, &meta) {
+            let same_identity = existing.creation_time == meta.creation_time;
+            if same_identity && (existing.display_resolved || !resolve_display) {
+                // Prefer the newer/display-resolved cached entry.
+                return Some(existing);
+            }
+            // Do not overwrite the current entry; return the freshly built
+            // value for this call without caching it.
+            return Some(meta);
+        }
     }
+    evict_process_cache(map, now, PROCESS_CACHE_LIMIT);
     map.insert(pid, meta.clone());
     Some(meta)
 }
@@ -855,15 +957,32 @@ fn resolve_core_inner(
         } else {
             // Hook path: a cached mapping may only be reused for one hook-target
             // TTL; older mappings are re-resolved through the cheap child scan
-            // (Win10) or fall back to the frame host (Win11) instead of serving
-            // a stale hosted child after a same-title/empty-title re-host.
-            lookup_uwp_target(root_key, &title, now, TARGET_CACHE_TTL_MS).or_else(|| {
-                let found = find_core_window_child(root);
-                if let Some((child, child_pid)) = found {
-                    record_uwp_target(root_key, &title, child, child_pid, now);
-                }
-                found
-            })
+            // (Win10), then a throttled full top-level scan (Win11, where the
+            // hosted CoreWindow is a same-title top-level window and the frame
+            // has no useful child). Without the throttled full resolve, a Win11
+            // frame fell back to ApplicationFrameHost forever between full
+            // foreground resolution passes. The full scan is throttled and the
+            // mapping is re-validated/age-capped on every reuse, preserving the
+            // stale-rehost protection.
+            lookup_uwp_target(root_key, &title, now, TARGET_CACHE_TTL_MS)
+                .or_else(|| {
+                    let found = find_core_window_child(root);
+                    if let Some((child, child_pid)) = found {
+                        record_uwp_target(root_key, &title, child, child_pid, now);
+                    }
+                    found
+                })
+                .or_else(|| {
+                    if begin_hook_uwp_refresh(root_key, now) {
+                        let found = find_uwp_core_window(root, root_pid, &title);
+                        if let Some((child, child_pid)) = found {
+                            record_uwp_target(root_key, &title, child, child_pid, now);
+                        }
+                        found
+                    } else {
+                        None
+                    }
+                })
         };
         if let Some((child, child_pid)) = found {
             if let Some(child_meta) = process_meta(child_pid, need_display) {
@@ -1610,5 +1729,92 @@ mod tests {
             (3..=5).contains(&opens),
             "expected roughly one re-open per 2 s grace, got {opens}"
         );
+    }
+
+    fn process_meta_fixture(
+        creation_time: Option<u64>,
+        at_ms: u64,
+        validated_at_ms: u64,
+        display_resolved: bool,
+    ) -> ProcessMeta {
+        ProcessMeta {
+            process_name: "app.exe".to_owned(),
+            display_name: if display_resolved {
+                "App Display".to_owned()
+            } else {
+                "App".to_owned()
+            },
+            display_resolved,
+            exe_path: Some(r"C:\Apps\app.exe".to_owned()),
+            elevated: false,
+            windows_app_path: false,
+            creation_time,
+            validated_at_ms,
+            at_ms,
+        }
+    }
+
+    /// Process metadata insert precedence: a newer or display-resolved entry is
+    /// never overwritten by an older/slim one for the same process identity,
+    /// while a newer process generation (different `creation_time`) or a full
+    /// upgrade over a slim same-timestamp entry replaces it.
+    #[test]
+    fn process_cache_precedence_keeps_newer_and_display_resolved_entries() {
+        let slim = process_meta_fixture(Some(10), 2_000, 2_000, false);
+        let full = process_meta_fixture(Some(10), 2_000, 2_000, true);
+        let older = process_meta_fixture(Some(10), 1_000, 1_000, true);
+        let newer_slim = process_meta_fixture(Some(10), 3_000, 3_000, false);
+        let newer_validation = process_meta_fixture(Some(10), 2_000, 2_500, false);
+
+        // A slim candidate must not downgrade a display-resolved entry.
+        assert!(!process_entry_may_replace(&full, &slim));
+        // An older entry must not overwrite a newer one.
+        assert!(!process_entry_may_replace(&slim, &older));
+        assert!(!process_entry_may_replace(&newer_slim, &full));
+        // A newer validation timestamp for the same identity wins.
+        assert!(!process_entry_may_replace(&newer_validation, &slim));
+        // A display upgrade over a slim entry at the same timestamp may replace.
+        assert!(process_entry_may_replace(&slim, &full));
+        // A new process generation (PID reused) may replace an older entry.
+        let new_gen = process_meta_fixture(Some(20), 3_000, 3_000, false);
+        assert!(process_entry_may_replace(&full, &new_gen));
+        // Equally fresh slim entries may replace each other.
+        assert!(process_entry_may_replace(&slim, &slim.clone()));
+    }
+
+    /// Cache eviction drops expired entries first and then evicts the oldest
+    /// entries one at a time instead of clearing the whole map.
+    #[test]
+    fn process_cache_eviction_drops_expired_then_oldest() {
+        let mut map: HashMap<u32, Arc<ProcessMeta>> = HashMap::new();
+        for (pid, at) in [(1u32, 1_000u64), (2, 2_000), (3, 3_000)] {
+            map.insert(pid, Arc::new(process_meta_fixture(Some(at), at, at, false)));
+        }
+        // Limit 3 with now=3_100: none expired (< 30 s TTL); the oldest
+        // (pid 1) is evicted to leave room rather than clearing the map.
+        evict_process_cache(&mut map, 3_100, 3);
+        assert_eq!(map.len(), 2, "only enough entries are evicted to fit");
+        assert!(!map.contains_key(&1), "oldest entry must be evicted first");
+        assert!(map.contains_key(&2) && map.contains_key(&3));
+
+        // At now beyond the TTL, expired entries are dropped first and the
+        // eviction loop leaves room without touching fresh entries.
+        let mut map2: HashMap<u32, Arc<ProcessMeta>> = HashMap::new();
+        map2.insert(
+            1,
+            Arc::new(process_meta_fixture(Some(1_000), 1_000, 1_000, false)),
+        );
+        map2.insert(
+            2,
+            Arc::new(process_meta_fixture(Some(2_000), 2_000, 2_000, false)),
+        );
+        map2.insert(
+            3,
+            Arc::new(process_meta_fixture(Some(80_000), 80_000, 80_000, false)),
+        );
+        evict_process_cache(&mut map2, 80_000, 2);
+        assert!(!map2.contains_key(&1));
+        assert!(!map2.contains_key(&2));
+        assert!(map2.contains_key(&3), "fresh entry must survive eviction");
     }
 }

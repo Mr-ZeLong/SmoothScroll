@@ -68,20 +68,31 @@ mod wake;
 #[cfg(windows)]
 pub use pacer::PacerWake;
 #[cfg(windows)]
-pub use wake::{set_main_wake, signal_main_wake, WakeEvent};
+pub use wake::{open_wake, set_main_wake, signal_main_wake, WakeEvent, WakeOpen};
 
 use smoothscroll_core::routing::{Axis, Modifiers};
 use std::sync::Arc;
 #[cfg(windows)]
 use std::{
     path::Path,
-    sync::{atomic::AtomicBool, mpsc::Receiver, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicI32},
+        mpsc::Receiver,
+        Mutex,
+    },
     thread::JoinHandle,
 };
 
 /// ExtraInfo marker written into our own injected wheel events so the low-level
 /// hook can ignore them.
 pub const WHEEL_MARKER: usize = 0x534D_4F4F; // "SMOO"
+
+/// [`emit_wheel_neutralized`] mask bit: temporarily release Ctrl while emitting.
+pub const NEUTRALIZE_CTRL: u32 = 1;
+/// [`emit_wheel_neutralized`] mask bit: temporarily release Alt while emitting.
+pub const NEUTRALIZE_ALT: u32 = 2;
+/// [`emit_wheel_neutralized`] mask bit: temporarily release Shift while emitting.
+pub const NEUTRALIZE_SHIFT: u32 = 4;
 
 /// Default tray host window class. Per-config-dir instance trays use
 /// `SmoothScrollTrayHostNative_<instance>` (see
@@ -319,6 +330,13 @@ pub struct MouseHook {
     /// Manual-reset stop event shared with the hook thread; the only
     /// authoritative stop condition for its message loop.
     pub(crate) stop_event: Arc<util::StopEvent>,
+    /// Signalled by the hook thread's exit guard after teardown completes (and
+    /// after `HOOK_ACTIVE` is released), letting `stop()` bound its wait.
+    pub(crate) done_event: Arc<util::StopEvent>,
+    /// True while the hook thread's Raw Input sink is registered; cleared on
+    /// teardown or when registration failed (runtime can then rely on the
+    /// diagnostic probe for liveness).
+    pub(crate) raw_input_registered: Arc<AtomicBool>,
     pub(crate) join: Option<JoinHandle<()>>,
 }
 
@@ -352,9 +370,10 @@ pub struct HotkeyService {
     /// key-state confirmation (the chord must actually be held).
     pub(crate) hwnd: isize,
     pub(crate) thread_id: u32,
-    /// Per-launch random hotkey id used for `RegisterHotKey` and window
-    /// `WM_HOTKEY` matching.
-    pub(crate) hotkey_id: i32,
+    /// Current active hotkey id used for `RegisterHotKey` and window
+    /// `WM_HOTKEY` matching. Shared with the hotkey thread so a swap updates
+    /// both sides.
+    pub(crate) hotkey_id: Arc<AtomicI32>,
     /// Manual-reset stop event shared with the hotkey thread; the only
     /// authoritative stop condition for its message loop.
     pub(crate) stop_event: Arc<util::StopEvent>,
@@ -363,10 +382,11 @@ pub struct HotkeyService {
 
 #[cfg(windows)]
 pub struct Pacer {
-    pub(crate) stop_event: isize,
-    /// Manual-reset event signalled by the pacer thread as its last action;
-    /// lets `stop()` bound the join (see `pacer::stop_pacer`).
-    pub(crate) done_event: isize,
+    /// Shared owner for the stop/done kernel events. The pacer handle and the
+    /// pacer thread's exit guard each hold a clone, so on a detached stop the
+    /// handles are closed when the detached thread eventually exits instead of
+    /// being leaked.
+    pub(crate) events: Option<Arc<pacer::PacerEvents>>,
     /// True while the pacer thread is alive; cleared on its exit path
     /// (including panic unwind via `DoneGuard`) so `is_running` never reports a
     /// dead thread.
@@ -488,6 +508,14 @@ pub fn list_input_devices() -> Vec<InputDevice> {
 /// OS "reduce motion"/animation disabled preference.
 pub fn is_os_reduce_motion() -> bool {
     system::is_os_reduce_motion()
+}
+
+#[cfg(windows)]
+/// True when Windows High Contrast mode is enabled
+/// (`SPI_GETHIGHCONTRAST` with `HCF_HIGHCONTRASTON`). Returns `false` when the
+/// query fails.
+pub fn high_contrast_active() -> bool {
+    system::high_contrast_active()
 }
 
 #[cfg(windows)]
@@ -639,6 +667,23 @@ impl MouseHook {
     pub fn stop(mut self) {
         hooks::stop_mouse_hook(&mut self);
     }
+
+    /// True while the hook thread owned by this handle is still alive (the
+    /// thread has not exited/panicked and `stop()` has not taken the join
+    /// handle). A silent OS hook removal is detected by the runtime's liveness
+    /// counters, not by this method.
+    pub fn is_running(&self) -> bool {
+        self.join.as_ref().is_some_and(|j| !j.is_finished()) && !self.done_event.is_signaled()
+    }
+
+    /// True when the hook thread's Raw Input sink is currently registered.
+    /// `false` when `RegisterRawInputDevices` failed at startup (the low-level
+    /// hook still works) or after teardown; the runtime can then fall back to
+    /// the one-shot diagnostic probe for liveness.
+    pub fn raw_input_registered(&self) -> bool {
+        self.raw_input_registered
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 #[cfg(windows)]
@@ -736,6 +781,18 @@ pub fn emit_wheel(axis: Axis, delta: i32) -> bool {
 }
 
 #[cfg(windows)]
+/// Inject a wheel event like [`emit_wheel`], but first release the physically
+/// held modifiers selected by `modifier_mask` ([`NEUTRALIZE_CTRL`],
+/// [`NEUTRALIZE_ALT`], [`NEUTRALIZE_SHIFT`]) with synthetic key-up input, then
+/// emit the wheel, then restore a key-down for only the modifiers that were
+/// released (even if the wheel send fails). Returns true only when the wheel
+/// `SendInput` was reported inserted; restoration is best-effort. Callers
+/// decide which events use this (normal/zoom events are not neutralized here).
+pub fn emit_wheel_neutralized(axis: Axis, delta: i32, modifier_mask: u32) -> bool {
+    hooks::emit_wheel_neutralized(axis, delta, modifier_mask)
+}
+
+#[cfg(windows)]
 /// Alternative delivery: post WM_MOUSEWHEEL / WM_MOUSEHWHEEL directly to an
 /// HWND. Used only as a fallback for targets where SendInput is ignored.
 pub fn emit_wheel_post(hwnd: isize, axis: Axis, delta: i32) -> bool {
@@ -810,6 +867,13 @@ impl HotkeyService {
     /// runtime can treat that as terminal (no hotkey will ever register).
     pub fn is_available(&self) -> bool {
         self.hwnd != 0
+    }
+
+    /// True while the hotkey thread owned by this service is still alive (the
+    /// thread has not exited/panicked and `stop()` has not taken the join
+    /// handle). `false` for the unavailable service.
+    pub fn is_running(&self) -> bool {
+        self.join.as_ref().is_some_and(|j| !j.is_finished())
     }
 
     /// Register (or replace) the global accelerator, e.g. `Ctrl+Alt+S`.

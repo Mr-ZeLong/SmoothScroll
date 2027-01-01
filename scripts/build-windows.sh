@@ -25,16 +25,15 @@
 #         dist/smoothscroll-native.exe
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=scripts/windows-env.sh
-source "$SCRIPT_DIR/windows-env.sh"
-cd "$SCRIPT_DIR/.."
 
 # Extra args are passed through, except ones that could select a different
 # package/bin/target or redirect the artifact (this wrapper always builds
 # `-p smoothscroll-app --bin smoothscroll-app --target x86_64-pc-windows-gnu`).
+# Parse/validate args (and handle --help) BEFORE sourcing windows-env.sh so
+# `scripts/build-windows.sh --help` works on a fresh clone without a toolchain.
 declare -a EXTRA_ARGS=()
 reject_arg() {
-  echo "build-windows.sh: '$1' is not supported (this wrapper always builds -p smoothscroll-app --bin smoothscroll-app --target $SMOOTHSCROLL_WIN_TARGET in release)" >&2
+  echo "build-windows.sh: '$1' is not supported (this wrapper always builds -p smoothscroll-app --bin smoothscroll-app --target ${SMOOTHSCROLL_WIN_TARGET:-x86_64-pc-windows-gnu} in release)" >&2
   exit 2
 }
 while [ $# -gt 0 ]; do
@@ -76,6 +75,10 @@ while [ $# -gt 0 ]; do
       EXTRA_ARGS+=("$arg"); shift ;;
   esac
 done
+
+# shellcheck source=scripts/windows-env.sh
+source "$SCRIPT_DIR/windows-env.sh"
+cd "$SCRIPT_DIR/.."
 
 # Resolve the artifact path before building. Respect CARGO_TARGET_DIR (cargo
 # resolves a relative value against this cwd, which is the repo root here) so

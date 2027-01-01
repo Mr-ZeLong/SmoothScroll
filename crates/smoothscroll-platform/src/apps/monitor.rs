@@ -17,10 +17,12 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 
 const MONITOR_CACHE_TTL_MS: u64 = 3000;
+type MonitorCacheMap = HashMap<isize, (MonitorInfo, bool)>;
+type MonitorCache = Option<(u64, MonitorCacheMap)>;
 /// Cached monitor info plus whether it was built by a full-resolution caller
 /// (friendly device description, refresh rate and DPI filled in). The hook path
 /// only needs identity/geometry and accepts a core entry.
-static MONITOR_CACHE: Mutex<Option<(u64, HashMap<isize, (MonitorInfo, bool)>)>> = Mutex::new(None);
+static MONITOR_CACHE: Mutex<MonitorCache> = Mutex::new(None);
 /// Small TTL cache for [`primary_refresh_hz`]: `(built_at_ms, hz)`. The
 /// primary-monitor refresh rate is polled every 2 s by the runtime's display
 /// check; without this cache each poll ran the full `list_monitors`
@@ -83,7 +85,10 @@ fn display_device_string(device_name: &str) -> Option<String> {
 
 /// Cheap "Display N" fallback name derived from `\\.\DISPLAYn` without any
 /// display-driver query (used by the hook path when a full entry is not cached).
-fn fallback_monitor_name(device_name: &str, index: usize) -> String {
+/// `index` is evaluated lazily only for unnamed/virtual displays whose device
+/// name carries no trailing display number, so normal monitors never pay for
+/// an enumeration-index lookup.
+fn fallback_monitor_name(device_name: &str, index: impl FnOnce() -> usize) -> String {
     // "Display N" fallback: prefer the trailing number of `\\.\DISPLAYn`.
     let digits: String = device_name
         .chars()
@@ -98,14 +103,61 @@ fn fallback_monitor_name(device_name: &str, index: usize) -> String {
             return format!("Display {n}");
         }
     }
-    format!("Display {}", index + 1)
+    format!("Display {}", index() + 1)
 }
 
-fn friendly_monitor_name(device_name: &str, index: usize) -> String {
+fn friendly_monitor_name(device_name: &str, index: impl FnOnce() -> usize) -> String {
     if let Some(name) = display_device_string(device_name) {
         return name;
     }
     fallback_monitor_name(device_name, index)
+}
+
+/// Find the real `EnumDisplayMonitors` enumeration index of `target` so the
+/// "Display N" fallback for unnamed/virtual displays is distinct per monitor
+/// (rather than always `Display 1`). Returns 0 when `target` is not found.
+fn monitor_enum_index(target: HMONITOR) -> usize {
+    struct IndexSearch {
+        target: HMONITOR,
+        next: usize,
+        found: Option<usize>,
+    }
+    unsafe extern "system" fn enum_index_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _clip: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        crate::util::guard_ffi(BOOL(1), || unsafe {
+            // SAFETY: `lparam` is the `&mut IndexSearch` from
+            // `monitor_enum_index`, which outlives the enumeration.
+            let state = &mut *(lparam.0 as *mut IndexSearch);
+            if state.found.is_some() {
+                return BOOL(0);
+            }
+            if hmon.0 == state.target.0 {
+                state.found = Some(state.next);
+                return BOOL(0);
+            }
+            state.next += 1;
+            BOOL(1)
+        })
+    }
+    let mut state = IndexSearch {
+        target,
+        next: 0,
+        found: None,
+    };
+    // SAFETY: callback writes only into `state`, which outlives the call.
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_index_proc),
+            LPARAM(&mut state as *mut IndexSearch as isize),
+        )
+    };
+    state.found.unwrap_or(0)
 }
 
 fn refresh_hz_for_device(device_name: &str) -> u32 {
@@ -151,7 +203,7 @@ fn dpi_for_hm(hmon: HMONITOR) -> u32 {
     }
 }
 
-fn monitor_info_from_hm(hmon: HMONITOR, index: usize, full: bool) -> Option<MonitorInfo> {
+fn monitor_info_from_hm(hmon: HMONITOR, index: Option<usize>, full: bool) -> Option<MonitorInfo> {
     let mut mi = MONITORINFOEXW::default();
     mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     // SAFETY: `mi` is a correctly sized MONITORINFOEXW passed as MONITORINFO.
@@ -164,10 +216,11 @@ fn monitor_info_from_hm(hmon: HMONITOR, index: usize, full: bool) -> Option<Moni
     // device name, friendly name and height): `EnumDisplayDevicesW`,
     // `EnumDisplaySettingsW` and `GetDpiForMonitor` are deferred to full
     // callers (`list_monitors`, `foreground_app`, `cursor_refresh_hz`).
+    let index_of = || index.unwrap_or_else(|| monitor_enum_index(hmon));
     let friendly_name = if full {
-        friendly_monitor_name(&device_name, index)
+        friendly_monitor_name(&device_name, index_of)
     } else {
-        fallback_monitor_name(&device_name, index)
+        fallback_monitor_name(&device_name, index_of)
     };
     let refresh_hz = if full {
         refresh_hz_for_device(&device_name)
@@ -209,7 +262,7 @@ fn monitor_info_from_hm(hmon: HMONITOR, index: usize, full: bool) -> Option<Moni
 /// `now` is the time the fill started; a map older than [`MONITOR_CACHE_TTL_MS`]
 /// is replaced first so stale keys cannot survive across TTL expiry.
 fn publish_monitor_entry(
-    cache: &mut Option<(u64, HashMap<isize, (MonitorInfo, bool)>)>,
+    cache: &mut MonitorCache,
     key: isize,
     m: &MonitorInfo,
     full: bool,
@@ -279,7 +332,7 @@ pub(super) fn monitor_for_hm(hmon: HMONITOR, full: bool) -> Option<MonitorInfo> 
         } else {
             crate::monotonic_ms()
         };
-        let m = monitor_info_from_hm(hmon, 0, full)?;
+        let m = monitor_info_from_hm(hmon, None, full)?;
         let mut guard = lock(&MONITOR_CACHE);
         if publish_monitor_entry(
             &mut guard,
@@ -355,13 +408,13 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
         .list
         .iter()
         .enumerate()
-        .filter_map(|(idx, (hmon, mi))| {
+        .map(|(idx, (hmon, mi))| {
             let info = mi.monitorInfo;
             let device_name = from_wide(&mi.szDevice);
-            let friendly_name = friendly_monitor_name(&device_name, idx);
+            let friendly_name = friendly_monitor_name(&device_name, || idx);
             let refresh_hz = refresh_hz_for_device(&device_name);
             let dpi = dpi_for_hm(*hmon);
-            Some(MonitorInfo {
+            MonitorInfo {
                 friendly_name,
                 refresh_hz,
                 dpi,
@@ -375,7 +428,7 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
                 work_height_px: (info.rcWork.bottom - info.rcWork.top).max(0),
                 is_primary: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
                 device_name,
-            })
+            }
         })
         .collect()
 }
@@ -505,6 +558,19 @@ mod tests {
         assert!(m.refresh_hz > 1);
     }
 
+    #[test]
+    fn fallback_monitor_name_uses_enumeration_index_for_unnamed_displays() {
+        // Named display: trailing number wins and the lazy index is not used.
+        let name = fallback_monitor_name(r"\\.\DISPLAY7", || {
+            panic!("index must not be evaluated for a numbered device name")
+        });
+        assert_eq!(name, "Display 7");
+        // Unnamed / virtual display without a trailing number: real
+        // enumeration index (zero-based) maps to "Display N+1".
+        assert_eq!(fallback_monitor_name("", || 0), "Display 1");
+        assert_eq!(fallback_monitor_name("VirtualMonitor", || 2), "Display 3");
+    }
+
     fn monitor_fixture(name: &str, hz: u32, height_px: i32) -> MonitorInfo {
         MonitorInfo {
             device_name: r"\\.\DISPLAY1".to_owned(),
@@ -534,7 +600,7 @@ mod tests {
         let _serial = super::super::cache_test_lock();
         let core = monitor_fixture("Display 1", 0, 1080);
         let full = monitor_fixture("Generic PnP Monitor", 160, 2160);
-        let mut cache: Option<(u64, HashMap<isize, (MonitorInfo, bool)>)> = None;
+        let mut cache: MonitorCache = None;
 
         // Fill started at generation 5, but generation is now 6 (invalidation
         // landed while the old topology was being read): not published.

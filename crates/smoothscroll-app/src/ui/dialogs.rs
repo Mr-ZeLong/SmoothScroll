@@ -47,15 +47,28 @@ pub(crate) const DIALOG_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 pub struct OnboardingState {
     pub step: u8,
     pub scroll_px: f32,
-    pub scroll_anim: f32,
+    /// True when reopened from "Re-run setup wizard": finishing must only mark
+    /// onboarding complete, never overwrite the user's custom tuning with the
+    /// built-in default feel.
+    pub replay: bool,
 }
 
 impl OnboardingState {
+    /// First-run wizard (auto-opened on a fresh install).
     pub fn new() -> Self {
         Self {
             step: 0,
             scroll_px: 0.0,
-            scroll_anim: 0.0,
+            replay: false,
+        }
+    }
+
+    /// Replayed wizard from About/Behavior settings.
+    pub fn replay() -> Self {
+        Self {
+            step: 0,
+            scroll_px: 0.0,
+            replay: true,
         }
     }
 }
@@ -69,6 +82,9 @@ pub struct ProfileEditorState {
     pub draft: ScrollProfile,
     pub is_new: bool,
     pub error: Option<String>,
+    /// Requests keyboard focus + scroll back to the name field after a failed
+    /// Save (e.g. empty name) so the validation error is immediately visible.
+    pub focus_name: bool,
 }
 
 impl ProfileEditorState {
@@ -110,6 +126,7 @@ impl ProfileEditorState {
             draft,
             is_new: existing.is_none(),
             error: None,
+            focus_name: false,
         }
     }
 }
@@ -261,6 +278,10 @@ impl ExcludedState {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the parsed backup snapshot is carried by value so confirmation never re-reads or re-parses from disk on the UI thread"
+)]
 pub enum ConfirmAction {
     DeleteProfile(String),
     ResetAllSettings,
@@ -562,10 +583,13 @@ impl SmoothApp {
 
     pub fn render_dialogs(&mut self, ctx: &egui::Context) {
         self.dialog_onboarding(ctx);
-        self.dialog_profile_editor(ctx);
+        // Assign/Excluded below profile editor so "Create profile" opened from
+        // Assign shows the profile editor on top while keeping Assign's state
+        // underneath for when the editor closes.
         self.dialog_assign(ctx);
         self.dialog_excluded(ctx);
         self.dialog_backup(ctx);
+        self.dialog_profile_editor(ctx);
         self.dialog_confirm(ctx);
     }
 }
@@ -573,6 +597,10 @@ impl SmoothApp {
 /// What [`SmoothApp::unlock_keep_current`] should do after re-reading
 /// `settings.json` under the cross-process settings lock.
 #[derive(Debug, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the adopted settings snapshot is returned by value so callers can apply it without another parse"
+)]
 pub(crate) enum UnlockDiskState {
     /// The file no longer exists (the user deleted the locked file): the lock
     /// is cleared and the in-memory settings are written to recreate it.
@@ -649,9 +677,11 @@ mod tests {
     #[test]
     fn unlock_classifier_adopts_valid_current_schema_file() {
         let path = temp_settings_path("clean");
-        let mut disk = AppSettings::default();
-        disk.step_size_px = 111.0;
-        disk.language = "zh".to_owned();
+        let disk = AppSettings {
+            step_size_px: 111.0,
+            language: "zh".to_owned(),
+            ..AppSettings::default()
+        };
         // Include an unknown top-level field (S-1 forward compatibility): the
         // adopted state must keep it in `AppSettings::extra`.
         let mut value = serde_json::to_value(&disk).expect("serialize settings");

@@ -19,12 +19,16 @@ pub(super) fn preview_hotkey_status(enable_global_hotkey: bool, accelerator: &st
 
 /// In-process UI preview for screenshots/tests: no hook, tray, hotkey or
 /// child process; runtime status is reported from the configured settings.
-/// The preview is **read-only** for settings: `run_ui_only` does not create
-/// the config dir and `load_shared` uses the read-only loader, so an old-preset
-/// or corrupt config is never migrated, backed up or otherwise modified (only
-/// the best-effort log writer touches `logs/` when it can). Exits 1 when eframe
-/// fails to start/run so a failed preview is distinguishable from a clean close.
+/// The preview is **read-only** for settings AND the config dir: file logging
+/// is disabled before any log line is emitted and `load_shared` uses the
+/// read-only loader, so an old-preset or corrupt config is never migrated,
+/// backed up or otherwise modified and `logs/` is never created. Exits 1 when
+/// eframe fails to start/run so a failed preview is distinguishable from a
+/// clean close.
 pub(super) fn run_ui_only(args: Args) -> i32 {
+    // Suppress all async file logging for this process before load_shared or
+    // any preview log line can create `<config_dir>/logs/`.
+    config::set_file_logging_disabled(true);
     let paths = AppPaths::resolve(args.config_dir.as_deref());
     let (shared, _loaded) = load_shared(&paths, &args);
     let settings = shared.settings();
@@ -118,23 +122,21 @@ pub(super) fn run_ui_child(args: Args) -> i32 {
     // Open the named UI wake event before reading the runtime snapshot so a
     // signal sent while we start up is remembered (auto-reset events stay
     // signaled until consumed) and wakes the first frame.
-    let ui_wake = platform::WakeEvent::open_or_create(&config::ui_wake_event_name(
-        &paths.config_dir,
-        wake_cookie,
-    ));
-    if ui_wake.is_none() {
-        paths.log("ui child: ui wake event unavailable; relying on 1 s idle file poll");
-    }
+    let ui_wake = super::wake::open_wake_or_log(
+        &config::ui_wake_event_name(&paths.config_dir, wake_cookie),
+        &paths,
+        "ui child: ui",
+        "relying on 1 s idle file poll",
+    );
     // Open the runtime's main wake event under the same process-wide slot so
     // `platform::signal_main_wake()` calls from this child (settings save,
     // quit) signal the runtime's named event across processes.
-    let main_wake = platform::WakeEvent::open_or_create(&config::main_wake_event_name(
-        &paths.config_dir,
-        wake_cookie,
-    ));
-    if main_wake.is_none() {
-        paths.log("ui child: main wake event unavailable; runtime relies on 300 ms file poll");
-    }
+    let main_wake = super::wake::open_wake_or_log(
+        &config::main_wake_event_name(&paths.config_dir, wake_cookie),
+        &paths,
+        "ui child: main",
+        "runtime relies on 300 ms file poll",
+    );
     platform::set_main_wake(main_wake);
     let (shared, _loaded) = load_shared(&paths, &args);
     if let Some(event) = ui_wake {
@@ -159,20 +161,47 @@ pub(super) fn run_ui_child(args: Args) -> i32 {
     // parent-gone watchdog lets the normal exit path complete instead of
     // force-exiting mid-save (audit P2-12).
     let ui_exited = Arc::new(AtomicBool::new(false));
+    // Per-cookie closing marker: the runtime passes the file name when it
+    // spawns us; derive it from the wake cookie as a fallback for older
+    // runtimes. The watchdog treats its presence like the released parent
+    // lock so a graceful close/save still happens when the lock sentinel was
+    // unavailable.
+    let closing_marker = args
+        .ui_closing
+        .clone()
+        .map(|name| paths.config_dir.join(name));
+    let fallback_closing_marker = config::ui_closing_marker_name(wake_cookie);
+    let closing_marker_path =
+        closing_marker.unwrap_or_else(|| paths.config_dir.join(fallback_closing_marker));
     if let Some(parent_pid) = args.parent_pid {
         spawn_parent_watchdog(
             parent_pid,
             args.parent_lock.clone(),
+            Some(closing_marker_path),
             paths.config_dir.clone(),
             shared.clone(),
             ui_exited.clone(),
         );
     }
-    let ok = crate::ui::run_client(shared);
+    // A panic inside the eframe UI loop must still be logged/flushed and exit
+    // with a failure status instead of unwinding the thread silently.
+    let ui_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::ui::run_client(shared)
+    }));
+    let ok = match ui_result {
+        Ok(ok) => ok,
+        Err(payload) => {
+            paths.log(&format!(
+                "ui child panicked: {}",
+                super::panic_message(payload.as_ref())
+            ));
+            false
+        }
+    };
     if ok {
         paths.log("ui child exited (status: ok)");
     } else {
-        paths.log("ui child exited (status: error; eframe failed)");
+        paths.log("ui child exited (status: error; eframe failed or panicked)");
     }
     // The UI child is a short-lived process: flush the batch logger ("ui: start",
     // "ui: close_requested", "ui: run_native returned …", "ui child exited")
@@ -240,7 +269,12 @@ pub(super) fn claimed_second_instance_is_stale(
 /// tests can lock the "claim before clearing the snapshot, re-write after
 /// spawn" protocol (audit P3: this request used to be dropped).
 pub(super) fn rewrite_pending_ui_request(path: &Path, pending: Option<UiRequestFile>) -> bool {
-    pending.is_some_and(|file| file.write(path))
+    pending.is_some_and(|mut file| {
+        // Give the rewritten pending request a fresh nonce so a retained
+        // fallback copy of the earlier write is not treated as a duplicate.
+        file.reseed_nonce();
+        file.write(path)
+    })
 }
 
 /// How long the parent-gone watchdog lets the normal close/save path finish
@@ -301,6 +335,7 @@ pub(super) fn parent_gone_watchdog_step(
 fn spawn_parent_watchdog(
     parent_pid: u32,
     parent_lock: Option<String>,
+    closing_marker: Option<std::path::PathBuf>,
     config_dir: std::path::PathBuf,
     shared: Arc<Shared>,
     ui_exited: Arc<AtomicBool>,
@@ -309,20 +344,23 @@ fn spawn_parent_watchdog(
         .name("smoothscroll-ui-watchdog".to_owned())
         .spawn(move || loop {
             std::thread::sleep(WATCHDOG_PARENT_POLL);
+            let closing_requested = closing_marker.as_ref().is_some_and(|path| path.is_file());
             let parent_gone = match &parent_lock {
                 Some(name) => parent_liveness_lock_released(&config_dir.join(name)),
                 None => !platform::process_alive(parent_pid),
             };
-            if !parent_gone {
+            if !parent_gone && !closing_requested {
                 continue;
             }
+            let reason = if closing_requested {
+                "closing marker requested"
+            } else if parent_lock.is_some() {
+                "liveness lock released"
+            } else {
+                "process no longer alive"
+            };
             shared.log(&format!(
-                "ui child: parent runtime pid={parent_pid} is gone ({}); closing",
-                if parent_lock.is_some() {
-                    "liveness lock released"
-                } else {
-                    "process no longer alive"
-                }
+                "ui child: parent runtime pid={parent_pid} is closing/gone ({reason}); closing"
             ));
             shared.request_ui_close();
             // Give the normal close path (close_requested →
@@ -410,7 +448,19 @@ impl Runtime {
                         Ok(_) => {
                             self.ui_child = None;
                             self.ui_child_pid.store(0, Ordering::Release);
+                            // Claim any request forwarded while the child was
+                            // exiting BEFORE clearing the snapshot deletes
+                            // `ui-request.json`, then reopen it (same protocol
+                            // as the normal-exit branch above).
+                            let pending = UiRequestFile::claim(&self.paths.ui_request);
                             self.clear_runtime_snapshot();
+                            if let Some(file) = pending {
+                                let (req, options) = file.into_parts();
+                                self.paths.log(
+                                    "ui child error path had a pending forwarded request; reopening",
+                                );
+                                self.open_ui_with(req, &options);
+                            }
                         }
                         Err(wait_err) => {
                             self.paths.log(&format!(
@@ -461,6 +511,11 @@ impl Runtime {
     /// the forwarded flags (`--tab`/`--tray-panel`/`--topmost`/`--no-auto-close`/
     /// `--scroll`) reach the UI even when the tray host or cookie is not ready.
     pub(super) fn poll_second_instance_request(&mut self) {
+        // Record when the runtime last polled for second-launch requests:
+        // cleanup only deletes requests proven to predate this poll (and its
+        // shutting-down marker), so a request from a launch responding to our
+        // shutdown is kept (audit R-3).
+        self.last_second_instance_poll = Some(SystemTime::now());
         let path = self.paths.second_instance_request.clone();
         if !path.is_file() {
             return;
@@ -473,15 +528,10 @@ impl Runtime {
         // stale request left by a crashed/quit runtime is discarded only after
         // it has been claimed (removed from the original path).
         let Some((request, modified)) = SecondInstanceRequest::claim_with_mtime(&path) else {
-            // `None` is also returned for a request that the read-only
-            // rename-failure fallback already delivered (the retained file is
-            // deduplicated by fingerprint, audit R-9) and for a retained file
-            // a later rename retry just consumed: only log a genuinely
-            // unreadable file that is still present.
-            if path.is_file() && SecondInstanceRequest::read(&path).is_none() {
-                self.paths
-                    .log("second launch: unreadable request file discarded");
-            }
+            // `None` covers: no request, a stale/consumed copy, a request the
+            // read-only rename-failure fallback already delivered/retained, or
+            // a retained unparsable file (the fallback logs that once and
+            // bounds parse retries, audit R-9); nothing to apply here.
             return;
         };
         if claimed_second_instance_is_stale(modified, SystemTime::now()) {
@@ -513,6 +563,10 @@ impl Runtime {
     /// `--tab`/`--scroll`/`--topmost`/`--no-auto-close` can never stick to a
     /// later tray open (audit P2-7).
     pub(super) fn open_ui_with(&mut self, request: UiRequest, options: &UiLaunchOptions) {
+        // Remember one-shot startup launch options so a failed UI-child spawn
+        // can restore them instead of consuming them for a window that never
+        // opened.
+        let pending_launch_before = self.pending_launch.clone();
         let effective = UiLaunchOptions::resolve(&mut self.pending_launch, options);
         // A forwarded request that was waiting in `ui-request.json` while the
         // previous child was exiting is claimed before the snapshot is cleared
@@ -575,6 +629,7 @@ impl Runtime {
                         self.paths.log(&format!(
                             "ui child pid={pid} could not be reaped; keeping handle and retrying"
                         ));
+                        self.pending_launch = pending_launch_before;
                         return;
                     }
                 }
@@ -582,6 +637,8 @@ impl Runtime {
         }
         let Ok(exe) = std::env::current_exe() else {
             self.paths.log("cannot resolve current exe for UI child");
+            self.pending_launch = pending_launch_before;
+            let _ = rewrite_pending_ui_request(&self.paths.ui_request, pending_after_spawn);
             return;
         };
         // Let the freshly spawned UI child call SetForegroundWindow even
@@ -601,6 +658,10 @@ impl Runtime {
             // lock (not just the PID) so PID reuse cannot orphan it.
             cmd.arg("--parent-lock").arg(lock_file);
         }
+        // Per-cookie close marker: lets the child watchdog run the graceful
+        // close/save path even if the parent-liveness lock was unavailable.
+        cmd.arg("--ui-closing")
+            .arg(config::ui_closing_marker_name(self.cookie));
         match request {
             UiRequest::ShowSettings => {
                 cmd.arg("--show-settings");
@@ -638,9 +699,20 @@ impl Runtime {
             }
             Err(err) => {
                 self.paths.log(&format!("failed to spawn UI child: {err}"));
-                if pending_after_spawn.is_some() {
+                // Restore one-shot startup launch options and preserve the
+                // pending forwarded request instead of dropping them for a
+                // spawn that never happened.
+                self.pending_launch = pending_launch_before;
+                let had_pending = pending_after_spawn.is_some();
+                let preserved =
+                    rewrite_pending_ui_request(&self.paths.ui_request, pending_after_spawn);
+                if had_pending && !preserved {
+                    self.paths.log(
+                        "pending forwarded ui request could not be preserved after ui child spawn failure",
+                    );
+                } else if preserved {
                     self.paths
-                        .log("pending forwarded ui request dropped: ui child spawn failed");
+                        .log("pending forwarded ui request preserved after ui child spawn failure");
                 }
                 self.ui_child_pid.store(0, Ordering::Release);
             }

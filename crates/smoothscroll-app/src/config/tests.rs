@@ -707,7 +707,7 @@ fn merge_map_edits_and_unchanged_edited() {
         merged.app_profiles.get("a").map(String::as_str),
         Some(disabled.as_str())
     );
-    assert!(merged.app_profiles.get("b").is_none());
+    assert!(!merged.app_profiles.contains_key("b"));
     assert_eq!(
         merged.app_profiles.get("c").map(String::as_str),
         Some(disabled.as_str())
@@ -825,14 +825,17 @@ fn runtime_cookie_roundtrip_and_lock_name() {
 
 #[test]
 fn runtime_cookie_removal_respects_a_newer_owner() {
-    // Cleanup of an old runtime must never delete a newer runtime's cookie
-    // (audit P2-8 ownership check).
+    // Ownership-checked removal helper remains safe, but runtime cleanup now
+    // prefers leaving the cookie for the next runtime to overwrite (no
+    // non-atomic check-then-remove race). Startup writes replace a stale cookie
+    // and remove it when the write fails so a child cannot read the old token.
     let dir = tmp_dir("cookie-owner");
     let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
     let first = 0x1111_2222_3333_4444u64;
     let second = 0x5555_6666_7777_8888u64;
     write_runtime_cookie(&paths, first).unwrap();
-    write_runtime_cookie(&paths, second).unwrap();
+    write_runtime_cookie_replacing_stale(&paths, second).unwrap();
+    assert_eq!(read_runtime_cookie(&paths), Some(second));
     assert!(!remove_runtime_cookie_if_owned(&paths, first));
     assert_eq!(read_runtime_cookie(&paths), Some(second));
     assert!(remove_runtime_cookie_if_owned(&paths, second));
@@ -841,7 +844,7 @@ fn runtime_cookie_removal_respects_a_newer_owner() {
 }
 
 #[test]
-fn shutdown_marker_roundtrip_and_live_guard() {
+fn shutting_down_marker_roundtrip_and_live_guard() {
     // The shutdown marker is a one-shot file signal read by a second launch;
     // backup export must never overwrite it like other live control files
     // (audit P2-8).
@@ -857,6 +860,69 @@ fn shutdown_marker_roundtrip_and_live_guard() {
     remove_shutting_down_marker(&dir);
     assert!(!is_shutting_down(&dir));
     assert!(!marker.exists());
+}
+
+#[test]
+fn ui_closing_marker_is_per_cookie_and_live_guarded() {
+    let dir = tmp_dir("ui-closing-marker");
+    let a = 0x1111_2222_3333_4444u64;
+    let b = 0x5555_6666_7777_8888u64;
+    let path_a = ui_closing_marker_path(&dir, a);
+    let path_b = ui_closing_marker_path(&dir, b);
+    assert_ne!(path_a, path_b);
+    assert_ne!(ui_closing_marker_name(a), ui_closing_marker_name(b));
+    write_ui_closing_marker(&dir, a).unwrap();
+    assert!(path_a.is_file());
+    assert!(!path_b.is_file());
+    assert!(is_live_config_target(&path_a, &dir));
+    remove_ui_closing_marker(&dir, a);
+    assert!(!path_a.is_file());
+    remove_ui_closing_marker(&dir, b);
+}
+
+#[test]
+fn migration_persists_and_updates_signature_for_same_launch_legacy_cleanup() {
+    let dir = tmp_dir("migration-signature");
+    let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
+    let original = r#"{
+  "settings_schema_version": 3,
+  "style_default_version": 0,
+  "step_size_px": 100,
+  "animation_time_ms": 500,
+  "max_velocity": 15,
+  "acceleration_max": 6,
+  "touchpad_acceleration_factor": 2.0,
+  "some_future_field": 7
+}"#;
+    fs::write(&paths.settings, original).unwrap();
+    let loaded = load_settings(&paths.settings, &paths);
+    assert!(loaded.write_lock.is_none());
+    let text_after_migration = fs::read_to_string(&paths.settings).unwrap();
+    assert_ne!(
+        text_after_migration, original,
+        "old preset config must be migrated on disk"
+    );
+    assert_eq!(
+        loaded.signature,
+        file_signature(&paths.settings),
+        "loaded signature must reflect the post-migration bytes"
+    );
+    assert!(
+        !text_after_migration.contains("touchpad_acceleration_factor"),
+        "migration rewrite drops the legacy key: {text_after_migration}"
+    );
+    assert!(text_after_migration.contains("some_future_field"));
+    // Same-launch legacy cleanup must not mistake the migration write for a
+    // concurrent save (no stale-snapshot skip log).
+    let cleanup = drop_legacy_persisted_keys(&paths, &loaded);
+    assert!(!cleanup.settings_rewritten);
+    assert!(flush_log());
+    let log = fs::read_to_string(&paths.log_file).unwrap_or_default();
+    assert!(
+        !log.contains("changed since load"),
+        "legacy cleanup must see post-migration signature as unchanged: {log}"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1063,7 +1129,7 @@ fn concurrent_updates(acquire: fn(&Path) -> Option<SettingsLock>, tag: &str) {
     );
     assert_eq!(
         final_settings.enabled,
-        (iters - 1) % 2 == 0,
+        (iters - 1).is_multiple_of(2),
         "runtime's last enabled toggle must survive UI merges"
     );
 }
@@ -1081,6 +1147,10 @@ fn concurrent_update_settings_serializes_file_lock_fallback() {
 // --- Async batch logger tests -------------------------------------------
 
 #[test]
+#[allow(
+    clippy::assertions_on_constants,
+    reason = "asserts compile-time logger tuning constants stay in range"
+)]
 fn async_logger_constants_are_in_target_ranges() {
     assert!(
         (Duration::from_millis(80)..=Duration::from_millis(120)).contains(&LOG_FLUSH_INTERVAL),
@@ -1320,7 +1390,7 @@ fn async_log_rotates_at_real_threshold_via_flush() {
     );
     let previous_len = previous.len() as u64;
     assert!(
-        previous_len >= LOG_MAX_BYTES && previous_len <= LOG_MAX_BYTES + 32 * 1024,
+        (LOG_MAX_BYTES..=LOG_MAX_BYTES + 32 * 1024).contains(&previous_len),
         "rotated generation should be just over the 4 MiB threshold: {previous_len}"
     );
     assert!(
@@ -1359,8 +1429,10 @@ fn file_signature_detects_content_change_with_unchanged_mtime() {
     // must still be detected.
     let dir = tmp_dir("signature");
     let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
-    let mut s = AppSettings::default();
-    s.step_size_px = 144.0;
+    let mut s = AppSettings {
+        step_size_px: 144.0,
+        ..AppSettings::default()
+    };
     save_settings(&paths.settings, &s).unwrap();
     let sig_before = file_signature(&paths.settings).expect("signature before");
     let mtime_before = fs::metadata(&paths.settings).unwrap().modified().unwrap();
@@ -1520,6 +1592,31 @@ fn fallback_startup_error_log_appends_unified_timestamp_lines() {
     }
     assert!(lines[0].ends_with("cannot create config directory: denied"));
     assert!(lines[1].ends_with("second failure"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fallback_startup_error_log_rotates_and_stays_bounded() {
+    let dir = tmp_dir("fallback-log-rotate");
+    let log_path = fallback_startup_log_path(&dir);
+    let max = super::paths::FALLBACK_STARTUP_LOG_MAX_BYTES;
+    // Write enough lines to exceed the cap more than once.
+    let payload = "x".repeat(120);
+    let writes = (max / 120) as usize + 200;
+    for _ in 0..writes {
+        write_fallback_startup_line(&dir, &payload).unwrap();
+    }
+    let rotated = log_path.with_file_name(format!("{}.1", FALLBACK_STARTUP_LOG_NAME));
+    assert!(
+        rotated.is_file(),
+        "overflowing the fallback startup log must rotate a generation"
+    );
+    let current_len = fs::metadata(&log_path).unwrap().len();
+    let rotated_len = fs::metadata(&rotated).unwrap().len();
+    assert!(
+        current_len <= max + 256 && rotated_len <= max + 256,
+        "both fallback log generations must stay capped (current={current_len}, rotated={rotated_len}, max={max})"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2228,15 +2325,11 @@ fn nested_unknown_fields_survive_load_save_update_and_merge() {
     edited_other.motion_options.detent_cadence = !s.motion_options.detent_cadence;
     let merged = merge_settings_diff(&s, &edited_other, &latest_deleted);
     assert!(
-        merged.motion_options.extra.get("future_motion").is_none(),
+        !merged.motion_options.extra.contains_key("future_motion"),
         "deleted nested unknown field must not be resurrected"
     );
     assert!(
-        merged
-            .modifier_passthrough
-            .extra
-            .get("future_mod")
-            .is_none(),
+        !merged.modifier_passthrough.extra.contains_key("future_mod"),
         "deleted nested unknown field must not be resurrected"
     );
     assert_eq!(
@@ -2281,8 +2374,10 @@ fn loaded_settings_signature_is_same_source_as_the_read() {
 
     // Clean file: startup load and poll load both carry the file-signature of
     // exactly the bytes read.
-    let mut settings = AppSettings::default();
-    settings.step_size_px = 175.0;
+    let settings = AppSettings {
+        step_size_px: 175.0,
+        ..AppSettings::default()
+    };
     save_settings(&paths.settings, &settings).unwrap();
     let loaded = load_settings(&paths.settings, &paths);
     assert_eq!(loaded.signature, file_signature(&paths.settings));

@@ -1374,7 +1374,9 @@ fn seeded_pending_drain_fuzz_across_modes() {
         }
         assert_eq!(emitted, before, "case {case}: emitted after drain");
         assert!(!engine.has_pending(), "case {case}: pending after drain");
-        assert!(emitted != 0, "case {case}: no output for nonzero events");
+        // A sub-quantum event is dropped and an opposite-direction event can
+        // cancel an equally small backlog, so a non-empty event list may
+        // legitimately drain to zero; only the bound is an invariant here.
         assert!(
             emitted.abs() <= 50_000,
             "case {case}: runaway total {emitted}"
@@ -1943,17 +1945,28 @@ fn ring_pruning_preserves_pending_cap_and_residual_invariants() {
             "cap carry {} out of bounds at {now}",
             st.cap_carry
         );
-        // After the last event, pending must shrink strictly every frame
-        // (q=12 spends the budget in single units; limit >= 16 per frame).
+        // After the last event, pending never grows; once every segment has
+        // finished the cap tail must shrink strictly every frame. While an
+        // eased segment is still running the natural per-step demand can be
+        // below one quantum (an idle frame is valid easing, not a stall).
         if after_last_event && st.emitted != st.final_target {
             let pending = (st.final_target - st.emitted).abs();
             if let Some(prev) = prev_pending {
                 assert!(
-                    pending < prev,
-                    "pending did not shrink at {now}: {prev} -> {pending}"
+                    pending <= prev,
+                    "pending grew at {now}: {prev} -> {pending}"
                 );
             }
-            assert!(st.emitted < before_emitted, "no cap progress at {now}");
+            let all_segments_finished = st.segments.iter().all(|seg| seg.progress() >= 1.0);
+            if all_segments_finished {
+                if let Some(prev) = prev_pending {
+                    assert!(
+                        pending < prev,
+                        "finished cap drain did not shrink at {now}: {prev} -> {pending}"
+                    );
+                }
+                assert!(st.emitted < before_emitted, "no cap progress at {now}");
+            }
         }
         // Cap-drain tail: once every segment is finished the ring still holds
         // a compact done-accumulator while `emitted != final_target`; the
@@ -2560,9 +2573,10 @@ fn reversal_during_ring_cap_drain_cancels_backlog() {
     let mut core_events: Vec<(f64, f64)> = (0..10).map(|i| (i as f64 * 50.0, 120.0)).collect();
     core_events.extend([(1000.0, -120.0), (1100.0, -120.0), (1200.0, -120.0)]);
     // am=1 neutralises the legacy velocity term so every notch is 144 px.
-    // 10 notches -> 1440 target at 600 px/s = 5 px/frame: 595 px emitted by
-    // 1000 ms (the reversal tick). Cancel 1440-595=845 and emit -144x3=-432:
-    // expected total 595 - 432 = 163.
+    // The cap limits the natural eased demand (5 px/frame) instead of
+    // emitting the whole remaining target at cap rate from the first frame:
+    // 543 px (Pulse) / 513 px (Legacy) are emitted by 1000 ms (the reversal
+    // tick). Cancel the remainder and emit -144x3 = -432: totals 111 / 81.
 
     // Pulse Fine (V3 ring, q=1), T=260, cap 600.
     let mut pulse = AppSettings::default();
@@ -2581,16 +2595,17 @@ fn reversal_during_ring_cap_drain_cancels_backlog() {
     assert_eq!(pulse_eff.quantum, 1);
     let (rows, total, pending) = run_eff(&pulse_eff, &core_events, dt, 4000);
     assert!(!pending, "pulse cap-drain reversal pending: rows={rows:?}");
-    assert_eq!(total, 163, "pulse cap-drain reversal total");
+    assert_eq!(total, 111, "pulse cap-drain reversal total");
     let before: i64 = rows
         .iter()
         .filter(|r| r.0 < 1000.0 - 1e-9)
         .map(|r| r.1 as i64)
         .sum();
-    assert_eq!(before, 595, "emitted before reversal");
+    assert_eq!(before, 543, "emitted before reversal");
     assert_no_old_direction_after(&rows, 1000.0, 1, "pulse cap drain");
 
-    // Legacy q=12, T=220, cap 600: same arithmetic (each notch 144).
+    // Legacy q=12, T=220, cap 600: each notch 144; natural easing emits 513
+    // before the reversal tick (1440 target, remainder cancelled).
     let mut legacy = AppSettings::default();
     legacy.animation_time_ms = 220.0;
     legacy.acceleration_max = 1.0;
@@ -2606,7 +2621,7 @@ fn reversal_during_ring_cap_drain_cancels_backlog() {
     assert_eq!(legacy_eff.quantum, 12);
     let (rows, total, pending) = run_eff(&legacy_eff, &core_events, dt, 4000);
     assert!(!pending, "legacy cap-drain reversal pending: rows={rows:?}");
-    assert_eq!(total, 163, "legacy cap-drain reversal total");
+    assert_eq!(total, 81, "legacy cap-drain reversal total");
     assert_no_old_direction_after(&rows, 1000.0, 1, "legacy cap drain");
 
     // Whole-notch q=120, cap 600, T=220: 720 delta -> 864 -> rounds to 840
@@ -2706,9 +2721,10 @@ fn coast_brake_during_ring_drain_drops_reversal_and_stops_old_motion() {
     assert_no_old_direction_after(&rows, 220.0, 1, "no-brake drain reversal");
 
     // Cap drain variant: Pulse Fine, T=260, cap 600, am=1, 10 notches ->
-    // 1440 px at 5 px/frame = 595 emitted by 1000 ms. Reversal at 1000 ms
-    // (gap 1000 >= 160) with coast brake -> dropped, total stays 595; without
-    // the brake -> cancel 845 and emit -144 -> 451.
+    // 1440 px; natural eased demand limited by the 5 px/frame cap emits 543 px
+    // by 1000 ms. Reversal at 1000 ms (gap 1000 >= 160) with coast brake ->
+    // dropped, total stays 543; without the brake -> cancel the remainder and
+    // emit -144 -> 399.
     let mut pulse = AppSettings::default();
     pulse.animation_time_ms = 260.0;
     pulse.acceleration_max = 1.0;
@@ -2728,10 +2744,10 @@ fn coast_brake_during_ring_drain_drops_reversal_and_stops_old_motion() {
         .collect();
     let (rows, total, pending) = run_eff(&pulse_eff, &events, dt, 3000);
     assert!(!pending, "pulse brake drain pending: rows={rows:?}");
-    assert_eq!(total, 595, "brake drops the reversal during a cap drain");
+    assert_eq!(total, 543, "brake drops the reversal during a cap drain");
     assert!(
-        rows.iter().all(|r| r.0 < 1000.0 && r.1 == 5),
-        "no output at/after the dropped reversal: {rows:?}"
+        rows.iter().all(|r| r.0 < 1000.0 && r.1 > 0 && r.1 <= 6),
+        "no output at/after the dropped reversal and cap envelope holds: {rows:?}"
     );
 
     let mut pulse_no_brake = pulse.clone();
@@ -2739,7 +2755,7 @@ fn coast_brake_during_ring_drain_drops_reversal_and_stops_old_motion() {
     let pulse_no_brake_eff = effective(&pulse_no_brake);
     let (rows, total, pending) = run_eff(&pulse_no_brake_eff, &events, dt, 3000);
     assert!(!pending, "pulse no-brake drain pending: rows={rows:?}");
-    assert_eq!(total, 595 - 144, "no brake: cancel 845, emit -144");
+    assert_eq!(total, 543 - 144, "no brake: cancel remainder, emit -144");
     assert_no_old_direction_after(&rows, 1000.0, 1, "pulse brake-off cap drain");
 }
 
@@ -3867,4 +3883,276 @@ fn mixed_cap_follow_up_bounds_pending_by_batch_cap() {
         (31_000.0..33_000.0).contains(&last),
         "drain tail should be ~32 s at cap 1000, got {last}"
     );
+}
+
+// -----------------------------------------------------------------------
+// Regression tests for the 2027-01 core follow-up fixes:
+// ring cap easing, sub-quantum phantom batches, whole-notch clamp rounding,
+// and last_step_ms cleanup.
+// -----------------------------------------------------------------------
+
+#[test]
+fn ring_speed_cap_limits_natural_eased_demand_for_single_detent() {
+    // Legacy/Pulse single detent (q=1, T=220) must follow the easing curve
+    // under a max-speed cap. Before the fix the non-all_finished cap block
+    // drove output from the remaining target, so cap 4000 finished in 5
+    // frames and cap 20000 in 1 frame instead of the uncapped 18/24 frames at
+    // 225 ms.
+    let dt = 1000.0 / 120.0;
+    for (name, easing, expected_engine, uncapped_len) in [
+        (
+            "legacy",
+            EasingMode::QuinticOut,
+            EngineMode::Legacy,
+            18usize,
+        ),
+        ("pulse", EasingMode::Pulse, EngineMode::Pulse, 24usize),
+    ] {
+        let mut s = AppSettings::default();
+        s.step_size_px = 144.0;
+        s.animation_time_ms = 220.0;
+        s.acceleration_max = 1.0;
+        s.motion_options = MotionOptions {
+            precision: Precision::Unit,
+            physics: false,
+            adaptive: false,
+            ..MotionOptions::default()
+        };
+        s.easing_mode = easing;
+        let base_eff = effective(&s);
+        assert_eq!(base_eff.engine_mode, expected_engine);
+        assert_eq!(base_eff.quantum, 1);
+        let (uncapped_rows, uncapped_total, pending) =
+            run_eff(&base_eff, &[(0.0, -120.0)], dt, 400);
+        assert!(!pending, "{name} uncapped pending");
+        assert_eq!(uncapped_total, -144, "{name} uncapped total");
+        assert_eq!(uncapped_rows.len(), uncapped_len, "{name} uncapped rows");
+        assert!(
+            (uncapped_rows.last().unwrap().0 - 225.0).abs() < 1e-6,
+            "{name} uncapped duration: {uncapped_rows:?}"
+        );
+
+        // Caps above the natural peak per-frame demand must produce the exact
+        // uncapped rows (not a cap-rate burst).
+        for cap in [4000.0, 20000.0] {
+            let mut eff = base_eff.clone();
+            eff.max_speed_px_s = Some(cap);
+            let (rows, total, pending) = run_eff(&eff, &[(0.0, -120.0)], dt, 400);
+            assert!(!pending, "{name} cap {cap} pending");
+            assert_eq!(total, -144, "{name} cap {cap} total");
+            assert_eq!(
+                rows, uncapped_rows,
+                "{name} cap {cap} must follow easing rows (duration/shape)"
+            );
+        }
+
+        // Cap 600 binds and stretches the motion; output stays inside the
+        // cap envelope and drains the remainder.
+        let mut eff = base_eff.clone();
+        eff.max_speed_px_s = Some(600.0);
+        let (rows, total, pending) = run_eff(&eff, &[(0.0, -120.0)], dt, 400);
+        assert!(!pending, "{name} cap 600 pending");
+        assert_eq!(total, -144, "{name} cap 600 total");
+        let (expected_len, expected_last) = if expected_engine == EngineMode::Pulse {
+            (45usize, 400.0)
+        } else {
+            (43usize, 1300.0 / 3.0)
+        };
+        assert_eq!(rows.len(), expected_len, "{name} cap 600 row count");
+        assert!(
+            (rows.last().unwrap().0 - expected_last).abs() < 1e-3,
+            "{name} cap 600 last={}",
+            rows.last().unwrap().0
+        );
+        assert!(
+            rows.iter().all(|r| r.1 < 0 && r.1.abs() <= 6),
+            "{name} cap 600 shape: {rows:?}"
+        );
+        // The first row is the natural eased demand capped (Legacy -5 vs
+        // uncapped -26; Pulse starts with its eased -3 then cap -6).
+        let prefix: Vec<i32> = rows.iter().take(4).map(|r| r.1).collect();
+        let expected_prefix = if expected_engine == EngineMode::Pulse {
+            vec![-3, -6, -5, -5]
+        } else {
+            vec![-5, -5, -5, -5]
+        };
+        assert_eq!(prefix, expected_prefix, "{name} cap 600 prefix");
+
+        // Legacy q=12 (the default frozen settings precision) keeps the same
+        // contract: high caps match uncapped rows, cap 600 drains later.
+        let mut q12 = s.clone();
+        q12.motion_options.precision = Precision::Legacy;
+        let q12_eff = effective(&q12);
+        let (q12_uncapped, q12_total, q12_pending) = run_eff(&q12_eff, &[(0.0, -120.0)], dt, 400);
+        assert!(!q12_pending && q12_total == -144);
+        for cap in [4000.0, 20000.0] {
+            let mut eff = q12_eff.clone();
+            eff.max_speed_px_s = Some(cap);
+            let (rows, total, pending) = run_eff(&eff, &[(0.0, -120.0)], dt, 400);
+            assert!(!pending && total == -144, "{name} q12 cap {cap}");
+            assert_eq!(rows, q12_uncapped, "{name} q12 cap {cap} rows");
+        }
+        let mut capped_q12 = q12_eff.clone();
+        capped_q12.max_speed_px_s = Some(600.0);
+        let (rows, total, pending) = run_eff(&capped_q12, &[(0.0, -120.0)], dt, 400);
+        assert!(!pending && total == -144, "{name} q12 cap 600");
+        assert!(
+            rows.last().unwrap().0 > q12_uncapped.last().unwrap().0 + 100.0,
+            "{name} q12 cap 600 should stretch the tail: {rows:?}"
+        );
+    }
+}
+
+#[test]
+fn sub_quantum_ring_batches_are_dropped_and_do_not_arm_coast_brake() {
+    let dt = 1000.0 / 120.0;
+
+    // q=12 tiny event: delta 1 at step 144 -> D=1.2, flush_magnitude == 0.
+    // It must not leave a zero-output active segment/pending batch, and a
+    // later real reversal must not be swallowed by the coast brake.
+    let mut s = default_settings();
+    s.coast_brake_on_reversal = true;
+    let eff = effective(&s);
+    assert_eq!(eff.quantum, 12);
+    let mut engine = ScrollEngine::new();
+    engine.on_wheel(Axis::Vertical, -1.0, 0.0, &eff, InputSource::HighResWheel);
+    assert!(
+        !engine.has_pending(),
+        "q=12 tiny event opened a phantom batch"
+    );
+    let mut now = 0.0;
+    let mut early = Vec::new();
+    for _ in 0..30 {
+        now += dt;
+        for out in engine.step(dt, now) {
+            early.push(out.delta);
+        }
+    }
+    assert!(early.is_empty(), "phantom rows: {early:?}");
+    assert!(!engine.has_pending());
+    // Reversal after the 160 ms coast-brake gap must still be captured.
+    engine.on_wheel(Axis::Vertical, 120.0, now, &eff, InputSource::Wheel);
+    let mut reverse_rows = Vec::new();
+    let mut now2 = now;
+    for _ in 0..120 {
+        now2 += dt;
+        for out in engine.step(dt, now2) {
+            reverse_rows.push(out.delta);
+        }
+        if !engine.has_pending() {
+            break;
+        }
+    }
+    assert!(!engine.has_pending());
+    assert_eq!(
+        reverse_rows.iter().sum::<i32>(),
+        144,
+        "coast brake dropped a real reversal after a phantom q12 batch: {reverse_rows:?}"
+    );
+    assert!(reverse_rows.iter().all(|&d| d > 0));
+
+    // q=1 tiny event (Alt precision speed scale 0.35, D=0.42 -> target 0):
+    // the actual old phantom-motion reproducer (220 ms of pending, coast
+    // brake drops the reverse event completely).
+    let mut s1 = default_settings();
+    s1.animation_time_ms = 220.0;
+    s1.acceleration_max = 1.0;
+    s1.coast_brake_on_reversal = true;
+    s1.motion_options = MotionOptions {
+        precision: Precision::Unit,
+        physics: false,
+        adaptive: false,
+        ..MotionOptions::default()
+    };
+    let mut eff1 = effective(&s1);
+    eff1.speed_scale = 0.35;
+    assert_eq!((eff1.engine_mode, eff1.quantum), (EngineMode::Legacy, 1));
+    for easing in [EasingMode::QuinticOut, EasingMode::Pulse] {
+        let mut cfg = eff1.clone();
+        cfg.easing_mode = easing;
+        let mut engine = ScrollEngine::new();
+        engine.on_wheel(Axis::Vertical, -1.0, 0.0, &cfg, InputSource::HighResWheel);
+        assert!(
+            !engine.has_pending(),
+            "{easing:?}: q=1 tiny phantom pending"
+        );
+        let mut now = 0.0;
+        let mut early = Vec::new();
+        for _ in 0..30 {
+            now += dt;
+            for out in engine.step(dt, now) {
+                early.push(out.delta);
+            }
+        }
+        assert!(early.is_empty(), "{easing:?}: phantom rows {early:?}");
+        let mut reverse_cfg = cfg.clone();
+        reverse_cfg.speed_scale = 1.0;
+        engine.on_wheel(Axis::Vertical, 120.0, now, &reverse_cfg, InputSource::Wheel);
+        let mut rows = Vec::new();
+        for _ in 0..120 {
+            now += dt;
+            for out in engine.step(dt, now) {
+                rows.push(out.delta);
+            }
+            if !engine.has_pending() {
+                break;
+            }
+        }
+        assert!(!engine.has_pending(), "{easing:?}: reverse pending");
+        assert_eq!(
+            rows.iter().sum::<i32>(),
+            144,
+            "{easing:?}: reverse after tiny q=1 batch must emit full target: {rows:?}"
+        );
+    }
+}
+
+#[test]
+fn whole_notch_pending_clamp_rounds_before_limit_and_ignores_zero_notches() {
+    // Cap 650 gives a ring pending limit of 650 * 32 = 20 800 units (not a
+    // multiple of 120). 173 whole notches queue 20 760 units; the next event
+    // (raw 144 -> one notch 120) does not fit in the remaining 40 units. The
+    // old code clamped 144 -> 40 then rounded the remainder back up to 120,
+    // overshooting the pending limit (20 880). Rounding before the clamp and
+    // flooring the clamped distance to the notch grid drops the event.
+    let dt = 1000.0 / 120.0;
+    let mut s = AppSettings::default();
+    s.acceleration_max = 1.0;
+    s.max_speed_px_s = Some(650.0);
+    s.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
+    let eff = effective(&s);
+    assert_eq!(eff.engine_mode, EngineMode::WholeNotch);
+    assert_eq!(eff.quantum, 120);
+
+    let mut engine = ScrollEngine::new();
+    for _ in 0..173 {
+        engine.on_wheel(Axis::Vertical, -120.0, 0.0, &eff, InputSource::Wheel);
+    }
+    let pending_before = engine.axes[0].final_target - engine.axes[0].emitted;
+    assert_eq!(pending_before, -20_760);
+    engine.on_wheel(Axis::Vertical, -120.0, 0.0, &eff, InputSource::Wheel);
+    let pending_after = engine.axes[0].final_target - engine.axes[0].emitted;
+    assert_eq!(
+        pending_after, -20_760,
+        "an event that floors to zero notches must be ignored"
+    );
+    assert!(pending_after.abs() <= 20_800, "pending limit overshoot");
+
+    let mut now = 0.0;
+    let mut total = 0i64;
+    let mut rows = Vec::new();
+    for _ in 0..6000 {
+        now += dt;
+        for out in engine.step(dt, now) {
+            assert!(out.delta < 0 && out.delta % 120 == 0, "row {out:?}");
+            total += out.delta as i64;
+            rows.push(out.delta);
+        }
+        if !engine.has_pending() {
+            break;
+        }
+    }
+    assert!(!engine.has_pending(), "whole-notch drain pending");
+    assert_eq!(total, -20_760, "clamped total must not overshoot limit");
+    assert_eq!(rows.len(), 173, "exactly 173 whole notches");
 }

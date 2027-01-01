@@ -354,13 +354,48 @@ fn runtime_snapshot_skips_unchanged_and_rewrites_missing_or_changed() {
 }
 
 #[test]
+fn runtime_file_restores_app_target_monitor_and_flags() {
+    use crate::shared::Shared;
+    let shared = Shared::new(
+        AppSettings::default(),
+        None,
+        std::path::PathBuf::from("."),
+        std::path::PathBuf::from("."),
+    );
+    let rf = RuntimeFile {
+        app_process: "chrome.exe".to_owned(),
+        app_display: "Chrome".to_owned(),
+        app_monitor_device: "\\\\.\\DISPLAY2".to_owned(),
+        app_is_elevated: true,
+        app_is_windows_app: true,
+        ..RuntimeFile::default()
+    };
+    apply_runtime_file(&shared, &rf);
+    {
+        let inner = shared.lock();
+        let app = inner.current_app.as_ref().expect("current app restored");
+        assert_eq!(app.process_name, "chrome.exe");
+        assert_eq!(app.display_name, "Chrome");
+        assert_eq!(app.monitor_device, "\\\\.\\DISPLAY2");
+        assert!(app.is_elevated);
+        assert!(app.is_windows_app);
+    }
+    // Empty process clears the app row (other fields stay unused).
+    let cleared = RuntimeFile::default();
+    apply_runtime_file(&shared, &cleared);
+    assert!(shared.lock().current_app.is_none());
+}
+
+#[test]
 fn routing_snapshot_publish_swaps_arc_without_mutating_old_readers() {
     let slot = RwLock::new(Arc::new(RoutingSnapshot::from_settings(
         AppSettings::default(),
     )));
     let old_reader = slot.read().unwrap().clone();
-    let mut next = AppSettings::default();
-    next.enabled = !old_reader.settings.enabled;
+    let next = AppSettings {
+        enabled: !old_reader.settings.enabled,
+        ..AppSettings::default()
+    };
     let expected_enabled = next.enabled;
     publish_routing_snapshot(&slot, next);
     let published = slot.read().unwrap().clone();
@@ -422,9 +457,11 @@ fn named_wake_events_are_separate_cross_process_channels() {
 
 #[test]
 fn tray_tooltip_uses_localized_state_keys_and_plain_fallback() {
-    let mut settings = AppSettings::default();
-    settings.language = "en".to_owned();
-    settings.enabled = true;
+    let mut settings = AppSettings {
+        language: "en".to_owned(),
+        enabled: true,
+        ..AppSettings::default()
+    };
     assert_eq!(tray_tooltip(&settings), "SmoothScroll · ON");
     settings.enabled = false;
     assert_eq!(tray_tooltip(&settings), "SmoothScroll · OFF");
@@ -635,11 +672,13 @@ fn startup_launch_options_are_consumed_by_the_first_open() {
     // Runtime startup args become one-shot pending launch options; the first
     // UI open merges them and consumes them, so later tray opens are default
     // (audit P2-7).
-    let mut args = Args::default();
-    args.tab = Some("apps".to_owned());
-    args.scroll = 120.0;
-    args.topmost = true;
-    args.no_auto_close = true;
+    let args = Args {
+        tab: Some("apps".to_owned()),
+        scroll: 120.0,
+        topmost: true,
+        no_auto_close: true,
+        ..Args::default()
+    };
     let mut pending = second_instance_options(&args);
     let first = UiLaunchOptions::resolve(&mut pending, &UiLaunchOptions::default());
     assert_eq!(
@@ -1082,30 +1121,116 @@ fn shutdown_wait_covers_bounded_cleanup_steps_and_request_deletion_is_marker_sco
         "graceful UI close wait must cover watchdog+close-save+flush but stay bounded"
     );
 
-    // R-3: cleanup clears only second-launch requests written BEFORE the
-    // shutting-down marker; a request at/after the marker (or with unknown
-    // mtimes) belongs to a next-generation launch and must be kept.
+    // R-3: cleanup clears only second-launch requests proven to predate BOTH
+    // the shutting-down marker and the runtime's last poll; a request at/after
+    // either timestamp (or with unknown mtimes) belongs to a next-generation
+    // launch and must be kept.
     let marker = SystemTime::now();
+    let poll = marker + Duration::from_millis(10);
     assert!(cleanup_should_remove_second_instance_request(
         Some(marker - Duration::from_millis(50)),
-        Some(marker)
+        Some(marker),
+        Some(poll)
     ));
     assert!(!cleanup_should_remove_second_instance_request(
         Some(marker + Duration::from_millis(50)),
-        Some(marker)
+        Some(marker),
+        Some(poll)
     ));
     assert!(
-        !cleanup_should_remove_second_instance_request(Some(marker), Some(marker)),
+        !cleanup_should_remove_second_instance_request(
+            Some(marker - Duration::from_millis(5)),
+            Some(marker),
+            Some(marker - Duration::from_millis(10))
+        ),
+        "a request written after the last poll belongs to a next-generation launch"
+    );
+    assert!(
+        !cleanup_should_remove_second_instance_request(Some(marker), Some(marker), Some(poll)),
         "equal mtimes are kept for coarse-timestamp filesystems"
     );
     assert!(!cleanup_should_remove_second_instance_request(
         Some(marker),
-        None
+        None,
+        Some(poll)
     ));
     assert!(!cleanup_should_remove_second_instance_request(
         None,
-        Some(marker)
+        Some(marker),
+        Some(poll)
     ));
+    assert!(!cleanup_should_remove_second_instance_request(
+        Some(marker - Duration::from_millis(50)),
+        Some(marker),
+        None
+    ));
+}
+
+#[test]
+fn second_launch_handshake_withdraws_when_shutdown_or_mutex_released() {
+    use super::{second_launch_handshake_step, HandshakeStep, SECOND_LAUNCH_ACK_MAX};
+    let max = SECOND_LAUNCH_ACK_MAX;
+    // Live runtime consumed our request: file gone, mutex held, no marker.
+    assert_eq!(
+        second_launch_handshake_step(false, false, true, Duration::ZERO, max),
+        HandshakeStep::Consumed
+    );
+    // Request still pending on a live runtime: keep polling quickly; on
+    // timeout leave it for the runtime.
+    assert_eq!(
+        second_launch_handshake_step(true, false, true, Duration::ZERO, max),
+        HandshakeStep::KeepWaiting
+    );
+    assert_eq!(
+        second_launch_handshake_step(true, false, true, max, max),
+        HandshakeStep::TimedOut
+    );
+    // Shutdown marker appeared after our request (before or after it was
+    // deleted by cleanup): withdraw/retry as the new runtime.
+    assert_eq!(
+        second_launch_handshake_step(true, true, true, Duration::ZERO, max),
+        HandshakeStep::RetryAcquire
+    );
+    assert_eq!(
+        second_launch_handshake_step(false, true, true, Duration::ZERO, max),
+        HandshakeStep::RetryAcquire
+    );
+    // Mutex released while our request is still present: withdraw/retry.
+    assert_eq!(
+        second_launch_handshake_step(true, false, false, Duration::ZERO, max),
+        HandshakeStep::RetryAcquire
+    );
+    // Mutex released after our request vanished without a marker (crash):
+    // start our own runtime instead of believing it was consumed.
+    assert_eq!(
+        second_launch_handshake_step(false, false, false, Duration::ZERO, max),
+        HandshakeStep::RetryAcquire
+    );
+}
+
+#[test]
+fn second_launch_withdraw_only_removes_own_request_nonce() {
+    use super::withdraw_own_second_instance_request;
+    use crate::shared::SecondInstanceRequest;
+    let dir = std::env::temp_dir().join(format!(
+        "smoothscroll-withdraw-request-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("second-instance.json");
+    let ours = SecondInstanceRequest::from_options(false, &UiLaunchOptions::default());
+    assert!(ours.write(&path));
+    // A newer launch replaced the file with a different nonce: do not delete it.
+    let mut newer = ours.clone();
+    newer.reseed_nonce();
+    assert!(newer.write(&path));
+    assert!(!withdraw_own_second_instance_request(&path, ours.nonce));
+    assert!(path.is_file());
+    // Our own request is withdrawn by nonce match.
+    assert!(withdraw_own_second_instance_request(&path, newer.nonce));
+    assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

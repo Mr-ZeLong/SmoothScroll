@@ -3,6 +3,34 @@
 
 use super::*;
 
+/// Open a named wake event, logging the degraded paths once at call time
+/// (callers invoke this during startup): a hostile pre-created named object is
+/// replaced by a private in-process fallback, and creation failure means the
+/// caller must rely on its polling fallback. Returns `None` only when no event
+/// was created at all.
+pub(super) fn open_wake_or_log(
+    name: &str,
+    paths: &AppPaths,
+    what: &str,
+    fallback: &str,
+) -> Option<platform::WakeEvent> {
+    match platform::open_wake(name) {
+        platform::WakeOpen::Shared(event) => Some(event),
+        platform::WakeOpen::PrivateFallback(event) => {
+            paths.log(&format!(
+                "{what} wake event private fallback ({fallback}; cross-process wake unavailable)"
+            ));
+            Some(event)
+        }
+        platform::WakeOpen::Unavailable => {
+            paths.log(&format!(
+                "{what} wake event unavailable (fallback: {fallback})"
+            ));
+            None
+        }
+    }
+}
+
 /// Deadline inputs for [`next_loop_wait_ms`].
 #[derive(Clone, Copy, Debug)]
 pub(super) struct LoopWaitInputs {
@@ -49,9 +77,9 @@ pub(super) fn next_loop_wait_ms(input: &LoopWaitInputs) -> u32 {
         let remaining = due.saturating_duration_since(input.now);
         // Round sub-millisecond remainders up so a deadline 0.4 ms away waits
         // 1 ms instead of waking immediately and re-checking; overdue -> 0.
-        let ms_u = remaining
-            .as_millis()
-            .saturating_add(u128::from(remaining.subsec_nanos() % 1_000_000 != 0));
+        let ms_u = remaining.as_millis().saturating_add(u128::from(
+            !remaining.subsec_nanos().is_multiple_of(1_000_000),
+        ));
         let ms = ms_u.min(u32::MAX as u128) as u32;
         wait = wait.min(ms);
     };

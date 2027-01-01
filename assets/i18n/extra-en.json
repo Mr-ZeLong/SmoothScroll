@@ -96,7 +96,7 @@
     "hotkey_recording": "Press a key combination…",
     "hotkey_click": "Click to record",
     "hotkey_clear": "Clear",
-    "hotkey_none": "Disabled",
+    "hotkey_none": "No shortcut set",
     "hotkey_desc": "Click and press a combination like Ctrl+Alt+S or Shift+Win+F12. Press Esc to cancel.",
     "hotkey_saved": "Hotkey saved",
     "hotkey_failed": "Failed to register hotkey: {{error}}",

@@ -28,9 +28,10 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WAIT_O
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE,
-    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN,
+    VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -80,6 +81,15 @@ static HOOK_MAX_CALLBACK_MS: AtomicU32 = AtomicU32::new(0);
 /// How long `probe_mouse_hook_alive` waits for its marker move to show up in
 /// [`HOOK_EVENT_COUNT`].
 const PROBE_ROUNDTRIP_TIMEOUT_MS: u64 = 250;
+/// Maximum time `spawn_mouse_hook` waits for the hook thread to report
+/// readiness. The pre-ready work is local Win32 setup; this only prevents a
+/// wedged window creation/hook install from blocking runtime startup forever.
+const HOOK_READY_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Upper bound for `stop_mouse_hook` before detaching the hook thread.
+const HOOK_STOP_TIMEOUT: Duration = Duration::from_millis(2000);
+/// Poll interval while `stop_mouse_hook` waits for the done event / finished
+/// join handle.
+const HOOK_STOP_POLL: Duration = Duration::from_millis(2);
 
 /// Test-only seam: makes the next non-marker wheel event panic during target
 /// resolution so the `catch_unwind` guard around the hook callback body (F-05)
@@ -94,17 +104,34 @@ static TEST_PANIC_IN_TARGET_RESOLUTION: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static TEST_PANIC_AFTER_READY: AtomicBool = AtomicBool::new(false);
 
-struct ActiveGuard;
+/// Test-only seam: make `register_input` appear to fail on the next hook
+/// spawn so the `raw_input_registered() == false` fallback can be tested.
+#[cfg(test)]
+static TEST_FAIL_RAW_INPUT_REGISTER: AtomicBool = AtomicBool::new(false);
+
+/// Test-only seam: delay the hook thread's readiness report so the bounded
+/// `spawn_mouse_hook` handshake can be exercised without a wedged Win32 call.
+#[cfg(test)]
+static TEST_FORCE_SLOW_HOOK_READY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Releases the single-active guard and signals the hook's done event when the
+/// hook thread exits (normal return or panic unwind), after all teardown has
+/// run. Done is signalled after `HOOK_ACTIVE` is cleared so a reinstall never
+/// observes a half-torn-down hook and `stop()` observers see the released guard.
+struct ActiveGuard(Arc<StopEvent>);
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         HOOK_ACTIVE.store(false, Ordering::SeqCst);
+        self.0.signal();
     }
 }
+
+type HookCallback = Option<Box<dyn Fn(RawWheelEvent) -> bool>>;
 
 thread_local! {
     /// User callback for the hook thread. `try_borrow` in the hook proc keeps a
     /// re-entrant event (e.g. callback pumps messages) from panicking.
-    static HOOK_CALLBACK: RefCell<Option<Box<dyn Fn(RawWheelEvent) -> bool>>> = const { RefCell::new(None) };
+    static HOOK_CALLBACK: RefCell<HookCallback> = const { RefCell::new(None) };
 }
 
 // ---------------------------------------------------------------------------
@@ -138,6 +165,7 @@ fn destroy_hook_window(hwnd: HWND) {
 struct HookTeardown {
     hhook: HHOOK,
     hwnd: HWND,
+    raw_input_registered: Arc<AtomicBool>,
 }
 
 impl Drop for HookTeardown {
@@ -148,6 +176,7 @@ impl Drop for HookTeardown {
             let _ = UnhookWindowsHookEx(self.hhook);
         }
         crate::input::unregister_input();
+        self.raw_input_registered.store(false, Ordering::SeqCst);
         destroy_hook_window(self.hwnd);
         // `try_borrow_mut` keeps Drop panic-free even if a callback were still
         // borrowed while unwinding; `take` clears it for the next hook thread.
@@ -393,14 +422,21 @@ pub(crate) fn hook_max_callback_ms() -> u32 {
 }
 
 fn wait_event_count_change(baseline: u64, deadline: Instant) -> bool {
+    // Short exponential backoff instead of a fixed 2 ms poll: the marker event
+    // is normally observed within a millisecond or two, while a blocked
+    // injection backs off to 8 ms slices without ever exceeding the deadline.
+    let mut delay = Duration::from_millis(1);
     loop {
         if hook_event_count() != baseline {
             return true;
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return false;
         }
-        thread::sleep(Duration::from_millis(2));
+        let remaining = deadline - now;
+        thread::sleep(delay.min(remaining));
+        delay = (delay * 2).min(Duration::from_millis(8));
     }
 }
 
@@ -508,6 +544,7 @@ fn run_hook_thread<F>(
     on_event: F,
     ready_tx: mpsc::Sender<Result<(u32, isize), String>>,
     stop_event: Arc<StopEvent>,
+    raw_input_registered: Arc<AtomicBool>,
 ) where
     F: Fn(RawWheelEvent) -> bool + Send + 'static,
 {
@@ -569,12 +606,25 @@ fn run_hook_thread<F>(
 
         // Raw Input is best-effort device tracking; the hook itself is still
         // useful without it (device_key/touchpad_device then stay None/false).
-        let _ = crate::input::register_input(hwnd);
+        // The result is propagated via the shared `raw_input_registered` flag
+        // (exposed as `MouseHook::raw_input_registered`) so the runtime can
+        // fall back to probe-based liveness when registration failed.
+        #[cfg(test)]
+        let register_result = if TEST_FAIL_RAW_INPUT_REGISTER.swap(false, Ordering::SeqCst) {
+            Err("forced Raw Input registration failure (test)".to_owned())
+        } else {
+            crate::input::register_input(hwnd)
+        };
+        #[cfg(not(test))]
+        let register_result = crate::input::register_input(hwnd);
+        let raw_input_ok = register_result.is_ok();
+        raw_input_registered.store(raw_input_ok, Ordering::SeqCst);
 
         let hhook = match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), Some(hinst), 0) {
             Ok(h) if !h.0.is_null() => h,
             Ok(_) => {
-                let _ = crate::input::unregister_input();
+                crate::input::unregister_input();
+                raw_input_registered.store(false, Ordering::SeqCst);
                 destroy_hook_window(hwnd);
                 let _ = ready_tx.send(Err(
                     "SetWindowsHookExW(WH_MOUSE_LL) returned NULL".to_owned()
@@ -582,7 +632,8 @@ fn run_hook_thread<F>(
                 return;
             }
             Err(e) => {
-                let _ = crate::input::unregister_input();
+                crate::input::unregister_input();
+                raw_input_registered.store(false, Ordering::SeqCst);
                 destroy_hook_window(hwnd);
                 let _ = ready_tx.send(Err(format!(
                     "SetWindowsHookExW(WH_MOUSE_LL) failed: {}",
@@ -594,7 +645,11 @@ fn run_hook_thread<F>(
         // Own the installed hook + host window from here on: every return or
         // panic unwind on this thread runs the full teardown in `Drop`
         // (unhook, Raw Input unregister, host-window destroy, callback clear).
-        let _teardown = HookTeardown { hhook, hwnd };
+        let _teardown = HookTeardown {
+            hhook,
+            hwnd,
+            raw_input_registered: Arc::clone(&raw_input_registered),
+        };
 
         // Install the callback before announcing readiness (the hook is already
         // live, so a callback could arrive immediately).
@@ -603,6 +658,15 @@ fn run_hook_thread<F>(
         });
 
         let thread_id = GetCurrentThreadId();
+        #[cfg(test)]
+        {
+            let slow_ms = TEST_FORCE_SLOW_HOOK_READY_MS.load(Ordering::SeqCst);
+            if slow_ms > 0 {
+                // Simulate a slow pre-ready phase so the spawn ready timeout can
+                // be exercised without a wedged Win32 call.
+                thread::sleep(Duration::from_millis(slow_ms));
+            }
+        }
         if ready_tx.send(Ok((thread_id, hwnd.0 as isize))).is_err() {
             // Parent vanished while starting up: `_teardown` cleans up on return.
             return;
@@ -691,13 +755,25 @@ where
             return Err(format!("mouse hook stop event unavailable: {e}"));
         }
     };
+    let done_event = match StopEvent::new() {
+        Ok(event) => Arc::new(event),
+        Err(e) => {
+            HOOK_ACTIVE.store(false, Ordering::SeqCst);
+            return Err(format!("mouse hook done event unavailable: {e}"));
+        }
+    };
+    let raw_input_registered = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop_event);
+    let thread_done = Arc::clone(&done_event);
+    let thread_raw_input = Arc::clone(&raw_input_registered);
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, isize), String>>();
     let join = match thread::Builder::new()
         .name("smoothscroll-mouse-hook".to_owned())
         .spawn(move || {
-            let _guard = ActiveGuard;
-            run_hook_thread(on_event, ready_tx, thread_stop);
+            // ActiveGuard releases HOOK_ACTIVE *then* signals done_event after
+            // run_hook_thread's teardown returns (normal exit or panic unwind).
+            let _guard = ActiveGuard(thread_done);
+            run_hook_thread(on_event, ready_tx, thread_stop, thread_raw_input);
         }) {
         Ok(j) => j,
         Err(e) => {
@@ -706,11 +782,13 @@ where
         }
     };
 
-    match ready_rx.recv() {
+    match ready_rx.recv_timeout(HOOK_READY_TIMEOUT) {
         Ok(Ok((thread_id, hwnd))) => Ok(MouseHook {
             thread_id,
             hwnd,
             stop_event,
+            done_event,
+            raw_input_registered,
             join: Some(join),
         }),
         Ok(Err(e)) => {
@@ -718,10 +796,26 @@ where
             HOOK_ACTIVE.store(false, Ordering::SeqCst);
             Err(e)
         }
-        Err(_) => {
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
             let _ = join.join();
             HOOK_ACTIVE.store(false, Ordering::SeqCst);
             Err("mouse hook thread exited before reporting readiness".to_owned())
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Signal stop and detach: never join a thread that may be wedged in
+            // window/hook creation. The stop event makes the message loop exit
+            // immediately once it is reached, a late ready send fails (receiver
+            // dropped) and teardown runs, and the ActiveGuard releases
+            // HOOK_ACTIVE + signals done_event. We deliberately do not clear
+            // HOOK_ACTIVE here: the detached thread still owns the guard until
+            // it finishes tearing down.
+            stop_event.signal();
+            drop(ready_rx);
+            drop(join);
+            Err(format!(
+                "mouse hook did not report readiness within {} ms; detached hook thread for cleanup",
+                HOOK_READY_TIMEOUT.as_millis()
+            ))
         }
     }
 }
@@ -730,11 +824,21 @@ where
 /// calls after the join handle was taken are no-ops; `Drop` calls this too).
 /// Never relies on `WM_QUIT` or `PostThreadMessageW`: the message loop waits on
 /// the stop event itself via `MsgWaitForMultipleObjectsEx`, so signaling the
-/// event alone wakes it.
+/// event alone wakes it. The join is bounded ([`HOOK_STOP_TIMEOUT`]): a thread
+/// stuck in teardown is detached, and its RAII teardown releases `HOOK_ACTIVE`
+/// and signals `done_event` when it eventually exits.
 pub(crate) fn stop_mouse_hook(hook: &mut MouseHook) {
     if let Some(join) = hook.join.take() {
         hook.stop_event.signal();
-        let _ = join.join();
+        let deadline = Instant::now() + HOOK_STOP_TIMEOUT;
+        while !hook.done_event.is_signaled() && !join.is_finished() && Instant::now() < deadline {
+            thread::sleep(HOOK_STOP_POLL);
+        }
+        if hook.done_event.is_signaled() || join.is_finished() {
+            let _ = join.join();
+        }
+        // Otherwise the join handle is dropped here (detached); the hook
+        // thread's teardown guard clears HOOK_ACTIVE and signals done_event.
         hook.thread_id = 0;
         hook.hwnd = 0;
     }
@@ -779,6 +883,92 @@ pub fn emit_wheel(axis: Axis, delta: i32) -> bool {
     sent == 1
 }
 
+/// Pure mask -> virtual-key mapping for [`emit_wheel_neutralized`]: returns
+/// the virtual keys of the modifiers that are both requested by `modifier_mask`
+/// and currently physically down, in a stable order (Ctrl, Alt, Shift).
+fn neutralized_modifier_vks(
+    modifier_mask: u32,
+    ctrl_down: bool,
+    alt_down: bool,
+    shift_down: bool,
+) -> Vec<u16> {
+    let mut vks = Vec::with_capacity(3);
+    if modifier_mask & crate::NEUTRALIZE_CTRL != 0 && ctrl_down {
+        vks.push(VK_CONTROL.0);
+    }
+    if modifier_mask & crate::NEUTRALIZE_ALT != 0 && alt_down {
+        vks.push(VK_MENU.0);
+    }
+    if modifier_mask & crate::NEUTRALIZE_SHIFT != 0 && shift_down {
+        vks.push(VK_SHIFT.0);
+    }
+    vks
+}
+
+/// One fully initialised keyboard `INPUT` for `vk` (key-up or key-down).
+fn keyboard_input(vk: u16, key_up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: if key_up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    Default::default()
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+/// Inject a wheel event like [`emit_wheel`], temporarily releasing the
+/// physically-held modifiers selected by `modifier_mask`
+/// ([`crate::NEUTRALIZE_CTRL`], [`crate::NEUTRALIZE_ALT`],
+/// [`crate::NEUTRALIZE_SHIFT`]): key-up for each released modifier, then the
+/// wheel, then key-down for only the modifiers we released (best-effort, runs
+/// even if the wheel `SendInput` fails). Returns true only when the wheel
+/// `SendInput` reported exactly one inserted event.
+pub fn emit_wheel_neutralized(axis: Axis, delta: i32, modifier_mask: u32) -> bool {
+    let (ctrl, alt, shift, _win) = crate::current_modifier_state();
+    let released = neutralized_modifier_vks(modifier_mask, ctrl, alt, shift);
+    // Release only the masked modifiers that are actually down.
+    for &vk in &released {
+        let input = keyboard_input(vk, true);
+        // SAFETY: one fully initialised INPUT; SendInput only reads the slice.
+        let _ = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+    }
+    let flags = match axis {
+        Axis::Vertical => MOUSEEVENTF_WHEEL,
+        Axis::Horizontal => MOUSEEVENTF_HWHEEL,
+    };
+    let wheel = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: delta as u32,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: WHEEL_MARKER,
+            },
+        },
+    };
+    // SAFETY: one fully initialised INPUT; SendInput only reads the slice.
+    let sent = unsafe { SendInput(&[wheel], size_of::<INPUT>() as i32) };
+    // Restore the modifiers we released even if the wheel send failed.
+    for &vk in &released {
+        let input = keyboard_input(vk, false);
+        // SAFETY: one fully initialised INPUT; SendInput only reads the slice.
+        let _ = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+    }
+    sent == 1
+}
+
 /// Alternative delivery: post `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` directly to an
 /// HWND (best-effort fallback; bypasses the low-level hook). `wParam` high word
 /// is the signed delta, `lParam` packs the current cursor position in screen
@@ -819,6 +1009,67 @@ mod tests {
     /// Serializes tests that spawn the process-wide single mouse hook
     /// (`HOOK_ACTIVE` allows only one at a time).
     static HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn neutralized_modifier_vks_maps_contract_bits_and_down_state() {
+        assert_eq!(
+            (
+                crate::NEUTRALIZE_CTRL,
+                crate::NEUTRALIZE_ALT,
+                crate::NEUTRALIZE_SHIFT
+            ),
+            (1, 2, 4),
+            "public neutralization mask bits must match the contract"
+        );
+        // Nothing requested -> nothing released, even when all are down.
+        assert!(neutralized_modifier_vks(0, true, true, true).is_empty());
+        // Unknown bits are ignored.
+        assert!(neutralized_modifier_vks(0x8, true, true, true).is_empty());
+        // Each bit selects its virtual key only when that modifier is down.
+        assert_eq!(
+            neutralized_modifier_vks(crate::NEUTRALIZE_CTRL, true, true, true),
+            vec![VK_CONTROL.0]
+        );
+        assert_eq!(
+            neutralized_modifier_vks(crate::NEUTRALIZE_ALT, false, true, true),
+            vec![VK_MENU.0]
+        );
+        assert_eq!(
+            neutralized_modifier_vks(crate::NEUTRALIZE_SHIFT, false, false, true),
+            vec![VK_SHIFT.0]
+        );
+        // Masked but not physically down -> not released.
+        assert!(neutralized_modifier_vks(crate::NEUTRALIZE_CTRL, false, true, true).is_empty());
+        // Combined mask returns a stable Ctrl, Alt, Shift order.
+        assert_eq!(
+            neutralized_modifier_vks(
+                crate::NEUTRALIZE_CTRL | crate::NEUTRALIZE_ALT | crate::NEUTRALIZE_SHIFT,
+                true,
+                true,
+                true
+            ),
+            vec![VK_CONTROL.0, VK_MENU.0, VK_SHIFT.0]
+        );
+        assert_eq!(
+            neutralized_modifier_vks(
+                crate::NEUTRALIZE_CTRL | crate::NEUTRALIZE_ALT | crate::NEUTRALIZE_SHIFT,
+                false,
+                true,
+                true
+            ),
+            vec![VK_MENU.0, VK_SHIFT.0]
+        );
+        // Keyboard INPUT construction sets keyup/keydown flags correctly.
+        let up = keyboard_input(VK_CONTROL.0, true);
+        let down = keyboard_input(VK_CONTROL.0, false);
+        // SAFETY: reading the union field we just initialised as keyboard INPUT.
+        unsafe {
+            assert_eq!(up.r#type, INPUT_KEYBOARD);
+            assert_eq!(up.Anonymous.ki.wVk, VK_CONTROL);
+            assert_eq!(up.Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            assert_eq!(down.Anonymous.ki.dwFlags, Default::default());
+        }
+    }
 
     /// F-05: a panic in target resolution must be contained inside
     /// `mouse_hook_proc` (never unwind across the FFI boundary) and pass the
@@ -1054,6 +1305,96 @@ mod tests {
         assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
         hook.stop();
         assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+    }
+
+    /// Raw Input registration failure is propagated through
+    /// `MouseHook::raw_input_registered()` (the hook itself still runs), and a
+    /// subsequent successful spawn reports registration true again.
+    #[test]
+    fn raw_input_registration_status_is_exposed_and_forced_failure_is_reported() {
+        let _serial = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let hook = spawn_mouse_hook(|_| false).expect("mouse hook must install");
+        assert!(hook.is_running(), "fresh hook must report running");
+        assert!(
+            hook.raw_input_registered(),
+            "Raw Input sink must register normally"
+        );
+        hook.stop();
+
+        TEST_FAIL_RAW_INPUT_REGISTER.store(true, Ordering::SeqCst);
+        let hook = spawn_mouse_hook(|_| false)
+            .expect("hook must install even when Raw Input registration fails");
+        assert!(hook.is_running());
+        assert!(
+            !TEST_FAIL_RAW_INPUT_REGISTER.load(Ordering::SeqCst),
+            "forced failure seam must have been consumed"
+        );
+        assert!(
+            !hook.raw_input_registered(),
+            "failed registration must be reported as false"
+        );
+        hook.stop();
+
+        let hook = spawn_mouse_hook(|_| false).expect("hook must reinstall");
+        assert!(
+            hook.raw_input_registered(),
+            "registration status must recover"
+        );
+        hook.stop();
+    }
+
+    /// PS-10-style: a slow hook startup must not block `spawn_mouse_hook`
+    /// forever; on timeout the ready wait is bounded, the thread is detached,
+    /// it cleans up its window/guard after its simulated slow phase, and a
+    /// fresh hook can be installed afterwards.
+    #[test]
+    fn hook_ready_timeout_is_bounded_and_detached_thread_cleans_up() {
+        let _serial = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetSlowReady;
+        impl Drop for ResetSlowReady {
+            fn drop(&mut self) {
+                TEST_FORCE_SLOW_HOOK_READY_MS.store(0, Ordering::SeqCst);
+            }
+        }
+        let _reset = ResetSlowReady;
+        TEST_FORCE_SLOW_HOOK_READY_MS.store(2300, Ordering::SeqCst);
+        let t0 = Instant::now();
+        let err = match spawn_mouse_hook(|_| false) {
+            Err(e) => e,
+            Ok(h) => {
+                h.stop();
+                panic!("slow hook must time out instead of returning Ok");
+            }
+        };
+        let elapsed = t0.elapsed();
+        assert!(
+            err.contains("did not report readiness"),
+            "unexpected readiness error: {err}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(1300) && elapsed < Duration::from_millis(2700),
+            "ready wait must be bounded near {HOOK_READY_TIMEOUT:?}, took {elapsed:?}"
+        );
+
+        // Wait for the detached thread's simulated slow phase to end and its
+        // teardown guard to release HOOK_ACTIVE, then verify a fresh spawn.
+        TEST_FORCE_SLOW_HOOK_READY_MS.store(0, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let hook = loop {
+            match spawn_mouse_hook(|_| false) {
+                Ok(h) => break h,
+                Err(e) if Instant::now() < deadline => {
+                    assert!(
+                        e.contains("already active"),
+                        "unexpected spawn error while waiting for detached cleanup: {e}"
+                    );
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("hook must reinstall after timed-out host cleanup: {e}"),
+            }
+        };
+        assert!(hook.is_running());
+        hook.stop();
     }
 
     /// The probe move must land on the exact same pixel: ceiling-normalised

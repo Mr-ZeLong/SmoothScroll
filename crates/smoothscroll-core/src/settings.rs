@@ -989,13 +989,23 @@ impl AppSettings {
                 .or_insert_with(|| value.to_owned());
         }
         self.monitor_profiles
-            .retain(|m| known_ref(m.profile_id.trim()));
+            .retain(|m| !m.device_name.trim().is_empty() && known_ref(m.profile_id.trim()));
         for monitor in &mut self.monitor_profiles {
             monitor.device_name = monitor.device_name.trim().to_owned();
             monitor.profile_id = monitor.profile_id.trim().to_owned();
         }
-        for device in &mut self.device_profiles {
+        // Device profiles are keyed by their normalised `device_key`: drop
+        // entries with an empty key and de-duplicate preserving the first
+        // entry (routing uses a first-match scan).
+        let mut seen_device_keys = std::collections::BTreeSet::new();
+        self.device_profiles.retain_mut(|device| {
             device.device_key = device.device_key.trim().to_lowercase();
+            if device.device_key.is_empty() {
+                return false;
+            }
+            if !seen_device_keys.insert(device.device_key.clone()) {
+                return false;
+            }
             if let Some(v) = device.step_size_px {
                 device.step_size_px = Some(clamp_finite(v, 10.0, 500.0, 144.0));
             }
@@ -1014,19 +1024,29 @@ impl AppSettings {
             if let Some(v) = device.high_res_grab_grace_ms {
                 device.high_res_grab_grace_ms = Some(clamp_finite(v, 0.0, 2000.0, 0.0));
             }
-        }
-        // Keep only app-monitor bindings with non-empty keys and a known
-        // profile reference.
-        self.app_monitor_profiles.retain(|p| {
-            !canonical_process_key(&p.process_name).is_empty()
-                && !p.device_name.trim().is_empty()
-                && known_ref(p.profile_id.trim())
+            true
         });
-        for binding in &mut self.app_monitor_profiles {
+        // Keep only app-monitor bindings with non-empty keys/names and a
+        // known profile reference, de-duplicating by (process, device) while
+        // preserving the first entry (routing matches case-insensitively and
+        // uses the first match).
+        let mut seen_app_monitor = std::collections::BTreeSet::new();
+        self.app_monitor_profiles.retain_mut(|binding| {
             binding.process_name = canonical_process_key(&binding.process_name);
             binding.device_name = binding.device_name.trim().to_owned();
             binding.profile_id = binding.profile_id.trim().to_owned();
-        }
+            if binding.process_name.is_empty()
+                || binding.device_name.is_empty()
+                || !known_ref(&binding.profile_id)
+            {
+                return false;
+            }
+            let key = (
+                binding.process_name.clone(),
+                binding.device_name.to_ascii_lowercase(),
+            );
+            seen_app_monitor.insert(key)
+        });
     }
 
     /// Find the app-level assignment for a process, tolerating legacy keys with

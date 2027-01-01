@@ -33,7 +33,8 @@
 # so a window on a secondary monitor is captured/cropped correctly; the cropped
 # window rectangle is clamped to the virtual desktop.
 #
-# `-Tag` must be a safe single filename component ([A-Za-z0-9._-], not . or ..).
+# `-Tag` must be a safe single filename component ([A-Za-z0-9._-], not . or ..)
+# and must not start with '-' (it is passed as a PowerShell option value).
 # `-OutDir` defaults to `%TEMP%\SmoothScrollTest\shots`; run-on-windows.sh always
 # passes `<deploy-dir>\shots`. (The old `E:\SmoothScrollTest\shots` default was
 # machine-specific.)
@@ -62,8 +63,8 @@ if ($null -ne (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue)) {
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     throw "OutDir must not be empty"
 }
-if ([string]::IsNullOrWhiteSpace($Tag) -or $Tag -notmatch '^[A-Za-z0-9._-]+$' -or $Tag -eq '.' -or $Tag -eq '..') {
-    throw "Refusing: -Tag must be a safe single filename component ([A-Za-z0-9._-], not . or ..): '$Tag'"
+if ([string]::IsNullOrWhiteSpace($Tag) -or $Tag -notmatch '^[A-Za-z0-9._-]+$' -or $Tag -eq '.' -or $Tag -eq '..' -or $Tag.StartsWith('-')) {
+    throw "Refusing: -Tag must be a safe single filename component ([A-Za-z0-9._-], not . or .., not starting with '-'): '$Tag'"
 }
 if ($ProcessId -le 0 -and [string]::IsNullOrWhiteSpace($ProcessName) -and [string]::IsNullOrWhiteSpace($ExePath)) {
     throw "Pass -ProcessId, -ExePath or -ProcessName"

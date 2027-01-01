@@ -4,6 +4,7 @@ use super::*;
 use crate::ui::logic::{
     cached_monitors, force_refresh_running_apps, running_apps_frame, BG_REFRESH_REPAINT,
 };
+use eframe::egui::Key;
 use std::time::Instant;
 
 impl SmoothApp {
@@ -100,10 +101,14 @@ impl SmoothApp {
             ui.add_space(8.0);
 
             w::section_label(ui, &p, self.t_ref("native.pick_running"));
+            let mut query_enter = false;
             ui.horizontal(|ui| {
                 let hint = self.t("native.search");
                 let aria = self.t("native.a11y_search_running");
-                w::text_input(ui, &mut st.query, &hint, &aria, None, 360.0, None);
+                let query_resp = w::text_input(ui, &mut st.query, &hint, &aria, None, 360.0, None);
+                if query_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    query_enter = true;
+                }
                 if w::link_button(ui, &p, self.t_ref("apppicker.refresh")) {
                     refresh = true;
                 }
@@ -112,6 +117,7 @@ impl SmoothApp {
             let q = st.query.trim().to_ascii_lowercase();
             let mut picked: Option<String> = None;
             let mut shown = 0usize;
+            let mut first_match: Option<String> = None;
             ScrollArea::vertical()
                 .max_height(150.0)
                 .auto_shrink([false, true])
@@ -128,6 +134,9 @@ impl SmoothApp {
                             }
                         }
                         shown += 1;
+                        if first_match.is_none() {
+                            first_match = Some(app.process_name.clone());
+                        }
                         let selected = canonical_process_key(&st.process_name)
                             == canonical_process_key(&app.process_name);
                         let label = if app.display_name.trim().is_empty()
@@ -160,12 +169,26 @@ impl SmoothApp {
                 st.manual.clear();
             }
             ui.add_space(6.0);
+            let mut manual_enter = false;
             ui.horizontal(|ui| {
                 let hint = self.t("native.manual_name");
                 let aria = self.t("native.process_name");
-                w::text_input(ui, &mut st.manual, &hint, &aria, None, 260.0, None);
+                let manual_resp =
+                    w::text_input(ui, &mut st.manual, &hint, &aria, None, 260.0, None);
+                if manual_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    manual_enter = true;
+                }
                 w::muted(ui, &p, self.t_ref("native.process_name"));
             });
+            if query_enter
+                && st.manual.trim().is_empty()
+                && st.process_name.trim().is_empty()
+                && shown == 1
+            {
+                if let Some(app) = first_match {
+                    st.process_name = display_process_name(&app);
+                }
+            }
             if !st.manual.trim().is_empty() {
                 st.process_name = display_process_name(&st.manual);
             } else if !st.process_name.is_empty() {
@@ -185,6 +208,7 @@ impl SmoothApp {
                 ui.label(RichText::new(err).font(regular_font(12.0)).color(p.red));
             }
             ui.add_space(10.0);
+            let mut enter_apply = false;
             ui.horizontal(|ui| {
                 if w::secondary_button(ui, &p, self.t_ref("common.cancel"), true) {
                     cancel = true;
@@ -196,8 +220,14 @@ impl SmoothApp {
                     if w::primary_button(ui, &p, self.t_ref("native.apply"), enabled) {
                         apply = true;
                     }
+                    if enabled && (manual_enter || query_enter) {
+                        enter_apply = true;
+                    }
                 });
             });
+            if enter_apply {
+                apply = true;
+            }
         });
         if refresh {
             // Force a background re-enumeration instead of blocking the frame
@@ -210,6 +240,9 @@ impl SmoothApp {
             self.tab = Tab::Apps;
             let id = format!("profile-{}", SmoothApp::now_unix_ms());
             self.profile_editor = Some(ProfileEditorState::new(&self.settings(), id, None));
+            // Keep the Assign dialog's state (chosen process/monitor/search)
+            // so it reopens unchanged when the profile editor closes.
+            self.assign = Some(st);
             return;
         }
         if cancel {

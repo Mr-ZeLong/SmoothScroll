@@ -93,11 +93,10 @@ pub fn list_running_apps() -> Vec<RunningApp> {
             }
             Some(existing) => {
                 // Keep the first (topmost) window, but prefer richer metadata.
-                if existing.exe_path.is_empty() && !candidate.exe_path.is_empty() {
-                    *existing = candidate;
-                } else if existing.exe_path == candidate.exe_path
-                    && existing.title.is_empty()
-                    && !candidate.title.is_empty()
+                if (existing.exe_path.is_empty() && !candidate.exe_path.is_empty())
+                    || (existing.exe_path == candidate.exe_path
+                        && existing.title.is_empty()
+                        && !candidate.title.is_empty())
                 {
                     *existing = candidate;
                 }

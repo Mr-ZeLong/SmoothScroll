@@ -1,12 +1,14 @@
 //! Config-directory layout, path normalization and per-config-dir instance keys
 //! (settings mutex name, tray instance key, named wake events).
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use super::logging::{log_async, log_line};
+use super::logging::{append_log_line_rotating, log_async, log_line};
 
 #[derive(Clone, Debug)]
 pub struct AppPaths {
@@ -63,7 +65,15 @@ impl AppPaths {
 }
 
 pub fn default_config_dir() -> PathBuf {
-    default_config_dir_with(|key| std::env::var(key).ok(), &std::env::temp_dir())
+    // Environment-derived default config dir is stable for the lifetime of a
+    // process; cache it once so the many instance-key/wake-name/autostart
+    // checks do not re-read the environment on every call.
+    static DEFAULT_CONFIG_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
+    DEFAULT_CONFIG_DIR_CACHE
+        .get_or_init(|| {
+            default_config_dir_with(|key| std::env::var(key).ok(), &std::env::temp_dir())
+        })
+        .clone()
 }
 
 /// Pure resolution of the default config directory from an environment
@@ -117,17 +127,22 @@ pub fn fallback_startup_log_path(temp_dir: &Path) -> PathBuf {
     temp_dir.join(FALLBACK_STARTUP_LOG_NAME)
 }
 
+/// Cap the fallback startup-error log so repeated startup failures cannot grow
+/// `%TEMP%\SmoothScroll-startup-error.log` without bound. Rotation is
+/// best-effort (same helper as the runtime log).
+pub(super) const FALLBACK_STARTUP_LOG_MAX_BYTES: u64 = 256 * 1024;
+pub(super) const FALLBACK_STARTUP_LOG_ROTATIONS: u32 = 1;
+
 /// Append one timestamped line to the fallback startup-error log in `temp_dir`
 /// using only `std` (the config-dir logger may be unusable; best effort).
 pub fn write_fallback_startup_line(temp_dir: &Path, message: &str) -> io::Result<()> {
-    use std::io::Write;
     let path = fallback_startup_log_path(temp_dir);
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
-    file.write_all(log_line(message).as_bytes())?;
-    file.flush()
+    append_log_line_rotating(
+        &path,
+        &log_line(message),
+        FALLBACK_STARTUP_LOG_MAX_BYTES,
+        FALLBACK_STARTUP_LOG_ROTATIONS,
+    )
 }
 
 /// Report a startup failure that could not be logged in the config dir:
@@ -180,6 +195,39 @@ pub const SHUTTING_DOWN_FILE: &str = "shutting-down";
 /// Path of the shutdown-cleanup marker inside `config_dir`.
 pub fn shutting_down_marker_path(config_dir: &Path) -> PathBuf {
     config_dir.join(SHUTTING_DOWN_FILE)
+}
+
+/// File name of the per-cookie "runtime asks its UI child to close" marker.
+/// Used when the parent-liveness lock sentinel is unavailable (the UI child
+/// watchdog cannot observe its release) so a graceful close/save still happens
+/// on Quit instead of an immediate forced kill. Keyed by the runtime cookie so
+/// a marker from an older runtime can never close a newer runtime's child.
+pub fn ui_closing_marker_name(cookie: u64) -> String {
+    format!("ui-closing-{cookie:016x}.marker")
+}
+
+/// Path of the UI-closing marker for `cookie` inside `config_dir`.
+pub fn ui_closing_marker_path(config_dir: &Path, cookie: u64) -> PathBuf {
+    config_dir.join(ui_closing_marker_name(cookie))
+}
+
+/// True for a `ui-closing-<cookie>.marker` file name.
+pub fn is_ui_closing_marker_name(name: &str) -> bool {
+    name.starts_with("ui-closing-") && name.ends_with(".marker")
+}
+
+/// Write the per-cookie UI-closing marker (presence is the signal; content is
+/// the cookie in hex for diagnostics).
+pub fn write_ui_closing_marker(config_dir: &Path, cookie: u64) -> std::io::Result<()> {
+    std::fs::write(
+        ui_closing_marker_path(config_dir, cookie),
+        format!("{cookie:016x}\n"),
+    )
+}
+
+/// Remove the per-cookie UI-closing marker (best effort).
+pub fn remove_ui_closing_marker(config_dir: &Path, cookie: u64) {
+    let _ = std::fs::remove_file(ui_closing_marker_path(config_dir, cookie));
 }
 
 /// True while a runtime has announced shutdown cleanup for `config_dir`.
@@ -235,10 +283,11 @@ pub fn is_live_config_target(path: &Path, config_dir: &Path) -> bool {
     let lname = name.trim_end_matches([' ', '.']).to_ascii_lowercase();
     let reserved = LIVE_CONFIG_NAMES.contains(&lname.as_str());
     let parent_lock = is_parent_runtime_lock_name(&lname);
+    let ui_closing = is_ui_closing_marker_name(&lname);
     // Atomically-claimed one-shot request copies (rename → read → remove).
     let processing = lname.starts_with("ui-request.json.processing-")
         || lname.starts_with("second-instance.json.processing-");
-    if !reserved && !parent_lock && !processing {
+    if !reserved && !parent_lock && !ui_closing && !processing {
         return false;
     }
     let parent = candidate
@@ -295,7 +344,11 @@ pub fn sweep_stale_runtime_files(
         let is_parent_lock = is_parent_runtime_lock_name(name);
         let is_processing = name.starts_with("ui-request.json.processing-")
             || name.starts_with("second-instance.json.processing-");
-        if !is_temp && !is_parent_lock && !is_processing {
+        // Stale per-cookie UI-closing markers (a runtime that crashed before
+        // removing its marker) are swept like other old control files; a live
+        // runtime removes its own marker after the child is gone.
+        let is_ui_closing = is_ui_closing_marker_name(name);
+        if !is_temp && !is_parent_lock && !is_processing && !is_ui_closing {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -356,13 +409,28 @@ pub fn ui_wake_event_name(config_dir: &Path, cookie: u64) -> String {
     )
 }
 pub(super) fn instance_hash_hex(config_dir: &Path) -> String {
+    // The normalized path (canonicalize + lowercase) is process-stable and
+    // expensive (canonicalize hits the filesystem), so compute/cache it once
+    // per config-dir spelling for the lifetime of the process.
+    static INSTANCE_HASH_CACHE: LazyLock<Mutex<HashMap<PathBuf, String>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = config_dir.to_path_buf();
+    if let Some(hit) = INSTANCE_HASH_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return hit;
+    }
     // Canonicalize when possible so 8.3 short names, symlinks/junctions and
     // `\\?\` spellings of one directory share instance keys (tray class, wake
     // events, settings lock, single-instance mutex). The default config dir
     // keeps the historical lexical spelling so a still-running older binary
     // keeps the same tray class and wake names during an upgrade.
-    let norm = if same_directory(config_dir, &default_config_dir()) {
-        normalize_path(&default_config_dir())
+    let default = default_config_dir();
+    let norm = if same_directory(config_dir, &default) {
+        normalize_path(&default)
     } else {
         fs::canonicalize(config_dir)
             .map(|p| normalize_path(&p))
@@ -376,7 +444,12 @@ pub(super) fn instance_hash_hex(config_dir: &Path) -> String {
         hash ^= *byte as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("{hash:016x}")
+    let hex = format!("{hash:016x}");
+    INSTANCE_HASH_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, hex.clone());
+    hex
 }
 /// Compare two directories after canonicalization when possible, falling back
 /// to a lexical normalization (useful for paths that do not exist yet).

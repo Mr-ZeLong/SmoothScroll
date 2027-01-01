@@ -216,34 +216,59 @@ pub fn reset_missing_write_locked_confirmation(path: &Path) {
 /// Non-UTF8 payloads follow the same two-tick rule. Startup
 /// [`load_settings`] keeps its bounded read retries and immediate backup.
 pub fn load_settings_for_poll(path: &Path, log_paths: &AppPaths) -> Option<LoadedSettings> {
+    load_settings_for_poll_inner(path, log_paths, None)
+}
+
+/// Single-read poll variant: returns `None` without parsing when the file's
+/// content signature already equals `last_signature`, avoiding the separate
+/// hash pass + second file read of [`file_signature`] followed by
+/// [`load_settings_for_poll`].
+pub fn load_settings_for_poll_if_changed(
+    path: &Path,
+    log_paths: &AppPaths,
+    last_signature: Option<u64>,
+) -> Option<LoadedSettings> {
+    load_settings_for_poll_inner(path, log_paths, last_signature)
+}
+
+fn load_settings_for_poll_inner(
+    path: &Path,
+    log_paths: &AppPaths,
+    last_signature: Option<u64>,
+) -> Option<LoadedSettings> {
     let now = unix_now();
     match read_settings_text_once(path) {
-        Ok(Some(text)) => match serde_json::from_str::<AppSettings>(&text) {
-            Ok(settings) => {
-                clear_poll_failure(path);
-                Some(interpret_parsed(
-                    path,
-                    Ok(settings),
-                    log_paths,
-                    now,
-                    Some(&text),
-                    true,
-                ))
+        Ok(Some(text)) => {
+            if last_signature == Some(fnv1a64(text.as_bytes())) {
+                return None;
             }
-            Err(err) => {
-                if !poll_failure_confirmed(path) {
-                    return None;
+            match serde_json::from_str::<AppSettings>(&text) {
+                Ok(settings) => {
+                    clear_poll_failure(path);
+                    Some(interpret_parsed(
+                        path,
+                        Ok(settings),
+                        log_paths,
+                        now,
+                        Some(&text),
+                        true,
+                    ))
                 }
-                Some(interpret_parsed(
-                    path,
-                    Err(err),
-                    log_paths,
-                    now,
-                    Some(&text),
-                    true,
-                ))
+                Err(err) => {
+                    if !poll_failure_confirmed(path) {
+                        return None;
+                    }
+                    Some(interpret_parsed(
+                        path,
+                        Err(err),
+                        log_paths,
+                        now,
+                        Some(&text),
+                        true,
+                    ))
+                }
             }
-        },
+        }
         Ok(None) => {
             clear_poll_failure(path);
             None
@@ -291,7 +316,7 @@ fn read_settings_text(path: &Path) -> io::Result<Option<String>> {
             Err(err) => last_err = Some(err),
         }
     }
-    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "settings read failed")))
+    Err(last_err.unwrap_or_else(|| io::Error::other("settings read failed")))
 }
 
 /// Single non-blocking read for the poll path. `Ok(None)` means missing;
@@ -333,10 +358,12 @@ fn interpret_parsed(
         Ok(mut settings) => {
             let disk_version = settings.settings_schema_version;
             let newer = disk_version > CURRENT_SCHEMA_VERSION;
-            // Signature of the exact text this load read; persisted migrations
-            // / legacy rewrites may change the file later, in which case the
-            // next poll sees a different signature and reloads once harmlessly.
-            let signature = original_text.map(|text| fnv1a64(text.as_bytes()));
+            // Signature of the exact text this load read. If a persisted
+            // migration below rewrites the file, the signature is updated to
+            // the post-migration bytes so startup legacy cleanup sees the file
+            // as unchanged since load (and cleans legacy keys the same launch)
+            // instead of mistaking the migration write for a concurrent save.
+            let mut signature = original_text.map(|text| fnv1a64(text.as_bytes()));
             settings.sanitize();
             // Presets were removed in favour of one built-in default feel.
             // Configs still carrying one of the old preset value tables are
@@ -379,8 +406,15 @@ fn interpret_parsed(
                                     fs::read_to_string(path).ok().as_deref() == Some(text)
                                 });
                                 if unchanged {
-                                    match save_settings(path, &settings) {
-                                        Ok(()) => true,
+                                    match save_settings_with_signature(path, &settings) {
+                                        Ok(saved_signature) => {
+                                            // The migration enforces the current
+                                            // schema/style marker, so the
+                                            // on-disk bytes changed; cache the
+                                            // exact bytes we just wrote.
+                                            signature = Some(saved_signature);
+                                            true
+                                        }
                                         Err(err) => {
                                             log_paths.log(&format!(
                                                 "default style migration could not be persisted: {err}"
@@ -571,13 +605,13 @@ fn find_identical_backup(
     bytes: &[u8],
 ) -> Option<PathBuf> {
     for (_, path) in entries.iter().rev() {
-        let Ok(meta) = fs::metadata(&path) else {
+        let Ok(meta) = fs::metadata(path) else {
             continue;
         };
         if meta.len() != len {
             continue;
         }
-        let Ok(candidate) = fs::read(&path) else {
+        let Ok(candidate) = fs::read(path) else {
             continue;
         };
         if candidate.len() as u64 == len && fnv1a64(&candidate) == hash && candidate == bytes {
@@ -620,16 +654,17 @@ fn prune_corrupt_backups(
 }
 
 fn initial_settings() -> AppSettings {
-    let mut settings = AppSettings::default();
     // Fresh install: pick a sane language from the OS UI language (Windows
     // `GetUserDefaultUILanguage`, via the platform layer) if it is one we
     // ship; `LANG` is only a secondary fallback for unusual environments, and
     // unsupported locales fall back to English.
-    settings.language = initial_language(
-        platform::system_ui_language().as_deref(),
-        std::env::var("LANG").ok().as_deref(),
-    );
-    settings
+    AppSettings {
+        language: initial_language(
+            platform::system_ui_language().as_deref(),
+            std::env::var("LANG").ok().as_deref(),
+        ),
+        ..AppSettings::default()
+    }
 }
 
 /// Choose the fresh-install UI language from the OS UI language tag and a
@@ -742,17 +777,26 @@ fn write_file_atomic_inner(path: &Path, bytes: &[u8], durable: bool) -> io::Resu
         }
     }
     let _ = fs::remove_file(&tmp);
-    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "atomic rename failed")))
+    Err(last_err.unwrap_or_else(|| io::Error::other("atomic rename failed")))
 }
 
 /// Save settings atomically (see [`write_file_atomic`]). The caller checks
 /// `write_lock` before calling; the destination is never deleted on failure.
 pub fn save_settings(path: &Path, settings: &AppSettings) -> io::Result<()> {
+    save_settings_with_signature(path, settings).map(|_| ())
+}
+
+/// Like [`save_settings`], but returns the FNV-1a signature of the exact bytes
+/// written so callers under the settings lock can cache it without re-reading
+/// and re-hashing the file from disk.
+pub fn save_settings_with_signature(path: &Path, settings: &AppSettings) -> io::Result<u64> {
     let mut to_save = settings.clone();
     to_save.settings_schema_version = CURRENT_SCHEMA_VERSION;
     let json = serde_json::to_string_pretty(&to_save)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    write_file_atomic(path, json.as_bytes())
+    let bytes = json.as_bytes();
+    write_file_atomic(path, bytes)?;
+    Ok(fnv1a64(bytes))
 }
 /// Parse an imported backup file. Returns a settings value on success.
 pub fn parse_imported_settings(path: &Path) -> Result<AppSettings, String> {

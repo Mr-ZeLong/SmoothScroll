@@ -1,4 +1,4 @@
-# SmoothScroll Native — Rust implementation (v2.1.4)
+# SmoothScroll Native — Rust implementation (v2.1.5)
 
 A native Rust implementation of SmoothScroll for Windows: a tray runtime built
 on a Win32 low-level mouse hook, `SendInput` wheel emission, tray icon, global
@@ -277,7 +277,7 @@ All eight settings tabs from the v1.41 UI are implemented:
   picker (14 locales), modifier passthrough (Ctrl/Alt/clear inertia), quick
   scroll modifier + multiplier, precise scroll multiplier, backup/restore,
   re-run onboarding, reset all settings.
-* **About** — app identity, native badges, version 2.1.4, description, releases
+* **About** — app identity, native badges, version 2.1.5, description, releases
   page, logs folder, backup/restore, "what's new", runtime status (hotkey, hook,
   pacer, profile, OS reduce motion), credits, re-run onboarding, reset.
 * **Tray panel** — current app name + app profile selector + smoothing status,
@@ -496,10 +496,10 @@ and `scripts/windows-env.sh`.
 ```bash
 source scripts/windows-env.sh
 scripts/build-windows.sh             # release -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256)
-env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 148 unit tests + 174 vectors, Linux host
-cargo test -p smoothscroll-platform --lib   # 67 platform tests (Windows; 13 pure also run on Linux host)
+env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 154 unit tests + 174 vectors + 5 property tests, Linux host
+cargo test -p smoothscroll-platform --lib   # 81 platform tests (Windows; 14 pure also run on Linux host)
 cargo test -p smoothscroll-probe --locked   # 11 probe tests (+1 ignored live-guard helper)
-cargo test -p smoothscroll-app       # 262 app unit + 15 build-support tests (Windows)
+cargo test -p smoothscroll-app       # 291 app unit + 16 build-support tests (Windows)
 python3 scripts/check-font-coverage.py      # 1,500 codepoints / 0 missing
 python3 scripts/gen-app-ico.py --check      # assets/icons/app.ico matches the RGBA assets
 cargo build --release -p smoothscroll-probe  # -> target/x86_64-pc-windows-gnu/release/platform_probe.exe
@@ -510,26 +510,32 @@ scripts/run-on-windows.sh target/x86_64-pc-windows-gnu/release/smoothscroll-app.
 `scripts/build-windows.sh` honours `CARGO_TARGET_DIR` and
 `SMOOTHSCROLL_DIST_DIR` (default `dist`), verifies the PE resources before
 copying, and reminds you to ship `LICENSE` + `THIRD-PARTY-NOTICES.md` with
-redistributed binaries. The toolchain bootstrap (`scripts/setup-windows-build.sh`)
+redistributed binaries. `scripts/verify.sh` runs the local baseline (fmt, core + workspace
+clippy `-D warnings`, package tests, font/ico checks, probe unit tests, Windows
+workspace check); `scripts/release-check.sh` verifies version/hash/evidence
+consistency; tracked regression harnesses live under `scripts/tests/`.
+The toolchain bootstrap (`scripts/setup-windows-build.sh`)
 pins rustup-init 1.29.4 and six Ubuntu 24.04 MinGW `.deb` SHA-256s in
 `scripts/toolchain.lock`; changed upstream artefacts fail loudly.
 `scripts/clean-scratch.sh` (dry-run by default, `--yes` to delete) cleans
-disposable `.research/` scratch before archiving/sharing the workspace.
+disposable `.research/` scratch before archiving/sharing the workspace and
+prints the currently kept directories (toolchain/fonts/engine, `audit-*`
+evidence, `release-*` backups).
 
 On Windows with a Rust toolchain, `cargo build --release` also works directly
 (MSVC or GNU); the release profile uses fat LTO, one codegen unit, strip, and
 `panic = "unwind"` (so the `catch_unwind` guards around hook/tray/hotkey/UI
 callbacks stay effective; +0.35% size vs thin+abort). The bundled toolchain is
 pinned to 1.100.1 and the declared MSRV is 1.95 (eframe/egui 0.38.1). MSRV
-1.95 is verified with rustc/cargo 1.95.0: `cargo check --workspace --all-targets
---target x86_64-pc-windows-gnu` and a release build of `smoothscroll-app`
-both succeed (last verified on 2.1.3, where the 1.95 binary reported
-`SmoothScroll 2.1.3 (native Rust)`; not re-run for 2.1.4); regular builds use
+1.95 was verified with rustc/cargo 1.95.0 on the 2.1.3 tree: `cargo check
+--workspace --all-targets --target x86_64-pc-windows-gnu` and a release build
+of `smoothscroll-app` both succeeded (the 1.95 binary reported `SmoothScroll
+2.1.3 (native Rust)`); it has not been re-run for 2.1.5. Regular builds use
 1.100.1.
 
 `crates/smoothscroll-app/build.rs` embeds the PE resources: `app.ico`
 (32/64/128 px, generated from the RGBA assets by `scripts/gen-app-ico.py`),
-VERSIONINFO (2.1.4) and the manifest (`asInvoker`, PerMonitorV2,
+VERSIONINFO (2.1.5) and the manifest (`asInvoker`, PerMonitorV2,
 `longPathAware`, supportedOS Windows 10/11 only; the manifest identity version
 follows `CARGO_PKG_VERSION`; `LegalCopyright` is
 `FSL-1.1-Apache-2.0; see LICENSE and THIRD-PARTY-NOTICES.md`). It uses
@@ -612,7 +618,7 @@ list matching (`is_game`/`is_excluded`/`is_discrete_wheel_app`/
 `converts_vertical_to_horizontal`) is allocation-free with an equivalence
 test matrix; engine test `run`/`run_eff` share one loop.
 
-**Platform probe — 57/57 checks pass (v2.1.4, release build).** Full
+**Platform probe — 63/63 checks pass (v2.1.5, release build).** Full
 unlocked-desktop run with the production runtime stopped
 (`docs/evidence/platform-probe.log`); `--pacer-only` passes 8/8
 (`docs/evidence/pacer-gate-probe.log`: timer 60/120/160/240 Hz + compositor at
@@ -897,9 +903,9 @@ way; old install was never modified):
 real migrated config in Chinese, plus fresh-install onboarding in English):
 Scroll, Engine V3 card, A/B comparison, Apps, tray panel, 2-step onboarding.
 Retained from the v2.1.2 release build on an unlocked desktop (v2.1.2
-footer; v2.1.4 has small UI fixes — localized runtime-profile label, adaptive
-V3 card height, wrapped long-locale rows — so they are illustrative rather
-than pixel-exact);
+footer; v2.1.5 has UI fixes — high-contrast palette, responsive dialogs/rows,
+keyboard focus rings, toast accessibility, localized runtime-profile label —
+so they are illustrative rather than pixel-exact);
 `scripts/win-capture.ps1` sets PerMonitorV2 DPI awareness so the crop rect
 matches the physical desktop.
 
@@ -1073,8 +1079,23 @@ rounds (see that report's §9/§10):
   mtime; pending UI-request forward after child exit; `--ui-only` read-only
   unlock/reset + effective hotkey status; empty `--config-dir` panic-log guard;
   strict `parse_ints`; single-pass `tf`; hotkey-recorder focus surrender;
-  `build_support.rs` helper tests now run under `cargo test` (15 tests);
+  `build_support.rs` helper tests now run under `cargo test` (16 tests, including the manifest/CARGO_PKG_VERSION sync check);
   UNC verbatim autostart fix; `path_is_windows_app` component boundary.
+
+**Release / deploy (v2.1.5):** workspace/crates `2.1.5`, manifest `2.1.5.0`,
+VERSIONINFO/About/`--version` `2.1.5`; `dist/smoothscroll-native.exe`
+**10,307,072 B**, SHA-256
+`ffdfeacee2d2869bdc3c849fc516b5bdced8ec952b8808d4e6075c9e396f0479`.
+Full `platform_probe` **63/63** (0 skipped) and `--pacer-only` **8/8** on the
+unlocked Windows 11 desktop with the production runtime stopped; evidence
+refreshed in `docs/evidence/{platform-probe,pacer-gate-probe}.log` (redacted).
+Deployed to `E:\SmoothScrollRust\smoothscroll-native.exe` (same hash; previous
+v2.1.4 exe backed up to `.research/release-2.1.5/installed-before-2.1.5.exe`);
+production tray restarted `--minimized`. Real Windows 11 acceptance covered
+Edge 160 Ctrl+wheel quick scroll (3x travel, `ctrlKey=false`, no zoom),
+high-contrast palette toggle/restore, DCT=2500 ms tray slow-double-click,
+60/120/160/240 Hz pacer gates + compositor fallback retry and end-to-end wheel
+swallow. README screenshots remain the v2.1.2 captures (see note above).
 
 **Release / deploy (v2.1.4):** workspace/crates `2.1.4`, manifest `2.1.4.0`,
 VERSIONINFO/About/`--version` `2.1.4`; `dist/smoothscroll-native.exe`
@@ -1082,8 +1103,9 @@ VERSIONINFO/About/`--version` `2.1.4`; `dist/smoothscroll-native.exe`
 `38bc12ae833ec633291c6729b56afc8025f842e70fbf133efa82c56b789c7993`.
 Full `platform_probe` **57/57** (0 skipped) and `--pacer-only` **8/8** on the
 unlocked desktop with the production runtime stopped; evidence refreshed in
-`docs/evidence/{platform-probe,pacer-gate-probe}.log` (username/app/device
-fields redacted). Deployed to `E:\SmoothScrollRust\smoothscroll-native.exe`
+`docs/evidence/{platform-probe,pacer-gate-probe}.log` (username/app/device,
+monitor geometry/DPI, cursor and tray-rect fields redacted; the probe's
+`--redact` option emits this privacy-safe form directly). Deployed to `E:\SmoothScrollRust\smoothscroll-native.exe`
 (same hash; previous v2.1.3 exe backed up to
 `.research/release-2.1.4/installed-before-2.1.4.exe`); scratch-config smoke
 exercised startup + hook/pacer/hotkey + second-launch forwarding + UI child +
@@ -1269,9 +1291,9 @@ v2.1.2 captures (2.1.3 UI layout/copy unchanged apart from the footer).
   and retried instead of panicking, and the second-instance fallback claim
   keeps the file for the next rename attempt. Settings saves remain debounced
   150 ms in the UI with retry backoff and are flushed on close.
-  (h) Verification (2027-01-01, source tree only — not released or deployed):
+  (h) Verification (2027-01-01; built, released and deployed as v2.1.4):
   core **148** unit + **174/174** oracle; platform **67** Windows / **13**
-  host; app **262** unit + **15** build-support; probe **11** (+1 ignored);
+  host; app **262** unit + **16** build-support; probe **11** (+1 ignored);
   `--pacer-only` **8/8** live (60/120/160/240 Hz timer + compositor);
   4,000-case single-config + 4,000-case multi-config engine fuzz with **0**
   direction failures and **0** stuck cases; `cargo check --workspace
@@ -1373,9 +1395,9 @@ v2.1.2 captures (2.1.3 UI layout/copy unchanged apart from the footer).
   (`E:\SmoothScrollRust`, `E:\SmoothScrollTest`, `C:\Users\logilong` in the
   ops regression/guard fixtures) — adjust them for another machine.
   `.research/` is local gitignored scratch (use `scripts/clean-scratch.sh`,
-  dry-run by default); the v2.1.3 ops regression harness is under
-  `.research/audit-20261231/fixes/ops/` and is not tracked; the r2 ops
-  regression harness is under `.research/audit-20261231-r2/ops/` (39 tests).
+  dry-run by default; it prints the currently kept dirs including `audit-*` and
+  `release-*`). Tracked regression harnesses live under `scripts/tests/`
+  (`ops-regression.sh`, `followup-tests.sh`); the audit copies remain local.
 * Interface font subsets only contain glyphs needed by the embedded locales
   and UI code; unusual third-party characters in app/window names fall back to
   the default Latin fonts (CJK names from the 14 locales and common symbols
@@ -1392,7 +1414,7 @@ v2.1.2 captures (2.1.3 UI layout/copy unchanged apart from the footer).
 * `docs/research/windows-env.md` — WSL→Windows cross toolchain and deployment
   helper notes.
 * `docs/research/audit-2027-01-01.md` — round-2 audit (v2.1.3 tree): findings,
-  evidence, and the 2027-01-01 P1/P2 fix status (unreleased source fixes).
+  evidence, and the 2027-01-01 P1/P2 fix status (released in v2.1.4).
 * `research/engine/oracle.js`, `research/engine/vectors.json`,
   `research/engine/highres_vectors.json` — Node oracle wrapper (with
   `SMOOTHSCROLL_HIGHRES=1` kind-byte patch) and 70 + 104 golden vectors;

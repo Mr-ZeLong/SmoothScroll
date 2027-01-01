@@ -43,6 +43,19 @@ pub fn write_runtime_cookie(paths: &AppPaths, cookie: u64) -> io::Result<()> {
     write_file_atomic_nodurable(&paths.runtime_cookie, format!("{cookie:016x}\n").as_bytes())
 }
 
+/// Write the runtime cookie; if the write fails, remove any stale cookie file
+/// left by a previous runtime so a UI child/second launch cannot read the old
+/// cookie and address wake events or tray messages of a dead runtime.
+pub fn write_runtime_cookie_replacing_stale(paths: &AppPaths, cookie: u64) -> io::Result<()> {
+    match write_runtime_cookie(paths, cookie) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = fs::remove_file(&paths.runtime_cookie);
+            Err(err)
+        }
+    }
+}
+
 /// Read the runtime cookie; `None` when missing/unparsable so callers can fall
 /// back to legacy zero-cookie signalling.
 pub fn read_runtime_cookie(paths: &AppPaths) -> Option<u64> {
@@ -61,6 +74,7 @@ pub fn remove_runtime_cookie(paths: &AppPaths) {
 /// (e.g. a `--no-single-instance` launch or a relaunch that took over during
 /// teardown), its cookie must survive our cleanup. Returns true when a
 /// matching cookie was removed.
+#[allow(dead_code)] // compatibility helper/tests; runtime cleanup leaves cookie in place (atomicity)
 pub fn remove_runtime_cookie_if_owned(paths: &AppPaths, cookie: u64) -> bool {
     if read_runtime_cookie(paths) != Some(cookie) {
         return false;

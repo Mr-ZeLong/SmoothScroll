@@ -5,6 +5,97 @@ All notable changes to SmoothScroll documented here.
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 Versioning: [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 
+## [2.1.5] - 2027-01-01
+
+Post-audit hardening and live Windows 11 acceptance fixes. Workspace/crates
+`2.1.5`; manifest `2.1.5.0`; VERSIONINFO/About/`--version` `2.1.5`.
+`dist/smoothscroll-native.exe` **10,307,072 B**, SHA-256
+`ffdfeacee2d2869bdc3c849fc516b5bdced8ec952b8808d4e6075c9e396f0479`.
+Full `platform_probe` **63/63** (0 skipped) and `--pacer-only` **8/8** on an
+unlocked Windows 11 desktop with the production runtime stopped; deployed to
+`E:\SmoothScrollRust\smoothscroll-native.exe` (same hash; previous v2.1.4 exe
+backed up under `.research/release-2.1.5/installed-before-2.1.5.exe`);
+production tray restarted `--minimized`. Live acceptance also covered real
+Edge 160 quick-scroll Ctrl+wheel (3x travel, `ctrlKey=false`, no zoom),
+high-contrast palette toggle/restore, DCT=2500 ms tray slow-double-click,
+60/120/160/240 Hz pacer gates + compositor fallback/retry and end-to-end wheel
+swallow. No configuration schema change (schema v3).
+
+### Fixed
+- **platform_probe CLI/diagnostics**: unknown arguments are rejected with usage
+  exit 2 (only `--log`, `--redact`, `--pacer-only`, `--help` accepted); `--redact`
+  emits privacy-safe output (exe paths, foreground/under-cursor/running apps,
+  input devices, monitor geometry/DPI, cursor positions, tray rects); `--log` is
+  created/truncated only after the runtime guard passes; log write errors are
+  surfaced; exit 2 refusal is labelled `REFUSED (no run)` instead of `FAIL`;
+  zero recorded checks fail; the runtime guard is re-checked before the invasive
+  tray/hotkey/hook sections; the unreachable throttled pacer-gate branch is
+  removed; probe clippy warnings are fixed.
+- **platform_probe coverage**: end-to-end swallow verification with a
+  probe-owned target window at the cursor/foreground (swallow off delivers
+  `WM_MOUSEWHEEL`, swallow on suppresses delivery; cursor/focus restored; the
+  swallowed counter stays as the secondary assertion); negative coverage for
+  forged `WM_HOTKEY` (wrong id, no physical chord), wrong-icon tooltip,
+  TaskbarCreated wrong-icon/cooldown burst and bare `F12`/`Shift+F12` rejection.
+- **Scripts**: `uninstall.ps1` requires strong config evidence (default path or
+  `settings.json` with `settings_schema_version`; log/ancestry-only is weak and
+  needs `-ForceConfigDir`), resolves junctions/reparse points via
+  `GetFinalPathNameByHandleW` before backup/delete and gates process/Run actions
+  on target ownership; `run-on-windows.sh` validates `--out-dir` against
+  installed/production/system/user paths, rejects `--tag` starting with `-`,
+  guards `$PSStyle` for pwsh 7.0/7.1, denies the installed folder for
+  `--seed-config` (also in `install-path-guard.ps1`) and fixes the default config
+  dir wording; `build-windows.sh` parses args/`--help` before sourcing
+  `windows-env.sh`; `setup-windows-build.sh` fails on `write_cargo_config`
+  errors, checks the active/default toolchain (not any glob) and checks the
+  installed Rust version; `check-font-coverage.py` imports fontTools lazily so
+  `--help`/`--self-test` work without it (hint uses `uv tool`/`uvx`);
+  `clean-scratch.sh` lists the currently kept dirs.
+- **Engine/settings/routing**: Legacy/Pulse ring speed-cap now follows the
+  natural eased per-step demand instead of the remaining target (caps no longer
+  collapse the animation into a few frames; HighRes/whole-notch oracle-pinned
+  paths unchanged); sub-quantum ring events no longer leave a phantom active
+  batch or coast-brake drop; whole-notch rounding happens before the
+  pending-limit clamp; force-enabled devices skip disabled bindings to the next
+  matching profile; settings sanitize dedupes device/app+monitor bindings and
+  drops empty keys; Shift quick-scroll no longer composes with horizontal
+  conversion. Core is clippy `-D warnings` clean with tracked property/fuzz
+  tests under `crates/smoothscroll-core/tests/properties.rs`.
+- **Platform/runtime**: Win11 UWP hook-path mapping refreshes instead of
+  falling back to ApplicationFrameHost after 800 ms; hook/hotkey/tray/pacer
+  have bounded ready/stop waits and liveness; hotkey swaps use a fresh id and
+  timeout cancellation; recent input accepts Sticky Keys/OSK/fast taps; tray
+  right-click cancels the pending single-click and ready-ack TOCTOU is closed;
+  wake fallback is reported; autostart handles `REG_EXPAND_SZ`, arguments and a
+  missing Run key; process-cache races, device generation bumps, detached pacer
+  handles and monitor fallback names fixed; runtime snapshot publishes
+  monitor/elevated/Windows-app fields; second-launch handshake and
+  `shutting-down`/marker ownership prevent lost launches and 12 s stale-marker
+  waits; runtime toggles retry instead of dropping; cookie/legacy-cleanup/IPC
+  nonce/UI-child close/panic paths hardened (`--ui-only` no longer creates
+  `logs/`); quick-scroll output temporarily neutralizes its modifier around the
+  injected wheel; the pacer test env seam is gated behind the probe-only
+  `test-seams` feature (the app never honors it).
+- **UI/UX/i18n**: tray status reflects effective Raw mode/profile scope and the
+  profile picker resolves app+monitor/monitor bindings; responsive fixes for
+  the profile-editor modal/validation, 900×600 rows, Devices links and About
+  values; onboarding replay Finish preserves tuned settings; primary/link
+  buttons show a keyboard focus ring; toasts use AccessKit alert/status roles
+  and retain errors; modal headings, per-row Edit names, tab list/group
+  semantics improved; Windows high-contrast palette added; tray/settings sizes
+  cap to small work areas; backup cancel/status race, write-lock recovery,
+  dialog Enter/restore flow, autostart error display and onboarding preview
+  animation fixed; Russian plurals and copy updated; V3 card/section-label
+  caching and hot-path clone reduction; `cancel_on_reversal` shown forced
+  checked/disabled.
+- **Engineering/docs**: added tracked `scripts/verify.sh`,
+  `scripts/release-check.sh` and regression harnesses under `scripts/tests/`;
+  added an `app.manifest` vs `CARGO_PKG_VERSION` sync test (16 build-support
+  tests); corrected stale v2.1.4 "not released", MSRV-1.95, windows-env
+  (VirtualScreen, fat LTO/unwind), run-on-windows header and redaction wording;
+  `docs/evidence/platform-probe.log` is redacted (apps/monitor DPI/cursor/tray
+  rects); workspace clippy warnings cleared.
+
 ## [2.1.4] - 2027-01-01
 
 Round-2 audit fixes (see `docs/research/audit-2027-01-01.md`), applied on top

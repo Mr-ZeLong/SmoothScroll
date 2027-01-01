@@ -108,6 +108,7 @@ const MAX_LEFT_CLICK_DELAY_MS: u32 = 6000;
 /// Extra margin beyond the system double-click time so the shell's
 /// `WM_LBUTTONDBLCLK` always reaches us before the single-click timer fires.
 const LEFT_CLICK_MARGIN_MS: u32 = 15;
+const _: () = assert!(MAX_LEFT_CLICK_DELAY_MS > MAX_SYSTEM_DOUBLE_CLICK_MS);
 /// `NOTIFY_FOR_THIS_SESSION` for `WTSRegisterSessionNotification`.
 const WTS_NOTIFY_FOR_THIS_SESSION: u32 = 0;
 /// How long `spawn_tray_with_cookie_and_instance` waits for the tray thread to
@@ -126,6 +127,11 @@ const TRAY_READY_TIMEOUT: Duration = Duration::from_millis(1500);
 /// orphan host until the process exits while the runtime's 5 s retry installs
 /// a second icon).
 const TRAY_READY_ACK_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long the spawner waits for the tray thread to confirm it observed the
+/// ready ack and is entering its message loop (or for `done_event` when it
+/// cleaned up instead). Prevents returning a `TrayIcon` whose host already
+/// exited during the handshake.
+const TRAY_ACK_CONFIRM_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Upper bound for `stop_tray`'s wait for the tray thread to finish cleanup.
 /// The tray wndproc/cleanup performs synchronous `Shell_NotifyIconW` calls; if
 /// the shell is unresponsive the thread is detached instead of hanging shutdown
@@ -212,8 +218,6 @@ fn wts_unregister_session_notification(hwnd: HWND) {
 /// its expected timings (`expected_click_delay_ms` in
 /// `crates/smoothscroll-probe/src/main.rs`).
 fn left_click_delay_for(dct: u32) -> u32 {
-    // The sampled delay must be able to exceed every DCT Windows accepts.
-    debug_assert!(MAX_LEFT_CLICK_DELAY_MS > MAX_SYSTEM_DOUBLE_CLICK_MS);
     let base = if dct == 0 {
         DEFAULT_DOUBLE_CLICK_MS
     } else {
@@ -222,7 +226,20 @@ fn left_click_delay_for(dct: u32) -> u32 {
     base.saturating_add(LEFT_CLICK_MARGIN_MS)
 }
 
+/// Test seam: shorten the single-click timer delay in tests. Never compiled
+/// into non-test builds.
+#[cfg(test)]
+static FORCE_LEFT_CLICK_DELAY_MS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
 fn left_click_delay_ms() -> u32 {
+    #[cfg(test)]
+    {
+        let forced = FORCE_LEFT_CLICK_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if forced > 0 {
+            return forced;
+        }
+    }
     // SAFETY: GetDoubleClickTime takes no arguments and cannot fail.
     let dct = unsafe { GetDoubleClickTime() };
     left_click_delay_for(dct)
@@ -312,17 +329,19 @@ fn set_tip_field(nid: &mut NOTIFYICONDATAW, tip: &str) {
 }
 
 fn make_nid(hwnd: HWND, icon: HICON, tip: &str, icon_id: u32) -> NOTIFYICONDATAW {
-    let mut nid = NOTIFYICONDATAW::default();
-    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
-    nid.uID = icon_id;
     let mut flags = NIF_MESSAGE | NIF_TIP;
     if !icon.0.is_null() {
         flags |= NIF_ICON;
     }
-    nid.uFlags = flags;
-    nid.uCallbackMessage = TRAY_CALLBACK_MESSAGE;
-    nid.hIcon = icon;
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: icon_id,
+        uFlags: flags,
+        uCallbackMessage: TRAY_CALLBACK_MESSAGE,
+        hIcon: icon,
+        ..Default::default()
+    };
     set_tip_field(&mut nid, tip);
     nid
 }
@@ -432,7 +451,7 @@ fn icon_from_rgba(rgba: &[u8], size: u32) -> Option<HICON> {
         // 1-bpp mask with all bits zero: opaque (the alpha channel in the color
         // bitmap carries transparency). Initialise the bits explicitly so the
         // mask never depends on uninitialised GDI memory.
-        let mask_stride = ((s + 31) / 32) * 4;
+        let mask_stride = s.div_ceil(32) * 4;
         let mask_bits = vec![0u8; mask_stride * s];
         let mask = CreateBitmap(
             s as i32,
@@ -490,7 +509,7 @@ fn create_tray_icon(rgba: &[u8], size: u32) -> (HICON, bool) {
 
 /// Best-effort event send from the tray thread (receiver gone = ignored).
 fn send_tray_event(event: TrayEvent) {
-    let _ = TRAY_STATE.with(|cell| {
+    TRAY_STATE.with(|cell| {
         if let Some(state) = cell.borrow().as_ref() {
             let _ = state.events.send(event);
         }
@@ -755,6 +774,15 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     crate::signal_main_wake();
                 }
                 WM_RBUTTONUP => {
+                    // A right click supersedes any pending single left click:
+                    // cancel the armed timer and clear the double-click
+                    // suppression before emitting RightClick.
+                    state.left_click_timer_armed = false;
+                    state.ignore_next_lbuttonup = false;
+                    // SAFETY: best-effort timer cancellation on our own window.
+                    unsafe {
+                        let _ = KillTimer(Some(state.hwnd), state.left_click_timer_id);
+                    }
                     let mut pt = POINT::default();
                     // SAFETY: valid POINT out-parameter.
                     unsafe {
@@ -785,10 +813,10 @@ fn tray_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
 // Tray thread
 // ---------------------------------------------------------------------------
 
-/// Signals the tray host's `done_event` when dropped: runs on every
-/// `run_tray_thread` exit path (normal shutdown, early failure, or panic
-/// unwind), so a bounded `stop_tray` wait never waits for an already-finished
-/// thread.
+/// Signals the tray host's `done_event` when dropped: the outer tray-thread
+/// closure holds it so done is signaled only *after* normal cleanup or the
+/// outer panic cleanup (destroy_tray_state + TrayLost) has completed. This
+/// keeps a bounded `stop_tray` wait from observing done before cleanup ends.
 struct TrayDoneGuard(Arc<StopEvent>);
 
 impl Drop for TrayDoneGuard {
@@ -797,6 +825,26 @@ impl Drop for TrayDoneGuard {
     }
 }
 
+/// Poll-join a tray thread up to `timeout`; returns true when joined. On
+/// timeout the handle is dropped (detached) instead of blocking shutdown.
+fn join_bounded(join: thread::JoinHandle<()>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !join.is_finished() && Instant::now() < deadline {
+        thread::sleep(TRAY_STOP_POLL);
+    }
+    if join.is_finished() {
+        let _ = join.join();
+        true
+    } else {
+        drop(join);
+        false
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "tray thread entry receives all spawn-time handles, channels and stop events once"
+)]
 fn run_tray_thread(
     icon_rgba: Vec<u8>,
     size: u32,
@@ -807,13 +855,10 @@ fn run_tray_thread(
     class_name: String,
     ready_tx: mpsc::Sender<Result<(u32, isize), String>>,
     ready_ack: Arc<StopEvent>,
+    ready_ack_ok: Arc<StopEvent>,
     stop_event: Arc<StopEvent>,
-    done_event: Arc<StopEvent>,
 ) {
     init_dpi_awareness();
-    // Signals `done_event` on every exit path below (including the early
-    // error returns and a panic unwind).
-    let _done_guard = TrayDoneGuard(done_event);
     // SAFETY: all Win32 resources created here are released on every exit path
     // (NIM_ADD failure, parent-gone, or normal thread shutdown).
     unsafe {
@@ -952,6 +997,10 @@ fn run_tray_thread(
             }
             thread::sleep(Duration::from_millis(2));
         }
+        // Confirm to the spawner that the ack was observed and the host is
+        // entering its message loop (the spawner waits for this or for
+        // done_event before returning Ok).
+        ready_ack_ok.signal();
 
         #[cfg(test)]
         if class_name.contains("panictray") {
@@ -1040,12 +1089,17 @@ pub fn spawn_tray_with_cookie_and_instance(
     // cleans its window/icon up instead of becoming an orphan host (PS-11).
     let ready_ack = Arc::new(StopEvent::new()?);
     let thread_ack = Arc::clone(&ready_ack);
+    let ack_ok = Arc::new(StopEvent::new()?);
+    let thread_ack_ok = Arc::clone(&ack_ok);
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, isize), String>>();
     let (event_tx, event_rx) = mpsc::channel::<TrayEvent>();
 
     let join = thread::Builder::new()
         .name("smoothscroll-tray".to_owned())
         .spawn(move || {
+            // Done is signaled only after the outer panic cleanup below (or
+            // normal cleanup inside run_tray_thread) has completed.
+            let _done_guard = TrayDoneGuard(thread_done);
             // The wndproc catches its own panics; a panic anywhere else in the
             // host thread (outside the wndproc guard) would otherwise leave the
             // runtime holding a `TrayIcon` whose thread/window/icon are gone.
@@ -1061,8 +1115,8 @@ pub fn spawn_tray_with_cookie_and_instance(
                     class_name,
                     ready_tx,
                     thread_ack,
+                    thread_ack_ok,
                     thread_stop,
-                    thread_done,
                 );
             }))
             .is_err();
@@ -1075,6 +1129,7 @@ pub fn spawn_tray_with_cookie_and_instance(
                     crate::signal_main_wake();
                 }
             }
+            // `_done_guard` drops here, after cleanup, signaling done_event.
         })
         .map_err(|e| format!("failed to spawn tray thread: {e}"))?;
 
@@ -1086,27 +1141,51 @@ pub fn spawn_tray_with_cookie_and_instance(
         Ok(Ok((thread_id, hwnd))) => {
             // Hand-off ack: only now is the host owned by the returned
             // `TrayIcon`; the tray thread was waiting for this signal before
-            // entering its message loop.
+            // entering its message loop. Wait for its confirmation (or its
+            // done_event if it timed out and cleaned up) so we never return a
+            // `TrayIcon` whose thread/window already died.
             ready_ack.signal();
-            Ok((
-                TrayIcon {
-                    hwnd,
-                    thread_id,
-                    icon_id,
-                    shared: shared_tooltip,
-                    stop_event,
-                    done_event,
-                    join: Some(join),
-                },
-                event_rx,
-            ))
+            let confirm_deadline = Instant::now() + TRAY_ACK_CONFIRM_TIMEOUT;
+            while !ack_ok.is_signaled()
+                && !done_event.is_signaled()
+                && Instant::now() < confirm_deadline
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if ack_ok.is_signaled() {
+                // The thread confirmed the ack and entered its message loop,
+                // so the handoff is complete (even if it dies immediately
+                // afterwards, the runtime observes TrayLost through the event
+                // channel). If it died before confirming, `ack_ok` is never
+                // set and `done_event` wakes the wait below.
+                Ok((
+                    TrayIcon {
+                        hwnd,
+                        thread_id,
+                        icon_id,
+                        shared: shared_tooltip,
+                        stop_event,
+                        done_event,
+                        join: Some(join),
+                    },
+                    event_rx,
+                ))
+            } else {
+                // Host died during the handshake (done_event signalled) or did
+                // not confirm in time: signal stop so a late-resumed thread
+                // exits instead of becoming an orphan host, join it (bounded)
+                // and report an error so the runtime can retry.
+                stop_event.signal();
+                let _ = join_bounded(join, TRAY_READY_ACK_TIMEOUT);
+                Err("tray host exited before readiness was confirmed".to_owned())
+            }
         }
         Ok(Err(e)) => {
-            let _ = join.join();
+            let _ = join_bounded(join, TRAY_READY_ACK_TIMEOUT);
             Err(e)
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            let _ = join.join();
+            let _ = join_bounded(join, TRAY_READY_ACK_TIMEOUT);
             Err("tray thread exited before reporting readiness".to_owned())
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -1174,7 +1253,9 @@ pub(crate) fn stop_tray(icon: &mut TrayIcon) {
             thread::sleep(TRAY_STOP_POLL);
         }
         if icon.done_event.is_signaled() {
-            let _ = join.join();
+            // done_event is signaled only after cleanup completes and the guard
+            // drops as the thread's last action; bound the final join anyway.
+            let _ = join_bounded(join, Duration::from_millis(250));
         }
         // Otherwise `join` is dropped here (detached): never hang shutdown on a
         // tray thread blocked in a synchronous shell call.
@@ -1209,10 +1290,8 @@ mod tests {
     /// `LeftClick` + `LeftDoubleClick`).
     #[test]
     fn left_click_delay_exceeds_windows_max_double_click_time() {
-        assert!(
-            MAX_LEFT_CLICK_DELAY_MS > MAX_SYSTEM_DOUBLE_CLICK_MS,
-            "delay cap {MAX_LEFT_CLICK_DELAY_MS} must exceed the Windows DCT ceiling {MAX_SYSTEM_DOUBLE_CLICK_MS}"
-        );
+        // `MAX_LEFT_CLICK_DELAY_MS > MAX_SYSTEM_DOUBLE_CLICK_MS` is enforced at
+        // compile time next to the constants.
         for dct in [
             0u32,
             1,
@@ -1637,6 +1716,80 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(2));
     }
 
+    fn post_callback(hwnd: isize, icon_id: u32, mouse_msg: u32) -> bool {
+        post_to_tray(
+            hwnd,
+            TRAY_CALLBACK_MESSAGE,
+            icon_id as usize,
+            mouse_msg as isize,
+        )
+    }
+
+    /// A right click cancels an armed single-left-click timer and clears the
+    /// double-click suppression flag before emitting RightClick.
+    #[test]
+    fn right_click_cancels_armed_left_click_and_resets_ignore_flag() {
+        struct ResetDelay;
+        impl Drop for ResetDelay {
+            fn drop(&mut self) {
+                FORCE_LEFT_CLICK_DELAY_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _reset = ResetDelay;
+        FORCE_LEFT_CLICK_DELAY_MS.store(200, std::sync::atomic::Ordering::SeqCst);
+
+        let instance = format!("testrc{:x}{:x}", std::process::id(), random_icon_id());
+        let cookie: u64 = 0x5343_0000_0000_0000 ^ ((std::process::id() as u64) << 8) ^ 0x7C7C;
+        let (icon, rx) = spawn_tray_with_cookie_and_instance(
+            vec![0u8; 32 * 32 * 4],
+            32,
+            "right click test",
+            cookie,
+            &instance,
+        )
+        .expect("tray host must start for right-click test");
+        let hwnd = icon.hwnd;
+        let icon_id = icon.icon_id();
+        thread::sleep(Duration::from_millis(40));
+        drain_events(&rx);
+
+        // Arm the deferred single-click timer then immediately right-click.
+        assert!(post_callback(hwnd, icon_id, WM_LBUTTONUP));
+        assert!(post_callback(hwnd, icon_id, WM_RBUTTONUP));
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(TrayEvent::RightClick { .. }) => {}
+            other => panic!("right click must emit RightClick first, got {other:?}"),
+        }
+        // Wait past the (shortened) single-click delay: the armed timer must
+        // have been cancelled so no LeftClick follows.
+        assert!(
+            rx.recv_timeout(Duration::from_millis(400)).is_err(),
+            "right click must cancel the pending single-left-click timer"
+        );
+
+        // Double-click sets ignore_next_lbuttonup; RightClick clears it, so
+        // the following LBUTTONUP arms the timer and emits LeftClick.
+        assert!(post_callback(hwnd, icon_id, WM_LBUTTONDBLCLK));
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(TrayEvent::LeftDoubleClick) => {}
+            other => panic!("double click must emit LeftDoubleClick, got {other:?}"),
+        }
+        assert!(post_callback(hwnd, icon_id, WM_RBUTTONUP));
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(TrayEvent::RightClick { .. }) => {}
+            other => panic!("right click must emit RightClick, got {other:?}"),
+        }
+        assert!(post_callback(hwnd, icon_id, WM_LBUTTONUP));
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(TrayEvent::LeftClick) => {}
+            other => panic!(
+                "RightClick must clear ignore_next_lbuttonup so LBUTTONUP emits LeftClick, got {other:?}"
+            ),
+        }
+
+        icon.stop();
+    }
+
     #[test]
     fn tray_thread_panic_after_ready_emits_tray_lost_and_cleans_up() {
         let instance = format!("panictray{:x}{:x}", std::process::id(), random_icon_id());
@@ -1737,7 +1890,6 @@ mod tests {
             &instance,
         )
         .expect("tray host must start for the bounded-stop test");
-        let hwnd = icon.hwnd;
         let t0 = Instant::now();
         icon.stop();
         let elapsed = t0.elapsed();
@@ -1763,7 +1915,5 @@ mod tests {
             gone,
             "detached tray thread must clean up its own window once the shell call returns"
         );
-        // SAFETY: plain window query after cleanup.
-        assert!(!unsafe { IsWindow(Some(HWND(hwnd as *mut c_void))) }.as_bool());
     }
 }

@@ -259,8 +259,28 @@ impl Runtime {
             return;
         }
         if handle_finished {
-            self.paths
-                .log("engine worker thread exited unexpectedly; restarting engine and hook");
+            let now = Instant::now();
+            if now.duration_since(self.engine_started_at) >= ENGINE_STABLE_RUNTIME {
+                self.engine_exit_count = 0;
+            }
+            self.engine_exit_count = self.engine_exit_count.saturating_add(1);
+            let should_log = self
+                .last_engine_exit_log
+                .is_none_or(|last| now.duration_since(last) >= ENGINE_RESPAWN_LOG_INTERVAL);
+            if should_log {
+                self.last_engine_exit_log = Some(now);
+                if self.engine_exit_count >= 3 {
+                    self.paths.log(&format!(
+                        "engine worker thread exited unexpectedly (crash loop: {} consecutive exit(s)); restarting engine and hook",
+                        self.engine_exit_count
+                    ));
+                } else {
+                    self.paths.log(&format!(
+                        "engine worker thread exited unexpectedly (#{}); restarting engine and hook",
+                        self.engine_exit_count
+                    ));
+                }
+            }
         }
         let (tx, rx) = mpsc::channel();
         // Spawn first; bind hook+pacer only once a worker exists. A failed
@@ -280,6 +300,7 @@ impl Runtime {
                 // sends through `tick_sink`, which now addresses the new worker.
                 bind_engine_channel(&mut self.wheel_tx, &self.tick_sink, tx);
                 self.engine_thread = Some(handle);
+                self.engine_started_at = Instant::now();
                 self.install_hook("engine restart");
                 // A startup spawn failure skipped `start_pacer` (no bound
                 // sink); start it now that the engine channel exists.
@@ -441,6 +462,21 @@ impl Runtime {
             }
             return;
         }
+        // The hook thread itself exited/panicked (its exit guard cleared
+        // `is_running`): reinstall under the normal retry cooldown instead of
+        // trusting a dead handle or waiting for the liveness counters.
+        if self.hook.as_ref().is_some_and(|hook| !hook.is_running()) {
+            if self.hook_last_install.elapsed() >= HOOK_MISSING_RETRY {
+                self.paths
+                    .log("hook health: hook thread exited; reinstalling hook");
+                self.install_hook("hook thread exited");
+            }
+            return;
+        }
+        let raw_registered = self
+            .hook
+            .as_ref()
+            .is_some_and(|hook| hook.raw_input_registered());
         let count = platform::hook_event_count();
         let cursor = platform::cursor_position();
         let raw = platform::raw_mouse_activity_count();
@@ -463,8 +499,12 @@ impl Runtime {
             // no input event at all and must not trigger a reinstall.
             if cursor != self.last_cursor_pos
                 && count == self.last_hook_event_count
-                && self.raw_hook_liveness.raw_advanced(raw)
+                && (self.raw_hook_liveness.raw_advanced(raw) || !raw_registered)
             {
+                // When the Raw Input sink failed to register, raw activity
+                // never advances; cursor movement with no hook callbacks is
+                // still a suspect, confirmed by the injection probe below so a
+                // programmatic cursor warp cannot trigger a false reinstall.
                 self.hook_stall_checks = self.hook_stall_checks.saturating_add(1);
             } else {
                 self.hook_stall_checks = 0;
@@ -507,6 +547,11 @@ impl Runtime {
                 // not compared (UIPI freezes the hook while elevated). Only
                 // re-baseline; requiring two unblocked ticks avoids a spurious
                 // reinstall when leaving an elevated window.
+                self.raw_hook_liveness.reset(raw, count);
+            } else if !raw_registered {
+                // Raw Input sink unavailable: the cursor-stall check + probe
+                // above is the liveness signal; keep the raw tracker baseline
+                // current so a later registration starts clean.
                 self.raw_hook_liveness.reset(raw, count);
             } else {
                 match self.raw_hook_liveness.observe(raw, count) {

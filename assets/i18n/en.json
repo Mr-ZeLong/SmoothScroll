@@ -19,7 +19,7 @@
     "precision_fine": "Fine (1)",
     "precision_explicit": "V3 (12)",
     "reversal": "Responsive reversal",
-    "reversal_desc": "Cancel remaining travel in the opposite direction on the affected axis. Always on in Physics and Adaptive.",
+    "reversal_desc": "Cancel remaining travel in the opposite direction on the affected axis. Always on.",
     "cadence": "Detent cadence",
     "cadence_desc": "Use wheel report timing for acceleration. Physics and Adaptive already use cadence.",
     "pacing": "Compositor / VSync",
@@ -465,6 +465,7 @@
     "edit_title": "Edit profile: {{name}}",
     "assigned_to": "Assigned to {{count}} app",
     "assigned_to_plural": "Assigned to {{count}} apps",
+    "assigned_to_few": "Assigned to {{count}} apps",
     "unassigned": "Not assigned to any app",
     "create_dialog": {
       "title": "Create profile",
@@ -524,6 +525,7 @@
     "profile_create_failed": "Failed to create profile",
     "profile_in_use": "Cannot delete: profile is assigned to {{count}} app",
     "profile_in_use_plural": "Cannot delete: profile is assigned to {{count}} apps",
+    "profile_in_use_few": "Cannot delete: profile is assigned to {{count}} apps",
     "app_profile_assign_failed": "Failed to assign profile to app",
     "app_profile_remove_failed": "Failed to remove app override",
     "save_failed": "Failed to save settings. Changes are kept in memory but won't persist.",
@@ -632,6 +634,8 @@
     "profile_manage": "Manage profiles…",
     "current_app": {
       "heading": "Current app",
+      "scope_app_monitor": "App + monitor override · {{monitor}}",
+      "scope_monitor": "Monitor override · {{monitor}}",
       "category": "Category: {{category}}",
       "profile": "Profile",
       "default": "Default",

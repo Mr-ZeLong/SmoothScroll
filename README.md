@@ -38,14 +38,14 @@ portable `.exe` with zero telemetry.
 
 *Screenshots were captured from the v2.1.2 build on a native Windows 11
 desktop (Chinese UI; onboarding shown in English). They are illustrative:
-v2.1.4 includes small UI fixes (e.g. localized runtime-profile label, adaptive
-Engine V3 card height, wrapped long-locale rows), so the current build can
-differ in detail from these captures.*
+v2.1.5 includes UI fixes (high-contrast palette, responsive dialogs/rows,
+keyboard focus rings, toast accessibility, localized runtime-profile label),
+so the current build can differ in detail from these captures.*
 
 ## Install
 
 Download the single portable `smoothscroll-native.exe` from
-[GitHub Releases](https://github.com/Mr-ZeLong/SmoothScroll/releases/tag/v2.1.4).
+[GitHub Releases](https://github.com/Mr-ZeLong/SmoothScroll/releases/tag/v2.1.5).
 Windows 10/11 x64 only; download and run it with standard user rights.
 
 1. Run the exe — it starts in the tray. Open settings/tray panel from the tray
@@ -92,31 +92,39 @@ Cross-built from WSL2 (Ubuntu) with the bundled toolchain — see
 source scripts/windows-env.sh
 scripts/build-windows.sh   # -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (SHA-256 printed)
 
-env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked   # 148 tests + 174 oracle vectors
-cargo test -p smoothscroll-platform --lib --locked                  # 67 tests (13 host-pure too)
+env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked   # 154 tests + 174 oracle vectors + 5 property tests
+cargo test -p smoothscroll-platform --lib --locked                  # 81 tests (14 host-pure too)
 cargo test -p smoothscroll-probe --locked                           # 11 probe tests (+1 ignored live helper)
-cargo test -p smoothscroll-app --locked                             # 262 unit + 15 build-support tests
+cargo test -p smoothscroll-app --locked                             # 291 unit + 16 build-support tests
 python3 scripts/check-font-coverage.py                              # 1,500 codepoints / 0 missing
 python3 scripts/gen-app-ico.py --check                              # app.ico matches RGBA assets
-cargo build --release -p smoothscroll-probe                         # platform_probe: 57 self-checks
+cargo build --release -p smoothscroll-probe                         # platform_probe: 63 self-checks
 ```
 
-`v2.1.4` is the current release (see `CHANGELOG.md`): the round-2 audit fixes
-(P1/P2) are included in `dist/smoothscroll-native.exe`, the GitHub release
-asset and the installed build.
+`v2.1.5` is the current release (see `CHANGELOG.md`): the post-audit hardening,
+probe/runtime/UI fixes and live Windows 11 acceptance fixes are included in
+`dist/smoothscroll-native.exe`, the GitHub release asset and the installed
+build.
 
-Builds and releases are produced locally. The tree is `cargo fmt`-clean and
-`smoothscroll-core` passes `clippy -D warnings`. MSRV is 1.95 (declared floor
-from eframe/egui 0.38.1). It is verified: with rustc/cargo 1.95.0,
-`cargo check --workspace --all-targets --target x86_64-pc-windows-gnu` and a
-release build of `smoothscroll-app` both succeed (the 1.95 check was last run
-for 2.1.3 and was not re-run for 2.1.4); regular builds use the pinned 1.100.1
-toolchain. The bootstrap pins rustup-init
-1.29.4 and the six MinGW `.deb` SHA-256s in `scripts/toolchain.lock`; changed
-upstream artefacts fail loudly instead of silently installing different
-binaries. Rebuilds are reproducible (identical hashes). `scripts/clean-scratch.sh`
-(dry-run by default; `--yes` to delete) cleans disposable local `.research/`
-scratch before archiving/sharing the workspace.
+Builds and releases are produced locally. `scripts/verify.sh` runs the
+full local gate: `cargo fmt --check`, core + workspace `clippy -D warnings`,
+package tests, font/ico checks, probe unit tests and a workspace Windows-target
+`cargo check`. `scripts/release-check.sh` verifies version/hash/evidence
+consistency before publishing (`Cargo.toml`/`Cargo.lock`/manifest/`--version`/
+CHANGELOG/`dist`/evidence), and regression harnesses live under `scripts/tests/`.
+
+The tree is `cargo fmt`-clean and the workspace passes `clippy -D warnings`.
+Declared MSRV is 1.95 (the effective floor from eframe/egui 0.38.1). It was
+verified with rustc/cargo 1.95.0 on the 2.1.3 tree (`cargo check --workspace
+--all-targets --target x86_64-pc-windows-gnu` and a release build of
+`smoothscroll-app`) and has not been re-run for 2.1.5; regular builds use the
+pinned 1.100.1 toolchain. The bootstrap pins rustup-init 1.29.4 and the six
+MinGW `.deb` SHA-256s in `scripts/toolchain.lock`; changed upstream artefacts
+fail loudly instead of silently installing different binaries. Rebuilds are
+reproducible (identical hashes). `scripts/clean-scratch.sh` (dry-run by default;
+`--yes` to delete) cleans disposable local `.research/` scratch before
+archiving/sharing the workspace and prints the currently kept directories
+(toolchain/fonts/engine, `audit-*` evidence and `release-*` backups).
 
 ## Documentation
 
@@ -133,10 +141,12 @@ scratch before archiving/sharing the workspace.
 - [docs/research/xiaomi-feel.md](docs/research/xiaomi-feel.md) — why the
   default feel is `144 px / 260 ms / Physics / Fine / accel 4`.
 - [docs/evidence/platform-probe.log](docs/evidence/platform-probe.log) —
-  platform self-test output (57/57 full run on an unlocked desktop with the
-  production runtime stopped, v2.1.4) and
+  platform self-test output (63/63 full run on an unlocked desktop with the
+  production runtime stopped, v2.1.5; redacted) and
   [pacer-gate-probe.log](docs/evidence/pacer-gate-probe.log) (`--pacer-only`
-  8/8 on v2.1.4, live-safe).
+  8/8 on v2.1.5, live-safe). The probe's `--redact` option produces such
+  privacy-safe logs directly (exe paths, foreground/under-cursor/running apps,
+  input devices, monitor geometry/DPI, cursor positions and tray rects).
 
 ## License
 

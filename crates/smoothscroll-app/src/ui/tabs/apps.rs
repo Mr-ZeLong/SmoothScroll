@@ -63,7 +63,7 @@ impl SmoothApp {
                                 w::pill(
                                     ui,
                                     &self.tf(
-                                        assigned_to_key(assigned_apps),
+                                        assigned_to_key(assigned_apps, self.i18n.locale()),
                                         &[("count", &assigned_apps.to_string())],
                                     ),
                                     p.accent,
@@ -95,7 +95,10 @@ impl SmoothApp {
                                             .any(|m| m.profile_id == profile.id);
                                 if in_use {
                                     let msg = self
-                                        .t_ref(profile_in_use_key(assigned_apps))
+                                        .t_ref(profile_in_use_key(
+                                            assigned_apps,
+                                            self.i18n.locale(),
+                                        ))
                                         .replace("{{count}}", &assigned_apps.to_string());
                                     self.push_toast(msg, ToastKind::Error);
                                 } else {
@@ -122,7 +125,7 @@ impl SmoothApp {
                                 self.profile_editor = Some(ProfileEditorState::new(
                                     &settings,
                                     profile.id.clone(),
-                                    Some(&profile),
+                                    Some(profile),
                                 ));
                             }
                         });
@@ -309,7 +312,17 @@ impl SmoothApp {
                                 }
                             });
                         }
-                        if w::secondary_button(ui, &p, self.t_ref("native.edit"), true) {
+                        let edit_aria = self.tf(
+                            "profiles.edit_aria",
+                            &[("name", &display_process_name(&proc))],
+                        );
+                        if w::secondary_button_aria(
+                            ui,
+                            &p,
+                            self.t_ref("native.edit"),
+                            &edit_aria,
+                            true,
+                        ) {
                             self.assign = Some(AssignState::new(
                                 &settings,
                                 None,
@@ -436,8 +449,24 @@ impl SmoothApp {
 /// Singular/plural locale key selection. The bundled locales use the
 /// English-style plural rule (singular for exactly one, plural for zero and
 /// 2+); the seven locales without inflection map both keys to the same text.
-fn plural_key(count: usize, singular: &'static str, plural: &'static str) -> &'static str {
-    if count == 1 {
+fn plural_key(
+    count: usize,
+    locale: &str,
+    singular: &'static str,
+    few: &'static str,
+    plural: &'static str,
+) -> &'static str {
+    if locale == "ru" {
+        let m10 = count % 10;
+        let m100 = count % 100;
+        if m10 == 1 && m100 != 11 {
+            singular
+        } else if (2..=4).contains(&m10) && !(12..=14).contains(&m100) {
+            few
+        } else {
+            plural
+        }
+    } else if count == 1 {
         singular
     } else {
         plural
@@ -445,15 +474,23 @@ fn plural_key(count: usize, singular: &'static str, plural: &'static str) -> &'s
 }
 
 /// Key for the "Assigned to {{count}} app(s)" profile pill.
-fn assigned_to_key(count: usize) -> &'static str {
-    plural_key(count, "profiles.assigned_to", "profiles.assigned_to_plural")
+fn assigned_to_key(count: usize, locale: &str) -> &'static str {
+    plural_key(
+        count,
+        locale,
+        "profiles.assigned_to",
+        "profiles.assigned_to_few",
+        "profiles.assigned_to_plural",
+    )
 }
 
 /// Key for the "Cannot delete: profile is assigned to {{count}} app(s)" toast.
-fn profile_in_use_key(count: usize) -> &'static str {
+fn profile_in_use_key(count: usize, locale: &str) -> &'static str {
     plural_key(
         count,
+        locale,
         "errors.profile_in_use",
+        "errors.profile_in_use_few",
         "errors.profile_in_use_plural",
     )
 }
@@ -465,14 +502,57 @@ mod tests {
 
     #[test]
     fn plural_key_uses_singular_only_for_one() {
-        assert_eq!(assigned_to_key(1), "profiles.assigned_to");
-        assert_eq!(assigned_to_key(0), "profiles.assigned_to_plural");
-        assert_eq!(assigned_to_key(2), "profiles.assigned_to_plural");
-        assert_eq!(assigned_to_key(12), "profiles.assigned_to_plural");
-        assert_eq!(profile_in_use_key(1), "errors.profile_in_use");
-        assert_eq!(profile_in_use_key(0), "errors.profile_in_use_plural");
-        assert_eq!(profile_in_use_key(2), "errors.profile_in_use_plural");
-        assert_eq!(profile_in_use_key(12), "errors.profile_in_use_plural");
+        for loc in ["en", "zh", "de", "es"] {
+            assert_eq!(assigned_to_key(1, loc), "profiles.assigned_to");
+            assert_eq!(assigned_to_key(0, loc), "profiles.assigned_to_plural");
+            assert_eq!(assigned_to_key(2, loc), "profiles.assigned_to_plural");
+            assert_eq!(assigned_to_key(12, loc), "profiles.assigned_to_plural");
+            assert_eq!(profile_in_use_key(1, loc), "errors.profile_in_use");
+            assert_eq!(profile_in_use_key(0, loc), "errors.profile_in_use_plural");
+            assert_eq!(profile_in_use_key(2, loc), "errors.profile_in_use_plural");
+            assert_eq!(profile_in_use_key(12, loc), "errors.profile_in_use_plural");
+        }
+    }
+
+    /// Russian has three plural forms: 1/21/31 (one), 2-4/22-24 (few),
+    /// 0/5-20/11-14 (many).
+    #[test]
+    fn russian_plural_uses_three_forms() {
+        for (n, assigned, in_use) in [
+            (1, "profiles.assigned_to", "errors.profile_in_use"),
+            (21, "profiles.assigned_to", "errors.profile_in_use"),
+            (2, "profiles.assigned_to_few", "errors.profile_in_use_few"),
+            (4, "profiles.assigned_to_few", "errors.profile_in_use_few"),
+            (22, "profiles.assigned_to_few", "errors.profile_in_use_few"),
+            (
+                0,
+                "profiles.assigned_to_plural",
+                "errors.profile_in_use_plural",
+            ),
+            (
+                5,
+                "profiles.assigned_to_plural",
+                "errors.profile_in_use_plural",
+            ),
+            (
+                11,
+                "profiles.assigned_to_plural",
+                "errors.profile_in_use_plural",
+            ),
+            (
+                12,
+                "profiles.assigned_to_plural",
+                "errors.profile_in_use_plural",
+            ),
+            (
+                25,
+                "profiles.assigned_to_plural",
+                "errors.profile_in_use_plural",
+            ),
+        ] {
+            assert_eq!(assigned_to_key(n, "ru"), assigned, "ru count {n}");
+            assert_eq!(profile_in_use_key(n, "ru"), in_use, "ru count {n}");
+        }
     }
 
     #[test]
@@ -482,14 +562,22 @@ mod tests {
         let inflecting = ["en", "fr", "de", "hi", "pt-BR", "es", "ru"];
         for &locale in crate::i18n::LOCALES {
             let i18n = I18n::new(locale);
-            let one = i18n.tf(assigned_to_key(1), &[("count", "1")]);
-            let many = i18n.tf(assigned_to_key(3), &[("count", "3")]);
+            let one = i18n.tf(assigned_to_key(1, locale), &[("count", "1")]);
+            let many = i18n.tf(assigned_to_key(3, locale), &[("count", "3")]);
             assert!(!one.contains("{{count}}"), "{locale}: {one}");
             assert!(!many.contains("{{count}}"), "{locale}: {many}");
-            assert_ne!(one, assigned_to_key(1), "{locale}: key fell through");
-            assert_ne!(many, assigned_to_key(3), "{locale}: key fell through");
-            let one_in_use = i18n.tf(profile_in_use_key(1), &[("count", "1")]);
-            let many_in_use = i18n.tf(profile_in_use_key(3), &[("count", "3")]);
+            assert_ne!(
+                one,
+                assigned_to_key(1, locale),
+                "{locale}: key fell through"
+            );
+            assert_ne!(
+                many,
+                assigned_to_key(3, locale),
+                "{locale}: key fell through"
+            );
+            let one_in_use = i18n.tf(profile_in_use_key(1, locale), &[("count", "1")]);
+            let many_in_use = i18n.tf(profile_in_use_key(3, locale), &[("count", "3")]);
             assert!(!one_in_use.contains("{{count}}"), "{locale}: {one_in_use}");
             assert!(
                 !many_in_use.contains("{{count}}"),
@@ -505,20 +593,26 @@ mod tests {
         }
         let en = I18n::new("en");
         assert_eq!(
-            en.tf(assigned_to_key(1), &[("count", "1")]),
+            en.tf(assigned_to_key(1, "en"), &[("count", "1")]),
             "Assigned to 1 app"
         );
         assert_eq!(
-            en.tf(assigned_to_key(2), &[("count", "2")]),
+            en.tf(assigned_to_key(2, "en"), &[("count", "2")]),
             "Assigned to 2 apps"
         );
         assert_eq!(
-            en.tf(profile_in_use_key(1), &[("count", "1")]),
+            en.tf(profile_in_use_key(1, "en"), &[("count", "1")]),
             "Cannot delete: profile is assigned to 1 app"
         );
         assert_eq!(
-            en.tf(profile_in_use_key(2), &[("count", "2")]),
+            en.tf(profile_in_use_key(2, "en"), &[("count", "2")]),
             "Cannot delete: profile is assigned to 2 apps"
         );
+        // Russian few vs many texts are distinct.
+        let ru = I18n::new("ru");
+        let few = ru.tf(assigned_to_key(2, "ru"), &[("count", "2")]);
+        let many = ru.tf(assigned_to_key(5, "ru"), &[("count", "5")]);
+        assert_ne!(few, many);
+        assert!(few.contains('2') && many.contains('5'));
     }
 }

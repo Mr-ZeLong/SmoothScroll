@@ -19,7 +19,7 @@
     "precision_fine": "Fine (1)",
     "precision_explicit": "V3 (12)",
     "reversal": "响应式反向",
-    "reversal_desc": "在受影响轴上反向时取消剩余行程。Physics 与 Adaptive 始终开启此行为。",
+    "reversal_desc": "在受影响轴上反向时取消剩余行程。始终开启。",
     "cadence": "档位节奏",
     "cadence_desc": "使用滚轮报告时序来计算加速。Physics 和 Adaptive 已使用节奏。",
     "pacing": "合成器 / VSync",
@@ -465,6 +465,7 @@
     "edit_title": "编辑配置：{{name}}",
     "assigned_to": "已分配给 {{count}} 个应用",
     "assigned_to_plural": "已分配给 {{count}} 个应用",
+    "assigned_to_few": "已分配给 {{count}} 个应用",
     "unassigned": "尚未分配给任何应用",
     "create_dialog": {
       "title": "创建配置",
@@ -524,6 +525,7 @@
     "profile_create_failed": "无法创建配置",
     "profile_in_use": "无法删除：配置已分配给 {{count}} 个应用",
     "profile_in_use_plural": "无法删除：配置已分配给 {{count}} 个应用",
+    "profile_in_use_few": "无法删除：配置已分配给 {{count}} 个应用",
     "app_profile_assign_failed": "无法为应用分配配置",
     "app_profile_remove_failed": "无法移除应用覆盖",
     "save_failed": "保存设置失败。更改保留在内存中但不会持久化。",
@@ -632,6 +634,8 @@
     "profile_manage": "管理配置…",
     "current_app": {
       "heading": "当前应用",
+      "scope_app_monitor": "应用 + 显示器覆盖 · {{monitor}}",
+      "scope_monitor": "显示器覆盖 · {{monitor}}",
       "category": "类别：{{category}}",
       "profile": "配置",
       "default": "默认",

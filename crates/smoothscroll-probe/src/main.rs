@@ -7,13 +7,14 @@
 //!   * single-instance mutex + `signal_existing_instance_with_cookie_and_instance` (OpenSettings event)
 //!   * tray icon: RGBA HICON add/modify/tooltip, shell rect, click/double-click/
 //!     right-click events, TaskbarCreated class lookup, clean removal
-//!   * hotkey: register, in-use error, invalid error, swap, real key injection
+//!   * hotkey: register, in-use error, invalid error (incl. bare F12), swap,
+//!     forged wrong-id `WM_HOTKEY` (no physical chord) ignored, real key injection
 //!   * `emit_wheel_post` delivered to a probe-owned window (wparam/lparam)
 //!   * low-level hook: install, `emit_wheel` vertical (+120/-120) and horizontal
 //!     (-120), verify injected/extra_info/delta/axis and that our own marker
-//!     frames skip target/device resolution, swallow return path (asserted via
-//!     the hook's swallowed counter, both directions), stop latency and
-//!     re-install
+//!     frames skip target/device resolution, swallow return path (asserted
+//!     end-to-end via a probe-owned target window plus the hook's swallowed
+//!     counter, both directions), stop latency and re-install
 //!   * pacer: timer cadence at 60/120/160/240 Hz and compositor cadence
 //!     (>=2 s samples, |ratio-1| <= 0.03), idle gating, and (via the pacer test
 //!     seam) forced compositor-failure -> timer fallback -> compositor retry
@@ -26,15 +27,20 @@
 //! runtime.
 //!
 //! Output goes to stdout and, with `--log <path>`, to a UTF-8 file (avoids
-//! console-codepage issues when launched from WSL). Exit code 0 = all checks
-//! passed, 1 = at least one failed, 2 = usage error / refused (live runtime),
-//! 3 = no failures but at least one check was skipped (DWM throttled, input
-//! blocked by UIPI, ...): the run was not fully evaluated and is not a pass.
+//! console-codepage issues when launched from WSL). `--redact` replaces
+//! identifying fields (exe path, foreground/under-cursor/running apps, input
+//! devices, monitor geometry/DPI, cursor position, tray rects) with
+//! `<redacted>` in the log/check details while still evaluating the real
+//! values. Exit code 0 = all checks passed, 1 = at least one failed (or zero
+//! checks recorded), 2 = usage error / refused (live runtime), 3 = no failures
+//! but at least one check was skipped (DWM throttled, input blocked by UIPI,
+//! ...): the run was not fully evaluated and is not a pass.
 #![cfg(windows)]
 
 use std::fs::File;
 use std::io::Write;
 use std::mem::size_of;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -51,22 +57,28 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOUSEEVENTF_MOVE, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL,
-    VK_LWIN, VK_MENU, VK_SHIFT,
+    GetDoubleClickTime, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+    MOUSEEVENTF_MOVE, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
-    GetClassNameW, PeekMessageW, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
-    TranslateMessage, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PM_REMOVE,
-    WINDOW_EX_STYLE, WM_APP, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
+    FindWindowW, GetClassNameW, GetForegroundWindow, PeekMessageW, PostMessageW, RegisterClassExW,
+    RegisterWindowMessageW, SetCursorPos, SetForegroundWindow, TranslateMessage, HWND_MESSAGE,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PM_REMOVE, WINDOW_EX_STYLE,
+    WM_APP, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_WTSSESSION_CHANGE,
-    WNDCLASSEXW, WNDPROC, WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    WNDCLASSEXW, WNDPROC, WS_OVERLAPPED, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 // Keep in sync with `tray.rs` (private internals the probe simulates).
 const TRAY_CALLBACK_MSG: u32 = WM_APP + 0x53;
+const TRAY_TOOLTIP_MSG: u32 = WM_APP + 0x52;
+// Hotkey host class prefix from `hotkey.rs` (message-only host used by the
+// wrong-id forged-WM_HOTKEY negative check).
+const HOTKEY_HOST_CLASS_PREFIX: &str = "SmoothScrollHotkeyHost_";
+const REDACTED: &str = "<redacted>";
 
 // ---------------------------------------------------------------------------
 // Logging / checks
@@ -74,15 +86,44 @@ const TRAY_CALLBACK_MSG: u32 = WM_APP + 0x53;
 
 struct Logger {
     file: Option<File>,
+    redact: bool,
+    write_failed: bool,
 }
 
 impl Logger {
+    fn new(redact: bool) -> Self {
+        Self {
+            file: None,
+            redact,
+            write_failed: false,
+        }
+    }
+    fn redact(&self) -> bool {
+        self.redact
+    }
+    fn write_failed(&self) -> bool {
+        self.write_failed
+    }
+    /// Open (create/truncate) the `--log` file. Callers open it only after the
+    /// runtime guard / usage validation, so a refused run never truncates an
+    /// existing evidence log.
+    fn open(&mut self, path: &Path) -> std::io::Result<()> {
+        self.file = Some(File::create(path)?);
+        Ok(())
+    }
     fn line(&mut self, text: impl AsRef<str>) {
         let text = text.as_ref();
         println!("{text}");
-        if let Some(file) = self.file.as_mut() {
-            let _ = writeln!(file, "{text}");
-            let _ = file.flush();
+        let failed = if let Some(file) = self.file.as_mut() {
+            writeln!(file, "{text}").and_then(|_| file.flush()).err()
+        } else {
+            None
+        };
+        if let Some(err) = failed {
+            if !self.write_failed {
+                eprintln!("platform_probe: failed to write log file: {err}");
+            }
+            self.write_failed = true;
         }
     }
     fn section(&mut self, title: &str) {
@@ -137,6 +178,54 @@ fn find_window(class: &str) -> Option<HWND> {
         Ok(h) if !h.0.is_null() => Some(h),
         _ => None,
     }
+}
+
+/// Find the probe's hotkey host among the message-only windows (`HWND_MESSAGE`
+/// children) by the per-launch class prefix from `hotkey.rs`. Used only for
+/// negative coverage: a forged `WM_HOTKEY` with a wrong id must be ignored.
+fn find_hotkey_host_window() -> Option<HWND> {
+    let mut after: Option<HWND> = None;
+    loop {
+        // SAFETY: enumerating message-only windows with null class/title filters
+        // returns the next child HWND; no pointers cross except NUL PCWSTRs.
+        let Ok(h) =
+            (unsafe { FindWindowExW(Some(HWND_MESSAGE), after, PCWSTR::null(), PCWSTR::null()) })
+        else {
+            return None;
+        };
+        if h.0.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 256];
+        // SAFETY: valid HWND and buffer; returns copied UTF-16 length.
+        let n = unsafe { GetClassNameW(h, &mut buf) };
+        if n > 0 {
+            let class = String::from_utf16_lossy(&buf[..n as usize]);
+            if class.starts_with(HOTKEY_HOST_CLASS_PREFIX) {
+                return Some(h);
+            }
+        }
+        after = Some(h);
+    }
+}
+
+/// Modifier bits Windows puts in the low word of `WM_HOTKEY` lParam for a
+/// parsed accelerator (mirrors the platform `HOTKEY_MOD_MASK` bits).
+fn hotkey_lparam_mods(parsed: &smoothscroll_core::settings::ParsedHotkey) -> u32 {
+    let mut mods = 0u32;
+    if parsed.alt {
+        mods |= MOD_ALT.0;
+    }
+    if parsed.ctrl {
+        mods |= MOD_CONTROL.0;
+    }
+    if parsed.shift {
+        mods |= MOD_SHIFT.0;
+    }
+    if parsed.win {
+        mods |= MOD_WIN.0;
+    }
+    mods
 }
 
 /// True when any SmoothScroll tray host window exists: the default class or a
@@ -253,6 +342,7 @@ fn running_runtime_indicator() -> Option<String> {
 
 fn probe_env(log: &mut Logger, checks: &mut Checks) {
     log.section("environment");
+    let redact = log.redact();
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|e| format!("<err: {e}>"));
@@ -267,17 +357,27 @@ fn probe_env(log: &mut Logger, checks: &mut Checks) {
     let reduce_motion = platform::is_os_reduce_motion();
     let autostart = platform::autostart_enabled();
 
-    log.line(format!("exe={exe}"));
+    log.line(format!(
+        "exe={}",
+        if redact { REDACTED } else { exe.as_str() }
+    ));
     log.line(format!("pid={pid}"));
     log.line(format!(
         "monotonic_ms={mono_a}..{mono_b} (delta={})",
         mono_b.saturating_sub(mono_a)
     ));
     log.line(format!("local_date={date}"));
-    log.line(format!("cursor_position=({},{})", cursor.0, cursor.1));
-    log.line(format!(
-        "primary_refresh_hz={primary_hz} cursor_refresh_hz={cursor_hz}"
-    ));
+    if redact {
+        log.line(format!("cursor_position={REDACTED}"));
+        log.line(format!(
+            "primary_refresh_hz={REDACTED} cursor_refresh_hz={REDACTED}"
+        ));
+    } else {
+        log.line(format!("cursor_position=({},{})", cursor.0, cursor.1));
+        log.line(format!(
+            "primary_refresh_hz={primary_hz} cursor_refresh_hz={cursor_hz}"
+        ));
+    }
     log.line(format!("os_reduce_motion={reduce_motion}"));
     log.line(format!(
         "autostart_enabled={autostart} (read-only; not modified by probe)"
@@ -296,12 +396,17 @@ fn probe_env(log: &mut Logger, checks: &mut Checks) {
             .chars()
             .enumerate()
             .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit());
-    checks.check(log, "local_date_string format", date_ok, format!("{date}"));
+    checks.check(log, "local_date_string format", date_ok, date.as_str());
+    let rate_detail = if redact {
+        format!("primary={REDACTED}Hz cursor={REDACTED}Hz")
+    } else {
+        format!("primary={primary_hz}Hz cursor={cursor_hz}Hz")
+    };
     checks.check(
         log,
         "refresh rates",
         primary_hz > 1 && cursor_hz > 1,
-        format!("primary={primary_hz}Hz cursor={cursor_hz}Hz"),
+        rate_detail,
     );
 }
 
@@ -311,26 +416,34 @@ fn probe_env(log: &mut Logger, checks: &mut Checks) {
 
 fn probe_monitors(log: &mut Logger, checks: &mut Checks) {
     log.section("monitors");
+    let redact = log.redact();
     let monitors = platform::list_monitors();
     let mut all_ok = !monitors.is_empty();
     let mut primaries = 0usize;
     for (i, m) in monitors.iter().enumerate() {
-        log.line(format!(
-            "[{i}] device={} friendly={:?} pos=({},{}) size={}x{} work=({},{}) {}x{} primary={} refresh={}Hz dpi={}",
-            m.device_name,
-            m.friendly_name,
-            m.x,
-            m.y,
-            m.width_px,
-            m.height_px,
-            m.work_x,
-            m.work_y,
-            m.work_width_px,
-            m.work_height_px,
-            m.is_primary,
-            m.refresh_hz,
-            m.dpi
-        ));
+        if redact {
+            log.line(format!(
+                "[{i}] device={REDACTED} friendly={REDACTED} geometry={REDACTED} primary={} refresh={REDACTED} dpi={REDACTED}",
+                m.is_primary
+            ));
+        } else {
+            log.line(format!(
+                "[{i}] device={} friendly={:?} pos=({},{}) size={}x{} work=({},{}) {}x{} primary={} refresh={}Hz dpi={}",
+                m.device_name,
+                m.friendly_name,
+                m.x,
+                m.y,
+                m.width_px,
+                m.height_px,
+                m.work_x,
+                m.work_y,
+                m.work_width_px,
+                m.work_height_px,
+                m.is_primary,
+                m.refresh_hz,
+                m.dpi
+            ));
+        }
         if m.is_primary {
             primaries += 1;
         }
@@ -362,29 +475,37 @@ fn probe_monitors(log: &mut Logger, checks: &mut Checks) {
 // Apps: foreground / under cursor / running apps
 // ---------------------------------------------------------------------------
 
-fn describe_target(t: &platform::AppTarget) -> String {
-    format!(
-        "hwnd=0x{:X} pid={} process={:?} display={:?} title={:?} monitor={:?}/{:?} height={} elevated={} windows_app={} exe={:?}",
-        t.hwnd as usize,
-        t.pid,
-        t.process_name,
-        t.display_name,
-        t.title,
-        t.monitor_device,
-        t.monitor_friendly,
-        t.monitor_height_px,
-        t.is_elevated,
-        t.is_windows_app,
-        t.exe_path
-    )
+fn describe_target(t: &platform::AppTarget, redact: bool) -> String {
+    if redact {
+        format!(
+            "hwnd={REDACTED} pid={REDACTED} process={REDACTED:?} display={REDACTED:?} title={REDACTED:?} monitor={REDACTED:?}/{REDACTED:?} height={REDACTED} elevated={} windows_app={} exe={REDACTED:?}",
+            t.is_elevated, t.is_windows_app
+        )
+    } else {
+        format!(
+            "hwnd=0x{:X} pid={} process={:?} display={:?} title={:?} monitor={:?}/{:?} height={} elevated={} windows_app={} exe={:?}",
+            t.hwnd as usize,
+            t.pid,
+            t.process_name,
+            t.display_name,
+            t.title,
+            t.monitor_device,
+            t.monitor_friendly,
+            t.monitor_height_px,
+            t.is_elevated,
+            t.is_windows_app,
+            t.exe_path
+        )
+    }
 }
 
 fn probe_apps(log: &mut Logger, checks: &mut Checks) {
     log.section("apps");
+    let redact = log.redact();
 
     let fg = platform::foreground_app();
     match &fg {
-        Some(t) => log.line(format!("foreground: {}", describe_target(t))),
+        Some(t) => log.line(format!("foreground: {}", describe_target(t, redact))),
         None => log.line("foreground: <none>"),
     }
     checks.check(
@@ -395,17 +516,21 @@ fn probe_apps(log: &mut Logger, checks: &mut Checks) {
             .unwrap_or(false),
         fg.as_ref()
             .map(|t| {
-                format!(
-                    "pid={} process={} title={:?}",
-                    t.pid, t.process_name, t.title
-                )
+                if redact {
+                    format!("pid={REDACTED} process={REDACTED} title={REDACTED}")
+                } else {
+                    format!(
+                        "pid={} process={} title={:?}",
+                        t.pid, t.process_name, t.title
+                    )
+                }
             })
             .unwrap_or_else(|| "None".to_owned()),
     );
 
     let under = platform::app_under_cursor();
     match &under {
-        Some(t) => log.line(format!("under_cursor: {}", describe_target(t))),
+        Some(t) => log.line(format!("under_cursor: {}", describe_target(t, redact))),
         None => log.line("under_cursor: <none>"),
     }
     checks.check(
@@ -418,10 +543,17 @@ fn probe_apps(log: &mut Logger, checks: &mut Checks) {
         under
             .as_ref()
             .map(|t| {
-                format!(
-                    "pid={} process={} monitor={} elevated={} windows_app={}",
-                    t.pid, t.process_name, t.monitor_device, t.is_elevated, t.is_windows_app
-                )
+                if redact {
+                    format!(
+                        "pid={REDACTED} process={REDACTED} monitor={REDACTED} elevated={} windows_app={}",
+                        t.is_elevated, t.is_windows_app
+                    )
+                } else {
+                    format!(
+                        "pid={} process={} monitor={} elevated={} windows_app={}",
+                        t.pid, t.process_name, t.monitor_device, t.is_elevated, t.is_windows_app
+                    )
+                }
             })
             .unwrap_or_else(|| "None".to_owned()),
     );
@@ -437,25 +569,38 @@ fn probe_apps(log: &mut Logger, checks: &mut Checks) {
             "app_from_hwnd(foreground.hwnd) consistent",
             consistent,
             match &again {
-                Some(t) => format!(
-                    "pid={} process={} hwnd=0x{:X}",
-                    t.pid, t.process_name, t.hwnd as usize
-                ),
+                Some(t) => {
+                    if redact {
+                        format!("pid={REDACTED} process={REDACTED} hwnd={REDACTED}")
+                    } else {
+                        format!(
+                            "pid={} process={} hwnd=0x{:X}",
+                            t.pid, t.process_name, t.hwnd as usize
+                        )
+                    }
+                }
                 None => "None".to_owned(),
             },
         );
     }
 
     let apps = platform::list_running_apps();
-    log.line(format!("running_apps: count={}", apps.len()));
-    for (i, app) in apps.iter().take(10).enumerate() {
+    if redact {
         log.line(format!(
-            "[{i}] display={:?} process={} pid={} title={:?} exe={:?}",
-            app.display_name, app.process_name, app.pid, app.title, app.exe_path
+            "running_apps: count={} (details redacted)",
+            apps.len()
         ));
-    }
-    if apps.len() > 10 {
-        log.line(format!("... +{} more", apps.len() - 10));
+    } else {
+        log.line(format!("running_apps: count={}", apps.len()));
+        for (i, app) in apps.iter().take(10).enumerate() {
+            log.line(format!(
+                "[{i}] display={:?} process={} pid={} title={:?} exe={:?}",
+                app.display_name, app.process_name, app.pid, app.title, app.exe_path
+            ));
+        }
+        if apps.len() > 10 {
+            log.line(format!("... +{} more", apps.len() - 10));
+        }
     }
 
     let mut seen = std::collections::HashSet::new();
@@ -488,12 +633,20 @@ fn probe_apps(log: &mut Logger, checks: &mut Checks) {
 
 fn probe_input(log: &mut Logger, checks: &mut Checks) {
     log.section("input devices");
+    let redact = log.redact();
     let devices = platform::list_input_devices();
-    for (i, d) in devices.iter().enumerate() {
+    if redact {
         log.line(format!(
-            "[{i}] id={} name={:?} transport={}",
-            d.id, d.name, d.transport
+            "input_devices: count={} (details redacted)",
+            devices.len()
         ));
+    } else {
+        for (i, d) in devices.iter().enumerate() {
+            log.line(format!(
+                "[{i}] id={} name={:?} transport={}",
+                d.id, d.name, d.transport
+            ));
+        }
     }
     let touchpads = devices
         .iter()
@@ -539,8 +692,8 @@ fn make_probe_icon(size: u32) -> Vec<u8> {
             if dist <= radius {
                 let i = ((y * s + x) * 4) as usize;
                 // Blue->teal gradient with a lighter center ring.
-                rgba[i] = (40 + (y * 120 / s) as u8) as u8;
-                rgba[i + 1] = (120 + (x * 80 / s) as u8) as u8;
+                rgba[i] = 40 + (y * 120 / s) as u8;
+                rgba[i + 1] = 120 + (x * 80 / s) as u8;
                 rgba[i + 2] = 230;
                 rgba[i + 3] = 255;
             }
@@ -549,7 +702,7 @@ fn make_probe_icon(size: u32) -> Vec<u8> {
     rgba
 }
 
-fn tray_icon_rect(hwnd: HWND, icon_id: u32) -> String {
+fn tray_icon_rect(hwnd: HWND, icon_id: u32, redact: bool) -> String {
     let ident = NOTIFYICONIDENTIFIER {
         cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
         hWnd: hwnd,
@@ -557,7 +710,13 @@ fn tray_icon_rect(hwnd: HWND, icon_id: u32) -> String {
         ..Default::default()
     };
     match unsafe { Shell_NotifyIconGetRect(&ident) } {
-        Ok(r) => format!("rect=({},{},{},{})", r.left, r.top, r.right, r.bottom),
+        Ok(r) => {
+            if redact {
+                "rect=<redacted>".to_owned()
+            } else {
+                format!("rect=({},{},{},{})", r.left, r.top, r.right, r.bottom)
+            }
+        }
         Err(e) => format!("unavailable ({})", e.message()),
     }
 }
@@ -606,6 +765,7 @@ fn describe_single_instance_acquire(acquire: &platform::SingleInstanceAcquire) -
 
 fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
     log.section("single instance + tray");
+    let redact = log.redact();
 
     // --- single instance mutex (tri-state) --------------------------------------
     // v2.1.3 split `acquire_single_instance_status` into Acquired /
@@ -686,7 +846,7 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
     };
 
     thread::sleep(Duration::from_millis(250));
-    let rect = tray_icon_rect(hwnd, icon_id);
+    let rect = tray_icon_rect(hwnd, icon_id, redact);
     log.line(format!(
         "tray: Shell_NotifyIconGetRect {rect} (informational; overflow may hide it)"
     ));
@@ -855,22 +1015,56 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
         }
         _ => false,
     };
+    let rc_detail = if redact {
+        match &rc {
+            Some(platform::TrayEvent::RightClick { .. }) => {
+                format!("event=RightClick {{ x: {REDACTED}, y: {REDACTED} }} cursor={REDACTED}")
+            }
+            _ => format!("event={rc:?}"),
+        }
+    } else {
+        format!("event={rc:?} cursor={before_rc:?}")
+    };
     checks.check(
         log,
         "tray right click with cursor position",
         rc_ok,
-        format!("event={rc:?} cursor={before_rc:?}"),
+        rc_detail,
     );
 
     // --- tooltip update ----------------------------------------------------------
     tray.set_tooltip("SmoothScroll platform_probe (tooltip updated)");
     thread::sleep(Duration::from_millis(150));
-    let rect_after = tray_icon_rect(hwnd, icon_id);
+    let rect_after = tray_icon_rect(hwnd, icon_id, redact);
     checks.check(
         log,
         "set_tooltip (NIM_MODIFY) keeps icon alive",
         rect_after.starts_with("rect="),
-        format!("{rect_after}"),
+        rect_after.as_str(),
+    );
+
+    // Negative coverage: a forged tooltip post carrying a wrong icon id must be
+    // ignored by the tray's icon-id gate (no event/TrayLost, host+icon stay up).
+    while rx.try_recv().is_ok() {}
+    let wrong_tip = icon_id.wrapping_add(1);
+    let _ = unsafe {
+        PostMessageW(
+            Some(hwnd),
+            TRAY_TOOLTIP_MSG,
+            WPARAM(wrong_tip as usize),
+            LPARAM(0),
+        )
+    };
+    let tip_ev = rx.recv_timeout(Duration::from_millis(200)).ok();
+    let tip_alive = find_window(platform::TRAY_WINDOW_CLASS).is_some()
+        && tray_icon_rect(hwnd, icon_id, redact).starts_with("rect=");
+    checks.check(
+        log,
+        "tray tooltip message with wrong icon id ignored (host/icon intact)",
+        tip_alive && tip_ev.is_none(),
+        format!(
+            "icon_id=0x{icon_id:08X} wrong_id=0x{wrong_tip:08X} alive={tip_alive} event={tip_ev:?}"
+        ),
     );
 
     // --- TaskbarCreated: simulate an Explorer restart notification ---------------
@@ -879,7 +1073,7 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
     let rect_tb = if tb_msg != 0 {
         let _ = unsafe { PostMessageW(Some(hwnd), tb_msg, WPARAM(0), LPARAM(0)) };
         thread::sleep(Duration::from_millis(220));
-        tray_icon_rect(hwnd, icon_id)
+        tray_icon_rect(hwnd, icon_id, redact)
     } else {
         "RegisterWindowMessageW(TaskbarCreated) returned 0".to_owned()
     };
@@ -888,6 +1082,27 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
         "tray TaskbarCreated re-add",
         tb_msg != 0 && rect_tb.starts_with("rect="),
         format!("msg=0x{tb_msg:X} {rect_tb}"),
+    );
+
+    // Negative coverage: a forged TaskbarCreated carrying a wrong icon id (and
+    // arriving inside the 1 s re-add cooldown) is ignored: no TrayLost/event and
+    // the icon stays re-added.
+    while rx.try_recv().is_ok() {}
+    let _ = unsafe {
+        PostMessageW(
+            Some(hwnd),
+            tb_msg,
+            WPARAM(icon_id.wrapping_add(1) as usize),
+            LPARAM(0),
+        )
+    };
+    let tb_neg_ev = rx.recv_timeout(Duration::from_millis(250)).ok();
+    let rect_tb_after = tray_icon_rect(hwnd, icon_id, redact);
+    checks.check(
+        log,
+        "tray TaskbarCreated wrong-icon/cooldown burst ignored (host/icon intact)",
+        tb_msg != 0 && tb_neg_ev.is_none() && rect_tb_after.starts_with("rect="),
+        format!("msg=0x{tb_msg:X} event={tb_neg_ev:?} {rect_tb_after}"),
     );
 
     // --- event-driven system notifications ---------------------------------------
@@ -1003,7 +1218,7 @@ fn probe_tray_and_single_instance(log: &mut Logger, checks: &mut Checks) {
     thread::sleep(Duration::from_millis(120));
     let gone = find_window(platform::TRAY_WINDOW_CLASS).is_none();
     let signal_after = platform::signal_existing_instance_with_cookie(cookie);
-    let rect_stopped = tray_icon_rect(hwnd, icon_id);
+    let rect_stopped = tray_icon_rect(hwnd, icon_id, redact);
     let icon_removed = !rect_stopped.starts_with("rect=");
     checks.check(
         log,
@@ -1377,10 +1592,55 @@ fn probe_hotkey(log: &mut Logger, checks: &mut Checks) {
         "hotkey invalid accelerator error",
         invalid.is_err(),
         match &invalid {
-            Err(e) => format!("{e}"),
+            Err(e) => e.clone(),
             Ok(()) => "unexpectedly succeeded".to_owned(),
         },
     );
+
+    // Windows reserves bare F12 / Shift+F12 for the debugger; parse_hotkey and
+    // the service must reject them as invalid (not leave a failed registration
+    // retried forever). Ctrl/Alt/Win+F12 stays valid.
+    let f12_bare = hk1.set("F12");
+    let f12_shift = hk1.set("Shift+F12");
+    checks.check(
+        log,
+        "hotkey bare F12 / Shift+F12 rejected (Ctrl/Alt/Win+F12 allowed)",
+        parse_hotkey("F12").is_none()
+            && parse_hotkey("Shift+F12").is_none()
+            && parse_hotkey("Ctrl+F12").is_some()
+            && f12_bare.is_err()
+            && f12_shift.is_err(),
+        format!(
+            "bare_err={f12_bare:?} shift_err={f12_shift:?} parse_f12_none={} parse_ctrl_f12_some={}",
+            parse_hotkey("F12").is_none(),
+            parse_hotkey("Ctrl+F12").is_some()
+        ),
+    );
+
+    // Forged WM_HOTKEY with a wrong id and no physical chord held must be
+    // ignored (the message-only host is discoverable, but the random id and
+    // physical-key confirmation reject the post). The exact-id forged case
+    // needs the id exposed by the platform layer (out of probe scope).
+    if let Some(parsed_a) = parse_hotkey(accel_a) {
+        let host = find_hotkey_host_window();
+        let lparam = ((parsed_a.vk as isize) << 16) | (hotkey_lparam_mods(&parsed_a) as isize);
+        let forged_posted = match host {
+            Some(h) => unsafe {
+                PostMessageW(Some(h), WM_HOTKEY, WPARAM(0), LPARAM(lparam)).is_ok()
+            },
+            None => false,
+        };
+        let forged_ev = rx1.recv_timeout(Duration::from_millis(300)).ok();
+        checks.check(
+            log,
+            "forged WM_HOTKEY (wrong id, no physical chord) ignored",
+            host.is_some() && forged_posted && forged_ev.is_none(),
+            format!(
+                "host_found={} posted={forged_posted} event_after_300ms={forged_ev:?}",
+                host.is_some()
+            ),
+        );
+    }
 
     // Trigger the original accelerator: it must still be registered after the
     // failed invalid-set and the failed duplicate attempt by hk2. If SendInput
@@ -1660,22 +1920,19 @@ fn probe_pacer_gate(log: &mut Logger, checks: &mut Checks) {
             );
             continue;
         }
-        // When DWM composition is throttled (locked/idle desktop), the
-        // compositor pacer can only tick at DWM's throttled cadence. Still
-        // verify the gate invariants (idle quiet, wake produces ticks, goes
-        // quiet after active=false, stop is prompt/bounded), but allow a
-        // longer active window and fewer ticks.
-        let throttled = is_compositor && compositor_throttled;
-        let active_wait_ms: u64 = if throttled { 1200 } else { 350 };
-        let min_active_ticks: u32 = if throttled { 2 } else { 3 };
-        let stop_limit_ms: u128 = if throttled { 2600 } else { 100 };
+        // Throttled composition is skipped above (compositor_available is
+        // false whenever compositor_throttled is true), so this branch is
+        // always the active-desktop invariants.
+        let active_wait_ms: u64 = 350;
+        let min_active_ticks: u32 = 3;
+        let stop_limit_ms: u128 = 100;
         let active = Arc::new(AtomicBool::new(false));
         let Some(wake) = platform::PacerWake::new() else {
             checks.check(
                 log,
                 &format!("pacer gate {label} wake event"),
                 false,
-                "PacerWake::new failed".to_owned(),
+                "PacerWake::new failed",
             );
             continue;
         };
@@ -1724,7 +1981,7 @@ fn probe_pacer_gate(log: &mut Logger, checks: &mut Checks) {
                 && stop_ms < stop_limit_ms
                 && compositor_ok,
             format!(
-                "hz={hz} started={started} throttled={throttled} idle_ticks={idle_ticks} active_ticks={active_ticks} (min {min_active_ticks}, active_wait={active_wait_ms}ms) after_stop={after_stop} late={late} stop={stop_ms}ms (limit {stop_limit_ms}ms) compositor_active={compositor_start}/{idle_compositor}/{active_compositor}"
+                "hz={hz} started={started} idle_ticks={idle_ticks} active_ticks={active_ticks} (min {min_active_ticks}, active_wait={active_wait_ms}ms) after_stop={after_stop} late={late} stop={stop_ms}ms (limit {stop_limit_ms}ms) compositor_active={compositor_start}/{idle_compositor}/{active_compositor}"
             ),
         );
     }
@@ -1787,6 +2044,8 @@ fn dwm_compositor_available() -> bool {
 /// `active=false`.
 fn probe_pacer_compositor_retry(log: &mut Logger, checks: &mut Checks) {
     log.section("pacer compositor fallback retry");
+    // `platform/pacer.rs` honors this seam only when its probe-only
+    // `test-seams` feature is enabled (this crate enables it; the app does not).
     const FORCE_FAIL_ENV: &str = "SMOOTHSCROLL_TEST_FORCE_COMPOSITOR_FAIL_MS";
     const FORCED_FAIL_MS: u64 = 1200;
     const NAME: &str =
@@ -1804,7 +2063,7 @@ fn probe_pacer_compositor_retry(log: &mut Logger, checks: &mut Checks) {
     let active = Arc::new(AtomicBool::new(false));
     let Some(wake) = platform::PacerWake::new() else {
         std::env::remove_var(FORCE_FAIL_ENV);
-        checks.check(log, NAME, false, "PacerWake::new failed".to_owned());
+        checks.check(log, NAME, false, "PacerWake::new failed");
         return;
     };
     let ticks = Arc::new(AtomicU32::new(0));
@@ -1974,6 +2233,7 @@ fn pump_messages_for(dur: Duration) {
 
 fn probe_emit_wheel_post(log: &mut Logger, checks: &mut Checks) {
     log.section("emit_wheel_post");
+    let redact = log.redact();
     let window = match ProbeWindow::create("SmoothScrollProbePostTarget", Some(post_target_wndproc))
     {
         Ok(w) => w,
@@ -1996,11 +2256,16 @@ fn probe_emit_wheel_post(log: &mut Logger, checks: &mut Checks) {
     let delta = ((wparam >> 16) as i16) as i32;
     let px = (lparam & 0xFFFF) as u16 as i16 as i32;
     let py = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+    let detail_v = if redact {
+        format!("sent={sent} count={count} msg=0x{msg:X} delta={delta} pos={REDACTED} cursor={REDACTED}")
+    } else {
+        format!("sent={sent} count={count} msg=0x{msg:X} delta={delta} pos=({px},{py}) cursor=({cx},{cy})")
+    };
     checks.check(
         log,
         "emit_wheel_post vertical",
         sent && count == 1 && msg == WM_MOUSEWHEEL && delta == -120 && px == cx && py == cy,
-        format!("sent={sent} count={count} msg=0x{msg:X} delta={delta} pos=({px},{py}) cursor=({cx},{cy})"),
+        detail_v,
     );
 
     // Horizontal, positive delta.
@@ -2015,11 +2280,21 @@ fn probe_emit_wheel_post(log: &mut Logger, checks: &mut Checks) {
     let delta_h = ((wparam_h >> 16) as i16) as i32;
     let px2 = (lparam_h & 0xFFFF) as u16 as i16 as i32;
     let py2 = ((lparam_h >> 16) & 0xFFFF) as u16 as i16 as i32;
+    let detail_h = if redact {
+        format!("sent={sent_h} count={count_h} msg=0x{msg_h:X} delta={delta_h} pos={REDACTED} cursor={REDACTED}")
+    } else {
+        format!("sent={sent_h} count={count_h} msg=0x{msg_h:X} delta={delta_h} pos=({px2},{py2}) cursor=({cx2},{cy2})")
+    };
     checks.check(
         log,
         "emit_wheel_post horizontal",
-        sent_h && count_h == 1 && msg_h == WM_MOUSEHWHEEL && delta_h == 120 && px2 == cx2 && py2 == cy2,
-        format!("sent={sent_h} count={count_h} msg=0x{msg_h:X} delta={delta_h} pos=({px2},{py2}) cursor=({cx2},{cy2})"),
+        sent_h
+            && count_h == 1
+            && msg_h == WM_MOUSEHWHEEL
+            && delta_h == 120
+            && px2 == cx2
+            && py2 == cy2,
+        detail_h,
     );
     drop(window);
 }
@@ -2041,6 +2316,105 @@ struct HookRecord {
     device_key: Option<String>,
     touchpad: bool,
     time_ms: u64,
+}
+
+static WHEEL_TARGET_COUNT: AtomicU32 = AtomicU32::new(0);
+static WHEEL_TARGET_MSG: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "system" fn wheel_target_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL {
+        WHEEL_TARGET_COUNT.fetch_add(1, Ordering::SeqCst);
+        WHEEL_TARGET_MSG.store(msg, Ordering::SeqCst);
+        return LRESULT(0);
+    }
+    // SAFETY: default handling for all other messages.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Probe-owned visible-on-pointer target window for the end-to-end swallow
+/// check. Placed at the cursor and made foreground/topmost so `SendInput` wheel
+/// delivery (when not swallowed by the hook) lands on a window we own, not on
+/// the user's foreground app. Drop destroys it and restores cursor + previous
+/// foreground window.
+struct WheelTargetWindow {
+    hwnd: HWND,
+    prev_foreground: HWND,
+    prev_cursor: (i32, i32),
+}
+
+impl WheelTargetWindow {
+    fn create() -> Result<Self, String> {
+        let (cx, cy) = platform::cursor_position();
+        // SAFETY: class/window creation with valid static pointers; window is
+        // destroyed and focus restored in Drop.
+        unsafe {
+            let hmod =
+                GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {}", e.message()))?;
+            let hinst = windows::Win32::Foundation::HINSTANCE::from(hmod);
+            let class = wide("SmoothScrollProbeWheelTarget");
+            let title = wide("SmoothScroll probe wheel target");
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wheel_target_wndproc),
+                hInstance: hinst,
+                lpszClassName: PCWSTR(class.as_ptr()),
+                ..Default::default()
+            };
+            if RegisterClassExW(&wc) == 0 {
+                return Err(format!(
+                    "RegisterClassExW failed: {}",
+                    windows::Win32::Foundation::GetLastError().0
+                ));
+            }
+            let prev_foreground = GetForegroundWindow();
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP,
+                cx - 8,
+                cy - 8,
+                16,
+                16,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .map_err(|e| format!("CreateWindowExW(wheel target): {}", e.message()))?;
+            platform::allow_any_foreground();
+            platform::activate_raw_window(hwnd.0 as isize, true);
+            let _ = SetFocus(Some(hwnd));
+            Ok(Self {
+                hwnd,
+                prev_foreground,
+                prev_cursor: (cx, cy),
+            })
+        }
+    }
+    fn is_foreground(&self) -> bool {
+        // SAFETY: plain GetForegroundWindow query.
+        unsafe { GetForegroundWindow().0 == self.hwnd.0 }
+    }
+}
+
+impl Drop for WheelTargetWindow {
+    fn drop(&mut self) {
+        // SAFETY: window created in `create`; restore cursor and previous
+        // foreground window best-effort.
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+            let _ = SetCursorPos(self.prev_cursor.0, self.prev_cursor.1);
+            if !self.prev_foreground.0.is_null() {
+                let _ = SetForegroundWindow(self.prev_foreground);
+            }
+        }
+    }
 }
 
 /// Wait for the next event carrying our `WHEEL_MARKER`; physical or foreign
@@ -2072,7 +2446,19 @@ fn poll_hook_marker(
     }
 }
 
-fn describe_hook_event(rec: &HookRecord) -> String {
+fn describe_hook_event(rec: &HookRecord, redact: bool) -> String {
+    if redact {
+        return format!(
+            "axis={:?} delta={} injected={} extra_info=0x{:X} marker={} target={REDACTED} pos={REDACTED} device_key={REDACTED} touchpad={} time_ms={}",
+            rec.axis,
+            rec.delta,
+            rec.injected,
+            rec.extra_info,
+            rec.extra_info == platform::WHEEL_MARKER,
+            rec.touchpad,
+            rec.time_ms
+        );
+    }
     format!(
         "axis={:?} delta={} injected={} extra_info=0x{:X} marker={} target={:?} pos=({},{}) device_key={:?} touchpad={} time_ms={}",
         rec.axis,
@@ -2091,6 +2477,7 @@ fn describe_hook_event(rec: &HookRecord) -> String {
 
 fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
     log.section("mouse hook + emit_wheel");
+    let redact = log.redact();
     let seen: Arc<Mutex<Vec<HookRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let swallow = Arc::new(AtomicBool::new(false));
     let seen_cb = Arc::clone(&seen);
@@ -2136,20 +2523,38 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
     };
     log.line("hook: installed on dedicated thread (WH_MOUSE_LL + Raw Input sink)");
     thread::sleep(Duration::from_millis(300));
+    let wheel_target = match WheelTargetWindow::create() {
+        Ok(w) => Some(w),
+        Err(e) => {
+            checks.check(log, "wheel swallow target window", false, e);
+            None
+        }
+    };
+    if let Some(t) = &wheel_target {
+        log.line(format!(
+            "hook: wheel target window at cursor foreground={}",
+            t.is_foreground()
+        ));
+    }
     let mut foreign: Vec<HookRecord> = Vec::new();
 
     // --- pass-through phase: callback returns false ----------------------------
     swallow.store(false, Ordering::SeqCst);
     let swallowed_before_up = platform::hook_swallowed_count();
     let activity_before_up = platform::hook_event_count();
+    WHEEL_TARGET_COUNT.store(0, Ordering::SeqCst);
+    WHEEL_TARGET_MSG.store(0, Ordering::SeqCst);
     let t0 = Instant::now();
     let sent_v_up = platform::emit_wheel(Axis::Vertical, 120);
     let ev_v_up = poll_hook_marker(&seen, Duration::from_millis(2000), &mut foreign);
+    pump_messages_for(Duration::from_millis(200));
+    let target_count_up = WHEEL_TARGET_COUNT.load(Ordering::SeqCst);
+    let target_msg_up = WHEEL_TARGET_MSG.load(Ordering::SeqCst);
     let activity_after_up = platform::hook_event_count();
     let swallowed_after_up = platform::hook_swallowed_count();
     let latency_ms = t0.elapsed().as_millis();
     match &ev_v_up {
-        Some(rec) => log.line(format!("hook event: {}", describe_hook_event(rec))),
+        Some(rec) => log.line(format!("hook event: {}", describe_hook_event(rec, redact))),
         None => log.line("hook event: <none observed>"),
     }
     let ok_v_up = match &ev_v_up {
@@ -2182,7 +2587,20 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
         format!(
             "sendinput={sent_v_up} observed={} latency={latency_ms}ms hook_events={activity_before_up}->{activity_after_up} swallowed={swallowed_before_up}->{swallowed_after_up} detail={}",
             ev_v_up.is_some(),
-            ev_v_up.as_ref().map(describe_hook_event).unwrap_or_else(|| "<none>".to_owned())
+            ev_v_up.as_ref().map(|r| describe_hook_event(r, redact)).unwrap_or_else(|| "<none>".to_owned())
+        ),
+    );
+    let target_fg_up = wheel_target.as_ref().is_some_and(|t| t.is_foreground());
+    checks.check(
+        log,
+        "swallow off: WM_MOUSEWHEEL delivered to probe target window",
+        wheel_target.is_some()
+            && sent_v_up
+            && target_count_up > 0
+            && target_msg_up == WM_MOUSEWHEEL,
+        format!(
+            "target_window={} foreground={target_fg_up} target_count={target_count_up} target_msg=0x{target_msg_up:X} sent={sent_v_up}",
+            wheel_target.is_some()
         ),
     );
 
@@ -2209,16 +2627,27 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
         sent_v_down && ok_v_down,
         format!(
             "sendinput={sent_v_down} hook_events={activity_before_down}->{activity_after_down} swallowed={swallowed_before_down}->{swallowed_after_down} detail={}",
-            ev_v_down.as_ref().map(describe_hook_event).unwrap_or_else(|| "<none>".to_owned())
+            ev_v_down.as_ref().map(|r| describe_hook_event(r, redact)).unwrap_or_else(|| "<none>".to_owned())
         ),
     );
+
+    // Drain any queued WM_MOUSEWHEEL from the pass-through negative-delta
+    // check before resetting the target counters for the swallow phase; a
+    // delayed message from the previous injection otherwise looks like a
+    // delivered event during the swallow-on assertion.
+    pump_messages_for(Duration::from_millis(150));
 
     // --- swallow phase: callback returns true for our marker --------------------
     swallow.store(true, Ordering::SeqCst);
     let swallowed_before_h = platform::hook_swallowed_count();
     let activity_before_h = platform::hook_event_count();
+    WHEEL_TARGET_COUNT.store(0, Ordering::SeqCst);
+    WHEEL_TARGET_MSG.store(0, Ordering::SeqCst);
     let sent_h = platform::emit_wheel(Axis::Horizontal, -120);
     let ev_h = poll_hook_marker(&seen, Duration::from_millis(2000), &mut foreign);
+    pump_messages_for(Duration::from_millis(200));
+    let target_count_h = WHEEL_TARGET_COUNT.load(Ordering::SeqCst);
+    let target_msg_h = WHEEL_TARGET_MSG.load(Ordering::SeqCst);
     let activity_after_h = platform::hook_event_count();
     let swallowed_after_h = platform::hook_swallowed_count();
     let ok_h = matches!(
@@ -2243,7 +2672,17 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
         format!(
             "sendinput={sent_h} event_seen={} hook_events={activity_before_h}->{activity_after_h} swallowed={swallowed_before_h}->{swallowed_after_h} (must increase) detail={}",
             ev_h.is_some(),
-            ev_h.as_ref().map(describe_hook_event).unwrap_or_else(|| "<none>".to_owned())
+            ev_h.as_ref().map(|r| describe_hook_event(r, redact)).unwrap_or_else(|| "<none>".to_owned())
+        ),
+    );
+    let target_fg_h = wheel_target.as_ref().is_some_and(|t| t.is_foreground());
+    checks.check(
+        log,
+        "swallow on: target window receives no wheel (delivery suppressed)",
+        wheel_target.is_some() && sent_h && target_count_h == 0,
+        format!(
+            "target_window={} foreground={target_fg_h} target_count={target_count_h} target_msg=0x{target_msg_h:X} sent={sent_h} swallowed_counter={swallowed_before_h}->{swallowed_after_h}",
+            wheel_target.is_some()
         ),
     );
     swallow.store(false, Ordering::SeqCst);
@@ -2251,7 +2690,7 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
         log.line(format!(
             "hook: ignored {} non-marker (physical/foreign) event(s) during the test, e.g. {}",
             foreign.len(),
-            describe_hook_event(&foreign[0])
+            describe_hook_event(&foreign[0], redact)
         ));
     }
 
@@ -2394,11 +2833,13 @@ fn probe_hook_and_emit(log: &mut Logger, checks: &mut Checks) {
 // main
 // ---------------------------------------------------------------------------
 
-/// Exit code for a completed run: a failure always wins; otherwise skipped
-/// checks make the run a non-pass (3) instead of a false green 0, because a
-/// skipped check was not evaluated (DWM throttled, input blocked by UIPI, ...).
+/// Exit code for a completed run: a failure always wins; zero recorded checks
+/// is a failure (a probe that evaluated nothing must not report green);
+/// otherwise skipped checks make the run a non-pass (3) instead of a false
+/// green 0, because a skipped check was not evaluated (DWM throttled, input
+/// blocked by UIPI, ...).
 fn outcome(checks: &Checks) -> i32 {
-    if checks.failed > 0 {
+    if checks.failed > 0 || (checks.passed == 0 && checks.skipped == 0) {
         1
     } else if checks.skipped > 0 {
         3
@@ -2407,24 +2848,44 @@ fn outcome(checks: &Checks) -> i32 {
     }
 }
 
-fn run(log: &mut Logger, pacer_only: bool) -> i32 {
-    let mut checks = Checks::new();
-    log.line(format!(
-        "platform_probe start: {} (pid {})",
-        platform::local_date_string(),
-        std::process::id()
-    ));
+/// Result of `run`: completed checks, or a refusal before/while running the
+/// invasive sections (exit 2), or failure to create the requested log file.
+enum RunOutcome {
+    Done(i32),
+    Refused,
+    RefusedMidRun,
+    LogOpenFailed(String),
+}
 
+fn summary_line(checks: &Checks) -> String {
+    format!(
+        "checks: {} passed, {} failed, {} skipped",
+        checks.passed, checks.failed, checks.skipped
+    )
+}
+
+fn run(log: &mut Logger, pacer_only: bool, log_path: Option<&Path>) -> RunOutcome {
+    let mut checks = Checks::new();
     if pacer_only {
+        if let Some(path) = log_path {
+            if let Err(e) = log.open(path) {
+                return RunOutcome::LogOpenFailed(format!(
+                    "cannot create log file {}: {e} (refusing to run without the requested log)",
+                    path.display()
+                ));
+            }
+        }
+        log.line(format!(
+            "platform_probe start: {} (pid {})",
+            platform::local_date_string(),
+            std::process::id()
+        ));
         probe_pacer(log, &mut checks);
         probe_pacer_gate(log, &mut checks);
         probe_pacer_compositor_retry(log, &mut checks);
         log.section("summary");
-        log.line(format!(
-            "checks: {} passed, {} failed, {} skipped",
-            checks.passed, checks.failed, checks.skipped
-        ));
-        return outcome(&checks);
+        log.line(summary_line(&checks));
+        return RunOutcome::Done(outcome(&checks));
     }
 
     // The full probe registers a tray host / global hotkeys and injects real
@@ -2433,8 +2894,9 @@ fn run(log: &mut Logger, pacer_only: bool) -> i32 {
     // class), synthesize keystrokes/wheels on the desktop (captured by the
     // live hook), and start a second pacer. Refuse instead of disturbing the
     // running app — even when its tray failed or was torn down: the hook host
-    // window and a runtime process-image scan detect that case too.
-    // `--pacer-only` stays live-safe.
+    // window and a runtime process-image scan detect that case too. This
+    // check runs BEFORE `--log` is created/truncated so a refused run never
+    // destroys an existing evidence log. `--pacer-only` stays live-safe.
     if let Some(indicator) = running_runtime_indicator() {
         let msg = format!(
             "refusing to run the full probe: a SmoothScroll runtime is already running ({indicator}); \
@@ -2444,57 +2906,110 @@ fn run(log: &mut Logger, pacer_only: bool) -> i32 {
         eprintln!("platform_probe: {msg}");
         log.section("summary");
         log.line("checks: 0 passed, 0 failed, 0 skipped (refused: live runtime present)");
-        return 2;
+        return RunOutcome::Refused;
     }
+    // Only open/truncate the requested log after the runtime guard passed.
+    if let Some(path) = log_path {
+        if let Err(e) = log.open(path) {
+            return RunOutcome::LogOpenFailed(format!(
+                "cannot create log file {}: {e} (refusing to run without the requested log)",
+                path.display()
+            ));
+        }
+    }
+    log.line(format!(
+        "platform_probe start: {} (pid {})",
+        platform::local_date_string(),
+        std::process::id()
+    ));
 
     probe_env(log, &mut checks);
     probe_monitors(log, &mut checks);
     probe_apps(log, &mut checks);
     probe_input(log, &mut checks);
+
+    // Re-check right before the invasive sections (tray/hotkey/hook): the
+    // non-invasive checks above take long enough for a runtime to start after
+    // the initial guard.
+    if let Some(indicator) = running_runtime_indicator() {
+        let msg = format!(
+            "refusing invasive probe sections: a SmoothScroll runtime appeared during the probe ({indicator}); \
+             tray/hotkey/hook checks were not run"
+        );
+        log.line(&msg);
+        eprintln!("platform_probe: {msg}");
+        log.section("summary");
+        log.line(format!(
+            "{} (refused mid-run: live runtime present)",
+            summary_line(&checks)
+        ));
+        return RunOutcome::RefusedMidRun;
+    }
     probe_tray_and_single_instance(log, &mut checks);
     probe_hotkey(log, &mut checks);
     probe_pacer(log, &mut checks);
     probe_pacer_gate(log, &mut checks);
     probe_pacer_compositor_retry(log, &mut checks);
     probe_emit_wheel_post(log, &mut checks);
+
+    // Re-check before installing the low-level mouse hook: a runtime that
+    // started while tray/hotkey/pacer ran must not share the hook path.
+    if let Some(indicator) = running_runtime_indicator() {
+        let msg = format!(
+            "refusing the low-level mouse hook section: a SmoothScroll runtime appeared during the probe ({indicator}); \
+             hook/emit_wheel checks were not run"
+        );
+        log.line(&msg);
+        eprintln!("platform_probe: {msg}");
+        log.section("summary");
+        log.line(format!(
+            "{} (refused mid-run: live runtime present)",
+            summary_line(&checks)
+        ));
+        return RunOutcome::RefusedMidRun;
+    }
     probe_hook_and_emit(log, &mut checks);
 
     log.section("summary");
-    log.line(format!(
-        "checks: {} passed, {} failed, {} skipped",
-        checks.passed, checks.failed, checks.skipped
-    ));
-    outcome(&checks)
+    log.line(summary_line(&checks));
+    RunOutcome::Done(outcome(&checks))
 }
 
 const USAGE: &str = "\
-usage: platform_probe [--log <path>] [--pacer-only]
+usage: platform_probe [--log <path>] [--redact] [--pacer-only]
 
 On-Windows smoke test for the SmoothScroll platform layer. The full run
 registers a tray host and global hotkeys and injects input, so it refuses
 (exit 2) while a SmoothScroll runtime is running; --pacer-only is live-safe.
 
 Options:
-  --log <path>   also write the UTF-8 log to <path>
+  --log <path>   also write the UTF-8 log to <path> (created/truncated only
+                 after the runtime guard passes)
+  --redact       privacy-safe output: replace exe paths, foreground/under-
+                 cursor/running app details, input devices, monitor geometry/DPI,
+                 cursor positions and tray rects with <redacted>
   --pacer-only   run only the pacer checks (timer 60/120/160/240 Hz, compositor,
                  idle-gate, fallback/retry)
   --help         show this help and exit
 
-An option value that starts with '-' is rejected as a missing value (pass a
-path that does not start with '-'; --log=<path> is also accepted for such
-paths). An invalid/missing --log value or an unwritable --log file exits with
-code 2 before any checks run; --help wins over malformed options.
+Unknown options are rejected with exit code 2. An option value that starts
+with '-' is rejected as a missing value (pass a path that does not start with
+'-'; --log=<path> is also accepted for such paths). An invalid/missing --log
+value or an unwritable --log file exits with code 2 before any checks run;
+--help wins over malformed options.
 
-Exit codes: 0 = every check passed; 1 = at least one check failed; 2 = usage
-error, unwritable --log, or refused because a SmoothScroll runtime is running;
-3 = no failures but at least one check was skipped (e.g. DWM throttled, input
-blocked by UIPI), so the run was not fully evaluated.
+Exit codes: 0 = every check passed; 1 = at least one check failed (or zero
+checks were recorded); 2 = usage error, unwritable --log, or refused because a
+SmoothScroll runtime is running; 3 = no failures but at least one check was
+skipped (e.g. DWM throttled, input blocked by UIPI), so the run was not fully
+evaluated.
 ";
 
 struct ProbeArgs {
     log_path: Option<std::path::PathBuf>,
     pacer_only: bool,
     show_help: bool,
+    redact: bool,
 }
 
 /// Parse the probe CLI. `--log` requires a non-empty value that is not another
@@ -2502,14 +3017,16 @@ struct ProbeArgs {
 /// `-h` and `-`) is rejected as a missing value; `--log=<path>` is also
 /// accepted and is the way to pass a path that starts with `-`. Missing/empty
 /// values are usage errors so a following mode flag can never be swallowed as
-/// a path. Unknown arguments keep their historical warning-only behavior so
-/// wrappers can pass extra flags. (`main` checks for `--help`/`-h` before
-/// parsing so help always wins over a malformed option.)
+/// a path. Any unknown argument is a usage error (exit 2); only `--log`,
+/// `--redact`, `--pacer-only` and `--help`/`-h` are accepted. (`main` checks
+/// for `--help`/`-h` before parsing so help always wins over a malformed
+/// option.)
 fn parse_probe_args(args: &[String]) -> Result<ProbeArgs, String> {
     let mut parsed = ProbeArgs {
         log_path: None,
         pacer_only: false,
         show_help: false,
+        redact: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -2532,6 +3049,10 @@ fn parse_probe_args(args: &[String]) -> Result<ProbeArgs, String> {
                 parsed.log_path = Some(std::path::PathBuf::from(value));
                 i += 2;
             }
+            "--redact" => {
+                parsed.redact = true;
+                i += 1;
+            }
             "--pacer-only" => {
                 parsed.pacer_only = true;
                 i += 1;
@@ -2549,10 +3070,9 @@ fn parse_probe_args(args: &[String]) -> Result<ProbeArgs, String> {
                 i += 1;
             }
             other => {
-                eprintln!(
-                    "platform_probe: ignoring unknown argument {other:?} (usage: platform_probe [--log <path>] [--pacer-only]; see --help)"
-                );
-                i += 1;
+                return Err(format!(
+                    "unknown argument '{other}' (usage: platform_probe [--log <path>] [--redact] [--pacer-only]; see --help)"
+                ));
             }
         }
     }
@@ -2580,33 +3100,46 @@ fn main() {
         print!("{USAGE}");
         return;
     }
-    let file = match &parsed.log_path {
-        Some(path) => match File::create(path) {
-            Ok(f) => Some(f),
-            Err(e) => {
-                eprintln!(
-                    "platform_probe: cannot create log file {}: {e} (refusing to run without the requested log)",
-                    path.display()
-                );
-                std::process::exit(2);
+    let mut log = Logger::new(parsed.redact);
+    let (code, result) = match run(&mut log, parsed.pacer_only, parsed.log_path.as_deref()) {
+        RunOutcome::Done(code) => {
+            if log.write_failed() {
+                let result = if code == 1 {
+                    "FAIL (plus log write error)"
+                } else {
+                    "ERROR (log write failed)"
+                };
+                let exit = if code == 1 { 1 } else { 2 };
+                (exit, result)
+            } else {
+                let result = match code {
+                    0 => "PASS",
+                    3 => "PARTIAL (skipped checks; not a full pass)",
+                    _ => "FAIL",
+                };
+                (code, result)
             }
-        },
-        None => None,
-    };
-    let mut log = Logger { file };
-    let code = run(&mut log, parsed.pacer_only);
-    // 0 = every check passed, 1 = failure, 3 = no failures but skipped checks
-    // (partial evaluation, not a pass); 2 is only returned by run()'s refusal.
-    let result = match code {
-        0 => "PASS",
-        3 => "PARTIAL (skipped checks; not a full pass)",
-        _ => "FAIL",
+        }
+        RunOutcome::Refused => (2, "REFUSED (live runtime present; no checks run)"),
+        RunOutcome::RefusedMidRun => (
+            2,
+            "REFUSED (live runtime appeared mid-run; invasive checks skipped)",
+        ),
+        RunOutcome::LogOpenFailed(msg) => {
+            eprintln!("platform_probe: {msg}");
+            std::process::exit(2);
+        }
     };
     log.line(format!("RESULT: {result}"));
+    let final_code = if log.write_failed() && code == 0 {
+        2
+    } else {
+        code
+    };
 
     // Give the OS a beat to release any just-posted messages/handles before exit.
     thread::sleep(Duration::from_millis(80));
-    std::process::exit(code);
+    std::process::exit(final_code);
 }
 
 #[cfg(test)]
@@ -2643,7 +3176,9 @@ mod tests {
     fn usage_documents_guard_and_modes() {
         assert!(USAGE.contains("--pacer-only"));
         assert!(USAGE.contains("--log"));
+        assert!(USAGE.contains("--redact"));
         assert!(USAGE.contains("--help"));
+        assert!(USAGE.contains("Unknown options are rejected"));
         assert!(USAGE.contains("refuses"));
     }
 
@@ -2773,13 +3308,25 @@ mod tests {
             Some(std::path::PathBuf::from("-weird.log"))
         );
         assert!(parsed.pacer_only);
-        // Plain path, flags and unknown arguments (warning-only).
+        // Plain path and flags.
         let parsed = parse_probe_args(&args(&["--log", "probe.log"])).expect("plain path");
         assert_eq!(parsed.log_path, Some(std::path::PathBuf::from("probe.log")));
-        assert!(!parsed.pacer_only && !parsed.show_help);
+        assert!(!parsed.pacer_only && !parsed.show_help && !parsed.redact);
         let parsed =
-            parse_probe_args(&args(&["--pacer-only", "--bogus", "--help"])).expect("flags");
-        assert!(parsed.pacer_only && parsed.show_help);
+            parse_probe_args(&args(&["--redact", "--pacer-only", "--help"])).expect("flags");
+        assert!(parsed.redact && parsed.pacer_only && parsed.show_help);
+        // Unknown arguments are usage errors (exit 2), never ignored.
+        for bad in [
+            vec!["--bogus"],
+            vec!["--pacer-only", "--bogus"],
+            vec!["-x"],
+            vec!["--", "probe.log"],
+        ] {
+            assert!(
+                parse_probe_args(&args(&bad)).is_err(),
+                "{bad:?} must be rejected as an unknown argument"
+            );
+        }
     }
 
     #[test]
@@ -2870,7 +3417,14 @@ mod tests {
     #[test]
     fn exit_code_distinguishes_pass_partial_and_fail() {
         let mut checks = Checks::new();
-        assert_eq!(outcome(&checks), 0, "no failures and no skips -> 0");
+        assert_eq!(outcome(&checks), 1, "zero recorded checks must fail");
+        checks.skipped = 2;
+        assert_eq!(
+            outcome(&checks),
+            3,
+            "skips with no failures/passes are still not a full pass"
+        );
+        checks.skipped = 0;
         checks.passed = 56;
         assert_eq!(outcome(&checks), 0);
         checks.skipped = 1;
@@ -2881,7 +3435,7 @@ mod tests {
 
     #[test]
     fn hotkey_delivery_check_skips_blocked_sendinput_and_fails_structurally() {
-        let mut log = Logger { file: None };
+        let mut log = Logger::new(false);
         let blocked = InjectionReport {
             inserted: 0,
             expected: 8,

@@ -21,6 +21,60 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// short hook-target TTL (see [`lookup_uwp_target`]).
 pub(super) const UWP_CACHE_TTL_MS: u64 = 10_000;
 const UWP_CACHE_LIMIT: usize = 8;
+/// Minimum spacing between hook-path full `find_uwp_core_window` re-resolves
+/// for one frame root when its cached mapping is stale or missing. Kept below
+/// [`super::window_process::TARGET_CACHE_TTL_MS`] (800 ms) so a successful
+/// Win11 mapping refresh is never blocked when the hook-path mapping expires;
+/// the throttle only prevents a frame with no resolvable CoreWindow from
+/// running a top-level `EnumWindows` scan on every wheel event.
+pub(super) const UWP_HOOK_REFRESH_THROTTLE_MS: u64 = 500;
+
+/// Last hook-path full-refresh attempt per frame root (`monotonic_ms`).
+static UWP_HOOK_REFRESH_AT: Mutex<Option<HashMap<isize, u64>>> = Mutex::new(None);
+
+/// Pure throttle predicate for hook-path full UWP re-resolution.
+pub(super) fn hook_uwp_refresh_due(
+    last_attempt_ms: Option<u64>,
+    now: u64,
+    throttle_ms: u64,
+) -> bool {
+    match last_attempt_ms {
+        None => true,
+        Some(at) => now.saturating_sub(at) >= throttle_ms,
+    }
+}
+
+/// Check-and-record a hook-path full-refresh attempt in `map`. Returns true
+/// when the attempt is allowed; records `now` so concurrent/repeated hook
+/// events are throttled. Evicts stale throttle entries (and the oldest if the
+/// map is full) so evicted roots simply refresh again later.
+pub(super) fn try_record_hook_uwp_refresh(
+    map: &mut HashMap<isize, u64>,
+    root_key: isize,
+    now: u64,
+    throttle_ms: u64,
+) -> bool {
+    if !hook_uwp_refresh_due(map.get(&root_key).copied(), now, throttle_ms) {
+        return false;
+    }
+    if map.len() >= UWP_CACHE_LIMIT && !map.contains_key(&root_key) {
+        map.retain(|_, at| now.saturating_sub(*at) < throttle_ms);
+        if map.len() >= UWP_CACHE_LIMIT {
+            if let Some(oldest) = map.iter().min_by_key(|(_, at)| **at).map(|(key, _)| *key) {
+                map.remove(&oldest);
+            }
+        }
+    }
+    map.insert(root_key, now);
+    true
+}
+
+/// Process-global throttled hook-path full UWP refresh check.
+pub(super) fn begin_hook_uwp_refresh(root_key: isize, now: u64) -> bool {
+    let mut guard = lock(&UWP_HOOK_REFRESH_AT);
+    let map = guard.get_or_insert_with(HashMap::new);
+    try_record_hook_uwp_refresh(map, root_key, now, UWP_HOOK_REFRESH_THROTTLE_MS)
+}
 
 #[derive(Clone)]
 struct UwpTarget {
@@ -368,5 +422,59 @@ mod tests {
         assert!(!uwp_mapping_usable(
             "Settings", "Settings", 1_000, 1_800, 800, true, true, 99, 99
         ));
+    }
+
+    /// Hook-path full UWP refresh throttle: a stale Win11 mapping triggers a
+    /// full `find_uwp_core_window` resolve at most once per throttle interval
+    /// (500 ms < the 800 ms hook-target TTL, so the next expiry is never
+    /// blocked); a missing mapping is retried only after the throttle and the
+    /// throttle map stays bounded.
+    #[test]
+    fn hook_uwp_refresh_throttle_allows_stale_refresh_and_limits_scans() {
+        let throttle = UWP_HOOK_REFRESH_THROTTLE_MS;
+        assert!(throttle <= 800, "throttle must not exceed the hook TTL");
+        assert!(hook_uwp_refresh_due(None, 1_000, throttle));
+        assert!(!hook_uwp_refresh_due(
+            Some(1_000),
+            1_000 + throttle - 1,
+            throttle
+        ));
+        assert!(hook_uwp_refresh_due(
+            Some(1_000),
+            1_000 + throttle,
+            throttle
+        ));
+        // Clock skew before the recorded attempt saturates to not-due.
+        assert!(!hook_uwp_refresh_due(Some(1_000), 999, throttle));
+
+        let mut map = HashMap::new();
+        assert!(try_record_hook_uwp_refresh(&mut map, 0x10, 1_000, throttle));
+        assert!(!try_record_hook_uwp_refresh(
+            &mut map, 0x10, 1_100, throttle
+        ));
+        assert!(try_record_hook_uwp_refresh(
+            &mut map,
+            0x10,
+            1_000 + throttle,
+            throttle
+        ));
+        // Independent root gets its own throttle slot.
+        assert!(try_record_hook_uwp_refresh(&mut map, 0x20, 1_100, throttle));
+
+        // Bounded map: stale entries are pruned once the limit is reached.
+        let mut map = HashMap::new();
+        for i in 0..(UWP_CACHE_LIMIT as isize + 4) {
+            assert!(try_record_hook_uwp_refresh(
+                &mut map,
+                i + 1,
+                i as u64 * throttle,
+                throttle
+            ));
+        }
+        assert!(
+            map.len() <= UWP_CACHE_LIMIT,
+            "throttle map must stay bounded, got {}",
+            map.len()
+        );
     }
 }

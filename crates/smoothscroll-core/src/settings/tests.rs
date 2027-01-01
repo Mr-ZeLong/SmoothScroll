@@ -1730,3 +1730,154 @@ fn profile_id_hygiene_repairs_ids_and_references() {
     assert_eq!(s.app_monitor_profiles.len(), 1);
     assert_eq!(s.app_monitor_profiles[0].process_name, "edge");
 }
+
+#[test]
+fn sanitize_dedupes_device_and_app_monitor_entries_and_drops_empty_keys() {
+    let mut s = AppSettings::default();
+    let mut p1 = ScrollProfile::default();
+    p1.id = "p1".into();
+    p1.name = "One".into();
+    let mut p2 = ScrollProfile::default();
+    p2.id = "p2".into();
+    p2.name = "Two".into();
+    s.profiles = vec![p1, p2];
+
+    let mut first_device = DeviceProfile {
+        device_key: " VID_1 ".into(),
+        name: "Mouse One".into(),
+        enabled: Some(true),
+        step_size_px: Some(200.0),
+        speed_multiplier: Some(1.5),
+        ..DeviceProfile::default()
+    };
+    first_device
+        .extra
+        .insert("future_device_field".into(), serde_json::json!(7));
+    s.device_profiles = vec![
+        first_device,
+        DeviceProfile {
+            device_key: "vid_1".into(),
+            name: "Duplicate".into(),
+            enabled: Some(false),
+            step_size_px: Some(400.0),
+            ..DeviceProfile::default()
+        },
+        DeviceProfile {
+            device_key: "   ".into(),
+            name: "Empty key".into(),
+            step_size_px: Some(300.0),
+            ..DeviceProfile::default()
+        },
+        DeviceProfile {
+            device_key: "VID_2".into(),
+            name: String::new(),
+            step_size_px: Some(150.0),
+            ..DeviceProfile::default()
+        },
+    ];
+    s.monitor_profiles = vec![
+        MonitorProfile {
+            device_name: "   ".into(),
+            friendly_name: "Blank".into(),
+            profile_id: "p1".into(),
+            ..Default::default()
+        },
+        MonitorProfile {
+            device_name: r" \\.\DISPLAY1 ".into(),
+            friendly_name: "Primary".into(),
+            profile_id: "p1".into(),
+            ..Default::default()
+        },
+    ];
+    let mut first_binding = AppMonitorProfile {
+        process_name: "Chrome.EXE".into(),
+        device_name: r"\\.\DISPLAY1".into(),
+        friendly_name: "One".into(),
+        profile_id: "p1".into(),
+        ..Default::default()
+    };
+    first_binding
+        .extra
+        .insert("future_appmon_field".into(), serde_json::json!(8));
+    s.app_monitor_profiles = vec![
+        first_binding,
+        AppMonitorProfile {
+            process_name: "chrome.exe".into(),
+            device_name: r"\\.\display1".into(),
+            friendly_name: "Duplicate".into(),
+            profile_id: "p2".into(),
+            ..Default::default()
+        },
+        AppMonitorProfile {
+            process_name: "   ".into(),
+            device_name: r"\\.\DISPLAY2".into(),
+            friendly_name: "No process".into(),
+            profile_id: "p1".into(),
+            ..Default::default()
+        },
+        AppMonitorProfile {
+            process_name: "firefox.exe".into(),
+            device_name: "  ".into(),
+            friendly_name: "No device".into(),
+            profile_id: "p1".into(),
+            ..Default::default()
+        },
+        AppMonitorProfile {
+            process_name: "edge.exe".into(),
+            device_name: r"\\.\DISPLAY2".into(),
+            friendly_name: "Two".into(),
+            profile_id: "p2".into(),
+            ..Default::default()
+        },
+    ];
+    s.sanitize();
+
+    // Device profiles: empty key dropped, duplicate device_key keeps first,
+    // an empty display name with a valid key is preserved.
+    assert_eq!(
+        s.device_profiles
+            .iter()
+            .map(|d| d.device_key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["vid_1", "vid_2"]
+    );
+    assert_eq!(s.device_profiles[0].name, "Mouse One");
+    assert_eq!(s.device_profiles[0].enabled, Some(true));
+    assert_eq!(s.device_profiles[0].step_size_px, Some(200.0));
+    assert_eq!(s.device_profiles[0].speed_multiplier, Some(1.5));
+    assert_eq!(
+        s.device_profiles[0].extra["future_device_field"],
+        serde_json::json!(7)
+    );
+    assert_eq!(s.device_profiles[1].step_size_px, Some(150.0));
+
+    // Monitor profiles: empty device_name dropped, valid name trimmed.
+    assert_eq!(s.monitor_profiles.len(), 1);
+    assert_eq!(s.monitor_profiles[0].device_name, r"\\.\DISPLAY1");
+    assert_eq!(s.monitor_profiles[0].profile_id, "p1");
+
+    // App+monitor: duplicate (process, device) keeps the first entry and its
+    // extras; empty process/device names are dropped; other keys remain.
+    assert_eq!(s.app_monitor_profiles.len(), 2);
+    let chrome = s
+        .app_monitor_profiles
+        .iter()
+        .find(|b| b.process_name == "chrome")
+        .expect("chrome binding");
+    assert_eq!(chrome.process_name, "chrome");
+    assert_eq!(chrome.device_name, r"\\.\DISPLAY1");
+    assert_eq!(chrome.profile_id, "p1");
+    assert_eq!(chrome.extra["future_appmon_field"], serde_json::json!(8));
+    let edge = s
+        .app_monitor_profiles
+        .iter()
+        .find(|b| b.process_name == "edge")
+        .expect("edge binding");
+    assert_eq!(edge.device_name, r"\\.\DISPLAY2");
+    assert_eq!(edge.profile_id, "p2");
+
+    // Sanitising is idempotent.
+    let once = s.clone();
+    s.sanitize();
+    assert_eq!(s, once);
+}

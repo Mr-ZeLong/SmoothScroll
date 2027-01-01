@@ -6,6 +6,8 @@ impl SmoothApp {
     pub(crate) fn tab_behavior(&mut self, ui: &mut Ui) {
         let p = self.p;
         let settings = self.settings();
+        let autostart_allowed = self.shared.lock().autostart_allowed;
+        let last_autostart_error = self.last_autostart_error.clone();
 
         w::section_label(ui, &p, self.t_ref("tabs.behavior.title"));
         w::card(ui, &p, |ui| {
@@ -151,10 +153,9 @@ impl SmoothApp {
                     }
                 } else if settings.enable_global_hotkey
                     && !settings.hotkey_accelerator.trim().is_empty()
+                    && w::link_button(ui, &p, self.t_ref("native.hotkey_clear"))
                 {
-                    if w::link_button(ui, &p, self.t_ref("native.hotkey_clear")) {
-                        self.patch(|s| s.hotkey_accelerator.clear());
-                    }
+                    self.patch(|s| s.hotkey_accelerator.clear());
                 }
             });
             if let Some(note) = &self.hotkey_note {
@@ -192,9 +193,15 @@ impl SmoothApp {
                 self.t_ref("settings.start_with_os.title"),
                 Some(self.t_ref("settings.start_with_os.desc")),
                 settings.start_with_os,
-                true,
+                autostart_allowed,
             ) {
                 self.set_autostart(v);
+            }
+            if !autostart_allowed {
+                w::tiny(ui, &p, self.t_ref("native.autostart_default_only"));
+            }
+            if let Some(err) = &last_autostart_error {
+                ui.label(RichText::new(err).font(regular_font(11.5)).color(p.red));
             }
             if let Some(v) = w::toggle_row(
                 ui,
@@ -396,12 +403,14 @@ impl SmoothApp {
             w::tiny(ui, &p, self.t_ref("native.precision_alt_hint"));
         });
         ui.add_space(12.0);
-        ui.horizontal(|ui| {
+        // Wrap the three action buttons at the 900x600 minimum width instead
+        // of clipping the rightmost button.
+        ui.horizontal_wrapped(|ui| {
             if w::secondary_button(ui, &p, self.t_ref("backup.title"), true) {
                 self.open_backup();
             }
             if w::secondary_button(ui, &p, self.t_ref("native.replay_onboarding"), true) {
-                self.onboarding = Some(super::super::dialogs::OnboardingState::new());
+                self.onboarding = Some(super::super::dialogs::OnboardingState::replay());
                 self.onboarding_dismissed = false;
             }
             if w::danger_button(

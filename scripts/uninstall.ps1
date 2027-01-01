@@ -36,11 +36,13 @@
 #   -ConfigDir <path>    Config directory (default: %APPDATA%\SmoothScroll\SmoothScroll\config)
 #                        Must carry strong SmoothScroll evidence: the default config
 #                        path; OR `settings.json` whose parsed JSON object contains
-#                        `settings_schema_version`; OR `logs\smoothscroll.log`; OR a
-#                        `config` folder directly under a `SmoothScroll` folder.
-#                        A plain folder named `config`, or one that merely contains a
-#                        `logs` folder / unrelated `settings.json`, is refused. Use
-#                        -ForceConfigDir for a non-standard/minimal test config.
+#                        `settings_schema_version`. A mere `logs\smoothscroll.log`
+#                        file or `SmoothScroll\config` ancestry is only weak evidence
+#                        and requires the explicit -ForceConfigDir override (as does a
+#                        non-standard/minimal test config).
+#                        Paths are resolved through GetFinalPathNameByHandleW
+#                        (junctions/symlinks/8.3 aliases) before validation, backup and
+#                        deletion; backup paths are resolved the same way.
 #                        OS/system roots (%SystemRoot%, %ProgramData%), %USERPROFILE% and
 #                        the parent of %USERPROFILE% (e.g. C:\Users) are always refused.
 #   -ExePath <path>      Installed exe (default: path parsed from the HKCU Run entry).
@@ -70,7 +72,8 @@
 #                        executable file name (e.g. a renamed portable test build).
 #                        Directories and drive roots are still refused.
 #   -ForceConfigDir      Explicit override for -ConfigDir: accept a directory without
-#                        the SmoothScroll evidence above (isolated/renamed portable
+#                        the strong SmoothScroll evidence above (including weak
+#                        log/ancestry-only candidates, or isolated/renamed portable
 #                        configs). System/profile roots are still refused and the
 #                        backup-inside-config check still applies.
 #   -ForceRunValue       Explicit override for -RunValue: allow a non-SmoothScroll Run
@@ -91,17 +94,26 @@
 #
 # Safety:
 #   * The config directory and backup location are validated before any action.
-#   * -ConfigDir needs strong SmoothScroll evidence (default path; settings.json
-#     with settings_schema_version; logs\smoothscroll.log; or SmoothScroll\config
-#     ancestry) unless -ForceConfigDir is passed, so arbitrary folders (e.g. a
-#     project containing logs/) are refused instead of backed up and deleted.
+#   * -ConfigDir needs strong SmoothScroll evidence (the default config path, or
+#     settings.json carrying settings_schema_version) unless -ForceConfigDir is
+#     passed; logs\smoothscroll.log or SmoothScroll\config ancestry alone is weak
+#     evidence and refused by default, so arbitrary folders (e.g. a project
+#     containing logs/) are already refused before backup/delete.
+#   * -ConfigDir/-BackupRoot (and the executable/run paths used for ownership
+#     comparisons) are resolved to their real final paths via
+#     GetFinalPathNameByHandleW (junctions/symlinks/8.3 aliases) before any
+#     validation, backup or deletion, and the resolved config path is re-checked
+#     immediately before Remove-Item.
 #   * -RunValue must start with SmoothScroll unless -ForceRunValue is passed; an
 #     existing Run entry whose exe is not a known SmoothScroll executable is not
 #     stopped/removed without -ForceRunValue, so unrelated autostart entries are
 #     left untouched.
-#   * -RemoveBinary refuses an arbitrary path (known exe names only, unless
-#     -ForceRemoveBinary); a bad target aborts before processes are stopped,
-#     the config is touched, or the Run value is removed.
+#   * -RemoveBinary and process/Run actions refuse an arbitrary executable path:
+#     the target must be a known SmoothScroll exe name (or the Run entry's target)
+#     unless -ForceRemoveBinary / -ForceRunValue explicitly overrides it, and the
+#     HKCU Run value is only removed when its resolved exe matches this target.
+#     A bad target aborts before processes are stopped, the config is touched, or
+#     the Run value is removed.
 #   * The backup is verified (same relative file list, sizes and SHA-256; plus
 #     settings.json / logs/ when the source had them) before the config is
 #     removed. The Run value is removed only after a verified backup, so a
@@ -151,6 +163,67 @@ $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 # caller explicitly passes -ForceRemoveBinary.
 $KnownExeNames = @('smoothscroll-native.exe', 'smoothscroll-app.exe')
 
+# Real-path resolution (GetFinalPathNameByHandleW) for ConfigDir/BackupRoot and
+# ownership comparisons, mirroring scripts/install-path-guard.ps1. Walks to the
+# longest existing ancestor so non-existing backup dirs still resolve their real
+# parent (junctions/symlinks/8.3 aliases), then appends the normalized tail.
+if (-not ("SsUninstallPathGuard" -as [type])) {
+    Add-Type @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class SsUninstallPathGuard {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(IntPtr h, StringBuilder buf, uint len, uint flags);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr h);
+    private static readonly IntPtr InvalidHandle = new IntPtr(-1);
+
+    public static string RealPath(string path) {
+        if (string.IsNullOrWhiteSpace(path)) return "";
+        string input = path.Trim();
+        string full;
+        try { full = Path.GetFullPath(input); } catch { return input; }
+        string cur = full;
+        string tail = "";
+        for (int depth = 0; depth < 128; depth++) {
+            IntPtr h = CreateFileW(cur, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+            if (h != InvalidHandle) {
+                StringBuilder sb = new StringBuilder(2048);
+                uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+                CloseHandle(h);
+                if (n > 0 && n < (uint)sb.Capacity) {
+                    string real = sb.ToString();
+                    if (real.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) {
+                        real = @"\\" + real.Substring(8);
+                    } else if (real.StartsWith(@"\\?\")) {
+                        real = real.Substring(4);
+                    }
+                    if (tail.Length == 0) return real;
+                    return Path.Combine(real, tail);
+                }
+            }
+            string parent = Path.GetDirectoryName(cur);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, cur, StringComparison.OrdinalIgnoreCase)) {
+                return full;
+            }
+            string leaf = Path.GetFileName(cur);
+            tail = tail.Length == 0 ? leaf : Path.Combine(leaf, tail);
+            cur = parent;
+        }
+        return full;
+    }
+}
+"@
+}
+function Get-SsUninstallRealPath([string]$path) {
+    if ([string]::IsNullOrWhiteSpace($path)) { return '' }
+    return [SsUninstallPathGuard]::RealPath($path)
+}
+
 # Restrict which Run value names the uninstaller is willing to read/stop/remove.
 # A typo such as `-RunValue OneDrive` must never target an unrelated autostart
 # entry; isolated tests use a SmoothScroll-prefixed value (or -ForceRunValue).
@@ -197,7 +270,10 @@ function ConvertTo-NormalizedPath([string]$path) {
         $p = $p.Substring(1, $p.Length - 2).Trim()
     }
     $p = $p -replace '/', '\'
-    try { return [System.IO.Path]::GetFullPath($p) } catch { return $p }
+    try {
+        $full = [System.IO.Path]::GetFullPath($p)
+        return Get-SsUninstallRealPath $full
+    } catch { return $p }
 }
 
 # Relative-path + size + SHA-256 manifest for a directory tree, used to prove a
@@ -259,7 +335,12 @@ function Get-TargetProcesses([string]$exe) {
     # gcim/scim/...; the caller's ShouldProcess preview is unaffected.
     $WhatIfPreference = $false
     $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
-    return @($all | Where-Object { $_.Name -ieq $name -and $_.ExecutablePath -ieq $exe })
+    return @($all | Where-Object {
+        if ($_.Name -ine $name -or [string]::IsNullOrWhiteSpace([string]$_.ExecutablePath)) { return $false }
+        $procExe = [string]$_.ExecutablePath
+        if ($procExe -ieq $exe) { return $true }
+        try { return (ConvertTo-NormalizedPath $procExe) -ieq $exe } catch { return $false }
+    })
 }
 
 "== SmoothScroll uninstall =="
@@ -315,7 +396,7 @@ if ($runEntry -and $keepRunForOtherInstall) {
 # Refuse suspicious / non-config targets and backups inside the removed tree
 # up front, so a bad option aborts before processes are stopped or the Run
 # value is removed.
-$resolvedCfg = [System.IO.Path]::GetFullPath($ConfigDir)
+$resolvedCfg = Get-SsUninstallRealPath ([System.IO.Path]::GetFullPath($ConfigDir))
 $cfgTrim = $resolvedCfg.TrimEnd('\')
 $driveRoot = [System.IO.Path]::GetPathRoot($resolvedCfg)
 if ([string]::IsNullOrWhiteSpace($resolvedCfg) -or $resolvedCfg.Length -lt 8 -or $cfgTrim -ieq $driveRoot.TrimEnd('\')) {
@@ -323,7 +404,7 @@ if ([string]::IsNullOrWhiteSpace($resolvedCfg) -or $resolvedCfg.Length -lt 8 -or
 }
 $defaultCfg = ''
 if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
-    $defaultCfg = [System.IO.Path]::GetFullPath((Join-Path $env:APPDATA 'SmoothScroll\SmoothScroll\config')).TrimEnd('\')
+    $defaultCfg = (Get-SsUninstallRealPath ([System.IO.Path]::GetFullPath((Join-Path $env:APPDATA 'SmoothScroll\SmoothScroll\config')))).TrimEnd('\')
 }
 # Explicitly refuse OS/system and user-profile roots: heuristics like "contains
 # a logs directory" would otherwise accept `C:\Windows` (it has `C:\Windows\Logs`)
@@ -381,26 +462,31 @@ if ($cfgEvidence -eq '') {
         } catch { }
     }
 }
+$weakEvidence = @()
 if ($cfgEvidence -eq '') {
     $smoothLog = Join-Path $cfgTrim 'logs\smoothscroll.log'
     if (Test-Path -LiteralPath $smoothLog -PathType Leaf) {
-        $cfgEvidence = 'logs\smoothscroll.log exists'
+        $weakEvidence += 'logs\smoothscroll.log exists'
     }
-}
-if ($cfgEvidence -eq '') {
     $parentLeaf = Split-Path -Leaf (Split-Path -Parent $cfgTrim)
     if (($cfgLeaf -ieq 'config') -and ($parentLeaf -ieq 'SmoothScroll')) {
-        $cfgEvidence = 'SmoothScroll\config ancestry'
+        $weakEvidence += 'SmoothScroll\config ancestry'
     }
 }
 if ($cfgEvidence -eq '' -and $ForceConfigDir) {
     $cfgEvidence = '-ForceConfigDir override'
 }
 if ($cfgEvidence -eq '') {
-    throw "Refusing: '$resolvedCfg' does not contain strong SmoothScroll config evidence (expected the default config path, settings.json with settings_schema_version, logs\smoothscroll.log, or a SmoothScroll\config layout). The directory was NOT backed up or removed; pass -ForceConfigDir only if you are sure it is a SmoothScroll config directory."
+    $weakNote = ''
+    if ($weakEvidence.Count -gt 0) {
+        $weakNote = " (weak evidence only: $($weakEvidence -join ', '); -ForceConfigDir is required for weak candidates)"
+    }
+    throw "Refusing: '$resolvedCfg' does not contain strong SmoothScroll config evidence (expected the default config path, or settings.json with settings_schema_version)$weakNote. The directory was NOT backed up or removed; pass -ForceConfigDir only if you are sure it is a SmoothScroll config directory."
 }
 "config check: $cfgEvidence"
-if ($ForceConfigDir -and ($cfgEvidence -eq '-ForceConfigDir override')) {
+if ($weakEvidence.Count -gt 0 -and $cfgEvidence -eq '-ForceConfigDir override') {
+    "warning    : -ForceConfigDir override for weak evidence ($($weakEvidence -join ', ')); SmoothScroll config evidence not verified"
+} elseif ($ForceConfigDir -and ($cfgEvidence -eq '-ForceConfigDir override')) {
     "warning    : -ForceConfigDir override (SmoothScroll config evidence not verified)"
 }
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -408,7 +494,7 @@ $backupDir = ''
 if (-not $KeepConfig) {
     $backupParent = ''
     if ($BackupRoot) {
-        $backupParent = [System.IO.Path]::GetFullPath($BackupRoot)
+        $backupParent = Get-SsUninstallRealPath ([System.IO.Path]::GetFullPath($BackupRoot))
     } else {
         $backupParent = Split-Path -Parent $cfgTrim
     }
@@ -421,9 +507,9 @@ if (-not $KeepConfig) {
         $n++
     }
     $cfgPrefix = $cfgTrim + '\'
-    $backupTrim = ([System.IO.Path]::GetFullPath($backupDir)).TrimEnd('\')
+    $backupTrim = (Get-SsUninstallRealPath ([System.IO.Path]::GetFullPath($backupDir))).TrimEnd('\')
     if ($backupTrim -ieq $cfgTrim -or $backupTrim.StartsWith($cfgPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "Refusing: backup directory '$backupDir' would be inside the config directory '$cfgTrim'; pass a -BackupRoot outside the config directory"
+        throw "Refusing: backup directory '$backupDir' (resolved '$backupTrim') would be inside the config directory '$cfgTrim'; pass a -BackupRoot outside the config directory"
     }
 }
 
@@ -445,6 +531,12 @@ if ($ExePath) {
     }
     if ($RemoveBinary -and -not $ForceRemoveBinary -and ($KnownExeNames -notcontains $exeLeaf)) {
         throw "Refusing to delete '$ExePath' (from $exeSource): '$exeLeaf' is not a known SmoothScroll executable name ($($KnownExeNames -join ', ')). Pass -ForceRemoveBinary only if you really intend to remove that file; run without -RemoveBinary to remove only config/autostart."
+    }
+    # Process/Run actions need target ownership evidence too: only known
+    # SmoothScroll executable names (or the Run entry that pointed here) may be
+    # stopped/acted on without an explicit override.
+    if (($KnownExeNames -notcontains $exeLeaf) -and (-not $ForceRemoveBinary) -and (-not $ForceRunValue)) {
+        throw "Refusing process/Run actions for '$ExePath' (from $exeSource): '$exeLeaf' is not a known SmoothScroll executable name ($($KnownExeNames -join ', ')). Pass -ForceRemoveBinary only if you verified this target, or -KeepConfig/-KeepAutostart with no process action."
     }
 }
 
@@ -496,19 +588,24 @@ if ($KeepConfig) {
         $copied = @(Get-ChildItem -LiteralPath $backupDir -Force)
         "backup     : $backupDir ($($copied.Count) top-level item(s))"
         # Defence in depth: never remove the config dir if the backup ended up
-        # inside it (the location was already validated before any action).
+        # inside it, and re-resolve all paths (junctions/reparse points may have
+        # changed) immediately before deletion.
         $cfgPrefix = $cfgTrim + '\'
-        $backupTrim = ([System.IO.Path]::GetFullPath($backupDir)).TrimEnd('\')
+        $backupTrim = (Get-SsUninstallRealPath ([System.IO.Path]::GetFullPath($backupDir))).TrimEnd('\')
         if ($backupTrim -ieq $cfgTrim -or $backupTrim.StartsWith($cfgPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "Refusing to remove '$resolvedCfg': backup '$backupDir' is inside it"
+            throw "Refusing to remove '$resolvedCfg': backup '$backupDir' (resolved '$backupTrim') is inside it"
+        }
+        $resolvedCfgNow = (Get-SsUninstallRealPath $resolvedCfg).TrimEnd('\')
+        if ($resolvedCfgNow -ine $cfgTrim) {
+            throw "Refusing to remove '$resolvedCfg': path now resolves to '$resolvedCfgNow' (reparse target changed since validation)"
         }
         # Stronger than "some entries exist": require the same relative file
         # list/sizes/SHA-256 and settings.json/logs when the source had them.
-        $backupProblems = @(Test-BackupComplete $resolvedCfg $backupDir)
+        $backupProblems = @(Test-BackupComplete $resolvedCfg $backupTrim)
         if ($backupProblems.Count -gt 0) {
-            throw "Backup verification failed for '$resolvedCfg' -> '$backupDir': $($backupProblems -join '; '). The config directory was NOT removed and the autostart entry was NOT changed."
+            throw "Backup verification failed for '$resolvedCfg' -> '$backupTrim': $($backupProblems -join '; '). The config directory was NOT removed and the autostart entry was NOT changed."
         }
-        Remove-Item -LiteralPath $resolvedCfg -Recurse -Force
+        Remove-Item -LiteralPath $resolvedCfgNow -Recurse -Force
         "config     : removed"
         "backup     : verified (relative file list, sizes and SHA-256 match the source; settings.json/logs preserved when present)"
     } else {
@@ -525,7 +622,9 @@ if ($KeepAutostart) {
 } elseif ($keepRunForOtherInstall) {
     "autostart  : kept (Run value '$RunValue' points to '$runExe', not this target '$ExePath'); pass -ForceRunValue to remove it anyway"
 } elseif ($null -ne $runEntry) {
-    if ($PSCmdlet.ShouldProcess("HKCU\Software\Microsoft\Windows\CurrentVersion\Run\$RunValue", 'Remove autostart entry')) {
+    if (-not $runValueMatchesTarget -and -not $ForceRunValue) {
+        "autostart  : kept (Run value '$RunValue' points to '$runExe', which does not match target '$ExePath'; pass -ForceRunValue to remove it anyway)"
+    } elseif ($PSCmdlet.ShouldProcess("HKCU\Software\Microsoft\Windows\CurrentVersion\Run\$RunValue", 'Remove autostart entry')) {
         Remove-ItemProperty -Path $runKey -Name $RunValue -ErrorAction Stop
         "autostart  : removed ($RunValue)"
     }

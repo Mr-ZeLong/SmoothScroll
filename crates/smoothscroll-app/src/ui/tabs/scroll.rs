@@ -199,12 +199,7 @@ impl SmoothApp {
                 if i > 0 {
                     w::hsep(ui, &p);
                 }
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(k).font(regular_font(12.5)).color(p.muted));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(v).font(regular_font(12.5)).color(p.text));
-                    });
-                });
+                w::info_row(ui, &p, k, v, 12.5, 12.5);
             }
         });
     }

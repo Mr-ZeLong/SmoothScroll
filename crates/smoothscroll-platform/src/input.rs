@@ -207,7 +207,7 @@ fn with_handle_cache<R>(
 /// A precision-touchpad identity: its device key (used in `InputDevice.id` and
 /// `RawWheelEvent.device_key`) and the hardware-id prefix shared with its
 /// companion mouse collection.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct TouchpadIdentity {
     key: Arc<str>,
     prefix: Option<String>,
@@ -966,13 +966,23 @@ pub fn list_input_devices() -> Vec<InputDevice> {
         // while its companion mouse collection is already listed).
         let mut guard = lock(&TOUCHPAD_IDENTITIES);
         let merged = merge_touchpad_identities(guard.as_ref(), identities);
+        // Bump the device generation only when the identity list actually
+        // changed: a steady enumeration snapshot must not clear the hook
+        // thread's handle cache (and its TTL-tagged classifications) on every
+        // UI refresh.
+        let changed = match guard.as_ref() {
+            Some(existing) => existing != &merged,
+            None => !merged.is_empty(),
+        };
         *guard = Some(merged);
         drop(guard);
         // A successful snapshot clears any lazy-enumeration failure backoff.
         TOUCHPAD_ENUM_RETRY_AFTER_MS.store(0, Ordering::Relaxed);
-        // A fresh device snapshot invalidates any handle classifications built
-        // from the previous one (hook-thread cache clears on next access).
-        bump_device_generation();
+        // A changed device snapshot invalidates any handle classifications
+        // built from the previous one (hook-thread cache clears on next access).
+        if changed {
+            bump_device_generation();
+        }
     }
 
     let mut out: Vec<InputDevice> = Vec::new();

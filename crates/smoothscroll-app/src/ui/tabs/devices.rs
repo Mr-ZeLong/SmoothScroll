@@ -96,8 +96,7 @@ impl SmoothApp {
             let existing = settings
                 .device_profiles
                 .iter()
-                .find(|d| d.device_key.eq_ignore_ascii_case(&lookup_key))
-                .cloned();
+                .find(|d| d.device_key.eq_ignore_ascii_case(&lookup_key));
             // Lowercase once per device per frame instead of twice (F6).
             let lower_name = dev.name.to_ascii_lowercase();
             let is_touchpad = lower_name.contains("touchpad") || lower_name.contains("precision");
@@ -122,13 +121,9 @@ impl SmoothApp {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if existing.is_some() {
-                            if w::link_button(
-                                ui,
-                                &p,
-                                &self
-                                    .t("device_profiles.remove_aria")
-                                    .replace("{{name}}", &dev.name),
-                            ) {
+                            let remove_aria =
+                                self.tf("device_profiles.remove_aria", &[("name", &dev.name)]);
+                            if w::icon_link_button(ui, &p, "×", &remove_aria) {
                                 self.patch(|s| {
                                     s.device_profiles
                                         .retain(|d| !d.device_key.eq_ignore_ascii_case(&lookup_key))
@@ -139,7 +134,7 @@ impl SmoothApp {
                 });
                 w::tiny(ui, &p, &dev.id);
                 ui.add_space(4.0);
-                let cur_mode = match existing.as_ref().and_then(|d| d.enabled) {
+                let cur_mode = match existing.and_then(|d| d.enabled) {
                     None => 0usize,
                     Some(true) => 1,
                     Some(false) => 2,
@@ -163,14 +158,13 @@ impl SmoothApp {
                     });
                 }
                 let ov_enabled =
-                    existing.is_some() && existing.as_ref().and_then(|d| d.enabled) != Some(false);
+                    existing.is_some() && existing.and_then(|d| d.enabled) != Some(false);
                 if existing.is_some() {
                     ui.add_space(4.0);
                     let mut step = existing
-                        .as_ref()
                         .and_then(|d| d.step_size_px)
                         .unwrap_or(settings.step_size_px);
-                    let step_custom = existing.as_ref().and_then(|d| d.step_size_px).is_some();
+                    let step_custom = existing.and_then(|d| d.step_size_px).is_some();
                     // "Inherit global" is the absence of an override (`None`),
                     // not a pinned snapshot of the current global value: only
                     // show the hint while inheriting and offer an explicit
@@ -201,19 +195,17 @@ impl SmoothApp {
                         });
                     }
                     if step_custom {
-                        let label =
+                        let aria =
                             self.tf("device_profiles.reset_step_aria", &[("name", &dev.name)]);
-                        if w::link_button(ui, &p, &label) {
+                        if w::link_button_aria(ui, &p, self.t_ref("device_profiles.inherit"), &aria)
+                        {
                             self.patch(|s| {
                                 upsert_device(s, &lookup_key, &dev.name, |d| d.step_size_px = None)
                             });
                         }
                     }
-                    let mut speed = existing
-                        .as_ref()
-                        .and_then(|d| d.speed_multiplier)
-                        .unwrap_or(1.0);
-                    let speed_custom = existing.as_ref().and_then(|d| d.speed_multiplier).is_some();
+                    let mut speed = existing.and_then(|d| d.speed_multiplier).unwrap_or(1.0);
+                    let speed_custom = existing.and_then(|d| d.speed_multiplier).is_some();
                     let speed_desc = if speed_custom {
                         ""
                     } else {
@@ -240,9 +232,10 @@ impl SmoothApp {
                         });
                     }
                     if speed_custom {
-                        let label =
+                        let aria =
                             self.tf("device_profiles.reset_speed_aria", &[("name", &dev.name)]);
-                        if w::link_button(ui, &p, &label) {
+                        if w::link_button_aria(ui, &p, self.t_ref("device_profiles.inherit"), &aria)
+                        {
                             self.patch(|s| {
                                 upsert_device(s, &lookup_key, &dev.name, |d| {
                                     d.speed_multiplier = None
@@ -250,12 +243,8 @@ impl SmoothApp {
                             });
                         }
                     }
-                    let rev_custom = existing
-                        .as_ref()
-                        .and_then(|d| d.reverse_wheel_direction)
-                        .is_some();
+                    let rev_custom = existing.and_then(|d| d.reverse_wheel_direction).is_some();
                     let rev = existing
-                        .as_ref()
                         .and_then(|d| d.reverse_wheel_direction)
                         .unwrap_or(settings.reverse_wheel_direction);
                     if let Some(v) = w::toggle_row(

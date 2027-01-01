@@ -222,6 +222,70 @@ pub fn resolve_profile_choice<'a>(
     ProfileChoice::Global
 }
 
+/// Profile choice for a force-enabled device: disabled bindings are skipped
+/// instead of ending resolution, so the next matching precedence level (app
+/// binding -> monitor binding -> global) supplies the profile. The disabled
+/// sentinel still outranks lower levels for a normal (non-forced) device.
+fn resolve_profile_choice_forced<'a>(
+    settings: &'a AppSettings,
+    process_name: &str,
+    monitor_device_name: &str,
+) -> ProfileChoice<'a> {
+    let wanted = canonical_process_key_cow(process_name);
+
+    // 1. App + monitor bindings: skip Disabled/unknown entries and use the
+    // next matching binding/profile.
+    if !wanted.is_empty() && !monitor_device_name.is_empty() {
+        for binding in settings.app_monitor_profiles.iter().filter(|p| {
+            p.process_name.as_str() == &*wanted
+                && p.device_name.eq_ignore_ascii_case(monitor_device_name)
+        }) {
+            if let Some(ProfileChoice::Profile(profile)) =
+                choice_from_id(settings, &binding.profile_id)
+            {
+                return ProfileChoice::Profile(profile);
+            }
+        }
+    }
+
+    // 2. App binding (single map entry): only a real profile applies.
+    if !wanted.is_empty() {
+        if let Some(value) = settings
+            .app_profiles
+            .get(&*wanted)
+            .map(String::as_str)
+            .or_else(|| {
+                settings
+                    .app_profiles
+                    .iter()
+                    .find(|(k, _)| canonical_process_key_ref(k).eq_ignore_ascii_case(&wanted))
+                    .map(|(_, v)| v.as_str())
+            })
+        {
+            if let Some(ProfileChoice::Profile(profile)) = choice_from_id(settings, value) {
+                return ProfileChoice::Profile(profile);
+            }
+        }
+    }
+
+    // 3. Monitor bindings: skip Disabled/unknown entries.
+    if !monitor_device_name.is_empty() {
+        for binding in settings
+            .monitor_profiles
+            .iter()
+            .filter(|m| m.device_name.eq_ignore_ascii_case(monitor_device_name))
+        {
+            if let Some(ProfileChoice::Profile(profile)) =
+                choice_from_id(settings, &binding.profile_id)
+            {
+                return ProfileChoice::Profile(profile);
+            }
+        }
+    }
+
+    ProfileChoice::Global
+}
+
 #[derive(Clone, Debug)]
 pub enum ProfileChoice<'a> {
     Global,
@@ -507,6 +571,58 @@ fn resolve_profile_choice_wanted<'a>(
     ProfileChoice::Global
 }
 
+/// Indexed forced-enabled variant of [`resolve_profile_choice_wanted`]:
+/// disabled/unknown bindings are skipped so resolution falls through to the
+/// next matching precedence level.
+fn resolve_profile_choice_forced_wanted<'a>(
+    settings: &'a AppSettings,
+    index: &RoutingIndex,
+    wanted: &str,
+    monitor_device_name: &str,
+) -> ProfileChoice<'a> {
+    if !wanted.is_empty() && !monitor_device_name.is_empty() {
+        if let Some(bindings) = index.app_monitor_profiles.get(wanted) {
+            for (_, profile_id) in bindings
+                .iter()
+                .filter(|(device, _)| device.eq_ignore_ascii_case(monitor_device_name))
+            {
+                if let Some(ProfileChoice::Profile(profile)) =
+                    choice_from_id_indexed(settings, index, profile_id)
+                {
+                    return ProfileChoice::Profile(profile);
+                }
+            }
+        }
+    }
+    if !wanted.is_empty() {
+        if let Some(value) = index
+            .app_profiles_exact
+            .get(wanted)
+            .or_else(|| index.app_profiles_alias.get(wanted))
+        {
+            if let Some(ProfileChoice::Profile(profile)) =
+                choice_from_id_indexed(settings, index, value)
+            {
+                return ProfileChoice::Profile(profile);
+            }
+        }
+    }
+    if !monitor_device_name.is_empty() {
+        for binding in settings
+            .monitor_profiles
+            .iter()
+            .filter(|m| m.device_name.eq_ignore_ascii_case(monitor_device_name))
+        {
+            if let Some(ProfileChoice::Profile(profile)) =
+                choice_from_id_indexed(settings, index, &binding.profile_id)
+            {
+                return ProfileChoice::Profile(profile);
+            }
+        }
+    }
+    ProfileChoice::Global
+}
+
 /// Indexed [`choice_from_id`]: trimmed ID, `__disabled__` sentinel, first
 /// profile wins. Uses `Vec::get` so a mismatched settings/index pair can
 /// never panic (unknown index -> `None` -> fall through).
@@ -665,12 +781,22 @@ fn resolve_route_impl(
         return RouteDecision::pass(effective, PassReason::AppExcluded, input);
     }
 
-    // Resolve profile (app+monitor > app > monitor > global).
-    let profile_choice = match index {
-        Some(index) => {
+    // Resolve profile (app+monitor > app > monitor > global). A force-enabled
+    // device skips disabled bindings and continues to the next matching
+    // profile instead of dropping to Global.
+    let profile_choice = match (index, device_forced) {
+        (Some(index), false) => {
             resolve_profile_choice_wanted(settings, index, wanted, input.monitor_device_name)
         }
-        None => resolve_profile_choice(settings, input.process_name, input.monitor_device_name),
+        (None, false) => {
+            resolve_profile_choice(settings, input.process_name, input.monitor_device_name)
+        }
+        (Some(index), true) => {
+            resolve_profile_choice_forced_wanted(settings, index, wanted, input.monitor_device_name)
+        }
+        (None, true) => {
+            resolve_profile_choice_forced(settings, input.process_name, input.monitor_device_name)
+        }
     };
     match profile_choice {
         ProfileChoice::Disabled if !device_forced => {
@@ -720,23 +846,8 @@ fn resolve_route_impl(
     let horizontal_smoothness = device_horizontal.unwrap_or(effective.horizontal_smoothness);
     effective.reverse_wheel_direction = reverse_wheel;
     effective.horizontal_smoothness = horizontal_smoothness;
-    // Profile `vertical_to_horizontal` was overlaid by `overlay_profile`;
-    // the global app list ORs on top of it. Conversion only applies to
-    // physical vertical input: a physical horizontal (tilt) wheel must stay
-    // horizontal and keep Raw passthrough.
-    let converts_vertical_to_horizontal = match index {
-        Some(index) => index.vertical_to_horizontal.contains(wanted),
-        None => settings.converts_vertical_to_horizontal(input.process_name),
-    };
-    let vertical_to_horizontal = input.axis == Axis::Vertical
-        && (converts_vertical_to_horizontal || effective.vertical_to_horizontal);
-    flags.vertical_to_horizontal = vertical_to_horizontal;
-
     // Modifier handling and axis/direction resolution.
     let mods = input.modifiers;
-    let mut axis = input.axis;
-    let mut sign: f64;
-    let mut move_axis_to_horizontal = false;
     let quick = settings.quick_scroll_modifier;
     // Quick scroll is a plain-wheel speed modifier, so resolve it before the
     // Ctrl zoom / Alt / Ctrl+Alt passthrough branches; otherwise the Ctrl,
@@ -745,6 +856,24 @@ fn resolve_route_impl(
     let quick_active = input.axis == Axis::Vertical
         && quick != QuickScrollModifier::None
         && mods.matches_quick(quick);
+
+    // Profile `vertical_to_horizontal` was overlaid by `overlay_profile`;
+    // the global app list ORs on top of it. Conversion only applies to
+    // physical vertical input: a physical horizontal (tilt) wheel must stay
+    // horizontal and keep Raw passthrough. A quick-scroll chord is a plain
+    // vertical gesture and is never converted to horizontal.
+    let converts_vertical_to_horizontal = match index {
+        Some(index) => index.vertical_to_horizontal.contains(wanted),
+        None => settings.converts_vertical_to_horizontal(input.process_name),
+    };
+    let vertical_to_horizontal = !quick_active
+        && input.axis == Axis::Vertical
+        && (converts_vertical_to_horizontal || effective.vertical_to_horizontal);
+    flags.vertical_to_horizontal = vertical_to_horizontal;
+
+    let mut axis = input.axis;
+    let mut sign: f64;
+    let mut move_axis_to_horizontal = false;
 
     if input.axis == Axis::Vertical {
         // Ctrl+wheel: zoom (only when Ctrl is the isolated modifier).
@@ -771,13 +900,16 @@ fn resolve_route_impl(
         } else {
             // Plain vertical wheel (possibly Shift / Alt / quick modifier). A
             // quick-scroll chord falls through here so the configured quick
-            // modifier is not stolen by zoom or passthrough.
-            if mods.shift
+            // modifier is not stolen by zoom or passthrough, and stays a
+            // plain vertical gesture: Shift+wheel quick scroll must not also
+            // trigger Shift or vertical-to-horizontal conversion.
+            if !quick_active
+                && mods.shift
                 && effective.shift_wheel_behavior == ShiftWheelBehavior::ConvertToHorizontal
             {
                 flags.shift_converted = true;
                 move_axis_to_horizontal = true;
-            } else if vertical_to_horizontal {
+            } else if !quick_active && vertical_to_horizontal {
                 move_axis_to_horizontal = true;
             }
             if move_axis_to_horizontal {

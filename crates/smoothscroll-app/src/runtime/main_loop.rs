@@ -79,6 +79,12 @@ impl Runtime {
                 .unwrap_or_default();
             let tray_batch_full = tray_events.len() >= MAX_TRAY_EVENTS_PER_TICK;
             for event in tray_events {
+                // Stop processing further batched events once Quit has been
+                // observed: a LeftClick/OpenSettings after Quit must not
+                // toggle/open a window for a runtime that is exiting.
+                if quit {
+                    break;
+                }
                 match event {
                     TrayEvent::LeftClick => self.toggle_smoothing(),
                     TrayEvent::LeftDoubleClick => self.show_settings(),
@@ -87,6 +93,7 @@ impl Runtime {
                     TrayEvent::Quit => {
                         self.paths.log("tray quit requested");
                         quit = true;
+                        break;
                     }
                     TrayEvent::DisplayChanged => {
                         if quit {
@@ -295,6 +302,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(
+        clippy::assertions_on_constants,
+        reason = "asserts the compile-time tray batch cap tuning constant stays bounded"
+    )]
     fn tray_batch_cap_is_bounded_and_nonzero() {
         assert!(MAX_TRAY_EVENTS_PER_TICK >= 1);
         assert!(

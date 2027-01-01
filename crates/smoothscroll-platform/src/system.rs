@@ -23,7 +23,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE,
+    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
@@ -35,10 +35,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, FindWindowW, PostMessageW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, ASFW_ANY, HWND_NOTOPMOST, HWND_TOPMOST,
-    SPI_GETCLIENTAREAANIMATION, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    AllowSetForegroundWindow, EnumWindows, GetClassNameW, PostMessageW, SetForegroundWindow,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, ASFW_ANY, HWND_NOTOPMOST, HWND_TOPMOST,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 /// Current physical modifier state from `GetAsyncKeyState()`:
@@ -167,9 +167,75 @@ pub fn is_os_reduce_motion() -> bool {
     false
 }
 
+/// `HIGHCONTRASTW` layout (Win32 UI Accessibility; the crate feature for that
+/// module is not enabled, so the struct is declared locally). Used only as an
+/// out-parameter for `SPI_GETHIGHCONTRAST`.
+#[repr(C)]
+struct HighContrastW {
+    cb_size: u32,
+    dw_flags: u32,
+    lpsz_default_scheme: *mut u16,
+}
+
+/// `HCF_HIGHCONTRASTON` flag in `HIGHCONTRASTW.dwFlags`.
+const HCF_HIGHCONTRASTON: u32 = 1;
+
+/// True when Windows High Contrast mode is currently enabled
+/// (`SystemParametersInfoW(SPI_GETHIGHCONTRAST, ...)` with `HCF_HIGHCONTRASTON`
+/// set). Returns `false` if the query fails.
+pub fn high_contrast_active() -> bool {
+    let mut hc = HighContrastW {
+        cb_size: std::mem::size_of::<HighContrastW>() as u32,
+        dw_flags: 0,
+        lpsz_default_scheme: std::ptr::null_mut(),
+    };
+    // SAFETY: `hc` is the documented HIGHCONTRASTW layout and sized as the
+    // uiParam; SPI_GETHIGHCONTRAST only writes into the out-structure.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            std::mem::size_of::<HighContrastW>() as u32,
+            Some(&mut hc as *mut HighContrastW as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    ok && (hc.dw_flags & HCF_HIGHCONTRASTON) != 0
+}
+
 // ---------------------------------------------------------------------------
 // Registry helpers
 // ---------------------------------------------------------------------------
+
+// `ExpandEnvironmentStringsW` is not exposed by the enabled `windows` crate
+// features (`Win32_System_Environment` is not enabled in this crate), so
+// declare the documented kernel32 export with the same raw-dylib linking the
+// `windows` crate uses. Only used to expand `REG_EXPAND_SZ` registry values
+// such as the autostart `Run` entry.
+#[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
+unsafe extern "system" {
+    #[link_name = "ExpandEnvironmentStringsW"]
+    fn expand_environment_strings_w(src: *const u16, dst: *mut u16, size: u32) -> u32;
+}
+
+/// Expand `%VAR%` references in a `REG_EXPAND_SZ` string; falls back to the raw
+/// string if the API fails or reports an implausible size.
+fn expand_environment_strings(raw: &str) -> String {
+    let src = wide(raw);
+    // SAFETY: `src` is NUL-terminated; a zero-size/NULL destination query
+    // returns the required character count (including the terminating NUL).
+    let needed = unsafe { expand_environment_strings_w(src.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 || needed > 32_768 {
+        return raw.to_owned();
+    }
+    let mut dst = vec![0u16; needed as usize];
+    // SAFETY: `dst` has the API-reported size and `src` stays alive.
+    let written = unsafe { expand_environment_strings_w(src.as_ptr(), dst.as_mut_ptr(), needed) };
+    if written == 0 || written > needed {
+        return raw.to_owned();
+    }
+    from_wide(&dst)
+}
 
 fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
     // SAFETY: all registry handles are closed on every path; buffers are sized
@@ -206,15 +272,22 @@ fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String>
             Some(&mut size),
         );
         let _ = RegCloseKey(hkey);
-        if err != ERROR_SUCCESS || ty != REG_SZ {
+        if err != ERROR_SUCCESS || (ty != REG_SZ && ty != REG_EXPAND_SZ) {
             return None;
         }
         let chars: Vec<u16> = buf
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .take((size as usize) / 2)
             .collect();
-        Some(from_wide(&chars))
+        let value = from_wide(&chars);
+        if ty == REG_EXPAND_SZ {
+            Some(expand_environment_strings(&value))
+        } else {
+            Some(value)
+        }
     }
 }
 
@@ -231,7 +304,10 @@ fn current_exe_for_registry() -> Option<String> {
 }
 
 /// True when `HKCU\...\Run\SmoothScroll` points at the current executable
-/// (quoted or unquoted, case/slash/verbatim-prefix insensitive).
+/// (quoted or unquoted, case/slash/verbatim-prefix insensitive). Only the
+/// executable token is compared, so existing command-line arguments on the
+/// entry are preserved/ignored rather than breaking the match. `REG_EXPAND_SZ`
+/// entries are expanded before comparison.
 pub fn autostart_enabled() -> bool {
     let Some(entry) = read_reg_string(HKEY_CURRENT_USER, RUN_SUBKEY, RUN_VALUE) else {
         return false;
@@ -239,11 +315,13 @@ pub fn autostart_enabled() -> bool {
     let Some(current) = current_exe_for_registry() else {
         return false;
     };
-    normalize_exe_path(&entry) == normalize_exe_path(&current)
+    let (token, _) = crate::text::split_command_line(&entry, Some(&current));
+    normalize_exe_path(token) == normalize_exe_path(&current)
 }
 
 /// Raw `HKCU\...\Run\SmoothScroll` value, if present (used to detect stale
 /// entries left behind by an older install or removed by an uninstaller).
+/// `REG_EXPAND_SZ` values are environment-expanded.
 pub fn autostart_entry() -> Option<String> {
     read_reg_string(HKEY_CURRENT_USER, RUN_SUBKEY, RUN_VALUE)
 }
@@ -251,7 +329,9 @@ pub fn autostart_entry() -> Option<String> {
 /// Enable/disable launch at login for the current executable.
 ///
 /// Writes `"<exe>"` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-/// (value `SmoothScroll`) or deletes the value. Never requires elevation.
+/// (value `SmoothScroll`) or deletes the value. Never requires elevation. When
+/// an existing entry already points at the current executable, its command-line
+/// arguments are preserved on rewrite.
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
     // SAFETY: key handle is closed on every path; data buffer is valid UTF-16
     // including the terminating NUL (REG_SZ byte count includes it).
@@ -266,6 +346,10 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
             &mut hkey,
         );
         if err != ERROR_SUCCESS {
+            if !enabled && err == ERROR_FILE_NOT_FOUND {
+                // The Run key is absent, so the value is already not set.
+                return Ok(());
+            }
             return Err(format!(
                 "cannot open HKCU\\{RUN_SUBKEY} for writing: {}",
                 win32_error_text(err.0)
@@ -275,7 +359,19 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         let result = if enabled {
             match current_exe_for_registry() {
                 Some(exe) => {
-                    let quoted = format!("\"{exe}\"");
+                    // Preserve existing arguments when the entry already points
+                    // at this executable (quoted/unquoted, REG_SZ/EXPAND_SZ).
+                    let suffix = read_reg_string(HKEY_CURRENT_USER, RUN_SUBKEY, RUN_VALUE)
+                        .and_then(|entry| {
+                            let (token, suffix) =
+                                crate::text::split_command_line(&entry, Some(&exe));
+                            let same_exe = normalize_exe_path(token) == normalize_exe_path(&exe);
+                            (same_exe && !suffix.trim().is_empty()).then(|| suffix.to_owned())
+                        });
+                    let quoted = match suffix {
+                        Some(suffix) => format!("\"{exe}\"{suffix}"),
+                        None => format!("\"{exe}\""),
+                    };
                     let data = wide(&quoted);
                     let bytes: Vec<u8> = data.iter().flat_map(|u| u.to_le_bytes()).collect();
                     let err =
@@ -501,30 +597,68 @@ pub fn acquire_single_instance(name: &str) -> Option<SingleInstance> {
     }
 }
 
-/// Post `msg` with `cookie` in `wParam` to the running tray host window for
+/// Post `msg` with `cookie` in `wParam` to the running tray host window(s) for
 /// `instance` (the same instance string passed to
 /// `spawn_tray_with_cookie_and_instance`; empty = default class).
 ///
-/// Returns true when the hidden tray host window was found and `PostMessageW`
-/// succeeded. Posting success does not mean the host accepted the message: it
-/// only acts on it when `wParam` equals the cookie it was spawned with
-/// (`spawn_tray_with_cookie_and_instance`), so a wrong cookie is delivered and
-/// ignored.
+/// Enumerates **all** top-level windows matching the tray host class and posts
+/// to each one: `FindWindowW` only returns the first match, which can be a
+/// stale/hostile window while the real runtime host is another one (the
+/// per-launch cookie filters out wrong recipients, so delivering to every
+/// candidate is safe and ensures the legitimate host receives it).
+///
+/// Returns true when at least one matching window accepted the post. Posting
+/// success does not mean a host accepted the message: a host only acts on it
+/// when `wParam` equals the cookie it was spawned with.
+struct TrayMessageSearch {
+    class_name: String,
+    msg: u32,
+    cookie: u64,
+    delivered: bool,
+}
+
+unsafe extern "system" fn post_tray_message_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    crate::util::guard_ffi(BOOL(1), || unsafe {
+        // SAFETY: `lparam` is the `&mut TrayMessageSearch` from
+        // `post_tray_message`, which outlives the EnumWindows call.
+        let search = &mut *(lparam.0 as *mut TrayMessageSearch);
+        let mut buf = [0u16; 256];
+        // SAFETY: valid HWND from EnumWindows and a matching stack buffer.
+        let n = GetClassNameW(hwnd, &mut buf).max(0) as usize;
+        let cls = from_wide(&buf[..n.min(buf.len())]);
+        if cls.eq_ignore_ascii_case(&search.class_name)
+            // SAFETY: posting a thread-safe WM_APP-range message to the tray
+            // window; no pointers cross the process boundary (cookie is an int).
+            && PostMessageW(
+                Some(hwnd),
+                search.msg,
+                WPARAM(search.cookie as usize),
+                LPARAM(0),
+            )
+            .is_ok()
+        {
+            search.delivered = true;
+        }
+        BOOL(1)
+    })
+}
+
 fn post_tray_message(msg: u32, cookie: u64, instance: &str) -> bool {
     let class_name = crate::classify::window_class(instance);
-    let class = wide(&class_name);
-    // SAFETY: FindWindowW returns a borrowed window handle or null; no
-    // allocation or ownership is transferred.
-    let found = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) };
-    let Ok(hwnd) = found else {
-        return false;
+    let mut search = TrayMessageSearch {
+        class_name,
+        msg,
+        cookie,
+        delivered: false,
     };
-    if hwnd.0.is_null() {
-        return false;
-    }
-    // SAFETY: posting a thread-safe WM_APP-range message to the tray window;
-    // no pointers cross the process boundary (the cookie is a plain integer).
-    unsafe { PostMessageW(Some(hwnd), msg, WPARAM(cookie as usize), LPARAM(0)).is_ok() }
+    // SAFETY: callback writes only into `search`, which outlives the call.
+    let _ = unsafe {
+        EnumWindows(
+            Some(post_tray_message_proc),
+            LPARAM(&mut search as *mut TrayMessageSearch as isize),
+        )
+    };
+    search.delivered
 }
 
 /// Ask the running tray host to quit gracefully, authenticating with `cookie`
@@ -696,6 +830,7 @@ pub fn acquire_file_lock(path: &Path, timeout: Duration) -> Option<FileLock> {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(path)
         .ok()?;
     let deadline = Instant::now().checked_add(timeout);
@@ -1006,6 +1141,13 @@ mod tests {
     }
 
     #[test]
+    fn high_contrast_active_query_is_safe() {
+        // Environment-dependent value; the query must succeed/return a bool
+        // without panicking or touching the registry fallback.
+        let _ = high_contrast_active();
+    }
+
+    #[test]
     fn foreground_activation_helpers_are_best_effort() {
         // Best-effort by contract: these must never panic, even without
         // foreground rights or with a null HWND; return values are ignored.
@@ -1091,5 +1233,61 @@ mod tests {
             legacy_on_error.is_none(),
             "legacy wrapper maps Error to None"
         );
+    }
+
+    /// `post_tray_message` enumerates every window with the tray host class
+    /// (not only `FindWindowW`'s first match): both hosts receive the post and
+    /// the per-launch cookie filters the recipient that acts on it.
+    #[test]
+    fn post_tray_message_delivers_to_all_matching_tray_hosts() {
+        let instance = format!(
+            "enum{:x}{:x}",
+            std::process::id(),
+            crate::classify::random_icon_id()
+        );
+        let cookie_a: u64 = 0x5343_0000_0000_0000 ^ ((std::process::id() as u64) << 8) ^ 0xA1A1;
+        let cookie_b: u64 = 0x5343_0000_0000_0000 ^ ((std::process::id() as u64) << 8) ^ 0xB2B2;
+        let (host_a, rx_a) = crate::spawn_tray_with_cookie_and_instance(
+            vec![0u8; 32 * 32 * 4],
+            32,
+            "enum host A",
+            cookie_a,
+            &instance,
+        )
+        .expect("first tray host must start");
+        let (host_b, rx_b) = crate::spawn_tray_with_cookie_and_instance(
+            vec![0u8; 32 * 32 * 4],
+            32,
+            "enum host B",
+            cookie_b,
+            &instance,
+        )
+        .expect("second tray host must start");
+        // Drain any startup events.
+        while rx_a.try_recv().is_ok() {}
+        while rx_b.try_recv().is_ok() {}
+
+        assert!(
+            signal_existing_instance_with_cookie_and_instance(cookie_a, &instance),
+            "post must reach at least the matching class host"
+        );
+        match rx_a.recv_timeout(Duration::from_secs(2)) {
+            Ok(crate::TrayEvent::OpenSettings) => {}
+            other => panic!("host A must receive its cookie-gated post, got {other:?}"),
+        }
+        assert!(
+            rx_b.recv_timeout(Duration::from_millis(120)).is_err(),
+            "host B must ignore host A's cookie"
+        );
+        assert!(signal_existing_instance_with_cookie_and_instance(
+            cookie_b, &instance
+        ));
+        match rx_b.recv_timeout(Duration::from_secs(2)) {
+            Ok(crate::TrayEvent::OpenSettings) => {}
+            other => panic!("host B must receive its cookie-gated post, got {other:?}"),
+        }
+
+        host_a.stop();
+        host_b.stop();
     }
 }

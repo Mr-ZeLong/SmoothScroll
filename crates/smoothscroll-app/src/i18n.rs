@@ -301,7 +301,7 @@ fn parse_extra(locale: &str) -> Value {
 }
 
 #[cfg(test)]
-fn lookup<'a>(value: &'a Value, key: &str) -> Option<String> {
+fn lookup(value: &Value, key: &str) -> Option<String> {
     let mut current = value;
     for part in key.split('.') {
         current = current.get(part)?;
@@ -524,8 +524,8 @@ mod tests {
     }
 
     /// Every locale's flattened map covers the full extra-en key set and has
-    /// the same key count as the merged English dictionary (533 base + 138
-    /// extra = 671). The 12 non-en/zh locales embed those translations in
+    /// the same key count as the merged English dictionary (537 base + 138
+    /// extra = 675). The 12 non-en/zh locales embed those translations in
     /// their own raw JSON, so the shared English supplement is not what
     /// satisfies their native lookups.
     #[test]
@@ -533,7 +533,7 @@ mod tests {
         let en_extra = extra_en_flat();
         assert_eq!(en_extra.len(), 138, "extra-en.json key count");
         let expected_keys: BTreeSet<String> = flatten_locale("en").into_keys().collect();
-        assert_eq!(expected_keys.len(), 671, "en base + extra key count");
+        assert_eq!(expected_keys.len(), 675, "en base + extra key count");
         let english = flat_for("en");
         for (key, value) in &en_extra {
             assert_eq!(

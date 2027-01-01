@@ -8,6 +8,7 @@
 //! open the confirmation modal / close the dialog on success.
 
 use super::*;
+use eframe::egui::Key;
 
 impl SmoothApp {
     pub(crate) fn dialog_backup(&mut self, ctx: &egui::Context) {
@@ -90,9 +91,10 @@ impl SmoothApp {
                 ui.add_space(8.0);
             }
             w::section_label(ui, &p, self.t_ref("backup.export"));
+            let mut export_enter = false;
             ui.horizontal(|ui| {
                 let aria = self.t("native.a11y_export_path");
-                w::text_input(
+                let export_resp = w::text_input(
                     ui,
                     &mut st.path_input,
                     "",
@@ -101,6 +103,9 @@ impl SmoothApp {
                     400.0,
                     Some(regular_font(12.0)),
                 );
+                if export_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    export_enter = true;
+                }
                 let export_label = if export_busy {
                     format!("{}…", self.t_ref("backup.export"))
                 } else {
@@ -115,12 +120,16 @@ impl SmoothApp {
                     export = true;
                 }
             });
+            if export_enter && !st.path_input.trim().is_empty() && !any_busy {
+                export = true;
+            }
             ui.add_space(8.0);
             w::section_label(ui, &p, self.t_ref("backup.import"));
+            let mut import_enter = false;
             ui.horizontal(|ui| {
                 let hint = self.t("native.import_hint");
                 let aria = self.t("native.a11y_import_path");
-                w::text_input(
+                let import_resp = w::text_input(
                     ui,
                     &mut st.import_path,
                     &hint,
@@ -129,6 +138,9 @@ impl SmoothApp {
                     400.0,
                     Some(regular_font(12.0)),
                 );
+                if import_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    import_enter = true;
+                }
                 let import_label = if import_busy {
                     format!("{}…", self.t_ref("backup.import"))
                 } else {
@@ -137,6 +149,9 @@ impl SmoothApp {
                 let can_import =
                     !st.import_path.trim().is_empty() && write_lock.is_none() && !any_busy;
                 if w::secondary_button(ui, &p, &import_label, can_import) {
+                    import = true;
+                }
+                if import_enter && can_import {
                     import = true;
                 }
             });
@@ -190,6 +205,11 @@ impl SmoothApp {
                 danger: true,
                 action: ConfirmAction::UnlockReset,
             });
+            // Preserve the backup dialog's typed paths/status underneath the
+            // confirmation modal instead of dropping its state on this early
+            // return (cancelling the confirm returns to the same dialog).
+            st.seen_paths = (st.path_input.clone(), st.import_path.clone());
+            self.backup = Some(st);
             return;
         }
         if export {

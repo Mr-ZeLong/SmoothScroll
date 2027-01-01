@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 description = "Windows platform layer: hooks, wheel emission, tray, hotkeys, pacing"
 
+[features]
+test-seams = []
+
 [dependencies]
 smoothscroll-core.workspace = true
 

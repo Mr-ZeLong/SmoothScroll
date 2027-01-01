@@ -96,7 +96,7 @@
     "hotkey_recording": "请按下快捷键组合…",
     "hotkey_click": "点击录制",
     "hotkey_clear": "清除",
-    "hotkey_none": "未启用",
+    "hotkey_none": "未设置快捷键",
     "hotkey_desc": "点击后按下如 Ctrl+Alt+S 或 Shift+Win+F12 的组合；按 Esc 取消。",
     "hotkey_saved": "快捷键已保存",
     "hotkey_failed": "快捷键注册失败：{{error}}",

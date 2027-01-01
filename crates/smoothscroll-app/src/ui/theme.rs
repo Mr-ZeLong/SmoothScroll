@@ -11,7 +11,7 @@ use eframe::egui::{
 };
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub bg: Color32,
     pub sidebar: Color32,
@@ -90,6 +90,46 @@ pub fn palette(dark: bool) -> Palette {
             toggle_off: Color32::from_rgb(0xc2, 0xc9, 0xd6),
             on_accent: Color32::from_rgb(0xff, 0xff, 0xff),
         }
+    }
+}
+
+impl Palette {
+    /// High-contrast palette used when Windows high-contrast mode is active:
+    /// black surfaces, white/light text and a yellow accent/links. All pairs
+    /// clear WCAG AA and the text tokens clear AAA (>= 7:1).
+    pub fn high_contrast() -> Self {
+        Self {
+            bg: Color32::from_rgb(0x00, 0x00, 0x00),
+            sidebar: Color32::from_rgb(0x00, 0x00, 0x00),
+            card: Color32::from_rgb(0x00, 0x00, 0x00),
+            card_soft: Color32::from_rgb(0x1c, 0x1c, 0x1c),
+            border: Color32::from_rgb(0xff, 0xff, 0xff),
+            border_strong: Color32::from_rgb(0xff, 0xff, 0xff),
+            text: Color32::from_rgb(0xff, 0xff, 0xff),
+            muted: Color32::from_rgb(0xf0, 0xf0, 0xf0),
+            faint: Color32::from_rgb(0xd9, 0xd9, 0xd9),
+            accent: Color32::from_rgb(0xff, 0xff, 0x00),
+            accent_soft: Color32::from_rgb(0x33, 0x33, 0x00),
+            green: Color32::from_rgb(0x66, 0xff, 0x99),
+            green_soft: Color32::from_rgb(0x00, 0x33, 0x1a),
+            red: Color32::from_rgb(0xff, 0x80, 0x80),
+            red_soft: Color32::from_rgb(0x33, 0x00, 0x00),
+            amber: Color32::from_rgb(0xff, 0xff, 0x00),
+            input: Color32::from_rgb(0x00, 0x00, 0x00),
+            hover: Color32::from_rgb(0x33, 0x33, 0x00),
+            toggle_off: Color32::from_rgb(0x66, 0x66, 0x66),
+            on_accent: Color32::from_rgb(0x00, 0x00, 0x00),
+        }
+    }
+}
+
+/// Build the active palette: high contrast always wins; otherwise the normal
+/// light/dark palette follows the resolved dark flag.
+pub fn palette_for(dark: bool, high_contrast: bool) -> Palette {
+    if high_contrast {
+        Palette::high_contrast()
+    } else {
+        palette(dark)
     }
 }
 
@@ -206,6 +246,17 @@ pub fn regular_font(size: f32) -> FontId {
 }
 
 pub fn apply_style(ctx: &egui::Context, p: &Palette, dark: bool) {
+    apply_style_with_high_contrast(ctx, p, dark, false);
+}
+
+/// Apply egui style/visuals, with high-contrast mode removing decorative
+/// shadows and keeping built-in status colors aligned with the HC palette.
+pub fn apply_style_with_high_contrast(
+    ctx: &egui::Context,
+    p: &Palette,
+    dark: bool,
+    high_contrast: bool,
+) {
     ctx.set_theme(if dark {
         egui::Theme::Dark
     } else {
@@ -221,17 +272,25 @@ pub fn apply_style(ctx: &egui::Context, p: &Palette, dark: bool) {
     v.window_fill = p.card;
     v.window_stroke = Stroke::new(1.0, p.border);
     v.window_corner_radius = CornerRadius::same(14);
-    v.window_shadow = Shadow {
-        offset: [0, 8],
-        blur: 28,
-        spread: 0,
-        color: Color32::from_black_alpha(if dark { 110 } else { 45 }),
+    v.window_shadow = if high_contrast {
+        Shadow::NONE
+    } else {
+        Shadow {
+            offset: [0, 8],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_black_alpha(if dark { 110 } else { 45 }),
+        }
     };
-    v.popup_shadow = Shadow {
-        offset: [0, 4],
-        blur: 16,
-        spread: 0,
-        color: Color32::from_black_alpha(if dark { 100 } else { 40 }),
+    v.popup_shadow = if high_contrast {
+        Shadow::NONE
+    } else {
+        Shadow {
+            offset: [0, 4],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_black_alpha(if dark { 100 } else { 40 }),
+        }
     };
     v.menu_corner_radius = CornerRadius::same(10);
     v.extreme_bg_color = p.input;
@@ -239,6 +298,10 @@ pub fn apply_style(ctx: &egui::Context, p: &Palette, dark: bool) {
     v.hyperlink_color = p.accent;
     v.selection.bg_fill = p.accent;
     v.selection.stroke = Stroke::new(1.0, p.on_accent);
+    if high_contrast {
+        v.error_fg_color = p.red;
+        v.warn_fg_color = p.amber;
+    }
 
     v.widgets.noninteractive.bg_fill = p.card;
     v.widgets.noninteractive.weak_bg_fill = p.card;
@@ -494,5 +557,50 @@ mod tests {
                 "{label}: {after:.2}:1 (< 4.5:1) after palette fix"
             );
         }
+    }
+    /// High-contrast palette: black background, white text, yellow accent;
+    /// existing WCAG AA helper passes and the main text tokens reach AAA.
+    #[test]
+    fn high_contrast_palette_is_readable_and_meets_wcag_aaa() {
+        let p = Palette::high_contrast();
+        assert_eq!(p.bg, Color32::BLACK);
+        assert_eq!(p.card, Color32::BLACK);
+        assert_eq!(p.text, Color32::WHITE);
+        assert_eq!(p.accent, Color32::from_rgb(0xff, 0xff, 0x00));
+        check_scheme("high_contrast", p);
+
+        let surfaces = [
+            ("bg", p.bg),
+            ("card", p.card),
+            ("sidebar", p.sidebar),
+            ("input", p.input),
+            ("card_soft", p.card_soft),
+        ];
+        for (surface, bg) in surfaces {
+            for (token, fg) in [
+                ("text", p.text),
+                ("muted", p.muted),
+                ("faint", p.faint),
+                ("accent", p.accent),
+            ] {
+                let ratio = contrast(rgb(fg), rgb(bg));
+                assert!(
+                    ratio >= 7.0,
+                    "high contrast: {token} on {surface} = {ratio:.2}:1 (< AAA 7:1)"
+                );
+            }
+        }
+    }
+
+    /// Active palette selection: high contrast overrides both light and dark
+    /// normal palettes; normal mode preserves the light/dark palettes.
+    #[test]
+    fn palette_for_selects_high_contrast_first() {
+        assert_eq!(palette_for(false, true), Palette::high_contrast());
+        assert_eq!(palette_for(true, true), Palette::high_contrast());
+        assert_eq!(palette_for(false, false), palette(false));
+        assert_eq!(palette_for(true, false), palette(true));
+        let ctx = egui::Context::default();
+        apply_style_with_high_contrast(&ctx, &Palette::high_contrast(), true, true);
     }
 }

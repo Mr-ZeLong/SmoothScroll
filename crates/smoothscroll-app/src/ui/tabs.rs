@@ -90,16 +90,23 @@ impl SmoothApp {
         let mut nav_items: Vec<(Tab, egui::Id)> = Vec::new();
         let mut focused_nav: Option<Tab> = None;
         let mut activate: Option<Tab> = None;
-        for tab in [Tab::Scroll, Tab::Devices, Tab::Advanced] {
-            let (clicked, resp) = self.nav_item(ui, tab);
-            if clicked {
-                activate = Some(tab);
-            }
-            if resp.has_focus() {
-                focused_nav = Some(tab);
-            }
-            nav_items.push((tab, resp.id));
-        }
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .accessibility_role(egui::Role::TabList)
+                .accessibility_label(self.t("layout.nav_primary")),
+            |ui| {
+                for tab in [Tab::Scroll, Tab::Devices, Tab::Advanced] {
+                    let (clicked, resp) = self.nav_item(ui, tab);
+                    if clicked {
+                        activate = Some(tab);
+                    }
+                    if resp.has_focus() {
+                        focused_nav = Some(tab);
+                    }
+                    nav_items.push((tab, resp.id));
+                }
+            },
+        );
         ui.add_space(8.0);
         ui.label(
             RichText::new(self.t("layout.nav_system").to_uppercase())
@@ -107,16 +114,23 @@ impl SmoothApp {
                 .color(p.faint),
         );
         ui.add_space(4.0);
-        for tab in [Tab::Apps, Tab::GameMode, Tab::Behavior, Tab::About] {
-            let (clicked, resp) = self.nav_item(ui, tab);
-            if clicked {
-                activate = Some(tab);
-            }
-            if resp.has_focus() {
-                focused_nav = Some(tab);
-            }
-            nav_items.push((tab, resp.id));
-        }
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .accessibility_role(egui::Role::TabList)
+                .accessibility_label(self.t("layout.nav_system")),
+            |ui| {
+                for tab in [Tab::Apps, Tab::GameMode, Tab::Behavior, Tab::About] {
+                    let (clicked, resp) = self.nav_item(ui, tab);
+                    if clicked {
+                        activate = Some(tab);
+                    }
+                    if resp.has_focus() {
+                        focused_nav = Some(tab);
+                    }
+                    nav_items.push((tab, resp.id));
+                }
+            },
+        );
         if let Some(tab) = activate {
             self.tab = tab;
         }
@@ -244,11 +258,9 @@ impl SmoothApp {
                 egui::StrokeKind::Inside,
             );
         }
-        let label = self.t(&format!("tabs.{}.label", tab.id()));
+        let label = self.t_ref(tab_label_key(tab));
         // Screen readers get the role, selected state and localized tab name.
-        resp.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::Tab, true, active, label.as_str())
-        });
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, label));
         painter.text(
             egui::pos2(rect.left() + 16.0, rect.center().y),
             Align2::LEFT_CENTER,
@@ -258,13 +270,7 @@ impl SmoothApp {
             } else {
                 regular_font(13.0)
             },
-            if active {
-                p.text
-            } else if hovered {
-                p.text
-            } else {
-                p.muted
-            },
+            if active || hovered { p.text } else { p.muted },
         );
         if hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -315,13 +321,13 @@ impl SmoothApp {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(
-                    RichText::new(self.t(&format!("tabs.{}.title", tab.id())))
+                    RichText::new(self.t_ref(tab_title_key(tab)))
                         .font(bold_font(24.0))
                         .color(p.text),
                 );
                 ui.add_space(-3.0);
                 ui.label(
-                    RichText::new(self.t(&format!("tabs.{}.description", tab.id())))
+                    RichText::new(self.t_ref(tab_description_key(tab)))
                         .font(regular_font(12.5))
                         .color(p.muted),
                 );
@@ -365,6 +371,42 @@ impl SmoothApp {
     }
 }
 
+fn tab_label_key(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Scroll => "tabs.scroll.label",
+        Tab::Devices => "tabs.devices.label",
+        Tab::Advanced => "tabs.advanced.label",
+        Tab::Apps => "tabs.apps.label",
+        Tab::GameMode => "tabs.gamemode.label",
+        Tab::Behavior => "tabs.behavior.label",
+        Tab::About => "tabs.about.label",
+    }
+}
+
+fn tab_title_key(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Scroll => "tabs.scroll.title",
+        Tab::Devices => "tabs.devices.title",
+        Tab::Advanced => "tabs.advanced.title",
+        Tab::Apps => "tabs.apps.title",
+        Tab::GameMode => "tabs.gamemode.title",
+        Tab::Behavior => "tabs.behavior.title",
+        Tab::About => "tabs.about.title",
+    }
+}
+
+fn tab_description_key(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Scroll => "tabs.scroll.description",
+        Tab::Devices => "tabs.devices.description",
+        Tab::Advanced => "tabs.advanced.description",
+        Tab::Apps => "tabs.apps.description",
+        Tab::GameMode => "tabs.gamemode.description",
+        Tab::Behavior => "tabs.behavior.description",
+        Tab::About => "tabs.about.description",
+    }
+}
+
 fn mode_label(easing: &EasingMode, opts: &MotionOptions, i18n: &crate::i18n::I18n) -> String {
     let settings_mode = if opts.adaptive {
         MotionMode::Adaptive
@@ -386,11 +428,12 @@ fn mode_label(easing: &EasingMode, opts: &MotionOptions, i18n: &crate::i18n::I18
 /// Localized label for the profile that actually applies to `app` (or the
 /// global default when no current app is known).
 ///
-/// Mirrors `routing::profile_label`'s precedence (app+monitor > app > monitor
-/// > global) but replaces the core's hard-coded English strings with the
-/// existing localized `native.profile_default` / `native.disabled_passthrough`
-/// keys or the real profile name (UI-6), so the Runtime → Profile row no
-/// longer shows English `Default (global)` in every language.
+/// Mirrors `routing::profile_label`'s precedence (app+monitor > app >
+/// monitor > global) but replaces the core's hard-coded English strings with
+/// the existing localized `native.profile_default` /
+/// `native.disabled_passthrough` keys or the real profile name (UI-6), so the
+/// Runtime → Profile row no longer shows English `Default (global)` in every
+/// language.
 fn effective_profile_label(
     i18n: &crate::i18n::I18n,
     settings: &AppSettings,
@@ -668,6 +711,29 @@ mod tests {
                 crate::i18n::LOCALES.contains(&norm.as_str()),
                 "{tag:?} -> {norm:?} is not a picker option"
             );
+        }
+    }
+    #[test]
+    fn tab_static_keys_resolve_for_all_tabs() {
+        let en = I18n::new("en");
+        for tab in [
+            Tab::Scroll,
+            Tab::Devices,
+            Tab::Advanced,
+            Tab::Apps,
+            Tab::GameMode,
+            Tab::Behavior,
+            Tab::About,
+        ] {
+            for key in [
+                tab_label_key(tab),
+                tab_title_key(tab),
+                tab_description_key(tab),
+            ] {
+                let text = en.t_ref(key);
+                assert_ne!(text, key, "missing translation for {key}");
+                assert!(!text.trim().is_empty(), "empty translation for {key}");
+            }
         }
     }
 }

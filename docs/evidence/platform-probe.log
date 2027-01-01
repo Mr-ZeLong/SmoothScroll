@@ -1,113 +1,111 @@
-platform_probe start: 2027-01-01 (pid 33508)
+platform_probe start: 2027-01-01 (pid 43148)
 
 == environment ==
-exe=\\wsl.localhost\Ubuntu\home\<user>\projects\SmoothScroll\target\x86_64-pc-windows-gnu\release\platform_probe.exe
-pid=33508
-monotonic_ms=1031422024..1031422044 (delta=20)
+exe=<redacted>
+pid=43148
+monotonic_ms=1071768852..1071768872 (delta=20)
 local_date=2027-01-01
-cursor_position=(1188,1851)
-primary_refresh_hz=160 cursor_refresh_hz=160
+cursor_position=<redacted>
+primary_refresh_hz=<redacted> cursor_refresh_hz=<redacted>
 os_reduce_motion=false
 autostart_enabled=false (read-only; not modified by probe)
-[PASS] monotonic_ms advances — 1031422024 -> 1031422044
+[PASS] monotonic_ms advances — 1071768852 -> 1071768872
 [PASS] local_date_string format — 2027-01-01
-[PASS] refresh rates — primary=160Hz cursor=160Hz
+[PASS] refresh rates — primary=<redacted>Hz cursor=<redacted>Hz
 
 == monitors ==
-[0] device=\\.\DISPLAY1 friendly="Generic PnP Monitor" pos=(0,0) size=3840x2160 work=(0,0) 3840x2076 primary=true refresh=160Hz dpi=168
+[0] device=<redacted> friendly=<redacted> geometry=<redacted> primary=true refresh=<redacted> dpi=<redacted>
 [PASS] monitors enumerated — 1 monitor(s), 1 primary, all fields sane
 
 == apps ==
-foreground: hwnd=0x57C0E32 pid=36744 process="msedge.exe" display="Microsoft Edge" title="<redacted>" monitor="\\\\.\\DISPLAY1"/"Generic PnP Monitor" height=2160 elevated=false windows_app=false exe=Some("<redacted>")
-[PASS] foreground_app resolves — pid=36744 process=msedge.exe title="<redacted>"
-under_cursor: hwnd=0x57C0E32 pid=36744 process="msedge.exe" display="Microsoft Edge" title="<redacted>" monitor="\\\\.\\DISPLAY1"/"Generic PnP Monitor" height=2160 elevated=false windows_app=false exe=Some("<redacted>")
-[PASS] app_under_cursor resolves — pid=36744 process=msedge.exe monitor=\\.\DISPLAY1 elevated=false windows_app=false
-[PASS] app_from_hwnd(foreground.hwnd) consistent — pid=36744 process=msedge.exe hwnd=0x57C0E32
-running_apps: count=7
-[0] display="<redacted>" process="<redacted>" title="<redacted>" exe="<redacted>"
-[1] display="<redacted>" process="<redacted>" title="<redacted>" exe="<redacted>"
-[2] display="<redacted>" process="<redacted>" title="<redacted>" exe="<redacted>"
-[3] display="<redacted>" process="<redacted>" title="<redacted>" exe="<redacted>"
-[4] display="<redacted>" process="<redacted>" title="<redacted>" exe="<redacted>"
-[5] display="<redacted>" process="<redacted>" title="<redacted>" exe="<redacted>"
-[6] display="<redacted>" process="<redacted>" title="<redacted>" exe="<redacted>"
-[PASS] list_running_apps sane — count=7 deduped=true sorted=true excludes_self=true
+foreground: hwnd=<redacted> pid=<redacted> process="<redacted>" display="<redacted>" title="<redacted>" monitor="<redacted>"/"<redacted>" height=<redacted> elevated=false windows_app=true exe="<redacted>"
+[PASS] foreground_app resolves — pid=<redacted> process=<redacted> title=<redacted>
+under_cursor: hwnd=<redacted> pid=<redacted> process="<redacted>" display="<redacted>" title="<redacted>" monitor="<redacted>"/"<redacted>" height=<redacted> elevated=false windows_app=true exe="<redacted>"
+[PASS] app_under_cursor resolves — pid=<redacted> process=<redacted> monitor=<redacted> elevated=false windows_app=true
+[PASS] app_from_hwnd(foreground.hwnd) consistent — pid=<redacted> process=<redacted> hwnd=<redacted>
+running_apps: count=8 (details redacted)
+[PASS] list_running_apps sane — count=8 deduped=true sorted=true excludes_self=true
 
 == input devices ==
-[0] id="<redacted>" name="<redacted>" transport=HID
-[1] id="<redacted>" name="<redacted>" transport=Bluetooth
-[2] id="<redacted>" name="<redacted>" transport=HID
+input_devices: count=3 (details redacted)
 [PASS] list_input_devices — 3 device(s): 2 mouse, 1 touchpad, unique=true
 
 == single instance + tray ==
 [PASS] acquire_single_instance_status (Acquired -> AlreadyRunning) — first=Acquired second=AlreadyRunning
 [PASS] signal_existing_instance without tray — returned=false (no tray host window yet)
-tray: spawn_tray_with_cookie_and_instance ok (instance="", cookie=0x53430000008224DE, icon_id=0xFCC2715E; RGBA 32x32 icon; stock fallback if CreateIconIndirect failed)
-[PASS] tray host window class — class=SmoothScrollTrayHostNative hwnd=Some("0x160C0C6A")
-tray: Shell_NotifyIconGetRect rect=(3110,2076,3166,2160) (informational; overflow may hide it)
-[PASS] tray icon added + non-zero random icon id — icon_id=0xFCC2715E rect=(3110,2076,3166,2160)
-[PASS] tray cookie: OpenSettings accepted only with matching cookie (wrong cookie ignored) — cookie=0x53430000008224DE wrong_cookie=0x53430000008224DF wrong_posted=true wrong_event=None matched_posted=true event=Some(OpenSettings)
-[PASS] tray cookie: Quit accepted only with matching cookie (wrong cookie ignored) — cookie=0x53430000008224DE wrong_cookie=0x53430000008224DF wrong_posted=true wrong_event=None matched_posted=true event=Some(Quit)
-[PASS] tray callback with wrong icon id ignored — icon_id=0xFCC2715E wrong_id=0xFCC2715F event_after_450ms=None
-[PASS] tray left click delayed by system double-click time — dct=500ms expected_delay=515ms early_wait=435ms early=None event=Some(LeftClick) elapsed=513ms
+tray: spawn_tray_with_cookie_and_instance ok (instance="", cookie=0x5343000000A84CDE, icon_id=0x39DAFC15; RGBA 32x32 icon; stock fallback if CreateIconIndirect failed)
+[PASS] tray host window class — class=SmoothScrollTrayHostNative hwnd=Some("0x269B07CA")
+tray: Shell_NotifyIconGetRect rect=<redacted> (informational; overflow may hide it)
+[PASS] tray icon added + non-zero random icon id — icon_id=0x39DAFC15 rect=<redacted>
+[PASS] tray cookie: OpenSettings accepted only with matching cookie (wrong cookie ignored) — cookie=0x5343000000A84CDE wrong_cookie=0x5343000000A84CDF wrong_posted=true wrong_event=None matched_posted=true event=Some(OpenSettings)
+[PASS] tray cookie: Quit accepted only with matching cookie (wrong cookie ignored) — cookie=0x5343000000A84CDE wrong_cookie=0x5343000000A84CDF wrong_posted=true wrong_event=None matched_posted=true event=Some(Quit)
+[PASS] tray callback with wrong icon id ignored — icon_id=0x39DAFC15 wrong_id=0x39DAFC16 event_after_450ms=None
+[PASS] tray left click delayed by system double-click time — dct=500ms expected_delay=515ms early_wait=435ms early=None event=Some(LeftClick) elapsed=512ms
 [PASS] tray double click (no stray single click) — event=Some(LeftDoubleClick) stray_after_450ms=None
 [PASS] tray slow double click (>250ms, within system DCT) no stray single click — dct=500ms expected_click_delay=515ms second_click_at=265ms first=Some(LeftDoubleClick) stray_after_450ms=None
-[PASS] tray right click with cursor position — event=Some(RightClick { x: 1188, y: 1851 }) cursor=(1188, 1851)
-[PASS] set_tooltip (NIM_MODIFY) keeps icon alive — rect=(3110,2076,3166,2160)
-[PASS] tray TaskbarCreated re-add — msg=0xC075 rect=(3110,2076,3166,2160)
+[PASS] tray right click with cursor position — event=RightClick { x: <redacted>, y: <redacted> } cursor=<redacted>
+[PASS] set_tooltip (NIM_MODIFY) keeps icon alive — rect=<redacted>
+[PASS] tray tooltip message with wrong icon id ignored (host/icon intact) — icon_id=0x39DAFC15 wrong_id=0x39DAFC16 alive=true event=None
+[PASS] tray TaskbarCreated re-add — msg=0xC075 rect=<redacted>
+[PASS] tray TaskbarCreated wrong-icon/cooldown burst ignored (host/icon intact) — msg=0xC075 event=None rect=<redacted>
 [PASS] tray WM_DISPLAYCHANGE -> DisplayChanged — event=Some(DisplayChanged)
 [PASS] tray WM_POWERBROADCAST resume coalesced by kind, accepted again after cooldown — resume_automatic=Some(SystemResume) immediate_alternate=None (must be None inside 2s cooldown) after_cooldown_alternate=Some(SystemResume)
 [PASS] tray WM_POWERBROADCAST non-resume ignored — suspend_event=None
 [PASS] tray WM_WTSSESSION_CHANGE unlock -> SessionUnlocked (lock ignored) — unlock_event=Some(SessionUnlocked) lock_event=None
-[PASS] tray stop removes icon+window — window_gone=true signal_after=false icon_get_rect_after_stop=unavailable (未指定的错误) stop=2ms
-[PASS] tray instance classes isolate signalling + per-launch icon ids differ — inst_a=prb82e4a inst_b=prb82e4b hwnd_a=Some(HWND(0x15fe0f8c)) hwnd_b=Some(HWND(0xadf151a)) default_absent=true icon_a=0x1FBF0DBF icon_b=0x9B515E18 cross_wrong_posted=true cross_wrong_events=(None,None) hit_a=true a_event=Some(OpenSettings) b_after_a=None default_posted=false hit_b_quit=true b_quit=Some(Quit) a_after_b=None
+[PASS] tray stop removes icon+window — window_gone=true signal_after=false icon_get_rect_after_stop=unavailable (未指定的错误) stop=4ms
+[PASS] tray instance classes isolate signalling + per-launch icon ids differ — inst_a=prba88ca inst_b=prba88cb hwnd_a=Some(HWND(0x269c07ca)) hwnd_b=Some(HWND(0x35b1544)) default_absent=true icon_a=0x543B6A35 icon_b=0x64A9A717 cross_wrong_posted=true cross_wrong_events=(None,None) hit_a=true a_event=Some(OpenSettings) b_after_a=None default_posted=false hit_b_quit=true b_quit=Some(Quit) a_after_b=None
 [PASS] SingleInstance release (status Acquired again) — re-acquired after release=true (Acquired)
 
 == hotkey ==
 [PASS] hotkey register — registered Ctrl+Alt+Shift+F12 on an available window-scoped host (previous participant errors: 0)
 [PASS] hotkey in-use error surfaced — failed to register hotkey 'Ctrl+Alt+Shift+F12': 热键已注册。 (0x80070581) (in_use_code_or_text=true)
 [PASS] hotkey invalid accelerator error — invalid hotkey accelerator 'NotAKey' (expected e.g. Ctrl+Alt+S; use an empty value to disable)
+[PASS] hotkey bare F12 / Shift+F12 rejected (Ctrl/Alt/Win+F12 allowed) — bare_err=Err("invalid hotkey accelerator 'F12' (expected e.g. Ctrl+Alt+S; use an empty value to disable)") shift_err=Err("invalid hotkey accelerator 'Shift+F12' (expected e.g. Ctrl+Alt+S; use an empty value to disable)") parse_f12_none=true parse_ctrl_f12_some=true
+[PASS] forged WM_HOTKEY (wrong id, no physical chord) ignored — host_found=true posted=true event_after_300ms=None
 [PASS] hotkey kept after invalid accelerator + WM_HOTKEY fires — accelerator=Ctrl+Alt+Shift+F12 invalid_set_err=true; injection=inserted 8/8 key events delivery_ok=true
 [PASS] hotkey swap + WM_HOTKEY fires — sel=Ctrl+Alt+Shift+F11 set_ok=true; injection=inserted 8/8 key events delivery_ok=true
 [PASS] failed hotkey swap restores previous accelerator — hold_other=true set_result=Err("failed to register hotkey 'Ctrl+Alt+Shift+F12': 热键已注册。 (0x80070581); kept previous hotkey 'Ctrl+Alt+Shift+F11'") kept_previous=true previous=Ctrl+Alt+Shift+F11; injection=inserted 8/8 key events delivery_ok=true
 [PASS] empty accelerator disables hotkey (Ok(())) — set_result=Ok(()) no_event_after_600ms=true; injection=inserted 8/8 key events delivery_ok=true
 [PASS] hotkey re-enable after disable + WM_HOTKEY fires — sel=Ctrl+Alt+Shift+F12 set_ok=true; injection=inserted 8/8 key events delivery_ok=true
-hotkey: stopped (join 1ms)
+hotkey: stopped (join 2ms)
 
 == pacer ==
-pacer: DwmFlush sample avg=5.5ms compositor_throttled=false compositor_available=true (an active desktop composes at 1 frame; a locked/idle desktop throttles DwmFlush to hundreds of ms; a sampling timeout means composition is blocked)
+pacer: DwmFlush sample avg=6.4ms compositor_throttled=false compositor_available=true (an active desktop composes at 1 frame; a locked/idle desktop throttles DwmFlush to hundreds of ms; a sampling timeout means composition is blocked)
 [PASS] pacer timer mode (60 Hz) — hz=60 ticks=119 expected≈120 |diff|=1 elapsed=2000ms rate=59.5Hz ratio=0.992 gate=[0.97,1.03] stop=0ms
 [PASS] pacer timer mode (120 Hz) — hz=120 ticks=240 expected≈240 |diff|=0 elapsed=2000ms rate=120.0Hz ratio=1.000 gate=[0.97,1.03] stop=0ms
 [PASS] pacer timer mode (160 Hz) — hz=160 ticks=320 expected≈320 |diff|=0 elapsed=2000ms rate=160.0Hz ratio=1.000 gate=[0.97,1.03] stop=0ms
-[PASS] pacer timer mode (240 Hz) — hz=240 ticks=479 expected≈480 |diff|=1 elapsed=2000ms rate=239.5Hz ratio=0.998 gate=[0.97,1.03] stop=0ms
-[PASS] pacer compositor mode (160 Hz) — hz=160 ticks=320 expected≈320 |diff|=0 elapsed=2000ms rate=160.0Hz ratio=1.000 gate=[0.97,1.03] compositor_active=true/true stop=6ms
+[PASS] pacer timer mode (240 Hz) — hz=240 ticks=480 expected≈480 |diff|=0 elapsed=2000ms rate=239.9Hz ratio=1.000 gate=[0.97,1.03] stop=0ms
+[PASS] pacer compositor mode (160 Hz) — hz=160 ticks=321 expected≈320 |diff|=1 elapsed=2000ms rate=160.5Hz ratio=1.003 gate=[0.97,1.03] compositor_active=true/true stop=6ms
 
 == pacer idle gate ==
-pacer gate: DwmFlush sample avg=5.9ms compositor_throttled=false compositor_available=true
-[PASS] pacer gate compositor: idle quiet, wake runs, stops quiet — hz=160 started=true throttled=false idle_ticks=0 active_ticks=56 (min 3, active_wait=350ms) after_stop=56 late=56 stop=0ms (limit 100ms) compositor_active=true/true/true
-[PASS] pacer gate timer: idle quiet, wake runs, stops quiet — hz=60 started=true throttled=false idle_ticks=0 active_ticks=21 (min 3, active_wait=350ms) after_stop=22 late=22 stop=0ms (limit 100ms) compositor_active=true/true/true
+pacer gate: DwmFlush sample avg=6.2ms compositor_throttled=false compositor_available=true
+[PASS] pacer gate compositor: idle quiet, wake runs, stops quiet — hz=160 started=true idle_ticks=0 active_ticks=56 (min 3, active_wait=350ms) after_stop=56 late=56 stop=0ms (limit 100ms) compositor_active=true/true/true
+[PASS] pacer gate timer: idle quiet, wake runs, stops quiet — hz=60 started=true idle_ticks=0 active_ticks=21 (min 3, active_wait=350ms) after_stop=22 late=22 stop=0ms (limit 100ms) compositor_active=true/true/true
 
 == pacer compositor fallback retry ==
-[PASS] pacer compositor fallback -> timer -> retry returns to compositor (idle-gated) — hz=160 started=true forced_fail_ms=1200 idle_ticks=0 idle_compositor=true/true fallback_ticks=77 (min 40) in_fallback=true after_retry_ticks=510 back_in_compositor=true after_idle=510 late=510 stop=0ms
+[PASS] pacer compositor fallback -> timer -> retry returns to compositor (idle-gated) — hz=160 started=true forced_fail_ms=1200 idle_ticks=0 idle_compositor=true/true fallback_ticks=78 (min 40) in_fallback=true after_retry_ticks=511 back_in_compositor=true after_idle=511 late=511 stop=0ms
 
 == emit_wheel_post ==
-[PASS] emit_wheel_post vertical — sent=true count=1 msg=0x20A delta=-120 pos=(1521,1359) cursor=(1521,1359)
-[PASS] emit_wheel_post horizontal — sent=true count=1 msg=0x20E delta=120 pos=(1521,1359) cursor=(1521,1359)
+[PASS] emit_wheel_post vertical — sent=true count=1 msg=0x20A delta=-120 pos=<redacted> cursor=<redacted>
+[PASS] emit_wheel_post horizontal — sent=true count=1 msg=0x20E delta=120 pos=<redacted> cursor=<redacted>
 
 == mouse hook + emit_wheel ==
 [PASS] hook callback telemetry starts at 0 (slow count / max ms) — slow_count=0 max_callback_ms=0
 hook: installed on dedicated thread (WH_MOUSE_LL + Raw Input sink)
-hook event: axis=Vertical delta=120 injected=true extra_info=0x534D4F4F marker=true target=None pos=(1521,1359) device_key=None touchpad=false time_ms=1031449178
-[PASS] emit_wheel(Vertical,+120) -> hook sees injected marker, target skipped — sendinput=true observed=true latency=0ms hook_events=0->1 swallowed=0->0 detail=axis=Vertical delta=120 injected=true extra_info=0x534D4F4F marker=true target=None pos=(1521,1359) device_key=None touchpad=false time_ms=1031449178
-[PASS] emit_wheel(Vertical,-120) sign preserved — sendinput=true hook_events=1->2 swallowed=0->0 detail=axis=Vertical delta=-120 injected=true extra_info=0x534D4F4F marker=true target=None pos=(1521,1359) device_key=None touchpad=false time_ms=1031449181
-[PASS] emit_wheel(Horizontal,-120) + swallow return path — sendinput=true event_seen=true hook_events=2->3 swallowed=0->1 (must increase) detail=axis=Horizontal delta=-120 injected=true extra_info=0x534D4F4F marker=true target=None pos=(1521,1359) device_key=None touchpad=false time_ms=1031449182
+hook: wheel target window at cursor foreground=true
+hook event: axis=Vertical delta=120 injected=true extra_info=0x534D4F4F marker=true target=<redacted> pos=<redacted> device_key=<redacted> touchpad=false time_ms=1071797127
+[PASS] emit_wheel(Vertical,+120) -> hook sees injected marker, target skipped — sendinput=true observed=true latency=203ms hook_events=0->1 swallowed=0->0 detail=axis=Vertical delta=120 injected=true extra_info=0x534D4F4F marker=true target=<redacted> pos=<redacted> device_key=<redacted> touchpad=false time_ms=1071797127
+[PASS] swallow off: WM_MOUSEWHEEL delivered to probe target window — target_window=true foreground=true target_count=1 target_msg=0x20A sent=true
+[PASS] emit_wheel(Vertical,-120) sign preserved — sendinput=true hook_events=1->2 swallowed=0->0 detail=axis=Vertical delta=-120 injected=true extra_info=0x534D4F4F marker=true target=<redacted> pos=<redacted> device_key=<redacted> touchpad=false time_ms=1071797332
+[PASS] emit_wheel(Horizontal,-120) + swallow return path — sendinput=true event_seen=true hook_events=2->3 swallowed=0->1 (must increase) detail=axis=Horizontal delta=-120 injected=true extra_info=0x534D4F4F marker=true target=<redacted> pos=<redacted> device_key=<redacted> touchpad=false time_ms=1071797486
+[PASS] swallow on: target window receives no wheel (delivery suppressed) — target_window=true foreground=true target_count=0 target_msg=0x0 sent=true swallowed_counter=0->1
 [PASS] hook_event_count increments for non-wheel mouse events (cursor move) — before=3 after=5 (expected >= +2 from two 1px cursor moves; net position unchanged)
 [PASS] probe_mouse_hook_alive() true (same-position marker move; no wheel emitted; counter advances) — alive=true hook_events=5->6 marker_wheel_emitted=false callback_records=0
 [PASS] hook callback telemetry: no slow callbacks (<50ms) in probe, max recorded — slow_count=0 max_callback_ms=0 (threshold 50ms; marker move fast path only)
 [PASS] MouseHook::stop joins promptly and unhooks — stop=2ms
 [PASS] probe_mouse_hook_alive() false after hook stopped — alive=false hook_events=6
-[PASS] MouseHook re-install after stop — second install+stop ok in 6ms; liveness probe=true
+[PASS] MouseHook re-install after stop — second install+stop ok in 4ms; liveness probe=true
 
 == summary ==
-checks: 57 passed, 0 failed, 0 skipped
+checks: 63 passed, 0 failed, 0 skipped
 RESULT: PASS

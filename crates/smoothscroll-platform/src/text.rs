@@ -60,6 +60,55 @@ pub fn normalize_exe_path(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Split a Windows command line (as stored in the `Run` registry value) into
+/// its executable token (without surrounding quotes) and the remaining argument
+/// text (including the separating whitespace), preserving the user's arguments.
+///
+/// * A quoted executable (`"C:\A B\app.exe" --x`) ends at the closing quote.
+/// * An unquoted line splits at the first whitespace. When `expected_exe` is
+///   supplied, the longest whitespace-delimited prefix whose normalized path
+///   equals that executable is used instead, so an unquoted path containing
+///   spaces (`C:\A B\app.exe --x`) still preserves `--x` while matching.
+/// * Leading whitespace before the executable is ignored.
+pub fn split_command_line<'a>(raw: &'a str, expected_exe: Option<&str>) -> (&'a str, &'a str) {
+    let start = raw.len() - raw.trim_start().len();
+    let trimmed = &raw[start..];
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            let token = &rest[..end];
+            let suffix = &rest[end + 1..];
+            return (token, suffix);
+        }
+        // Unterminated quote: treat the rest as the token (no arguments).
+        return (rest, "");
+    }
+    if let Some(expected) = expected_exe {
+        let want = normalize_exe_path(expected);
+        if normalize_exe_path(trimmed) == want {
+            return (trimmed, "");
+        }
+        let mut best: Option<(&str, &str)> = None;
+        for (idx, ch) in trimmed.char_indices() {
+            if !ch.is_whitespace() {
+                continue;
+            }
+            let (candidate, suffix) = trimmed.split_at(idx);
+            if normalize_exe_path(candidate) == want {
+                // Keep the longest matching prefix (a path with spaces ends at
+                // a later boundary than its first component).
+                best = Some((candidate, suffix));
+            }
+        }
+        if let Some(pair) = best {
+            return pair;
+        }
+    }
+    match trimmed.find(char::is_whitespace) {
+        Some(idx) => trimmed.split_at(idx),
+        None => (trimmed, ""),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +172,39 @@ mod tests {
             normalize_exe_path(r"\\?\UNC\fileserver\share\app.exe"),
             normalize_exe_path(r"\\fileserver\share\app.exe")
         );
+    }
+
+    #[test]
+    fn split_command_line_preserves_args_and_matches_exe_token() {
+        // Quoted executable: token is unquoted, args suffix keeps its spacing.
+        let (token, suffix) =
+            split_command_line(r#""C:\Program Files\App\app.exe" --tray --x=1"#, None);
+        assert_eq!(token, r"C:\Program Files\App\app.exe");
+        assert_eq!(suffix, " --tray --x=1");
+        // Leading whitespace is ignored.
+        let (token, suffix) = split_command_line(r#"  "C:\Apps\app.exe""#, None);
+        assert_eq!(token, r"C:\Apps\app.exe");
+        assert_eq!(suffix, "");
+        // Unquoted simple path and args.
+        let (token, suffix) = split_command_line(r"C:\Apps\app.exe --tray", None);
+        assert_eq!(token, r"C:\Apps\app.exe");
+        assert_eq!(suffix, " --tray");
+        // Unquoted path with spaces only splits correctly when the expected exe
+        // is known: the whole matching path is kept as token and args preserved.
+        let expected = r"C:\Program Files\App\app.exe";
+        let (token, suffix) =
+            split_command_line(r"C:\Program Files\App\app.exe --tray --x=1", Some(expected));
+        assert_eq!(token, expected);
+        assert_eq!(suffix, " --tray --x=1");
+        // Whole-line match (no args) returns no suffix.
+        let (token, suffix) = split_command_line(expected, Some(expected));
+        assert_eq!(token, expected);
+        assert_eq!(suffix, "");
+        // Wrong executable: falls back to the first whitespace token and the
+        // caller's normalized comparison rejects it.
+        let (token, _) = split_command_line(r"C:\Other\app.exe --tray", Some(expected));
+        assert_eq!(token, r"C:\Other\app.exe");
+        assert_ne!(normalize_exe_path(token), normalize_exe_path(expected));
     }
 
     #[test]

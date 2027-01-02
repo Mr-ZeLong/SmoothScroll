@@ -5,6 +5,51 @@ All notable changes to SmoothScroll documented here.
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 Versioning: [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 
+## [2.1.8] - 2027-01-02
+
+Refined Apple/iOS-style inertial scroll feel plus a dedicated worker thread for
+Explorer UI Automation scrolling. The single built-in default style (now
+`style_default_version` 6) changes from Physics `144/500/15/1.5` to Physics
+`120/400/20/2.5` with flick momentum at Fine precision: 400 ms matches
+Apple's 0.3–0.4 s interface-spring response, 120 px is the canonical wheel
+notch, and the 2.5× acceleration cap gives ~2× fast-spin gain. One notch now
+glides over ~53 frames at 160 Hz (4 px max step, ~381 ms settle); a quick
+4-notch flick adds a momentum tail. Stock v5 and v2/v3/v4 default configs
+migrate automatically; custom values and non-feel preferences are kept.
+File Explorer UIA target resolution and `SetScrollPercent` now run on a
+dedicated worker thread with latest-wins accumulation, so the ~9 ms
+synchronous UIA call no longer blocks the 160 Hz engine pacer; target lookups
+stay cached across jobs and stale/hidden targets re-resolve or drop safely.
+Workspace/crates `2.1.8`; manifest `2.1.8.0`; VERSIONINFO/About/`--version`
+`2.1.8`. `dist/smoothscroll-native.exe` **10,320,896 B**, SHA-256
+`747088632b2e632ae7e7f893e0e7363cae0a91f94054cf087d8333e196373e43`.
+Full `platform_probe` **63/63** (0 skipped) and `--pacer-only` **8/8** on an
+unlocked Windows 11 desktop with the production runtime stopped; evidence
+refreshed in `docs/evidence/{platform-probe,pacer-gate-probe}.log` (redacted).
+
+### Changed
+- **Default scroll feel**: style v6 refined Apple/iOS-style inertial Physics
+  (`step=120 px`, `animation_time_ms=400`, `max_velocity=20`,
+  `acceleration_max=2.5`, `flick_momentum=true`, Fine q=1, QuinticOut
+  fallback, horizontal smoothing and compositor pacing on). Single notch at
+  160 Hz: 53 frames, 4 px max step, 50 % at ~112 ms, 90 % at ~262 ms, settle
+  ~381 ms (60 Hz: 22 frames, 10 px max, ~383 ms settle). 2 notches at 50 ms ->
+  260 px (v5: 296); 12 notches at 50 ms -> 3,015 px with 38 px max step (v5:
+  2,358 px / 25 px); quick 4-notch flick -> 651 px with momentum tail over
+  ~638 ms (without: 521 px / 475 ms).
+- **Style migration**: stock v5 configs matching `144/500/15/1.5` with default
+  flags upgrade once to style v6; stock v2/v3/v4 configs matching
+  `144/260/20/4` now upgrade directly to style v6; custom configs only bump
+  the marker.
+- **Explorer UIA worker**: `shell_scroll.rs` now resolves targets, validates
+  visibility, caches lookups and applies `SetScrollPercent` asynchronously on a
+  dedicated `smoothscroll-shell-scroll` thread; engine output is coalesced
+  latest-wins per axis so a slow UIA call never blocks the 160 Hz pacer.
+- **Docs/tests**: `docs/research/xiaomi-feel.md` §10 compares v5/v6 feel
+  metrics and records the Explorer latency analysis; README/NATIVE_REWRITE
+  updated; core 157 unit / app 292 unit tests including style-v6 and v5
+  migration coverage.
+
 ## [2.1.7] - 2027-01-02
 
 Apple/iOS-style inertial scroll feel. The single built-in default style (now

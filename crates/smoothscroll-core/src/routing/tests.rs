@@ -62,7 +62,7 @@ fn plain_wheel_captures_and_v3_activates_for_pulse() {
 #[test]
 fn built_in_default_feel_routes_as_physics_with_fine_output() {
     // The single default is Apple-style Physics + Fine: the V3 state machine
-    // runs with q=1 and a 500 ms settle.
+    // runs with q=1 and a 400 ms response.
     let s = AppSettings::default();
     let d = resolve_both(&s, &base_input());
     assert!(d.capture);
@@ -73,10 +73,10 @@ fn built_in_default_feel_routes_as_physics_with_fine_output() {
     assert_eq!(d.effective.engine_mode, EngineMode::Physics);
     assert_eq!(d.effective.easing_mode, EasingMode::QuinticOut);
     assert_eq!(d.effective.quantum, 1);
-    assert_eq!(d.effective.step_size_px, 144.0);
-    assert_eq!(d.effective.animation_time_ms, 500.0);
-    assert_eq!(d.effective.max_velocity, 15.0);
-    assert_eq!(d.effective.acceleration_max, 1.5);
+    assert_eq!(d.effective.step_size_px, 120.0);
+    assert_eq!(d.effective.animation_time_ms, 400.0);
+    assert_eq!(d.effective.max_velocity, 20.0);
+    assert_eq!(d.effective.acceleration_max, 2.5);
     // Horizontal smoothing is on by default too.
     let mut horizontal = base_input();
     horizontal.axis = Axis::Horizontal;
@@ -97,8 +97,8 @@ fn wechat_uses_the_builtin_physics_default() {
     assert!(d.effective.v3_active());
     assert_eq!(d.effective.motion_mode, MotionMode::Physics);
     assert_eq!(d.effective.quantum, 1);
-    assert_eq!(d.effective.animation_time_ms, 500.0);
-    assert_eq!(d.effective.acceleration_max, 1.5);
+    assert_eq!(d.effective.animation_time_ms, 400.0);
+    assert_eq!(d.effective.acceleration_max, 2.5);
 
     // A user can still opt WeChat out explicitly in Apps.
     let mut s = AppSettings::default();
@@ -866,7 +866,7 @@ fn unknown_app_monitor_profile_falls_through_precedence() {
     s.monitor_profiles[0].profile_id = "deleted".into();
     let d = resolve_both(&s, &base_input());
     assert!(d.capture);
-    assert_eq!(d.effective.step_size_px, 144.0);
+    assert_eq!(d.effective.step_size_px, 120.0);
 
     // A valid app+monitor binding still outranks the app-level binding.
     s.monitor_profiles[0].profile_id = "p_mon".into();
@@ -921,7 +921,7 @@ fn monitor_only_disabled_binding_passes_through() {
     });
     let d = resolve_both(&s, &base_input());
     assert!(d.capture);
-    assert_eq!(d.effective.step_size_px, 144.0);
+    assert_eq!(d.effective.step_size_px, 120.0);
 }
 
 #[test]
@@ -1351,7 +1351,7 @@ fn unsanitized_profile_ids_are_rejected_and_duplicates_first_wins() {
     empty_name.process_name = "empty.exe";
     let d = resolve_both(&s, &empty_name);
     assert!(d.capture);
-    assert_eq!(d.effective.step_size_px, 144.0);
+    assert_eq!(d.effective.step_size_px, 120.0);
 
     // Padded profile IDs still resolve after trimming.
     let mut padded = base_input();
@@ -1627,7 +1627,7 @@ fn touchpad_pixel_multiplier_is_applied_once() {
     let mut engine = crate::engine::ScrollEngine::new();
     engine.on_wheel(d.axis, d.delta, 0.0, &d.effective, d.source);
     let total: i32 = engine.step(8.333, 8.333).iter().map(|o| o.delta).sum();
-    assert_eq!(total, 43, "pixel multiplier must be applied exactly once");
+    assert_eq!(total, 36, "pixel multiplier must be applied exactly once");
     assert!(!engine.has_pending());
 }
 
@@ -2180,7 +2180,7 @@ fn forced_device_skips_disabled_bindings_to_next_matching_profile() {
     s.monitor_profiles[0].profile_id = PROFILE_DISABLED.into();
     let forced = resolve_both(&s, &base_input());
     assert!(forced.capture);
-    assert_eq!(forced.effective.step_size_px, 144.0, "global fallback");
+    assert_eq!(forced.effective.step_size_px, 120.0, "global fallback");
 
     // Multiple matching app+monitor entries: forced skips the disabled first
     // entry and takes the next matching profile; normal resolution keeps the

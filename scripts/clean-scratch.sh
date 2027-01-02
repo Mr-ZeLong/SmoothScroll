@@ -9,7 +9,7 @@
 #     .research/env/tmp, .research/tmp;
 #   * kept audit evidence / release backups:  .research/audit-20261224,
 #     .research/audit-20261231, .research/audit-20261231-r2,
-#     .research/release-2.1.3, .research/release-2.1.4, .research/release-2.1.5, .research/release-2.1.6, .research/release-2.1.7;
+#     .research/release-2.1.3, .research/release-2.1.4, .research/release-2.1.5, .research/release-2.1.6, .research/release-2.1.7, .research/release-2.1.8;
 #   * other kept local notes/scratch:         .research/platform, .research/i18n-work,
 #     .research/ops-docs-test, .research/*.json.
 #
@@ -75,6 +75,7 @@ KEPT_DIRS=(
   ".research/release-2.1.5"
   ".research/release-2.1.6"
   ".research/release-2.1.7"
+  ".research/release-2.1.8"
   ".research/i18n-work"
   ".research/ops-docs-test"
   ".research/platform"

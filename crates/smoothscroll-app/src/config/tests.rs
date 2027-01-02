@@ -88,7 +88,7 @@ fn fresh_install_uses_the_single_builtin_style() {
     let loaded = load_settings(&paths.settings, &paths);
     let s = &loaded.settings;
     assert!(!loaded.loaded_from_disk);
-    assert_eq!(s.style_default_version, 5);
+    assert_eq!(s.style_default_version, 6);
     assert_eq!(
         (
             s.step_size_px,
@@ -96,7 +96,7 @@ fn fresh_install_uses_the_single_builtin_style() {
             s.max_velocity,
             s.acceleration_max
         ),
-        (144.0, 500.0, 15.0, 1.5)
+        (120.0, 400.0, 20.0, 2.5)
     );
     assert_eq!(
         s.easing_mode,
@@ -141,7 +141,7 @@ fn old_preset_config_migrates_to_default_style_and_persists() {
 
     let loaded = load_settings(&paths.settings, &paths);
     let s = &loaded.settings;
-    assert_eq!(s.style_default_version, 5);
+    assert_eq!(s.style_default_version, 6);
     assert_eq!(
         (
             s.step_size_px,
@@ -149,7 +149,7 @@ fn old_preset_config_migrates_to_default_style_and_persists() {
             s.max_velocity,
             s.acceleration_max
         ),
-        (144.0, 500.0, 15.0, 1.5)
+        (120.0, 400.0, 20.0, 2.5)
     );
     assert_eq!(
         s.easing_mode,
@@ -176,9 +176,9 @@ fn old_preset_config_migrates_to_default_style_and_persists() {
     // if the user never opens settings).
     let on_disk: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
-    assert_eq!(on_disk["style_default_version"], 5);
-    assert_eq!(on_disk["animation_time_ms"], 500.0);
-    assert_eq!(on_disk["step_size_px"], 144.0);
+    assert_eq!(on_disk["style_default_version"], 6);
+    assert_eq!(on_disk["animation_time_ms"], 400.0);
+    assert_eq!(on_disk["step_size_px"], 120.0);
     assert_eq!(on_disk["motion_options"]["physics"], true);
     assert_eq!(on_disk["shift_wheel_behavior"], "ConvertToHorizontal");
     // `AppPaths::log` routes through the async batch logger: flush so the
@@ -213,7 +213,7 @@ fn custom_style_config_is_not_overwritten_by_migration() {
 
     let loaded = load_settings(&paths.settings, &paths);
     let s = &loaded.settings;
-    assert_eq!(s.style_default_version, 5);
+    assert_eq!(s.style_default_version, 6);
     assert_eq!(
         (
             s.step_size_px,
@@ -231,7 +231,7 @@ fn custom_style_config_is_not_overwritten_by_migration() {
     assert!(!s.compositor_pacing);
     let on_disk: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
-    assert_eq!(on_disk["style_default_version"], 5);
+    assert_eq!(on_disk["style_default_version"], 6);
     assert_eq!(on_disk["step_size_px"], 111.0);
     // `AppPaths::log` routes through the async batch logger: flush so the
     // migration log line is on disk before reading it.
@@ -252,10 +252,10 @@ fn importing_an_old_preset_backup_migrates_the_style() {
     )
     .unwrap();
     let imported = parse_imported_settings(&raw).unwrap();
-    assert_eq!(imported.style_default_version, 5);
+    assert_eq!(imported.style_default_version, 6);
     assert_eq!(
         (imported.step_size_px, imported.animation_time_ms),
-        (144.0, 500.0)
+        (120.0, 400.0)
     );
     assert_eq!(
         imported.easing_mode,
@@ -288,7 +288,7 @@ fn v1_legacy_default_migrates_to_physics_default() {
 
     let loaded = load_settings(&paths.settings, &paths);
     let s = &loaded.settings;
-    assert_eq!(s.style_default_version, 5);
+    assert_eq!(s.style_default_version, 6);
     assert_eq!(
         (
             s.step_size_px,
@@ -296,14 +296,14 @@ fn v1_legacy_default_migrates_to_physics_default() {
             s.max_velocity,
             s.acceleration_max
         ),
-        (144.0, 500.0, 15.0, 1.5)
+        (120.0, 400.0, 20.0, 2.5)
     );
     assert!(s.motion_options.physics);
     assert_eq!(
         s.motion_options.precision,
         smoothscroll_core::settings::Precision::Unit
     );
-    assert!(!s.motion_options.flick_momentum);
+    assert!(s.motion_options.flick_momentum);
     assert!(!s.motion_options.detent_cadence);
     assert_eq!(
         s.motion_mode(),
@@ -311,15 +311,15 @@ fn v1_legacy_default_migrates_to_physics_default() {
     );
     let on_disk: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
-    assert_eq!(on_disk["style_default_version"], 5);
-    assert_eq!(on_disk["animation_time_ms"], 500.0);
+    assert_eq!(on_disk["style_default_version"], 6);
+    assert_eq!(on_disk["animation_time_ms"], 400.0);
     assert_eq!(on_disk["motion_options"]["physics"], true);
     // `AppPaths::log` routes through the async batch logger: flush so the
     // migration log line is on disk before reading it.
     assert!(flush_log());
     assert!(fs::read_to_string(&paths.log_file)
         .unwrap()
-        .contains("v1 Legacy default -> Apple-style Physics"));
+        .contains("v1 Legacy default -> Apple-style Physics 120/400/20/2.5"));
 }
 
 #[test]
@@ -340,7 +340,7 @@ fn custom_v1_style_is_not_overwritten() {
     fs::write(&paths.settings, v1).unwrap();
     let loaded = load_settings(&paths.settings, &paths);
     let s = &loaded.settings;
-    assert_eq!(s.style_default_version, 5);
+    assert_eq!(s.style_default_version, 6);
     assert_eq!(s.animation_time_ms, 230.0);
     assert_eq!(s.acceleration_max, 8.0);
     assert!(!s.motion_options.physics);
@@ -375,7 +375,7 @@ fn v3_wechat_passthrough_is_removed_and_physics_is_kept() {
     fs::write(&paths.settings, v3).unwrap();
     let loaded = load_settings(&paths.settings, &paths);
     let s = &loaded.settings;
-    assert_eq!(s.style_default_version, 5);
+    assert_eq!(s.style_default_version, 6);
     // Feel upgrades to the style-v5 Apple-style Physics default.
     assert_eq!(
         (
@@ -384,7 +384,7 @@ fn v3_wechat_passthrough_is_removed_and_physics_is_kept() {
             s.max_velocity,
             s.acceleration_max
         ),
-        (144.0, 500.0, 15.0, 1.5)
+        (120.0, 400.0, 20.0, 2.5)
     );
     assert!(s.motion_options.physics);
     // The default pass-through binding is removed; WeChat is back on Physics.
@@ -392,7 +392,7 @@ fn v3_wechat_passthrough_is_removed_and_physics_is_kept() {
     assert!(s.app_profiles.is_empty());
     let on_disk: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
-    assert_eq!(on_disk["style_default_version"], 5);
+    assert_eq!(on_disk["style_default_version"], 6);
     assert_eq!(on_disk["app_profiles"], serde_json::json!({}));
     // `AppPaths::log` routes through the async batch logger: flush so the
     // migration log line is on disk before reading it.
@@ -422,7 +422,7 @@ fn v4_stock_physics_default_migrates_to_apple_style_and_persists() {
     fs::write(&paths.settings, v4).unwrap();
     let loaded = load_settings(&paths.settings, &paths);
     let s = &loaded.settings;
-    assert_eq!(s.style_default_version, 5);
+    assert_eq!(s.style_default_version, 6);
     assert_eq!(
         (
             s.step_size_px,
@@ -430,19 +430,19 @@ fn v4_stock_physics_default_migrates_to_apple_style_and_persists() {
             s.max_velocity,
             s.acceleration_max
         ),
-        (144.0, 500.0, 15.0, 1.5)
+        (120.0, 400.0, 20.0, 2.5)
     );
     assert!(s.motion_options.physics);
     let on_disk: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
-    assert_eq!(on_disk["style_default_version"], 5);
-    assert_eq!(on_disk["animation_time_ms"], 500.0);
-    assert_eq!(on_disk["max_velocity"], 15.0);
-    assert_eq!(on_disk["acceleration_max"], 1.5);
+    assert_eq!(on_disk["style_default_version"], 6);
+    assert_eq!(on_disk["animation_time_ms"], 400.0);
+    assert_eq!(on_disk["max_velocity"], 20.0);
+    assert_eq!(on_disk["acceleration_max"], 2.5);
     assert!(flush_log());
     assert!(fs::read_to_string(&paths.log_file)
         .unwrap()
-        .contains("stock Physics 144/260/20/4 -> Apple-style Physics 144/500/15/1.5"));
+        .contains("stock Physics 144/260/20/4 -> Apple-style Physics 120/400/20/2.5"));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1757,7 +1757,7 @@ fn read_only_load_migrates_in_memory_without_rewriting_old_preset_config() {
     let loaded = load_settings_read_only(&paths.settings, &paths);
     let s = &loaded.settings;
     // In-memory migration is applied exactly like the normal load...
-    assert_eq!(s.style_default_version, 5);
+    assert_eq!(s.style_default_version, 6);
     assert_eq!(
         (
             s.step_size_px,
@@ -1765,7 +1765,7 @@ fn read_only_load_migrates_in_memory_without_rewriting_old_preset_config() {
             s.max_velocity,
             s.acceleration_max
         ),
-        (144.0, 500.0, 15.0, 1.5)
+        (120.0, 400.0, 20.0, 2.5)
     );
     assert!(s.motion_options.physics);
     assert!(loaded.write_lock.is_none());

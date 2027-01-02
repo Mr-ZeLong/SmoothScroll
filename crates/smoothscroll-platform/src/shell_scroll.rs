@@ -83,15 +83,15 @@ pub fn notch_percent(
     (view * row_px * rows / viewport_px).clamp(0.0, 100.0)
 }
 
-/// Convert an engine output delta (wheel units, 120 per notch) into a signed
-/// UIA scroll-percent delta. UIA vertical percent increases downward, while a
+/// Convert engine output units (wheel units, 120 per notch) into a signed UIA
+/// scroll-percent delta. UIA vertical percent increases downward, while a
 /// positive wheel delta scrolls up; horizontal percent increases to the right
 /// like a positive horizontal wheel delta.
-pub fn delta_percent(axis: Axis, delta_units: i32, notch_percent: f64) -> f64 {
-    if !notch_percent.is_finite() || notch_percent <= 0.0 {
+pub fn delta_percent_units(axis: Axis, delta_units: f64, notch_percent: f64) -> f64 {
+    if !notch_percent.is_finite() || notch_percent <= 0.0 || !delta_units.is_finite() {
         return 0.0;
     }
-    let pct = (delta_units as f64 / 120.0) * notch_percent;
+    let pct = (delta_units / 120.0) * notch_percent;
     if !pct.is_finite() {
         return 0.0;
     }
@@ -99,6 +99,12 @@ pub fn delta_percent(axis: Axis, delta_units: i32, notch_percent: f64) -> f64 {
         Axis::Vertical => -pct,
         Axis::Horizontal => pct,
     }
+}
+
+/// Integer convenience wrapper around [`delta_percent_units`] (tests).
+#[cfg(test)]
+pub fn delta_percent(axis: Axis, delta_units: i32, notch_percent: f64) -> f64 {
+    delta_percent_units(axis, delta_units as f64, notch_percent)
 }
 
 /// Next clamped UIA scroll percent, or `None` when the output adds no motion
@@ -118,7 +124,8 @@ pub fn next_percent(current: f64, delta: f64) -> Option<f64> {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread::{self, JoinHandle};
     use windows::Win32::Foundation::POINT;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -135,34 +142,33 @@ mod imp {
     const MAX_ANCESTORS: usize = 12;
     /// Maximum siblings inspected to determine the row pitch of a grid/list.
     const MAX_SIBLINGS: usize = 64;
-    /// A cached target is only reused within this idle window and while the
-    /// cursor stays near the previous point. Switching Explorer tabs/folders
-    /// or moving to another pane after a pause therefore re-resolves the
-    /// element instead of acting on a stale one.
-    const CACHE_TTL: Duration = Duration::from_millis(250);
-    const CACHE_SLOP_PX: i32 = 96;
 
-    struct AxisState {
-        percent: f64,
-        notch_percent: f64,
+    #[derive(Clone, Copy, Debug)]
+    struct Selection {
+        hwnd: isize,
+        x: i32,
+        y: i32,
     }
 
-    struct Target {
-        pattern: IUIAutomationScrollPattern,
-        vertical: Option<AxisState>,
-        horizontal: Option<AxisState>,
-        /// Screen rectangle of the scrollable element (physical pixels).
-        rect: (i32, i32, i32, i32),
+    /// Pending work for the dedicated shell-scroll worker. Engine output units
+    /// are accumulated (not queued) so a slow UIA call can never build a
+    /// backlog or block the 160 Hz engine: the worker always applies the newest
+    /// cumulative travel to the live scroll percent.
+    #[derive(Default)]
+    struct Pending {
+        vertical_units: f64,
+        horizontal_units: f64,
+        selection: Option<Selection>,
+        stop: bool,
     }
+
+    type Shared = Arc<(Mutex<Pending>, Condvar)>;
 
     pub struct ShellScroll {
-        automation: Option<IUIAutomation>,
-        walker: Option<IUIAutomationTreeWalker>,
-        init_failed: bool,
-        target: Option<Target>,
-        target_hwnd: isize,
-        last_point: (i32, i32),
-        last_job_at: Option<Instant>,
+        shared: Option<Shared>,
+        join: Option<JoinHandle<()>>,
+        active: bool,
+        failed: bool,
     }
 
     impl Default for ShellScroll {
@@ -174,199 +180,327 @@ mod imp {
     impl ShellScroll {
         pub fn new() -> Self {
             Self {
-                automation: None,
-                walker: None,
-                init_failed: false,
-                target: None,
-                target_hwnd: 0,
-                last_point: (0, 0),
-                last_job_at: None,
+                shared: None,
+                join: None,
+                active: false,
+                failed: false,
             }
         }
 
         /// Prepare for a new wheel job. `enabled` is false for non-Explorer,
-        /// zoom, or otherwise unsupported jobs; the cached target is dropped
-        /// then so output falls back to normal wheel emission.
+        /// zoom, or otherwise unsupported jobs. All UIA work (target cache
+        /// check, resolution, `SetScrollPercent`) happens asynchronously on the
+        /// dedicated worker thread.
         pub fn begin_job(&mut self, enabled: bool, hwnd: isize, x: i32, y: i32) {
-            if !enabled || hwnd == 0 {
-                self.clear();
-                return;
-            }
-            // Fast path: same top-level window and the cursor is still inside
-            // the cached scrollable element. Avoids the UIA element/ancestor
-            // walk and row-geometry probes on every physical notch (only two
-            // cheap scroll-percent sync reads remain).
-            let recently_used = self.last_job_at.is_some_and(|at| at.elapsed() <= CACHE_TTL);
-            let near_previous = (x - self.last_point.0).abs() <= CACHE_SLOP_PX
-                && (y - self.last_point.1).abs() <= CACHE_SLOP_PX;
-            let cache_hit = recently_used
-                && near_previous
-                && self.target_hwnd == hwnd
-                && self
-                    .target
-                    .as_ref()
-                    .is_some_and(|target| point_in_rect(target.rect, x, y));
-            if cache_hit {
-                let synced = self
-                    .target
-                    .as_mut()
-                    .is_some_and(|target| unsafe { target.sync_percent() });
-                if synced {
-                    self.last_point = (x, y);
-                    self.last_job_at = Some(Instant::now());
-                    return;
+            self.active = false;
+            if !enabled || hwnd == 0 || self.failed || !self.ensure_worker() {
+                if enabled {
+                    self.failed = true;
                 }
-                self.clear();
-            }
-            if !self.ensure_uia() {
-                self.clear();
                 return;
             }
-            let Some(automation) = self.automation.as_ref() else {
-                self.clear();
+            let Some(shared) = self.shared.as_ref() else {
                 return;
             };
-            let Some(walker) = self.walker.as_ref() else {
-                self.clear();
-                return;
-            };
-            // SAFETY: all COM objects live on this engine thread; UIA methods
-            // only read/write the provider state for the current cursor point.
-            let resolved = unsafe { resolve_pattern(automation, walker, x, y) };
-            let Some((element, pattern)) = resolved else {
-                self.clear();
-                return;
-            };
-            let target = unsafe { Target::new(element, pattern, walker, lines_setting()) };
-            match target {
-                Some(target) => {
-                    self.target = Some(target);
-                    self.target_hwnd = hwnd;
-                    self.last_point = (x, y);
-                    self.last_job_at = Some(Instant::now());
-                }
-                None => self.clear(),
+            {
+                let (lock, cv) = &**shared;
+                let mut pending = lock.lock().unwrap_or_else(|p| p.into_inner());
+                pending.selection = Some(Selection { hwnd, x, y });
+                cv.notify_one();
             }
+            self.active = true;
         }
 
-        fn clear(&mut self) {
-            self.target = None;
-            self.target_hwnd = 0;
-            self.last_job_at = None;
-        }
-
-        /// Apply one engine output delta through UIA. Returns true when consumed;
-        /// false tells the caller to emit it as a normal wheel event instead.
+        /// Queue one engine output delta for the UIA worker. Returns true when
+        /// the shell worker owns this job; unsupported panes fall back to
+        /// `SendInput` wheel emission inside the worker.
         pub fn apply(&mut self, axis: Axis, delta: i32) -> bool {
-            let Some(target) = self.target.as_mut() else {
-                return false;
-            };
-            let state = match axis {
-                Axis::Vertical => target.vertical.as_mut(),
-                Axis::Horizontal => target.horizontal.as_mut(),
-            };
-            let Some(state) = state else {
-                return false;
-            };
-            let Some(next) = next_percent(
-                state.percent,
-                delta_percent(axis, delta, state.notch_percent),
-            ) else {
-                // At the boundary or a zero delta: the output is consumed
-                // without touching the window (never fall back to wheel at a
-                // boundary, which would replay the original jump).
-                return true;
-            };
-            let (h, v) = match axis {
-                Axis::Vertical => (UIA_ScrollPatternNoScroll, next),
-                Axis::Horizontal => (next, UIA_ScrollPatternNoScroll),
-            };
-            // SAFETY: `pattern` is a live UIA pattern for this element.
-            let result = unsafe { target.pattern.SetScrollPercent(h, v) };
-            if result.is_err() {
-                // Stale/closed element: drop the target and let the caller
-                // fall back to wheel emission.
-                self.clear();
+            if !self.active {
                 return false;
             }
-            state.percent = next;
+            let Some(shared) = self.shared.as_ref() else {
+                return false;
+            };
+            {
+                let (lock, cv) = &**shared;
+                let mut pending = lock.lock().unwrap_or_else(|p| p.into_inner());
+                match axis {
+                    Axis::Vertical => pending.vertical_units += delta as f64,
+                    Axis::Horizontal => pending.horizontal_units += delta as f64,
+                }
+                cv.notify_one();
+            }
             true
         }
 
-        fn ensure_uia(&mut self) -> bool {
-            if self.automation.is_some() && self.walker.is_some() {
+        fn ensure_worker(&mut self) -> bool {
+            if self.shared.is_some() {
                 return true;
             }
-            if self.init_failed {
-                return false;
-            }
-            // SAFETY: COM is initialized once on the engine worker thread; an
-            // already-initialized apartment returns S_FALSE / RPC_E_CHANGED_MODE
-            // and can still use UIA.
-            let automation: windows::core::Result<IUIAutomation> = unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-            };
-            match automation.and_then(|automation| {
-                // SAFETY: plain interface method on a live UIA object.
-                let walker = unsafe { automation.ControlViewWalker()? };
-                Ok((automation, walker))
-            }) {
-                Ok((automation, walker)) => {
-                    self.automation = Some(automation);
-                    self.walker = Some(walker);
+            let shared: Shared = Arc::new((Mutex::new(Pending::default()), Condvar::new()));
+            let worker_shared = shared.clone();
+            match thread::Builder::new()
+                .name("smoothscroll-shell-scroll".to_owned())
+                .spawn(move || worker_loop(worker_shared))
+            {
+                Ok(join) => {
+                    self.shared = Some(shared);
+                    self.join = Some(join);
                     true
                 }
-                Err(_) => {
-                    self.init_failed = true;
-                    false
+                Err(_) => false,
+            }
+        }
+    }
+
+    impl Drop for ShellScroll {
+        fn drop(&mut self) {
+            if let Some(shared) = self.shared.as_ref() {
+                let (lock, cv) = &**shared;
+                {
+                    let mut pending = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    pending.stop = true;
+                    pending.vertical_units = 0.0;
+                    pending.horizontal_units = 0.0;
+                }
+                cv.notify_all();
+            }
+            // Detach instead of joining: a stuck UIA provider call must never
+            // hang engine-worker shutdown/restart. The worker exits after the
+            // current call returns and sees `stop`.
+            self.join.take();
+        }
+    }
+
+    fn worker_loop(shared: Shared) {
+        // SAFETY: dedicated worker thread initializes its own COM apartment.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let mut session = WorkerSession::new();
+        let (lock, cv) = &*shared;
+        loop {
+            let (vertical_units, horizontal_units, selection, stop) = {
+                let mut pending = lock.lock().unwrap_or_else(|p| p.into_inner());
+                while pending.vertical_units == 0.0
+                    && pending.horizontal_units == 0.0
+                    && pending.selection.is_none()
+                    && !pending.stop
+                {
+                    pending = cv.wait(pending).unwrap_or_else(|p| p.into_inner());
+                }
+                if pending.stop {
+                    (0.0, 0.0, None, true)
+                } else {
+                    let vertical_units = std::mem::take(&mut pending.vertical_units);
+                    let horizontal_units = std::mem::take(&mut pending.horizontal_units);
+                    let selection = pending.selection.take();
+                    (vertical_units, horizontal_units, selection, false)
+                }
+            };
+            if stop {
+                break;
+            }
+            if let Some(selection) = selection {
+                if let Some(session) = session.as_mut() {
+                    session.select_target(selection);
+                }
+            }
+            if vertical_units != 0.0 || horizontal_units != 0.0 {
+                if let Some(session) = session.as_mut() {
+                    session.apply(vertical_units, horizontal_units);
                 }
             }
         }
     }
 
-    impl Target {
-        unsafe fn new(
-            element: IUIAutomationElement,
-            pattern: IUIAutomationScrollPattern,
-            walker: &IUIAutomationTreeWalker,
-            lines: f64,
-        ) -> Option<Self> {
-            let bounds = element.CurrentBoundingRectangle().ok()?;
-            let rect = (bounds.left, bounds.top, bounds.right, bounds.bottom);
-            let width = (bounds.right - bounds.left) as f64;
-            let height = (bounds.bottom - bounds.top) as f64;
-            let geometry = row_geometry(walker, &element);
-            let vertical = axis_state(&pattern, Axis::Vertical, lines, geometry, height);
-            let horizontal = axis_state(&pattern, Axis::Horizontal, lines, None, width);
-            if vertical.is_none() && horizontal.is_none() {
-                return None;
-            }
+    struct Target {
+        element: IUIAutomationElement,
+        pattern: IUIAutomationScrollPattern,
+        hwnd: isize,
+        rect: (i32, i32, i32, i32),
+        vertical: Option<f64>,
+        horizontal: Option<f64>,
+    }
+
+    struct WorkerSession {
+        automation: IUIAutomation,
+        walker: IUIAutomationTreeWalker,
+        target: Option<Target>,
+        last_selection: Option<Selection>,
+        /// The last selection resolved to no scrollable pattern; fall back to
+        /// SendInput wheel emission until a new selection arrives.
+        unsupported: bool,
+    }
+
+    impl WorkerSession {
+        fn new() -> Option<Self> {
+            // SAFETY: called on the worker thread after COM initialization.
+            let automation: IUIAutomation =
+                unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+            let walker = unsafe { automation.ControlViewWalker().ok()? };
             Some(Self {
-                pattern,
-                vertical,
-                horizontal,
-                rect,
+                automation,
+                walker,
+                target: None,
+                last_selection: None,
+                unsupported: false,
             })
         }
 
-        /// Re-read the current scroll position before a new wheel job so an
-        /// intervening keyboard/scrollbar move does not desynchronise the
-        /// cached percent. Returns false when the element is no longer valid.
-        unsafe fn sync_percent(&mut self) -> bool {
-            if let Some(vertical) = self.vertical.as_mut() {
-                match self.pattern.CurrentVerticalScrollPercent() {
-                    Ok(p) if p.is_finite() && (0.0..=100.0).contains(&p) => vertical.percent = p,
-                    _ => return false,
-                }
+        fn select_target(&mut self, selection: Selection) {
+            self.last_selection = Some(selection);
+            if self.target.as_ref().is_some_and(|target| {
+                target.hwnd == selection.hwnd
+                    && point_in_rect(target.rect, selection.x, selection.y)
+            }) {
+                return;
             }
-            if let Some(horizontal) = self.horizontal.as_mut() {
-                match self.pattern.CurrentHorizontalScrollPercent() {
-                    Ok(p) if p.is_finite() && (0.0..=100.0).contains(&p) => horizontal.percent = p,
-                    _ => return false,
-                }
+            self.unsupported = !self.resolve_at(selection);
+        }
+
+        fn resolve_at(&mut self, selection: Selection) -> bool {
+            let lines = lines_setting();
+            // SAFETY: UIA calls on the worker-owned COM apartment.
+            let resolved = unsafe {
+                resolve_pattern(&self.automation, &self.walker, selection.x, selection.y)
+            };
+            let Some((element, pattern)) = resolved else {
+                self.target = None;
+                return false;
+            };
+            let Ok(bounds) = (unsafe { element.CurrentBoundingRectangle() }) else {
+                self.target = None;
+                return false;
+            };
+            let rect = (bounds.left, bounds.top, bounds.right, bounds.bottom);
+            let width = (bounds.right - bounds.left) as f64;
+            let height = (bounds.bottom - bounds.top) as f64;
+            let geometry = unsafe { row_geometry(&self.walker, &element) };
+            let vertical = unsafe { axis_notch(&pattern, Axis::Vertical, lines, geometry, height) };
+            let horizontal = unsafe { axis_notch(&pattern, Axis::Horizontal, lines, None, width) };
+            if vertical.is_none() && horizontal.is_none() {
+                self.target = None;
+                return false;
             }
+            self.target = Some(Target {
+                element,
+                pattern,
+                hwnd: selection.hwnd,
+                rect,
+                vertical,
+                horizontal,
+            });
             true
+        }
+
+        fn apply(&mut self, vertical_units: f64, horizontal_units: f64) {
+            if self.unsupported {
+                fallback_wheel(vertical_units, horizontal_units);
+                return;
+            }
+            for attempt in 0..2 {
+                let Some(target) = self.target.as_ref() else {
+                    // No cached target: a freshly resolved selection that has
+                    // no scrollable pattern falls back to wheel emission once.
+                    // A previously valid target that failed is only re-resolved
+                    // and dropped if still unavailable, so stale-target errors
+                    // never emit wheel input into another pane.
+                    if attempt == 0 {
+                        let resolved = self
+                            .last_selection
+                            .is_some_and(|selection| self.resolve_at(selection));
+                        if resolved {
+                            continue;
+                        }
+                        self.unsupported = true;
+                        fallback_wheel(vertical_units, horizontal_units);
+                    }
+                    return;
+                };
+                // A hidden Explorer tab can leave the old element alive but
+                // offscreen; re-resolve at the last cursor point in that case.
+                let visible = unsafe { target.element.CurrentIsOffscreen() }
+                    .map(|offscreen| !offscreen.as_bool())
+                    .unwrap_or(false);
+                if !visible {
+                    self.target = None;
+                    if attempt == 0 {
+                        let resolved = self
+                            .last_selection
+                            .is_some_and(|selection| self.resolve_at(selection));
+                        if resolved {
+                            continue;
+                        }
+                        self.unsupported = true;
+                        fallback_wheel(vertical_units, horizontal_units);
+                    }
+                    return;
+                }
+                let mut v_target = None;
+                let mut h_target = None;
+                let mut v_fallback = 0.0;
+                let mut h_fallback = 0.0;
+                if vertical_units != 0.0 {
+                    if let Some(notch) = target.vertical {
+                        if let Ok(current) =
+                            unsafe { target.pattern.CurrentVerticalScrollPercent() }
+                        {
+                            v_target = next_percent(
+                                current,
+                                delta_percent_units(Axis::Vertical, vertical_units, notch),
+                            );
+                        }
+                    } else {
+                        v_fallback = vertical_units;
+                    }
+                }
+                if horizontal_units != 0.0 {
+                    if let Some(notch) = target.horizontal {
+                        if let Ok(current) =
+                            unsafe { target.pattern.CurrentHorizontalScrollPercent() }
+                        {
+                            h_target = next_percent(
+                                current,
+                                delta_percent_units(Axis::Horizontal, horizontal_units, notch),
+                            );
+                        }
+                    } else {
+                        h_fallback = horizontal_units;
+                    }
+                }
+                if v_fallback != 0.0 || h_fallback != 0.0 {
+                    fallback_wheel(v_fallback, h_fallback);
+                }
+                if v_target.is_none() && h_target.is_none() {
+                    return;
+                }
+                let h = h_target.unwrap_or(UIA_ScrollPatternNoScroll);
+                let v = v_target.unwrap_or(UIA_ScrollPatternNoScroll);
+                // SAFETY: `pattern` belongs to the live target element.
+                let res = unsafe { target.pattern.SetScrollPercent(h, v) };
+                if res.is_ok() {
+                    return;
+                }
+                self.target = None;
+            }
+        }
+    }
+
+    fn fallback_wheel(vertical_units: f64, horizontal_units: f64) {
+        if vertical_units != 0.0 {
+            let delta = vertical_units
+                .round()
+                .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+            if delta != 0 {
+                let _ = crate::emit_wheel(Axis::Vertical, delta);
+            }
+        }
+        if horizontal_units != 0.0 {
+            let delta = horizontal_units
+                .round()
+                .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+            if delta != 0 {
+                let _ = crate::emit_wheel(Axis::Horizontal, delta);
+            }
         }
     }
 
@@ -374,13 +508,13 @@ mod imp {
         x >= rect.0 && x <= rect.2 && y >= rect.1 && y <= rect.3
     }
 
-    unsafe fn axis_state(
+    unsafe fn axis_notch(
         pattern: &IUIAutomationScrollPattern,
         axis: Axis,
         lines: f64,
         geometry: Option<(f64, bool)>,
         viewport_px: f64,
-    ) -> Option<AxisState> {
+    ) -> Option<f64> {
         let (scrollable, percent, view_size) = match axis {
             Axis::Vertical => (
                 pattern.CurrentVerticallyScrollable().ok()?.as_bool(),
@@ -397,13 +531,11 @@ mod imp {
             return None;
         }
         let notch = notch_percent(view_size, lines, geometry, viewport_px);
-        if notch <= 0.0 {
-            return None;
+        if notch > 0.0 {
+            Some(notch)
+        } else {
+            None
         }
-        Some(AxisState {
-            percent,
-            notch_percent: notch,
-        })
     }
 
     fn lines_setting() -> f64 {
@@ -584,6 +716,8 @@ mod tests {
         assert!((delta_percent(Axis::Horizontal, -120, 1.5) + 1.5).abs() < 1e-12);
         assert_eq!(delta_percent(Axis::Vertical, 120, 0.0), 0.0);
         assert_eq!(delta_percent(Axis::Vertical, 120, f64::NAN), 0.0);
+        assert!((delta_percent_units(Axis::Vertical, -72.0, 1.5) - 0.9).abs() < 1e-12);
+        assert_eq!(delta_percent_units(Axis::Vertical, f64::NAN, 1.5), 0.0);
     }
 
     #[test]

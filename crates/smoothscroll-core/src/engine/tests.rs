@@ -156,6 +156,7 @@ fn default_settings() -> AppSettings {
     s.motion_options.precision = Precision::Legacy;
     s.motion_options.physics = false;
     s.motion_options.adaptive = false;
+    s.motion_options.flick_momentum = false;
     s
 }
 
@@ -172,13 +173,14 @@ fn stock_v4_physics_settings() -> AppSettings {
     s.motion_options.precision = Precision::Unit;
     s.motion_options.physics = true;
     s.motion_options.adaptive = false;
+    s.motion_options.flick_momentum = false;
     s
 }
 
 #[test]
 fn apple_style_default_is_a_long_inertial_physics_glide() {
     let s = AppSettings::default();
-    assert_eq!(s.style_default_version, 5);
+    assert_eq!(s.style_default_version, 6);
     assert_eq!(
         (
             s.step_size_px,
@@ -186,27 +188,35 @@ fn apple_style_default_is_a_long_inertial_physics_glide() {
             s.max_velocity,
             s.acceleration_max
         ),
-        (144.0, 500.0, 15.0, 1.5)
+        (120.0, 400.0, 20.0, 2.5)
     );
+    assert!(s.motion_options.flick_momentum);
     let dt = 1000.0 / 160.0;
     let (rows, total, pending) = run_events(&effective(&s), &[(0.0, -120.0)], dt, 400);
     assert!(!pending);
-    assert_eq!(total, -144);
+    assert_eq!(total, -120);
     assert_eq!(
         rows.len(),
-        67,
-        "one notch glides across ~67 frames at 160 Hz"
+        53,
+        "one notch glides across ~53 frames at 160 Hz"
     );
     assert!(rows.iter().all(|r| r.1.abs() <= 4), "max step ≤ 4 px");
     assert_eq!(rows[0].1, -4, "immediate onset");
     let settle = rows.last().map(|r| r.0).unwrap_or(0.0);
-    assert!((470.0..=500.0).contains(&settle), "settle={settle}");
-    // A fast 12-notch burst glides gently (no fly-away acceleration).
+    assert!((360.0..=400.0).contains(&settle), "settle={settle}");
+    // Fast 12-notch burst: ~2x Mac Mouse Fix-style acceleration, no fly-away.
     let events: Vec<(f64, f64)> = (0..12).map(|i| (i as f64 * 50.0, -120.0)).collect();
     let (rows, total, pending) = run_events(&effective(&s), &events, dt, 2000);
     assert!(!pending);
-    assert_eq!(total, -2358);
-    assert!(rows.iter().all(|r| r.1.abs() <= 26));
+    assert_eq!(total, -3015);
+    assert!(rows.iter().all(|r| r.1.abs() <= 39));
+    // Quick 4-notch flick picks up a momentum tail.
+    let flick: Vec<(f64, f64)> = (0..4).map(|i| (i as f64 * 20.0, -120.0)).collect();
+    let (rows, total, pending) = run_events(&effective(&s), &flick, dt, 2000);
+    assert!(!pending);
+    assert_eq!(total, -651);
+    let settle = rows.last().map(|r| r.0).unwrap_or(0.0);
+    assert!(settle > 560.0, "flick momentum tail settle={settle}");
 }
 
 #[test]
@@ -502,7 +512,7 @@ fn cold_physics_tiny_targets_clear_pending() {
     ];
     let dt = 1000.0 / 120.0;
     for (q, step, delta, source, expected_total) in cases {
-        let mut s = AppSettings::default();
+        let mut s = stock_v4_physics_settings();
         s.step_size_px = step;
         // Resolve the quantum through the single settings-level resolver
         // instead of overriding `eff.quantum` after resolution.
@@ -545,7 +555,7 @@ fn physics_reduction_factors_are_applied() {
     // Alt precision, low device-speed/post-accel multipliers, low zoom
     // sensitivity and screen-span < 1 silently scrolled the full 144 px in
     // the default Physics mode.
-    let s = AppSettings::default(); // Physics 144/260/20/4, Fine (q=1)
+    let s = stock_v4_physics_settings(); // Physics 144/260/20/4, Fine (q=1)
     let cases: [(f64, f64, i32); 7] = [
         (1.0, 1.0, -144),
         (0.35, 1.0, -50),  // Alt precision
@@ -634,7 +644,7 @@ fn mixed_mode_switches_preserve_travel_without_retraction() {
     // Per-app profiles may change the engine mode between wheel events while
     // a batch is in flight. Every same-direction follow-up must keep the
     // pending travel, stay monotonic and never retract.
-    let physics = effective(&AppSettings::default());
+    let physics = effective(&stock_v4_physics_settings());
     let mut pulse_s = default_settings();
     pulse_s.motion_options.precision = Precision::Unit;
     pulse_s.easing_mode = EasingMode::Pulse;
@@ -649,7 +659,7 @@ fn mixed_mode_switches_preserve_travel_without_retraction() {
     adaptive_s.motion_options.adaptive = true;
     adaptive_s.easing_mode = EasingMode::Pulse;
     let adaptive = effective(&adaptive_s);
-    let mut instant = effective(&AppSettings::default());
+    let mut instant = effective(&stock_v4_physics_settings());
     instant.instant = true;
 
     let dt = 1000.0 / 120.0;
@@ -742,7 +752,7 @@ fn extreme_sanitized_settings_bound_queued_target_and_clear_pending() {
     // finished in seconds while `has_pending()` stayed true for minutes and
     // kept the DwmFlush pacer running. The per-axis pending limit now bounds
     // the queued target for every input source, not only high-res rolling.
-    let mut s = AppSettings::default(); // Physics + Fine
+    let mut s = stock_v4_physics_settings(); // Physics + Fine
     s.step_size_px = 500.0;
     s.acceleration_max = 20.0;
     s.max_velocity = 50.0;
@@ -870,7 +880,7 @@ fn physics_cap_drain_terminates_when_target_rounds_up() {
     // chunks can emit past the raw target. `r <= 0` used to force
     // desired_abs = 0 while 48 - emitted was still owed, so the drain
     // stalled with `done == true` and has_pending() true forever.
-    let mut s = AppSettings::default();
+    let mut s = stock_v4_physics_settings();
     s.step_size_px = 42.3;
     s.animation_time_ms = 1356.0;
     s.acceleration_max = 2.6;
@@ -891,7 +901,7 @@ fn ring_cap_drain_terminates_when_emitted_passes_batch_target() {
     // finishes, so `r = batch_magnitude - emitted_abs` clamps to 0 while
     // `remaining` is negative. The old `r <= 0 -> desired = 0` stalled the
     // drain forever; the geometric chunk could also overshoot final_target.
-    let mut s = AppSettings::default();
+    let mut s = stock_v4_physics_settings();
     s.step_size_px = 100.0;
     s.max_speed_px_s = Some(500.0);
     s.motion_options.precision = Precision::Twelve;
@@ -969,11 +979,11 @@ fn speed_cap_floor_600_matches_oracle() {
 #[test]
 fn whole_notch_cap_emits_only_whole_notches_and_preserves_total() {
     let dt = 1000.0 / 120.0;
-    let mut legacy = AppSettings::default();
+    let mut legacy = stock_v4_physics_settings();
     legacy.motion_options.precision = Precision::Unit;
     legacy.motion_options.physics = false;
     legacy.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
-    let mut physics = AppSettings::default();
+    let mut physics = stock_v4_physics_settings();
     physics.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
     let make_eff = |s: &AppSettings, cap: Option<f64>| -> EffectiveConfig {
         let mut eff = effective(s);
@@ -1054,10 +1064,10 @@ fn whole_notch_preserves_notch_count_without_acceleration() {
     // whole notch with a one-notch minimum). Under cap 600 the rate budget
     // emits exactly 600 px/s: rolling notches at 200/400/600 ms.
     let dt = 1000.0 / 120.0;
-    let mut legacy = AppSettings::default();
+    let mut legacy = stock_v4_physics_settings();
     legacy.motion_options.precision = Precision::Unit;
     legacy.motion_options.physics = false;
-    let mut physics_cfg = AppSettings::default();
+    let mut physics_cfg = stock_v4_physics_settings();
     physics_cfg.motion_options.physics = true;
     for (name, mut s) in [("legacy", legacy), ("physics-config", physics_cfg)] {
         s.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
@@ -1165,7 +1175,7 @@ fn dt_zero_first_step_emits_baseline_quantum_like_oracle() {
 
     // Legacy/Pulse and q=12: the first dt=0 step emits the baseline
     // quantum (-q); oracle rows afterwards match exactly.
-    let mut legacy = AppSettings::default();
+    let mut legacy = stock_v4_physics_settings();
     legacy.animation_time_ms = 220.0;
     legacy.acceleration_max = 10.0;
     legacy.max_velocity = 20.0;
@@ -1310,7 +1320,7 @@ fn seeded_pending_drain_fuzz_across_modes() {
     }
 
     fn fuzz_settings(mode: u8, cap: Option<f64>) -> AppSettings {
-        let mut s = AppSettings::default();
+        let mut s = stock_v4_physics_settings();
         s.max_speed_px_s = cap;
         match mode {
             // Legacy q=12.
@@ -2243,7 +2253,7 @@ fn extreme_finite_delta_is_bounded_and_clears_pending() {
     adaptive.easing_mode = EasingMode::Pulse;
 
     let cases: Vec<(&str, AppSettings, i64)> = vec![
-        ("physics", AppSettings::default(), 14_400),
+        ("physics", stock_v4_physics_settings(), 14_400),
         ("adaptive", adaptive, 14_400),
         ("legacy-12", default_settings(), 115_200),
         ("legacy-fine", legacy_fine, 115_200),
@@ -2284,7 +2294,7 @@ fn extreme_delta_follow_up_with_nonzero_base_does_not_overflow_or_retract() {
     // retract/misbehave. Same-direction follow-ups stay monotonic and bounded;
     // opposite-direction huge events cancel/reverse cleanly.
     let dt = 1000.0 / 120.0;
-    let eff = effective(&AppSettings::default()); // Physics Fine
+    let eff = effective(&stock_v4_physics_settings()); // Physics Fine
 
     // Same direction: 120 then f64::MAX at 50 ms.
     let (rows, total, pending) = run_eff(&eff, &[(0.0, 120.0), (50.0, f64::MAX)], dt, 800);
@@ -2321,7 +2331,7 @@ fn extreme_highres_delta_with_subnormal_gap_stays_bounded() {
     // ordered pending-limit check. Non-finite velocity estimates are treated
     // as zero, and the pending bound still applies.
     let dt = 1000.0 / 120.0;
-    let mut s = AppSettings::default();
+    let mut s = stock_v4_physics_settings();
     s.high_res_soft_knee_boost = 4.0;
     let eff = effective(&s);
     let events = [(0.0, f64::MAX), (1e-300, f64::MAX)];
@@ -2343,7 +2353,7 @@ fn non_finite_api_timestamps_are_ignored() {
     // E-5: a NaN/∞ timestamp used to poison `accel.last_event_ms` for the rest
     // of the session (every later gap non-finite, disabling acceleration and
     // estimators). Invalid timestamps are ignored outright.
-    let eff = effective(&AppSettings::default());
+    let eff = effective(&stock_v4_physics_settings());
     let mut engine = ScrollEngine::new();
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         engine.on_wheel(Axis::Vertical, 120.0, bad, &eff, InputSource::Wheel);
@@ -2374,7 +2384,7 @@ fn zero_or_negative_speed_cap_is_unlimited_in_engine_and_sanitize() {
     // S-2: the engine treats zero, negative and non-finite `max_speed_px_s` as
     // unlimited, and `sanitize` now normalises those to `None` instead of
     // turning them into a 600 px/s cap.
-    let s = AppSettings::default();
+    let s = stock_v4_physics_settings();
     let dt = 1000.0 / 120.0;
     let events: Vec<(f64, f64)> = (0..12).map(|i| (i as f64 * 50.0, -120.0)).collect();
     let (uncapped_rows, _) = run(&s, &events, dt, 800);
@@ -2398,7 +2408,7 @@ fn zero_or_negative_speed_cap_is_unlimited_in_engine_and_sanitize() {
 
     // `Some(0)` is the old config spelling for "unlimited"; after sanitize the
     // stored value and the engine agree.
-    let mut stored = AppSettings::default();
+    let mut stored = stock_v4_physics_settings();
     stored.max_speed_px_s = Some(0.0);
     stored.sanitize();
     assert_eq!(stored.max_speed_px_s, None);
@@ -2525,7 +2535,7 @@ fn instant_pending_beyond_step_clamp_is_preserved_across_ticks() {
     // while that remainder is still pending must extend the batch (coalesce),
     // not clear it.
     let dt = 1000.0 / 120.0;
-    let s = AppSettings::default();
+    let s = stock_v4_physics_settings();
     let inst = instant_effective(&s); // Legacy q=12, instant
 
     // +1200 -> 1440 px target: frame 1 emits 480, frame 2 emits 480 (960
@@ -2559,7 +2569,7 @@ fn instant_and_non_instant_mixed_events_preserve_travel() {
     // the same resolved quantum (12) must preserve pending travel in both
     // directions and on a same-tick reversal.
     let dt = 1000.0 / 120.0;
-    let instant = instant_effective(&AppSettings::default()); // q=12 instant
+    let instant = instant_effective(&stock_v4_physics_settings()); // q=12 instant
     let legacy = effective(&default_settings()); // q=12 non-instant, am=10
     assert_eq!(legacy.quantum, 12);
     assert!(!legacy.instant);
@@ -2628,7 +2638,7 @@ fn reversal_during_ring_cap_drain_cancels_backlog() {
     // tick). Cancel the remainder and emit -144x3 = -432: totals 111 / 81.
 
     // Pulse Fine (V3 ring, q=1), T=260, cap 600.
-    let mut pulse = AppSettings::default();
+    let mut pulse = stock_v4_physics_settings();
     pulse.animation_time_ms = 260.0;
     pulse.acceleration_max = 1.0;
     pulse.max_speed_px_s = Some(600.0);
@@ -2655,7 +2665,7 @@ fn reversal_during_ring_cap_drain_cancels_backlog() {
 
     // Legacy q=12, T=220, cap 600: each notch 144; natural easing emits 513
     // before the reversal tick (1440 target, remainder cancelled).
-    let mut legacy = AppSettings::default();
+    let mut legacy = stock_v4_physics_settings();
     legacy.animation_time_ms = 220.0;
     legacy.acceleration_max = 1.0;
     legacy.max_speed_px_s = Some(600.0);
@@ -2676,7 +2686,7 @@ fn reversal_during_ring_cap_drain_cancels_backlog() {
     // Whole-notch q=120, cap 600, T=220: 720 delta -> 864 -> rounds to 840
     // (7 notches). At 400 ms only 120 has been emitted, so 720 is pending; the
     // reverse -120 (rounds to 120) must cancel it: 120 - 120 = 0.
-    let mut whole = AppSettings::default();
+    let mut whole = stock_v4_physics_settings();
     whole.acceleration_max = 1.0;
     whole.max_speed_px_s = Some(600.0);
     whole.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
@@ -2774,7 +2784,7 @@ fn coast_brake_during_ring_drain_drops_reversal_and_stops_old_motion() {
     // by 1000 ms. Reversal at 1000 ms (gap 1000 >= 160) with coast brake ->
     // dropped, total stays 543; without the brake -> cancel the remainder and
     // emit -144 -> 399.
-    let mut pulse = AppSettings::default();
+    let mut pulse = stock_v4_physics_settings();
     pulse.animation_time_ms = 260.0;
     pulse.acceleration_max = 1.0;
     pulse.max_speed_px_s = Some(600.0);
@@ -2896,7 +2906,7 @@ fn cap_drain_time_is_bounded_by_cap_times_tail_seconds() {
     // Physics (app default: 144/260/20/4, Fine, q=1) with cap 600: rolling
     // 120-unit wheel every 20 ms for 3 s. Pending is capped at
     // `600 * MAX_CAP_TAIL_PHYSICS_S`; the tail after the last input is bounded.
-    let mut phys = AppSettings::default();
+    let mut phys = stock_v4_physics_settings();
     phys.max_speed_px_s = Some(600.0);
     let phys_eff = effective(&phys);
     let last_phys = 149.0 * 20.0;
@@ -2955,7 +2965,7 @@ fn cap_drain_time_is_bounded_by_cap_times_tail_seconds() {
     // 10 ms for 5 s. The unit bound was 115 200 (192 s at 600 px/s); now the
     // time bound caps pending at `600 * MAX_CAP_TAIL_RING_S` (32 s) and the
     // burst must drain within that tail.
-    let mut ring = AppSettings::default();
+    let mut ring = stock_v4_physics_settings();
     ring.animation_time_ms = 220.0;
     ring.acceleration_max = 1.0;
     ring.max_speed_px_s = Some(600.0);
@@ -3033,7 +3043,7 @@ fn step_into_reuses_buffer_and_matches_step() {
     // `step_into` must clear stale contents first, and the buffer must keep
     // its capacity across frames/events.
     let dt = 1000.0 / 120.0;
-    let eff = effective(&AppSettings::default()); // Physics Fine
+    let eff = effective(&stock_v4_physics_settings()); // Physics Fine
     let events: Vec<(f64, f64)> = (0..8).map(|i| (i as f64 * 30.0, 120.0)).collect();
     let mut via_step = ScrollEngine::new();
     let mut via_into = ScrollEngine::new();
@@ -3132,12 +3142,12 @@ fn animation_time_contract_matches_sanitize_and_engine() {
             "v={v} -> {expected} outside contract"
         );
         // Global field.
-        let mut s = AppSettings::default();
+        let mut s = stock_v4_physics_settings();
         s.animation_time_ms = v;
         s.sanitize();
         assert_eq!(s.animation_time_ms, expected, "global sanitize v={v}");
         // Profile field and device override use the same helper.
-        let mut ps = AppSettings::default();
+        let mut ps = stock_v4_physics_settings();
         let mut profile = ScrollProfile::default();
         profile.id = "p".into();
         profile.name = "P".into();
@@ -3171,7 +3181,7 @@ fn animation_time_contract_matches_sanitize_and_engine() {
     // 1500 ms and 2000 ms are both now persistable (previously 1500.1..2000
     // was clamped to 1500 by sanitize while the engine ran 2000).
     for v in [1500.1, 1600.0, 2000.0] {
-        let mut s = AppSettings::default();
+        let mut s = stock_v4_physics_settings();
         s.animation_time_ms = v;
         s.sanitize();
         assert_eq!(s.animation_time_ms, v, "v={v} must survive sanitize");
@@ -3197,7 +3207,7 @@ fn non_finite_animation_time_does_not_stick_pending_and_matches_fallback() {
     adaptive_s.motion_options.precision = Precision::Unit;
     adaptive_s.motion_options.adaptive = true;
     let configs: Vec<(&str, EffectiveConfig, i32)> = vec![
-        ("physics", effective(&AppSettings::default()), 144),
+        ("physics", effective(&stock_v4_physics_settings()), 144),
         ("legacy-q12", effective(&default_settings()), 144),
         ("pulse-fine", effective(&pulse_s), 144),
         ("whole-notch", effective(&whole_s), 120),
@@ -3227,7 +3237,7 @@ fn non_finite_animation_time_does_not_stick_pending_and_matches_fallback() {
 
     // Finite out-of-range values clamp to the oracle-pinned range ends and
     // still drain: T=1 behaves as T=10, T=3000 behaves as T=2000.
-    let physics = effective(&AppSettings::default());
+    let physics = effective(&stock_v4_physics_settings());
     let run_t = |t: f64| {
         let mut eff = physics.clone();
         eff.animation_time_ms = t;
@@ -3288,7 +3298,7 @@ fn zero_target_physics_state_does_not_flip_same_tick_follow_up() {
     // / Touchpad delta whose target rounds to zero (< 6 units) leaves a done
     // PhysState; a same-tick opposite event must start a fresh batch in its
     // own direction (audit r2 C1) instead of retargeting the stale sign.
-    let mut s12 = AppSettings::default();
+    let mut s12 = stock_v4_physics_settings();
     s12.step_size_px = 144.0;
     s12.animation_time_ms = 220.0;
     s12.acceleration_max = 1.0;
@@ -3373,7 +3383,7 @@ fn zero_target_physics_state_does_not_flip_same_tick_follow_up() {
 
     // Physics q=1: +1 HighRes at step 50 gives D=0.4167 (< 0.5 -> target 0);
     // a same-tick -120 wheel notch must scroll -50, not +50.
-    let mut s1 = AppSettings::default();
+    let mut s1 = stock_v4_physics_settings();
     s1.step_size_px = 50.0;
     s1.animation_time_ms = 50.0;
     s1.acceleration_max = 4.0;
@@ -3424,7 +3434,7 @@ fn quantum_change_mid_physics_batch_does_not_stick_pending() {
     // 12-unit rounding would put `final_magnitude` (144) below the already
     // emitted amount (147); the committed target must be raised to the next
     // quantum multiple so `has_pending()` can clear (audit r2 C2).
-    let mut q1s = AppSettings::default();
+    let mut q1s = stock_v4_physics_settings();
     q1s.step_size_px = 144.0;
     q1s.animation_time_ms = 260.0;
     q1s.acceleration_max = 4.0;
@@ -3476,7 +3486,7 @@ fn quantum_change_mid_physics_batch_does_not_stick_pending() {
     // Same transition with am=1: +124 -> target 148.8, q1 final 149; emitted
     // reaches 148 while still active; q12 follow-up D=1.2 -> raw target 150
     // rounds to 144 < 148, so the committed target is raised to 156.
-    let mut r1s = AppSettings::default();
+    let mut r1s = stock_v4_physics_settings();
     r1s.step_size_px = 144.0;
     r1s.animation_time_ms = 220.0;
     r1s.acceleration_max = 1.0;
@@ -3532,7 +3542,7 @@ fn reversal_at_cap_saturation_keeps_full_reverse_travel() {
     // Ring Pulse Fine, cap 600 (pending bound 600 * 32 = 19 200): 500 forward
     // notches saturate the bound; the first reverse notch must still travel
     // its full -144 after cancelling the backlog (audit r2 C3).
-    let mut pulse = AppSettings::default();
+    let mut pulse = stock_v4_physics_settings();
     pulse.animation_time_ms = 220.0;
     pulse.acceleration_max = 1.0;
     pulse.max_speed_px_s = Some(600.0);
@@ -3583,7 +3593,7 @@ fn reversal_at_cap_saturation_keeps_full_reverse_travel() {
     // Physics default, cap 600 (pending bound 600 * 13 = 7800): 200 forward
     // notches saturate; the reverse -120 (unaccelerated after reset_burst)
     // must emit its full -144.
-    let mut phys = AppSettings::default();
+    let mut phys = stock_v4_physics_settings();
     phys.max_speed_px_s = Some(600.0);
     let phys_eff = effective(&phys);
     assert_eq!(phys_eff.engine_mode, EngineMode::Physics);
@@ -3611,7 +3621,7 @@ fn negative_ring_batches_do_not_overshoot_and_retract() {
     // q=1 ring batch whose total target rounds to zero (D=0.42): the old
     // `remaining >= 0` clamp let `n=-1` through, emitting -1 and retracting +1
     // at the end of the animation (audit r2 C4). It must emit nothing.
-    let mut s = AppSettings::default();
+    let mut s = stock_v4_physics_settings();
     s.animation_time_ms = 220.0;
     s.acceleration_max = 1.0;
     s.motion_options = MotionOptions {
@@ -3648,7 +3658,7 @@ fn negative_ring_batches_do_not_overshoot_and_retract() {
     assert!(!pending && rows.is_empty() && total == 0);
 
     // Pulse q=1, step 10: D=0.083 -> target 0; must not emit -1 then +1.
-    let mut p = AppSettings::default();
+    let mut p = stock_v4_physics_settings();
     p.step_size_px = 10.0;
     p.animation_time_ms = 100.0;
     p.acceleration_max = 1.0;
@@ -3680,7 +3690,7 @@ fn negative_ring_batches_do_not_overshoot_and_retract() {
     // clamp emitted an extra -120 past the target and retracted +120 at the
     // end (audit r2 C4). Every row after the last positive input must stay
     // non-positive and the total must match the negative rows.
-    let mut w = AppSettings::default();
+    let mut w = stock_v4_physics_settings();
     w.step_size_px = 500.0;
     w.animation_time_ms = 1500.0;
     w.acceleration_max = 4.0;
@@ -3764,7 +3774,7 @@ fn high_res_stream_under_cap_keeps_queued_travel() {
     // the queued travel (audit r2 C5). Before the fix this emitted only 2 383
     // units and stopped at ~4.1 s; now it keeps the full capped backlog like
     // the equivalent Wheel stream (20 990 units, last output ~35.1 s).
-    let mut s = AppSettings::default();
+    let mut s = stock_v4_physics_settings();
     s.animation_time_ms = 220.0;
     s.acceleration_max = 1.0;
     s.max_speed_px_s = Some(600.0);
@@ -3820,7 +3830,7 @@ fn large_dt_cap_drain_does_not_overshoot_or_stick_pending() {
     // Adaptive q=12 batch reaching a done + speed-cap drain with dt=200 ms:
     // the cap step (120/frame) used to overshoot `final_magnitude` by one unit
     // and then stall forever with done=true and emitted != final (audit r2 C6).
-    let mut s = AppSettings::default();
+    let mut s = stock_v4_physics_settings();
     s.step_size_px = 60.0;
     s.animation_time_ms = 50.0;
     s.acceleration_max = 1.0;
@@ -3871,7 +3881,7 @@ fn mixed_cap_follow_up_bounds_pending_by_batch_cap() {
     // event from a cap-4000 config must be bounded by the *batch's* cap
     // (1000 * 32 = 32 000 units = 32 s), not by the newer event's cap (which
     // allowed 115 200 units = 115 s). Audit r2 C3/C5 mixed-cap follow-up.
-    let mut a = AppSettings::default();
+    let mut a = stock_v4_physics_settings();
     a.step_size_px = 200.0;
     a.animation_time_ms = 50.0;
     a.acceleration_max = 4.0;
@@ -3888,7 +3898,7 @@ fn mixed_cap_follow_up_bounds_pending_by_batch_cap() {
     a.high_res_soft_knee_boost = 2.0;
     a.high_res_grab_grace_ms = 500.0;
     a.screen_span_scale = true;
-    let mut b = AppSettings::default();
+    let mut b = stock_v4_physics_settings();
     b.step_size_px = 200.0;
     b.animation_time_ms = 2000.0;
     b.acceleration_max = 10.0;
@@ -3957,7 +3967,7 @@ fn ring_speed_cap_limits_natural_eased_demand_for_single_detent() {
         ),
         ("pulse", EasingMode::Pulse, EngineMode::Pulse, 24usize),
     ] {
-        let mut s = AppSettings::default();
+        let mut s = stock_v4_physics_settings();
         s.step_size_px = 144.0;
         s.animation_time_ms = 220.0;
         s.acceleration_max = 1.0;
@@ -4165,7 +4175,7 @@ fn whole_notch_pending_clamp_rounds_before_limit_and_ignores_zero_notches() {
     // overshooting the pending limit (20 880). Rounding before the clamp and
     // flooring the clamped distance to the notch grid drops the event.
     let dt = 1000.0 / 120.0;
-    let mut s = AppSettings::default();
+    let mut s = stock_v4_physics_settings();
     s.acceleration_max = 1.0;
     s.max_speed_px_s = Some(650.0);
     s.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;

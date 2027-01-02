@@ -99,7 +99,7 @@ fi
 echo "== 5. clean-scratch retention message =="
 CS_OUT="$(bash "$S/clean-scratch.sh" --help 2>&1)"; CS_RC=$?
 if [ "$CS_RC" = "0" ] && printf '%s' "$CS_OUT" | grep -q 'audit-20261231-r2' \
-   && printf '%s' "$CS_OUT" | grep -q 'release-2.1.7'; then
+   && printf '%s' "$CS_OUT" | grep -q 'release-2.1.8'; then
   ok "clean-scratch --help lists current kept dirs"
 else
   bad "clean-scratch --help missing current kept dirs (rc=$CS_RC)"
@@ -107,7 +107,7 @@ fi
 if [ -d "$REPO/.research" ]; then
   CS_DRY="$(bash "$S/clean-scratch.sh" 2>&1)"; CS_DRY_RC=$?
   if [ "$CS_DRY_RC" = "0" ] && printf '%s' "$CS_DRY" | grep -qE 'Kept on purpose:.*audit-20261231-r2' \
-     && printf '%s' "$CS_DRY" | grep -qE 'release-2\.1\.7'; then
+     && printf '%s' "$CS_DRY" | grep -qE 'release-2\.1\.8'; then
     ok "clean-scratch dry run lists current kept dirs"
   else
     bad "clean-scratch dry run retention message missing current dirs (rc=$CS_DRY_RC)"

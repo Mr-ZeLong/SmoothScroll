@@ -339,3 +339,43 @@ At 60 Hz style v5 emits 28 frames with a 10 px first/max step and settles at
 50 ms -> 2,358 px (v4: 5,508) with a 25 px max step (v4: 72). Migration:
 stock v2/v3/v4 (`144/260/20/4`) configs upgrade automatically; custom values
 and non-feel preferences are kept; `style_default_version` becomes 5.
+
+
+## 10. Style v6 — refined Apple-style default + Explorer UIA worker (2027-01-02)
+
+Style v5 was a first Apple-like pass. Research synthesis and the live Explorer
+trace drove two changes:
+
+- **Feel**: Apple's WWDC "Designing Fluid Interfaces" guidance puts immediate
+  response and momentum projection on critically damped springs with a
+  0.3–0.4 s response, while `UIScrollView` uses an exponential `0.998/ms`
+  deceleration tail and macOS smoothing tools center on the canonical 120-unit
+  wheel notch. Style v6 therefore uses **Physics 120 px / 400 ms /
+  max_velocity 20 / acceleration_max 2.5** with **flick momentum** enabled at
+  Fine precision (q=1), QuinticOut fallback, horizontal smoothing and
+  compositor pacing on. 120 px matches one real wheel notch; 2.5× acceleration
+  gives ~2× fast-spin gain (similar to macOS Medium speed) while the 400 ms
+  response sits in Apple's 0.3–0.4 s window and remains lighter than v5's
+  500 ms settle. Flick momentum adds an inertial tail only for quick flicks.
+- **Explorer**: live measurement showed `SetScrollPercent` takes ~9 ms per
+  synchronous call, so calling it from the engine thread starved the 160 Hz
+  pacer. All UIA resolution and `SetScrollPercent` work now runs on a dedicated
+  worker thread; the engine queues per-axis unit deltas with latest-wins
+  coalescing, the target cache persists across jobs, and stale/hidden targets
+  re-resolve or drop without falling back to wheel emission into another pane.
+  Unsupported panes fall back once and cache `unsupported` until a new
+  selection arrives.
+
+| Profile at 160 Hz (single -120 notch) | Frames | First / max step | 50 % | 90 % | Settle |
+|---|---:|---:|---:|---:|---:|
+| Style v5 Apple/iOS inertial (144/500/15/1.5) | 67 | 4 / 4 px | 144 ms | 338 ms | 488 ms |
+| **Style v6 refined Apple/iOS (120/400/20/2.5 + flick)** | **53** | **4 / 4 px** | **112 ms** | **262 ms** | **381 ms** |
+
+At 60 Hz style v6 emits 22 frames with a 10 px first/max step and settles at
+~383 ms. Bursts: 2 notches at 50 ms -> 260 px (v5: 296); 12 notches at 50 ms
+-> 3,015 px (v5: 2,358) with a 38 px max step (v5: 25), still well below the
+old v4 aggressive 5,508 px / 72 px. A quick 4-notch flick at 20 ms spacing
+picks up a momentum tail to 651 px over ~638 ms (without flick: 521 px / 475
+ms). Migration: stock v5 configs (`144/500/15/1.5`, default flags) and stock
+v2/v3/v4 configs (`144/260/20/4`) upgrade automatically to style v6; custom
+values are kept; `style_default_version` becomes 6.

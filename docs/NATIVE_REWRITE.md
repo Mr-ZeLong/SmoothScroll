@@ -1,4 +1,4 @@
-# SmoothScroll Native — Rust implementation (v2.1.7)
+# SmoothScroll Native — Rust implementation (v2.1.8)
 
 A native Rust implementation of SmoothScroll for Windows: a tray runtime built
 on a Win32 low-level mouse hook, `SendInput` wheel emission (with a UI
@@ -214,37 +214,47 @@ All eight settings tabs from the v1.41 UI are implemented:
   style cards were removed; there are no presets anywhere in the UI. When
   Physics/Adaptive is active a note under the curve preview explains that the
   easing curve only applies to Legacy/Pulse modes.
-* **Single built-in default feel (Apple/iOS-style inertial Physics, style v5)**
-  — the **Physics engine at Fine (`q=1`) precision**: `step=144 px`, animation
-  `500 ms`, `max_velocity=15`, `acceleration_max=1.5`, horizontal smoothing +
-  compositor pacing on. The 500 ms settle mirrors `UIScrollView`'s normal
-  `0.998/ms` deceleration (~500 ms time constant); the gentle acceleration
-  keeps fast bursts gliding rather than flying away. At 160 Hz one notch is
-  spread over ~67 frames with a **4 px maximum step** (first frame 4 px),
-  reaches 50 % at ~144 ms and 90 % at ~338 ms, and settles at ~488 ms (60 Hz:
-  28 frames, 10 px max, 500 ms settle). Because a new notch retargets the
-  running physics state instead of starting a fresh ease-out, continuous
-  scrolling ramps smoothly across notches; a fast 12-notch burst at 50 ms
-  intervals travels 2,358 px (vs 5,508 px in the old aggressive default) with a
-  25 px max frame step. See
-  [docs/research/xiaomi-feel.md](research/xiaomi-feel.md) for the earlier
-  Xiaomi/HyperOS experiment, measurements and alternatives.
-* **Style migration** — `style_default_version` is now 5. Version-0 configs
+* **Single built-in default feel (Apple/iOS-style inertial Physics, style v6)**
+  — the **Physics engine at Fine (`q=1`) precision**: `step=120 px`, animation
+  `400 ms`, `max_velocity=20`, `acceleration_max=2.5`, flick momentum on,
+  horizontal smoothing + compositor pacing on. The 400 ms response follows
+  Apple's 0.3–0.4 s interface-spring guidance while keeping an inertial
+  exponential tail; 120 px matches the canonical wheel notch and the ~2.5×
+  acceleration cap gives roughly 2× fast-spin gain without flying away. At
+  160 Hz one notch is spread over ~53 frames with a **4 px maximum step**
+  (first frame 4 px), reaches 50 % at ~112 ms and 90 % at ~262 ms, and settles
+  at ~381 ms (60 Hz: 22 frames, 10 px max, ~383 ms settle). Because a new notch
+  retargets the running physics state instead of starting a fresh ease-out,
+  continuous scrolling ramps smoothly across notches; a fast 12-notch burst at
+  50 ms intervals travels 3,015 px with a 38 px max frame step, and a quick
+  4-notch flick adds a short momentum tail (~651 px, ~638 ms settle). See
+  [docs/research/xiaomi-feel.md](research/xiaomi-feel.md) for the Xiaomi/HyperOS
+  experiment, style-v5 comparison and measurements.
+* **Explorer UIA worker** — File Explorer shell jobs resolve and apply
+  `ScrollPattern.SetScrollPercent` on a dedicated worker thread. Engine output
+  is accumulated latest-wins by axis so the ~9 ms synchronous UIA call can
+  never block the 160 Hz engine pacer or build a backlog; target resolution is
+  cached across jobs and re-validated (`CurrentIsOffscreen`) on stale/hidden
+  tabs, with wheel fallback only for panes that have no scrollable pattern.
+* **Style migration** — `style_default_version` is now 6. Version-0 configs
   whose four feel sliders exactly match one of the nine removed presets
   (Slow/Default/Fast/Snappy/Mac-like/Linear/Office/Design/Reading) are switched
   once to the built-in default on load/import; version-1 configs still matching
   the first preset-free default (Legacy 144/190/20/8, QuinticOut, Fine) are
-  upgraded. Stock v2/v3/v4 Physics configs still matching `144/260/20/4` with
-  the default flags are upgraded to the Apple-style `144/500/15/1.5` default;
-  custom values are left untouched. Version 3's short-lived default
+  upgraded. Stock v2/v3/v4 Physics configs still matching `144/260/20/4` and
+  stock v5 Apple configs matching `144/500/15/1.5` with the default flags are
+  upgraded to the refined Apple-style `120/400/20/2.5` (flick momentum on)
+  default; custom values are left untouched. Version 3's short-lived default
   `weixin -> Disabled (pass-through)` binding is still removed when the feel
   matches the stock v3 default. All apps, including WeChat and File Explorer,
   use the built-in Apple-style Physics feel unless the user assigns a profile.
   Custom non-feel preferences (Shift+wheel, profiles, bindings, exclusions,
   hotkeys, autostart) are kept. The migrated file is written back with a log
   line (`old preset 'mac_like' -> built-in default`, `v1 Legacy default ->
-  Apple-style Physics 144/500/15/1.5`, `stock Physics 144/260/20/4 ->
-  Apple-style Physics 144/500/15/1.5`, or `removed WeChat pass-through`).
+  Apple-style Physics 120/400/20/2.5`, `stock Physics 144/260/20/4 ->
+  Apple-style Physics 120/400/20/2.5`, `v5 Apple-style Physics
+  144/500/15/1.5 -> refined Apple-style Physics 120/400/20/2.5`, or `removed
+  WeChat pass-through`).
 * **Devices** — detected input devices (platform Raw Input), touchpad
   smoothing toggle / pixel multiplier / acceleration factor, per-device
   profiles (default / force enabled / bypass, step size, speed multiplier,
@@ -280,7 +290,7 @@ All eight settings tabs from the v1.41 UI are implemented:
   picker (14 locales), modifier passthrough (Ctrl/Alt/clear inertia), quick
   scroll modifier + multiplier, precise scroll multiplier, backup/restore,
   re-run onboarding, reset all settings.
-* **About** — app identity, native badges, version 2.1.7, description, releases
+* **About** — app identity, native badges, version 2.1.8, description, releases
   page, logs folder, backup/restore, "what's new", runtime status (hotkey, hook,
   pacer, profile, OS reduce motion), credits, re-run onboarding, reset.
 * **Tray panel** — current app name + app profile selector + smoothing status,
@@ -621,7 +631,7 @@ list matching (`is_game`/`is_excluded`/`is_discrete_wheel_app`/
 `converts_vertical_to_horizontal`) is allocation-free with an equivalence
 test matrix; engine test `run`/`run_eff` share one loop.
 
-**Platform probe — 63/63 checks pass (v2.1.7, release build).** Full
+**Platform probe — 63/63 checks pass (v2.1.8, release build).** Full
 unlocked-desktop run with the production runtime stopped
 (`docs/evidence/platform-probe.log`); `--pacer-only` passes 8/8
 (`docs/evidence/pacer-gate-probe.log`: timer 60/120/160/240 Hz + compositor at
@@ -908,8 +918,8 @@ Scroll, Engine V3 card, A/B comparison, Apps, tray panel, 2-step onboarding.
 Retained from the v2.1.2 release build on an unlocked desktop (v2.1.2
 footer; v2.1.5 has UI fixes — high-contrast palette, responsive dialogs/rows,
 keyboard focus rings, toast accessibility, localized runtime-profile label —
-v2.1.6 changed File Explorer scrolling and v2.1.7 changes scrolling feel
-only, so they are illustrative rather than pixel-exact);
+v2.1.6 changed File Explorer scrolling, v2.1.7 changed scrolling feel and
+v2.1.8 refines the feel and Explorer worker path, so they are illustrative rather than pixel-exact);
 `scripts/win-capture.ps1` sets PerMonitorV2 DPI awareness so the crop rect
 matches the physical desktop.
 
@@ -1085,6 +1095,23 @@ rounds (see that report's §9/§10):
   strict `parse_ints`; single-pass `tf`; hotkey-recorder focus surrender;
   `build_support.rs` helper tests now run under `cargo test` (16 tests, including the manifest/CARGO_PKG_VERSION sync check);
   UNC verbatim autostart fix; `path_is_windows_app` component boundary.
+
+**Release / deploy (v2.1.8):** workspace/crates `2.1.8`, manifest `2.1.8.0`,
+VERSIONINFO/About/`--version` `2.1.8`; `dist/smoothscroll-native.exe`
+**10,320,896 B**, SHA-256 `747088632b2e632ae7e7f893e0e7363cae0a91f94054cf087d8333e196373e43`. Full `platform_probe` **63/63**
+(0 skipped) and `--pacer-only` **8/8** on the unlocked Windows 11 desktop
+with the production runtime stopped; evidence refreshed in
+`docs/evidence/{platform-probe,pacer-gate-probe}.log` (redacted). Deployed to
+`E:\SmoothScrollRust\smoothscroll-native.exe` (same hash; previous v2.1.7
+exe backed up to `.research/release-2.1.8/installed-before-2.1.8.exe`);
+production tray restarted `--minimized` (PID **6208**). Live migration
+check: production `style_default_version=5` stock `144/500/15/1.5` config
+upgraded and persisted as `style_default_version=6`, `step_size_px=120`,
+`animation_time_ms=400`, `max_velocity=20`, `acceleration_max=2.5`,
+`flick_momentum=true`. Explorer UIA worker thread live-traced on a scratch
+Explorer window: engine stayed at full 160 Hz frames and ScrollPercent
+advanced across a single notch. Default style v6 metrics and tests: 157 core
+unit / 292 app unit.
 
 **Release / deploy (v2.1.7):** workspace/crates `2.1.7`, manifest `2.1.7.0`,
 VERSIONINFO/About/`--version` `2.1.7`; `dist/smoothscroll-native.exe`

@@ -146,12 +146,13 @@ fn single_default_style_is_the_smooth_physics_profile() {
             s.acceleration_max,
             s.tail_to_head_ratio,
         ),
-        (144.0, 500.0, 15.0, 1.5, 5.0)
+        (120.0, 400.0, 20.0, 2.5, 5.0)
     );
     assert_eq!(s.easing_mode, EasingMode::QuinticOut);
     assert_eq!(s.motion_options.precision, Precision::Unit);
     assert!(s.motion_options.physics);
     assert!(!s.motion_options.adaptive);
+    assert!(s.motion_options.flick_momentum);
     assert!(s.animation_easing);
     assert!(s.horizontal_smoothness);
     assert!(s.compositor_pacing);
@@ -228,7 +229,7 @@ fn removed_preset_configs_migrate_once_to_default_style() {
                 s.acceleration_max,
                 s.tail_to_head_ratio,
             ),
-            (144.0, 500.0, 15.0, 1.5, 5.0),
+            (120.0, 400.0, 20.0, 2.5, 5.0),
             "{preset}"
         );
         assert_eq!(s.easing_mode, EasingMode::QuinticOut, "{preset}");
@@ -296,7 +297,7 @@ fn v1_default_style_upgrades_to_physics_default() {
             s.acceleration_max,
             s.tail_to_head_ratio,
         ),
-        (144.0, 500.0, 15.0, 1.5, 5.0)
+        (120.0, 400.0, 20.0, 2.5, 5.0)
     );
     assert_eq!(s.easing_mode, EasingMode::QuinticOut);
     assert_eq!(s.motion_options.precision, Precision::Unit);
@@ -319,10 +320,10 @@ fn v1_default_with_manual_engine_toggles_still_upgrades() {
     let migration = s.migrate_default_style();
     assert!(migration.changed);
     assert!(migration.upgraded_previous_default);
-    assert_eq!(s.animation_time_ms, 500.0);
-    assert_eq!(s.acceleration_max, 1.5);
+    assert_eq!(s.animation_time_ms, 400.0);
+    assert_eq!(s.acceleration_max, 2.5);
     assert!(s.motion_options.physics);
-    assert!(!s.motion_options.flick_momentum);
+    assert!(s.motion_options.flick_momentum);
     assert!(!s.motion_options.detent_cadence);
     assert!(!s.motion_options.cancel_on_reversal);
     assert_eq!(s.motion_mode(), MotionMode::Physics);
@@ -398,8 +399,9 @@ fn v4_stock_physics_default_migrates_to_apple_style() {
             s.acceleration_max,
             s.tail_to_head_ratio,
         ),
-        (144.0, 500.0, 15.0, 1.5, 5.0)
+        (120.0, 400.0, 20.0, 2.5, 5.0)
     );
+    assert!(s.motion_options.flick_momentum);
     assert_eq!(s.motion_mode(), MotionMode::Physics);
     // Custom v4 values are not overwritten, only the marker advances.
     let mut custom = stock_v4_config();
@@ -410,6 +412,44 @@ fn v4_stock_physics_default_migrates_to_apple_style() {
     assert_eq!(custom.style_default_version, CURRENT_STYLE_VERSION);
     assert_eq!(custom.animation_time_ms, 300.0);
     assert_eq!(custom.acceleration_max, 4.0);
+}
+
+fn stock_v5_config() -> AppSettings {
+    let mut s = stock_v4_config();
+    s.style_default_version = 5;
+    s.step_size_px = 144.0;
+    s.animation_time_ms = 500.0;
+    s.max_velocity = 15.0;
+    s.acceleration_max = 1.5;
+    s.motion_options.flick_momentum = false;
+    s
+}
+
+#[test]
+fn v5_apple_default_migrates_to_refined_style() {
+    let mut s = stock_v5_config();
+    let migration = s.migrate_default_style();
+    assert!(migration.changed);
+    assert!(!migration.upgraded_apple_default);
+    assert!(migration.upgraded_v5_default);
+    assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
+    assert_eq!(
+        (
+            s.step_size_px,
+            s.animation_time_ms,
+            s.max_velocity,
+            s.acceleration_max,
+        ),
+        (120.0, 400.0, 20.0, 2.5)
+    );
+    assert!(s.motion_options.flick_momentum);
+    // Custom v5 values keep their tuning.
+    let mut custom = stock_v5_config();
+    custom.animation_time_ms = 450.0;
+    let migration = custom.migrate_default_style();
+    assert!(!migration.upgraded_v5_default);
+    assert_eq!(custom.style_default_version, CURRENT_STYLE_VERSION);
+    assert_eq!(custom.animation_time_ms, 450.0);
 }
 
 #[test]
@@ -429,8 +469,8 @@ fn v3_wechat_passthrough_is_reverted_to_physics() {
     assert!(migration.removed_passthrough_apps);
     assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
     // Feel stays on Physics 144/260/20/4.
-    assert_eq!(s.animation_time_ms, 500.0);
-    assert_eq!(s.acceleration_max, 1.5);
+    assert_eq!(s.animation_time_ms, 400.0);
+    assert_eq!(s.acceleration_max, 2.5);
     assert!(s.motion_options.physics);
     // The default pass-through binding is gone; WeChat uses Physics again.
     assert!(s.app_profile_entry("weixin").is_none());

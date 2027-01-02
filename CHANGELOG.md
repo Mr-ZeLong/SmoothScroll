@@ -5,6 +5,45 @@ All notable changes to SmoothScroll documented here.
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 Versioning: [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 
+## [2.1.7] - 2027-01-02
+
+Apple/iOS-style inertial scroll feel. The single built-in default style (now
+`style_default_version` 5) changes from Physics `144/260/20/4` to Physics
+`144/500/15/1.5` at Fine precision: a 500 ms settle matching `UIScrollView`'s
+normal `0.998/ms` deceleration (~500 ms time constant) with gentle
+acceleration, so one notch glides over ~67 frames at 160 Hz (4 px max step,
+~488 ms settle) and fast bursts no longer fly away. Stock v2/v3/v4 default
+configs migrate automatically on load (live production config migrated and was
+persisted); custom values and non-feel preferences are kept. Workspace/crates
+`2.1.7`; manifest `2.1.7.0`; VERSIONINFO/About/`--version` `2.1.7`.
+`dist/smoothscroll-native.exe` **10,315,776 B**, SHA-256
+`fd1561cfb8f6bb636d525376c0f6ac74cdb37373735af0ee40431c5267e7d09c`.
+Full `platform_probe` **63/63** (0 skipped) and `--pacer-only` **8/8** on an
+unlocked Windows 11 desktop with the production runtime stopped; evidence
+refreshed in `docs/evidence/{platform-probe,pacer-gate-probe}.log` (redacted).
+Deployed to `E:\SmoothScrollRust\smoothscroll-native.exe` (same hash; previous
+v2.1.6 exe backed up under
+`.research/release-2.1.7/installed-before-2.1.7.exe`); production tray
+restarted `--minimized` (PID **22440**).
+
+### Changed
+- **Default scroll feel**: style v5 Apple/iOS-style inertial Physics
+  (`step=144 px`, `animation_time_ms=500`, `max_velocity=15`,
+  `acceleration_max=1.5`, Fine q=1, QuinticOut fallback, horizontal smoothing
+  and compositor pacing on). Single notch at 160 Hz: 67 frames, 4 px max step,
+  50 % at ~144 ms, 90 % at ~338 ms, settle ~488 ms; 2 notches at 50 ms -> 296 px
+  (was 335); 12 notches at 50 ms -> 2,358 px with 25 px max step (was 5,508 px
+  / 72 px). At 60 Hz: 28 frames, 10 px max, 500 ms settle.
+- **Style migration**: stock v2/v3/v4 configs matching `144/260/20/4` with the
+  default flags upgrade once to the style-v5 default; version-3 default WeChat
+  pass-through removal is preserved; custom configs only bump the marker.
+  Engine oracle tests pin their historical `144/260/20/4` fixture so the
+  v1.41 golden vectors remain unchanged.
+- **Docs/tests**: `docs/research/xiaomi-feel.md` records the v5 Apple-style
+  measurements; README/NATIVE_REWRITE describe the new default and migration;
+  added style-v5 default/migration tests (core 156 unit, app 292 unit) and a
+  command-line probe refresh for 2.1.7.
+
 ## [2.1.6] - 2027-01-02
 
 File Explorer smooth scrolling fix. Workspace/crates `2.1.6`; manifest

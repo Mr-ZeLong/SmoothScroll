@@ -159,6 +159,56 @@ fn default_settings() -> AppSettings {
     s
 }
 
+/// The stock style-v4 Physics feel (144/260/20/4) used by the oracle-pinned
+/// engine tests; the live default moved to the style-v5 Apple-style glide.
+fn stock_v4_physics_settings() -> AppSettings {
+    let mut s = AppSettings::default();
+    s.step_size_px = 144.0;
+    s.animation_time_ms = 260.0;
+    s.max_velocity = 20.0;
+    s.acceleration_max = 4.0;
+    s.tail_to_head_ratio = 5.0;
+    s.easing_mode = EasingMode::QuinticOut;
+    s.motion_options.precision = Precision::Unit;
+    s.motion_options.physics = true;
+    s.motion_options.adaptive = false;
+    s
+}
+
+#[test]
+fn apple_style_default_is_a_long_inertial_physics_glide() {
+    let s = AppSettings::default();
+    assert_eq!(s.style_default_version, 5);
+    assert_eq!(
+        (
+            s.step_size_px,
+            s.animation_time_ms,
+            s.max_velocity,
+            s.acceleration_max
+        ),
+        (144.0, 500.0, 15.0, 1.5)
+    );
+    let dt = 1000.0 / 160.0;
+    let (rows, total, pending) = run_events(&effective(&s), &[(0.0, -120.0)], dt, 400);
+    assert!(!pending);
+    assert_eq!(total, -144);
+    assert_eq!(
+        rows.len(),
+        67,
+        "one notch glides across ~67 frames at 160 Hz"
+    );
+    assert!(rows.iter().all(|r| r.1.abs() <= 4), "max step ≤ 4 px");
+    assert_eq!(rows[0].1, -4, "immediate onset");
+    let settle = rows.last().map(|r| r.0).unwrap_or(0.0);
+    assert!((470.0..=500.0).contains(&settle), "settle={settle}");
+    // A fast 12-notch burst glides gently (no fly-away acceleration).
+    let events: Vec<(f64, f64)> = (0..12).map(|i| (i as f64 * 50.0, -120.0)).collect();
+    let (rows, total, pending) = run_events(&effective(&s), &events, dt, 2000);
+    assert!(!pending);
+    assert_eq!(total, -2358);
+    assert!(rows.iter().all(|r| r.1.abs() <= 26));
+}
+
 #[test]
 fn legacy_quintic_single_matches_oracle() {
     let s = default_settings();
@@ -735,7 +785,7 @@ fn physics_hitch_step_is_clamped_and_matches_oracle() {
     // WASM clamps each output to ±480; core used to emit 834 at 150 ms.
     // With the same-frame coalescing fix this also matches the oracle rows
     // exactly (175/321/480...).
-    let s = AppSettings::default(); // Physics 144/260/20/4, Fine, v3
+    let s = stock_v4_physics_settings(); // Physics 144/260/20/4, Fine, v3
     let eff = effective(&s);
     let events: Vec<(f64, f64)> = (0..12).map(|i| (i as f64 * 20.0, -120.0)).collect();
     let (rows, total, pending) = run_eff(&eff, &events, 50.0, 200);
@@ -768,7 +818,7 @@ fn same_frame_events_coalesce_like_oracle() {
     // pending target accumulates and the retarget uses the velocity at the
     // last completed step (`v_at_step`), not the in-progress profile
     // velocity. Core used to produce a visibly softer first frame.
-    let s = AppSettings::default(); // Physics 144/260/20/4, Fine, v3
+    let s = stock_v4_physics_settings(); // Physics 144/260/20/4, Fine, v3
     let eff = effective(&s);
     let dt = 1000.0 / 120.0;
 
@@ -858,7 +908,7 @@ fn ring_cap_drain_terminates_when_emitted_passes_batch_target() {
 
 #[test]
 fn speed_cap_floor_600_matches_oracle() {
-    let s = AppSettings::default(); // Physics 144/260/20/4, Fine (q=1)
+    let s = stock_v4_physics_settings(); // Physics 144/260/20/4, Fine (q=1)
     let base_eff = effective(&s);
     let dt = 1000.0 / 120.0;
 
@@ -1078,7 +1128,7 @@ fn dt_zero_first_step_emits_baseline_quantum_like_oracle() {
     // Physics Fine (default 144/260/20/4): one baseline unit at dt=0; a
     // second dt=0 step emits nothing and does not advance time, so the
     // following 8.33 ms steps are -9, -9 (oracle: -1, 0, -9, -9).
-    let s = AppSettings::default();
+    let s = stock_v4_physics_settings();
     let eff = effective(&s);
     let mut engine = ScrollEngine::new();
     engine.on_wheel(Axis::Vertical, -120.0, 0.0, &eff, InputSource::Wheel);
@@ -1151,9 +1201,8 @@ fn dt_zero_first_step_emits_baseline_quantum_like_oracle() {
         (
             "physics-q12",
             {
-                let mut s = AppSettings::default();
+                let mut s = stock_v4_physics_settings();
                 s.motion_options.precision = Precision::Twelve;
-                s.motion_options.physics = true;
                 s
             },
             12,
@@ -1196,7 +1245,7 @@ fn same_frame_tiny_deltas_preserve_totals_known_residual() {
     // is left as a documented residual rather than risking the 174
     // row-exact oracle vectors. Lock total, first rows and direction so a
     // future change cannot regress them; see the audit report.
-    let s = AppSettings::default();
+    let s = stock_v4_physics_settings();
     let eff = effective(&s);
     let dt = 1000.0 / 120.0;
     #[allow(clippy::type_complexity)]
@@ -2418,8 +2467,8 @@ fn instant_same_tick_events_coalesce_without_dropping_travel() {
     // every follow-up event, so only the last event of each tick survived.
     let dt = 1000.0 / 120.0;
 
-    // Default app settings, reduce motion: Legacy q=12, instant.
-    let s = AppSettings::default();
+    // Stock v4 default settings, reduce motion: Legacy q=12, instant.
+    let s = stock_v4_physics_settings();
     let inst = instant_effective(&s);
     assert_eq!(inst.engine_mode, EngineMode::Legacy);
     assert_eq!(inst.quantum, 12);
@@ -2451,7 +2500,7 @@ fn instant_same_tick_events_coalesce_without_dropping_travel() {
 
     // Whole-notch instant resolves to q=120 but still emits raw instant
     // segments (quantum forced to 1): two same-tick notches -> 2 * 144.
-    let mut whole = AppSettings::default();
+    let mut whole = stock_v4_physics_settings();
     whole.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
     let whole_inst = instant_effective(&whole);
     assert_eq!(whole_inst.engine_mode, EngineMode::WholeNotch);
@@ -2492,7 +2541,7 @@ fn instant_pending_beyond_step_clamp_is_preserved_across_ticks() {
     );
 
     // Whole-notch instant (effective q=120, forced output q=1): same test.
-    let mut whole = AppSettings::default();
+    let mut whole = stock_v4_physics_settings();
     whole.wheel_output_mode = WheelOutputMode::PreserveWholeNotches;
     let whole_inst = instant_effective(&whole);
     let (rows, total, pending) = run_eff(&whole_inst, &[(0.0, 1200.0), (20.0, 120.0)], dt, 200);

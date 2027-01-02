@@ -9,8 +9,9 @@ portable `.exe` with zero telemetry.
 
 ## Features
 
-- **Engine V3** — Physics default feel (`144 px / 260 ms / 1 px`), plus Legacy /
-  Pulse / Adaptive, flick momentum, coast brake, detent cadence, smooth zoom,
+- **Engine V3** — Apple/iOS-style inertial Physics default feel
+  (`144 px / 500 ms / 1 px`, gentle acceleration), plus Legacy / Pulse /
+  Adaptive, flick momentum, coast brake, detent cadence, smooth zoom,
   quick/precise scroll and horizontal scrolling. Matches the v1.41 WASM engine
   on all 174 golden vectors, including per-step traces.
 - **Per-app control** — per-app, per-device and per-monitor profiles; excluded
@@ -44,13 +45,13 @@ portable `.exe` with zero telemetry.
 desktop (Chinese UI; onboarding shown in English). They are illustrative:
 v2.1.5 includes UI fixes (high-contrast palette, responsive dialogs/rows,
 keyboard focus rings, toast accessibility, localized runtime-profile label),
-and v2.1.6 changes File Explorer scrolling only, so the current build can
-differ in detail from these captures.*
+v2.1.6 changed File Explorer scrolling and v2.1.7 changes scrolling feel only,
+so the current build can differ in detail from these captures.*
 
 ## Install
 
 Download the single portable `smoothscroll-native.exe` from
-[GitHub Releases](https://github.com/Mr-ZeLong/SmoothScroll/releases/tag/v2.1.6).
+[GitHub Releases](https://github.com/Mr-ZeLong/SmoothScroll/releases/tag/v2.1.7).
 Windows 10/11 x64 only; download and run it with standard user rights.
 
 1. Run the exe — it starts in the tray. Open settings/tray panel from the tray
@@ -97,18 +98,19 @@ Cross-built from WSL2 (Ubuntu) with the bundled toolchain — see
 source scripts/windows-env.sh
 scripts/build-windows.sh   # -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (SHA-256 printed)
 
-env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked   # 154 tests + 174 oracle vectors + 5 property tests
+env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked   # 156 tests + 174 oracle vectors + 5 property tests
 cargo test -p smoothscroll-platform --lib --locked                  # 86 tests (19 host-pure too)
 cargo test -p smoothscroll-probe --locked                           # 11 probe tests (+1 ignored live helper)
-cargo test -p smoothscroll-app --locked                             # 291 unit + 16 build-support tests
+cargo test -p smoothscroll-app --locked                             # 292 unit + 16 build-support tests
 python3 scripts/check-font-coverage.py                              # 1,500 codepoints / 0 missing
 python3 scripts/gen-app-ico.py --check                              # app.ico matches RGBA assets
 cargo build --release -p smoothscroll-probe                         # platform_probe: 63 self-checks
 ```
 
-`v2.1.6` is the current release (see `CHANGELOG.md`): the File Explorer UI
-Automation smooth-scrolling fix is included in `dist/smoothscroll-native.exe`,
-the GitHub release asset and the installed build.
+`v2.1.7` is the current release (see `CHANGELOG.md`): the Apple/iOS-style
+inertial scroll default (style v5, Physics `144/500/15/1.5`) and the automatic
+style migration are included in `dist/smoothscroll-native.exe`, the GitHub
+release asset and the installed build.
 
 Builds and releases are produced locally. `scripts/verify.sh` runs the
 full local gate: `cargo fmt --check`, core + workspace `clippy -D warnings`,
@@ -143,12 +145,13 @@ archiving/sharing the workspace and prints the currently kept directories
   [research/engine/](research/engine/) — Engine V3 formulas, WASM oracle and
   golden vectors.
 - [docs/research/xiaomi-feel.md](docs/research/xiaomi-feel.md) — why the
-  default feel is `144 px / 260 ms / Physics / Fine / accel 4`.
+  default feel is `144 px / 500 ms / Physics / Fine / accel 1.5` (style v5,
+Apple/iOS-like inertial glide).
 - [docs/evidence/platform-probe.log](docs/evidence/platform-probe.log) —
   platform self-test output (63/63 full run on an unlocked desktop with the
-  production runtime stopped, v2.1.6; redacted) and
+  production runtime stopped, v2.1.7; redacted) and
   [pacer-gate-probe.log](docs/evidence/pacer-gate-probe.log) (`--pacer-only`
-  8/8 on v2.1.6, live-safe). The probe's `--redact` option produces such
+  8/8 on v2.1.7, live-safe). The probe's `--redact` option produces such
   privacy-safe logs directly (exe paths, foreground/under-cursor/running apps,
   input devices, monitor geometry/DPI, cursor positions and tray rects).
 

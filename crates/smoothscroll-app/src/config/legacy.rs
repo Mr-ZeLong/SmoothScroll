@@ -130,7 +130,7 @@ mod tests {
             // Current style marker so `load_settings` does not run the
             // one-time default-style migration write: this test isolates the
             // legacy top-level key cleanup.
-            r#"{"settings_schema_version": 3, "style_default_version": 4, "touchpad_acceleration_factor": 2.0, "some_future_field": 7}"#,
+            r#"{"settings_schema_version": 3, "style_default_version": 5, "touchpad_acceleration_factor": 2.0, "some_future_field": 7}"#,
         )
         .unwrap();
         let stats_path = paths.config_dir.join("stats.json");
@@ -179,14 +179,14 @@ mod tests {
     fn stale_loaded_snapshot_does_not_overwrite_a_concurrent_save() {
         let dir = tmp_dir("legacy-stale-snapshot");
         let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
-        let original = r#"{"settings_schema_version": 3, "style_default_version": 4, "touchpad_acceleration_factor": 2.0, "step_size_px": 100.0}"#;
+        let original = r#"{"settings_schema_version": 3, "style_default_version": 5, "touchpad_acceleration_factor": 2.0, "step_size_px": 100.0}"#;
         fs::write(&paths.settings, original).unwrap();
         let loaded = load_settings(&paths.settings, &paths);
         assert!(loaded.signature.is_some(), "load records the read bytes");
 
         // A concurrent writer saves a newer file (still carrying the legacy
         // key) after `loaded` was parsed.
-        let newer = r#"{"settings_schema_version": 3, "style_default_version": 4, "touchpad_acceleration_factor": 2.0, "step_size_px": 321.0}"#;
+        let newer = r#"{"settings_schema_version": 3, "style_default_version": 5, "touchpad_acceleration_factor": 2.0, "step_size_px": 321.0}"#;
         fs::write(&paths.settings, newer).unwrap();
         let cleanup = drop_legacy_persisted_keys(&paths, &loaded);
         assert!(
@@ -245,7 +245,7 @@ mod tests {
         let paths = AppPaths::resolve(Some(dir.to_str().unwrap()));
         let original = r#"{
   "settings_schema_version": 3,
-  "style_default_version": 4,
+  "style_default_version": 5,
   "dismissed_announcement_id": "touchpad_acceleration_factor",
   "some_future_field": {"touchpad_acceleration_factor": 2.0},
   "step_size_px": 150.0

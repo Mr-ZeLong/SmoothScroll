@@ -376,8 +376,15 @@ fn interpret_parsed(
                             "default style migration: old preset '{preset}' -> built-in default"
                         )),
                         None if migration.upgraded_previous_default => log_paths.log(
-                            "default style migration: v1 Legacy default -> Physics 144/260/20/4",
+                            "default style migration: v1 Legacy default -> Apple-style Physics 144/500/15/1.5",
                         ),
+                        None if migration.upgraded_apple_default => {
+                            let mut line = "default style migration: stock Physics 144/260/20/4 -> Apple-style Physics 144/500/15/1.5".to_owned();
+                            if migration.removed_passthrough_apps {
+                                line.push_str("; removed WeChat pass-through (reverted to Physics)");
+                            }
+                            log_paths.log(&line);
+                        }
                         None if migration.removed_passthrough_apps => log_paths.log(
                             "default migration: removed WeChat pass-through (reverted to Physics)",
                         ),

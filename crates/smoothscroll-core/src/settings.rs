@@ -24,7 +24,7 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 /// the first Physics-only default (version 2) are migrated once; version 3
 /// (the short-lived WeChat pass-through default) is reverted to Physics in
 /// version 4; see [`AppSettings::migrate_default_style`].
-pub const CURRENT_STYLE_VERSION: u32 = 4;
+pub const CURRENT_STYLE_VERSION: u32 = 5;
 pub const DEFAULT_PROFILE_ID: &str = "default";
 /// Default global-hotkey accelerator. An empty accelerator is valid and means
 /// "no global hotkey" (the platform unregisters and the UI shows it disabled).
@@ -83,16 +83,17 @@ pub fn sanitize_animation_time_ms(value: f64) -> f64 {
     )
 }
 
-// The single built-in default feel: the Physics engine at 1 px output
-// precision. A new wheel notch retargets the existing physics state instead of
-// starting a fresh ease-out segment, so velocity ramps and decays continuously
-// across notches; at 160 Hz a 144 px notch is spread over ~35 frames with a
-// 7 px maximum step (vs 23 px / 20 frames for the old Legacy 190 ms default).
+// The single built-in default feel: an Apple/iOS-style inertial Physics glide
+// at 1 px output precision. A new wheel notch retargets the existing physics
+// state instead of starting a fresh ease-out segment; the 500 ms settle mirrors
+// UIScrollView's normal 0.998/ms deceleration (~500 ms time constant), with a
+// gentle acceleration cap so fast bursts glide instead of flying away. At
+// 160 Hz a 144 px notch is spread over ~67 frames with a 4 px maximum step.
 // See `docs/research/xiaomi-feel.md`.
 pub const DEFAULT_STYLE_STEP_PX: f64 = 144.0;
-pub const DEFAULT_STYLE_ANIMATION_MS: f64 = 260.0;
-pub const DEFAULT_STYLE_MAX_VELOCITY: f64 = 20.0;
-pub const DEFAULT_STYLE_ACCELERATION_MAX: f64 = 4.0;
+pub const DEFAULT_STYLE_ANIMATION_MS: f64 = 500.0;
+pub const DEFAULT_STYLE_MAX_VELOCITY: f64 = 15.0;
+pub const DEFAULT_STYLE_ACCELERATION_MAX: f64 = 1.5;
 pub const DEFAULT_STYLE_TAIL_RATIO: f64 = 5.0;
 pub const DEFAULT_STYLE_PHYSICS: bool = true;
 
@@ -108,6 +109,9 @@ pub struct StyleMigration {
     pub upgraded_previous_default: bool,
     /// The short-lived default WeChat pass-through binding (v3) was removed.
     pub removed_passthrough_apps: bool,
+    /// A stock v2/v3/v4 Physics default (144/260/20/4) was upgraded to the
+    /// style-v5 Apple/iOS inertial default (144/500/15/1.5).
+    pub upgraded_apple_default: bool,
 }
 
 /// Feel sliders of style version 1 (the first preset-free default).
@@ -115,7 +119,8 @@ const V1_DEFAULT_STYLE: [f64; 4] = [144.0, 190.0, 20.0, 8.0];
 
 /// Feel sliders of style version 3 (the Physics default that briefly shipped
 /// with the built-in WeChat pass-through binding). Historical values: the
-/// current default may move on, so keep the literals fixed.
+/// current default may move on, so keep the literals fixed. Style v2/v4 shared
+/// these same four stock sliders.
 const V3_DEFAULT_STYLE: [f64; 4] = [144.0, 260.0, 20.0, 4.0];
 
 /// The four feel sliders of every preset that existed before the presets were
@@ -784,13 +789,12 @@ impl AppSettings {
             && self.motion_options.precision == Precision::Unit
     }
 
-    /// True for the style-version-3 built-in default: Physics 144/260/20/4,
-    /// QuinticOut, Fine output, horizontal smoothing + compositor pacing on,
-    /// V3 active on the Windows/SmoothPulses path with safety mode off and
-    /// the optional V3-native flags off. Only when the feel is still the
-    /// stock v3 default is `weixin -> Disabled` treated as the built-in
-    /// binding that v4 reverts; a customised v3 config keeps its WeChat
-    /// binding (it may be a deliberate user choice).
+    /// True for the stock v2/v3/v4 Physics default: 144/260/20/4, QuinticOut,
+    /// Fine output, horizontal smoothing + compositor pacing on, V3 active on
+    /// the Windows/SmoothPulses path with safety mode off and the optional
+    /// V3-native flags off. Used to upgrade the stock feel to the style-v5
+    /// Apple/iOS inertial default and, for v3, to drop the built-in
+    /// `weixin -> Disabled` binding (a customised config keeps both).
     fn matches_v3_default_style(&self) -> bool {
         let current = [
             self.step_size_px,
@@ -819,13 +823,15 @@ impl AppSettings {
     }
 
     /// One-time upgrade from the removed preset styles to the single default
-    /// feel, and from the first (Legacy 144/190/20/8) default to the current
-    /// Physics-based default. Configs whose four feel sliders exactly match one
-    /// of the removed presets, or that still match the version-1 default, are
-    /// switched; custom hand-tuned values are left untouched. Version-3
-    /// configs that still match the stock v3 default feel lose the default
-    /// WeChat pass-through binding (v4 revert); custom v3 configs keep it. The
-    /// style version marker is bumped either way.
+    /// feel, from the first (Legacy 144/190/20/8) default and from the stock
+    /// v2/v3/v4 Physics default (144/260/20/4) to the current Apple/iOS-style
+    /// inertial Physics default (144/500/15/1.5). Configs whose four feel
+    /// sliders exactly match one of the removed presets, the version-1 default,
+    /// or the stock v4 Physics tuning are switched; custom hand-tuned values
+    /// are left untouched. Version-3 configs that still match the stock v3
+    /// default feel lose the default WeChat pass-through binding (v4 revert);
+    /// custom v3 configs keep it. The style version marker is bumped either
+    /// way.
     pub fn migrate_default_style(&mut self) -> StyleMigration {
         if self.style_default_version >= CURRENT_STYLE_VERSION {
             return StyleMigration::default();
@@ -838,24 +844,26 @@ impl AppSettings {
         };
         let upgraded_previous_default =
             previous == 1 && replaced.is_none() && self.matches_v1_default_style();
-        if replaced.is_some() || upgraded_previous_default {
-            self.apply_default_style();
-        } else {
-            self.style_default_version = CURRENT_STYLE_VERSION;
-        }
         // v3's default WeChat pass-through was reverted: native WeChat scroll
         // did not fix the 公众号 list and felt worse than Physics elsewhere.
         // Only drop the binding when the feel is still the stock v3 default;
         // a customised v3 config keeps it so a manual Disabled assignment is
         // not silently lost.
-        let removed_passthrough_apps = previous == 3
-            && self.matches_v3_default_style()
-            && self.remove_default_wechat_passthrough();
+        let stock_v3 = previous == 3 && self.matches_v3_default_style();
+        let upgraded_apple_default =
+            (2..=4).contains(&previous) && replaced.is_none() && self.matches_v3_default_style();
+        if replaced.is_some() || upgraded_previous_default || upgraded_apple_default {
+            self.apply_default_style();
+        } else {
+            self.style_default_version = CURRENT_STYLE_VERSION;
+        }
+        let removed_passthrough_apps = stock_v3 && self.remove_default_wechat_passthrough();
         StyleMigration {
             changed: true,
             replaced_preset: replaced,
             upgraded_previous_default,
             removed_passthrough_apps,
+            upgraded_apple_default,
         }
     }
 

@@ -228,6 +228,7 @@ fn frozen_v1_41_baseline_fixture_is_literal() {
     assert!(!s.motion_options.flick_momentum);
     // The shipped app default intentionally differs from the v1.41 baseline.
     let app_default = AppSettings::default();
-    assert_eq!(app_default.animation_time_ms, 260.0);
+    assert_eq!(app_default.animation_time_ms, 500.0);
+    assert_eq!(app_default.acceleration_max, 1.5);
     assert_eq!(app_default.motion_options.precision, Precision::Unit);
 }

@@ -35,8 +35,9 @@ and how does that map onto SmoothScroll's wheel-motion parameters?
   list. Real use showed the list still stepped with native WeChat scrolling and
   the other WeChat pages felt worse than Physics, so v4 removes the binding
   again: WeChat uses the same Physics default as every other app.
-  `style_default_version` is now 4 (v0 old presets, v1 Legacy default, v2
-  Physics default, v3 pass-through experiment).
+  `style_default_version` is now 5 (v0 old presets, v1 Legacy default, v2
+  Physics default, v3 pass-through experiment, v4 WeChat revert, v5
+  Apple/iOS-style inertial Physics default).
 
 ## 1. Evidence on Xiaomi vs iOS momentum
 
@@ -315,3 +316,26 @@ row-exact).
   ~19 px and only ~14 frames are visible; at 120/160 Hz it is much finer.
 - App-specific behaviour still belongs in profiles: per-app slider, V3 options,
   speed multiplier and profile bindings are unchanged.
+
+
+## 9. Style v5 — Apple/iOS-style inertial default (2027-01-02)
+
+User feedback on the style-v4 Xiaomi/HyperOS default: the acceleration on
+rolling bursts felt harsh and the overall motion uncomfortable; asked to move
+all scroll effects to an Apple-like style. Style v5 changes the single
+built-in default to **Physics 144 px / 500 ms / max_velocity 15 /
+acceleration_max 1.5**, Fine (q=1), QuinticOut fallback, horizontal smoothing
+and compositor pacing on. The 500 ms settle mirrors iOS `UIScrollView`'s normal
+`0.998/ms` deceleration (~500 ms time constant); the low acceleration cap keeps
+bursts from flying away.
+
+| Profile at 160 Hz (single -120 notch) | Frames | First / max step | 50 % | 90 % | Settle |
+|---|---:|---:|---:|---:|---:|
+| Style v4 Xiaomi/HyperOS (144/260/20/4) | 35 | 7 / 7 px | 69 ms | 162 ms | 231 ms |
+| **Style v5 Apple/iOS inertial (144/500/15/1.5)** | **67** | **4 / 4 px** | **144 ms** | **338 ms** | **488 ms** |
+
+At 60 Hz style v5 emits 28 frames with a 10 px first/max step and settles at
+500 ms. Fast bursts: 2 notches at 50 ms -> 296 px (v4: 335); 12 notches at
+50 ms -> 2,358 px (v4: 5,508) with a 25 px max step (v4: 72). Migration:
+stock v2/v3/v4 (`144/260/20/4`) configs upgrade automatically; custom values
+and non-feel preferences are kept; `style_default_version` becomes 5.

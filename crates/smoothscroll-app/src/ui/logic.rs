@@ -2760,7 +2760,7 @@ mod tests {
     #[test]
     fn ab_state_changed_settings_mark_pending_and_resimulate() {
         let settings = AppSettings::default();
-        let changed = settings_with_anim(500.0);
+        let changed = settings_with_anim(600.0);
         let t0 = abs_time(2_000);
         let mut ab = AbState::new();
         ab.sync_at(&settings, t0);
@@ -2835,7 +2835,7 @@ mod tests {
     #[test]
     fn ab_state_sync_now_flushes_pending_drag_edit() {
         let settings = AppSettings::default();
-        let changed = settings_with_anim(500.0);
+        let changed = settings_with_anim(600.0);
         let t0 = abs_time(0);
         let mut ab = AbState::new();
         ab.sync_at(&settings, t0);
@@ -2864,7 +2864,7 @@ mod tests {
     #[test]
     fn ab_state_structural_and_playing_changes_bypass_coalesce() {
         let settings = AppSettings::default();
-        let changed = settings_with_anim(500.0);
+        let changed = settings_with_anim(600.0);
         let changed_again = settings_with_anim(700.0);
         let t0 = abs_time(4_000);
         let mut ab = AbState::new();

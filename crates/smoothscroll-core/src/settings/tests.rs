@@ -146,7 +146,7 @@ fn single_default_style_is_the_smooth_physics_profile() {
             s.acceleration_max,
             s.tail_to_head_ratio,
         ),
-        (144.0, 260.0, 20.0, 4.0, 5.0)
+        (144.0, 500.0, 15.0, 1.5, 5.0)
     );
     assert_eq!(s.easing_mode, EasingMode::QuinticOut);
     assert_eq!(s.motion_options.precision, Precision::Unit);
@@ -161,6 +161,32 @@ fn single_default_style_is_the_smooth_physics_profile() {
     assert!(s.v3_native_active());
     // No built-in per-app bindings: WeChat uses the Physics default too.
     assert!(s.app_profiles.is_empty());
+}
+
+/// Stock style-v4 Physics config (144/260/20/4) used to exercise the v5
+/// Apple-style migration and the historical v3 WeChat revert.
+fn stock_v4_config() -> AppSettings {
+    let mut s = AppSettings::default();
+    s.style_default_version = 4;
+    s.step_size_px = 144.0;
+    s.animation_time_ms = 260.0;
+    s.max_velocity = 20.0;
+    s.acceleration_max = 4.0;
+    s.tail_to_head_ratio = 5.0;
+    s.animation_time_enabled = true;
+    s.animation_easing = true;
+    s.easing_mode = EasingMode::QuinticOut;
+    s.horizontal_smoothness = true;
+    s.compositor_pacing = true;
+    s.wheel_output_mode = WheelOutputMode::SmoothPulses;
+    s.engine_timing = EngineTiming::Windows;
+    s.suspend_v3_motion = false;
+    s.motion_options = MotionOptions {
+        precision: Precision::Unit,
+        physics: true,
+        ..MotionOptions::default()
+    };
+    s
 }
 
 fn old_config_with_style(params: [f64; 4], easing: &str) -> AppSettings {
@@ -202,7 +228,7 @@ fn removed_preset_configs_migrate_once_to_default_style() {
                 s.acceleration_max,
                 s.tail_to_head_ratio,
             ),
-            (144.0, 260.0, 20.0, 4.0, 5.0),
+            (144.0, 500.0, 15.0, 1.5, 5.0),
             "{preset}"
         );
         assert_eq!(s.easing_mode, EasingMode::QuinticOut, "{preset}");
@@ -270,7 +296,7 @@ fn v1_default_style_upgrades_to_physics_default() {
             s.acceleration_max,
             s.tail_to_head_ratio,
         ),
-        (144.0, 260.0, 20.0, 4.0, 5.0)
+        (144.0, 500.0, 15.0, 1.5, 5.0)
     );
     assert_eq!(s.easing_mode, EasingMode::QuinticOut);
     assert_eq!(s.motion_options.precision, Precision::Unit);
@@ -293,8 +319,8 @@ fn v1_default_with_manual_engine_toggles_still_upgrades() {
     let migration = s.migrate_default_style();
     assert!(migration.changed);
     assert!(migration.upgraded_previous_default);
-    assert_eq!(s.animation_time_ms, 260.0);
-    assert_eq!(s.acceleration_max, 4.0);
+    assert_eq!(s.animation_time_ms, 500.0);
+    assert_eq!(s.acceleration_max, 1.5);
     assert!(s.motion_options.physics);
     assert!(!s.motion_options.flick_momentum);
     assert!(!s.motion_options.detent_cadence);
@@ -355,11 +381,43 @@ fn custom_style_config_is_kept_by_migration() {
 }
 
 #[test]
+fn v4_stock_physics_default_migrates_to_apple_style() {
+    let mut s = stock_v4_config();
+    let migration = s.migrate_default_style();
+    assert!(migration.changed);
+    assert_eq!(migration.replaced_preset, None);
+    assert!(!migration.upgraded_previous_default);
+    assert!(migration.upgraded_apple_default);
+    assert!(!migration.removed_passthrough_apps);
+    assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
+    assert_eq!(
+        (
+            s.step_size_px,
+            s.animation_time_ms,
+            s.max_velocity,
+            s.acceleration_max,
+            s.tail_to_head_ratio,
+        ),
+        (144.0, 500.0, 15.0, 1.5, 5.0)
+    );
+    assert_eq!(s.motion_mode(), MotionMode::Physics);
+    // Custom v4 values are not overwritten, only the marker advances.
+    let mut custom = stock_v4_config();
+    custom.animation_time_ms = 300.0;
+    let migration = custom.migrate_default_style();
+    assert!(migration.changed);
+    assert!(!migration.upgraded_apple_default);
+    assert_eq!(custom.style_default_version, CURRENT_STYLE_VERSION);
+    assert_eq!(custom.animation_time_ms, 300.0);
+    assert_eq!(custom.acceleration_max, 4.0);
+}
+
+#[test]
 fn v3_wechat_passthrough_is_reverted_to_physics() {
     // v3 (short-lived) added a default weixin -> Disabled binding. Native
     // WeChat scroll did not fix the 公众号 list and felt worse than Physics
     // elsewhere, so v4 removes that default binding again.
-    let mut s = AppSettings::default();
+    let mut s = stock_v4_config();
     s.style_default_version = 3;
     s.app_profiles
         .insert("weixin".to_owned(), PROFILE_DISABLED.to_owned());
@@ -367,11 +425,12 @@ fn v3_wechat_passthrough_is_reverted_to_physics() {
     assert!(migration.changed);
     assert_eq!(migration.replaced_preset, None);
     assert!(!migration.upgraded_previous_default);
+    assert!(migration.upgraded_apple_default);
     assert!(migration.removed_passthrough_apps);
     assert_eq!(s.style_default_version, CURRENT_STYLE_VERSION);
     // Feel stays on Physics 144/260/20/4.
-    assert_eq!(s.animation_time_ms, 260.0);
-    assert_eq!(s.acceleration_max, 4.0);
+    assert_eq!(s.animation_time_ms, 500.0);
+    assert_eq!(s.acceleration_max, 1.5);
     assert!(s.motion_options.physics);
     // The default pass-through binding is gone; WeChat uses Physics again.
     assert!(s.app_profile_entry("weixin").is_none());
@@ -384,7 +443,7 @@ fn v3_wechat_passthrough_is_reverted_to_physics() {
 
 #[test]
 fn v3_custom_wechat_profile_is_kept() {
-    let mut s = AppSettings::default();
+    let mut s = stock_v4_config();
     s.style_default_version = 3;
     s.app_profiles
         .insert("Weixin.exe".to_owned(), "game".to_owned());
@@ -397,12 +456,13 @@ fn v3_custom_wechat_profile_is_kept() {
 
 #[test]
 fn v3_disabled_binding_under_alias_key_is_also_removed() {
-    let mut s = AppSettings::default();
+    let mut s = stock_v4_config();
     s.style_default_version = 3;
     s.app_profiles
         .insert("Weixin.EXE".to_owned(), PROFILE_DISABLED.to_owned());
     let migration = s.migrate_default_style();
     assert!(migration.removed_passthrough_apps);
+    assert!(migration.upgraded_apple_default);
     assert!(s.app_profiles.is_empty());
 }
 
@@ -469,7 +529,7 @@ fn v3_custom_style_keeps_wechat_disabled_binding() {
         ),
     ];
     for (name, mutate) in mutations {
-        let mut s = AppSettings::default();
+        let mut s = stock_v4_config();
         s.style_default_version = 3;
         s.app_profiles
             .insert("weixin".to_owned(), PROFILE_DISABLED.to_owned());
@@ -488,7 +548,7 @@ fn v3_custom_style_keeps_wechat_disabled_binding() {
 
 #[test]
 fn v3_custom_style_keeps_alias_wechat_disabled_binding() {
-    let mut s = AppSettings::default();
+    let mut s = stock_v4_config();
     s.style_default_version = 3;
     s.animation_time_ms = 230.0;
     s.app_profiles
@@ -1231,9 +1291,9 @@ fn migration_preserves_nested_unknown_fields() {
     assert_eq!(s.motion_options.precision, Precision::Unit);
     assert!(s.motion_options.physics);
 
-    // v3 -> v4 WeChat revert only removes the default app binding; nested
-    // extras on the surviving objects are untouched.
-    let mut raw = serde_json::to_value(AppSettings::default()).unwrap();
+    // v3 -> v5 migration removes the default app binding and upgrades feel;
+    // nested extras on the surviving objects are untouched.
+    let mut raw = serde_json::to_value(stock_v4_config()).unwrap();
     raw["style_default_version"] = 3.into();
     raw["app_profiles"] = serde_json::json!({"weixin": PROFILE_DISABLED});
     raw["motion_options"]["future_motion_field"] = 21.into();

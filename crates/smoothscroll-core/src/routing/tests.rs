@@ -61,8 +61,8 @@ fn plain_wheel_captures_and_v3_activates_for_pulse() {
 
 #[test]
 fn built_in_default_feel_routes_as_physics_with_fine_output() {
-    // The single default is Physics + Fine: the V3 state machine runs with
-    // q=1 and a 260 ms settle.
+    // The single default is Apple-style Physics + Fine: the V3 state machine
+    // runs with q=1 and a 500 ms settle.
     let s = AppSettings::default();
     let d = resolve_both(&s, &base_input());
     assert!(d.capture);
@@ -74,9 +74,9 @@ fn built_in_default_feel_routes_as_physics_with_fine_output() {
     assert_eq!(d.effective.easing_mode, EasingMode::QuinticOut);
     assert_eq!(d.effective.quantum, 1);
     assert_eq!(d.effective.step_size_px, 144.0);
-    assert_eq!(d.effective.animation_time_ms, 260.0);
-    assert_eq!(d.effective.max_velocity, 20.0);
-    assert_eq!(d.effective.acceleration_max, 4.0);
+    assert_eq!(d.effective.animation_time_ms, 500.0);
+    assert_eq!(d.effective.max_velocity, 15.0);
+    assert_eq!(d.effective.acceleration_max, 1.5);
     // Horizontal smoothing is on by default too.
     let mut horizontal = base_input();
     horizontal.axis = Axis::Horizontal;
@@ -97,8 +97,8 @@ fn wechat_uses_the_builtin_physics_default() {
     assert!(d.effective.v3_active());
     assert_eq!(d.effective.motion_mode, MotionMode::Physics);
     assert_eq!(d.effective.quantum, 1);
-    assert_eq!(d.effective.animation_time_ms, 260.0);
-    assert_eq!(d.effective.acceleration_max, 4.0);
+    assert_eq!(d.effective.animation_time_ms, 500.0);
+    assert_eq!(d.effective.acceleration_max, 1.5);
 
     // A user can still opt WeChat out explicitly in Apps.
     let mut s = AppSettings::default();

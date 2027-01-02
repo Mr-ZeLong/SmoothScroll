@@ -1,8 +1,9 @@
-# SmoothScroll Native — Rust implementation (v2.1.5)
+# SmoothScroll Native — Rust implementation (v2.1.6)
 
 A native Rust implementation of SmoothScroll for Windows: a tray runtime built
-on a Win32 low-level mouse hook, `SendInput` wheel emission, tray icon, global
-hotkey and a high-resolution / compositor pacer, plus an on-demand
+on a Win32 low-level mouse hook, `SendInput` wheel emission (with a UI
+Automation `ScrollPattern` path for File Explorer shell views), tray icon,
+global hotkey and a high-resolution / compositor pacer, plus an on-demand
 `egui`/`eframe` settings UI. It keeps the v1.41 configuration format and the
 Engine V3 motion engine.
 
@@ -175,9 +176,10 @@ crates/smoothscroll-core/      platform-independent, heavily tested
   src/routing.rs               input classification, per-app/monitor/profile resolution, V3 gating; tests in routing/tests.rs
 crates/smoothscroll-platform/  all Win32: hooks, SendInput, tray, hotkey, pacer, app/monitor/device
                                queries, single instance, autostart, reduce-motion, open URL/folder;
-                               pure text/classify/device_key modules + WakeEvent (text/classify/device_key also test on Linux);
+                               Explorer UIA shell_scroll path; pure text/classify/device_key/shell_scroll
+                               modules + WakeEvent (pure modules also test on Linux);
                                apps/ split into window_process/monitor/uwp/running_apps
-crates/smoothscroll-probe/     binary `platform_probe` (57-check on-Windows self-test; separate
+crates/smoothscroll-probe/     binary `platform_probe` (63-check on-Windows self-test; separate
                                crate so the platform layer stays a library and builds alone)
 crates/smoothscroll-app/       binary `smoothscroll-app` (rename/copy to smoothscroll-native.exe if desired)
   src/main.rs                  CLI, panic logging, dispatch (runtime / ui-only / ui-child)
@@ -277,7 +279,7 @@ All eight settings tabs from the v1.41 UI are implemented:
   picker (14 locales), modifier passthrough (Ctrl/Alt/clear inertia), quick
   scroll modifier + multiplier, precise scroll multiplier, backup/restore,
   re-run onboarding, reset all settings.
-* **About** — app identity, native badges, version 2.1.5, description, releases
+* **About** — app identity, native badges, version 2.1.6, description, releases
   page, logs folder, backup/restore, "what's new", runtime status (hotkey, hook,
   pacer, profile, OS reduce motion), credits, re-run onboarding, reset.
 * **Tray panel** — current app name + app profile selector + smoothing status,
@@ -497,7 +499,7 @@ and `scripts/windows-env.sh`.
 source scripts/windows-env.sh
 scripts/build-windows.sh             # release -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (sha256)
 env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core   # 154 unit tests + 174 vectors + 5 property tests, Linux host
-cargo test -p smoothscroll-platform --lib   # 81 platform tests (Windows; 14 pure also run on Linux host)
+cargo test -p smoothscroll-platform --lib   # 86 platform tests (Windows; 19 pure also run on Linux host)
 cargo test -p smoothscroll-probe --locked   # 11 probe tests (+1 ignored live-guard helper)
 cargo test -p smoothscroll-app       # 291 app unit + 16 build-support tests (Windows)
 python3 scripts/check-font-coverage.py      # 1,500 codepoints / 0 missing
@@ -530,12 +532,12 @@ pinned to 1.100.1 and the declared MSRV is 1.95 (eframe/egui 0.38.1). MSRV
 1.95 was verified with rustc/cargo 1.95.0 on the 2.1.3 tree: `cargo check
 --workspace --all-targets --target x86_64-pc-windows-gnu` and a release build
 of `smoothscroll-app` both succeeded (the 1.95 binary reported `SmoothScroll
-2.1.3 (native Rust)`); it has not been re-run for 2.1.5. Regular builds use
+2.1.3 (native Rust)`); it has not been re-run for 2.1.6. Regular builds use
 1.100.1.
 
 `crates/smoothscroll-app/build.rs` embeds the PE resources: `app.ico`
 (32/64/128 px, generated from the RGBA assets by `scripts/gen-app-ico.py`),
-VERSIONINFO (2.1.5) and the manifest (`asInvoker`, PerMonitorV2,
+VERSIONINFO (2.1.6) and the manifest (`asInvoker`, PerMonitorV2,
 `longPathAware`, supportedOS Windows 10/11 only; the manifest identity version
 follows `CARGO_PKG_VERSION`; `LegalCopyright` is
 `FSL-1.1-Apache-2.0; see LICENSE and THIRD-PARTY-NOTICES.md`). It uses
@@ -618,7 +620,7 @@ list matching (`is_game`/`is_excluded`/`is_discrete_wheel_app`/
 `converts_vertical_to_horizontal`) is allocation-free with an equivalence
 test matrix; engine test `run`/`run_eff` share one loop.
 
-**Platform probe — 63/63 checks pass (v2.1.5, release build).** Full
+**Platform probe — 63/63 checks pass (v2.1.6, release build).** Full
 unlocked-desktop run with the production runtime stopped
 (`docs/evidence/platform-probe.log`); `--pacer-only` passes 8/8
 (`docs/evidence/pacer-gate-probe.log`: timer 60/120/160/240 Hz + compositor at
@@ -905,7 +907,8 @@ Scroll, Engine V3 card, A/B comparison, Apps, tray panel, 2-step onboarding.
 Retained from the v2.1.2 release build on an unlocked desktop (v2.1.2
 footer; v2.1.5 has UI fixes — high-contrast palette, responsive dialogs/rows,
 keyboard focus rings, toast accessibility, localized runtime-profile label —
-so they are illustrative rather than pixel-exact);
+and v2.1.6 changes File Explorer scrolling only, so they are illustrative
+rather than pixel-exact);
 `scripts/win-capture.ps1` sets PerMonitorV2 DPI awareness so the crop rect
 matches the physical desktop.
 
@@ -1081,6 +1084,24 @@ rounds (see that report's §9/§10):
   strict `parse_ints`; single-pass `tf`; hotkey-recorder focus surrender;
   `build_support.rs` helper tests now run under `cargo test` (16 tests, including the manifest/CARGO_PKG_VERSION sync check);
   UNC verbatim autostart fix; `path_is_windows_app` component boundary.
+
+**Release / deploy (v2.1.6):** workspace/crates `2.1.6`, manifest `2.1.6.0`,
+VERSIONINFO/About/`--version` `2.1.6`; `dist/smoothscroll-native.exe`
+**10,314,752 B**, SHA-256
+`55eac57ab761dd1b61572927826b02357df525e0df01fed753a5164f05462561`.
+Full `platform_probe` **63/63** (0 skipped) and `--pacer-only` **8/8** on the
+unlocked Windows 11 desktop with the production runtime stopped; evidence
+refreshed in `docs/evidence/{platform-probe,pacer-gate-probe}.log` (redacted).
+Deployed to `E:\SmoothScrollRust\smoothscroll-native.exe` (same hash; previous
+v2.1.5 exe backed up to `.research/release-2.1.6/installed-before-2.1.6.exe`);
+production tray restarted `--minimized` (PID **28616**). File Explorer now
+routes engine output through UI Automation `ScrollPattern.SetScrollPercent`
+(`shell_scroll.rs`) with row/multi-column geometry, `SPI_GETWHEELSCROLLLINES`
+line scaling, cached target resolution, and normal wheel fallback; live
+Windows 11 scratch validation traced single-notch and 3-notch Explorer bursts
+as continuous scroll-percent increments over the 260 ms easing instead of one
+whole-notch jump (unit + host-pure tests updated; platform suite now 86/19).
+README screenshots remain the v2.1.2 captures (see note above).
 
 **Release / deploy (v2.1.5):** workspace/crates `2.1.5`, manifest `2.1.5.0`,
 VERSIONINFO/About/`--version` `2.1.5`; `dist/smoothscroll-native.exe`

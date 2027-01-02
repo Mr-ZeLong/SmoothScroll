@@ -20,6 +20,9 @@ pub struct WheelJob {
     pub at_ms: f64,
     pub raw_delta: i32,
     pub source: InputSource,
+    /// Cursor screen position at the wheel event (used by the shell UIA path).
+    pub x: i32,
+    pub y: i32,
 }
 
 #[derive(Debug)]
@@ -160,11 +163,20 @@ fn run(
     let mut unreported_send_failures: u64 = 0;
     let mut last_send_failure_log_ms: Option<u64> = None;
     let mut last_tail_guard_log_ms: Option<u64> = None;
+    // Shell (Explorer) UIA scroll session: created/used on this thread only.
+    let mut shell_scroll = platform::ShellScroll::new();
 
     while let Ok(msg) = rx.recv() {
         match msg {
             EngineMsg::Wheel(job) => {
                 last_wheel_ms = job.at_ms;
+                shell_scroll.begin_job(
+                    platform::is_shell_scroll_process(&job.target.process_name)
+                        && !job.decision.flags.zoom,
+                    job.target.hwnd,
+                    job.x,
+                    job.y,
+                );
                 engine.on_wheel(
                     job.decision.axis,
                     job.decision.delta,
@@ -267,7 +279,9 @@ fn run(
                 }
                 for out in &outputs {
                     out_total += out.delta as i64;
-                    let emitted = if quick_mask != 0 {
+                    let emitted = if shell_scroll.apply(out.axis, out.delta) {
+                        true
+                    } else if quick_mask != 0 {
                         platform::emit_wheel_neutralized(out.axis, out.delta, quick_mask)
                     } else {
                         platform::emit_wheel(out.axis, out.delta)
@@ -596,6 +610,8 @@ mod tests {
                 at_ms,
                 raw_delta: 120,
                 source: InputSource::Wheel,
+                x: 0,
+                y: 0,
             })
         };
         let wait_active = |want: bool| {

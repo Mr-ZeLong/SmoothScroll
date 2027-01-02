@@ -5,6 +5,35 @@ All notable changes to SmoothScroll documented here.
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 Versioning: [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 
+## [2.1.6] - 2027-01-02
+
+File Explorer smooth scrolling fix. Workspace/crates `2.1.6`; manifest
+`2.1.6.0`; VERSIONINFO/About/`--version` `2.1.6`.
+`dist/smoothscroll-native.exe` **10,314,752 B**, SHA-256
+`55eac57ab761dd1b61572927826b02357df525e0df01fed753a5164f05462561`.
+Full `platform_probe` **63/63** (0 skipped) and `--pacer-only` **8/8** on an
+unlocked Windows 11 desktop with the production runtime stopped; evidence
+refreshed in `docs/evidence/{platform-probe,pacer-gate-probe}.log` (redacted).
+Deployed to `E:\SmoothScrollRust\smoothscroll-native.exe` (same hash;
+previous v2.1.5 exe backed up under
+`.research/release-2.1.6/installed-before-2.1.6.exe`); production tray
+restarted `--minimized` (PID **28616**). Live Windows 11 scratch validation
+traced single-notch and 3-notch Explorer bursts as continuous UI Automation
+scroll-percent increments over the 260 ms easing instead of one whole-notch
+jump.
+
+### Fixed
+- **File Explorer / shell smooth scrolling**: classic Explorer folder views
+  accumulate sub-notch wheel deltas into whole-notch steps, so feeding the
+  engine's eased pulses through `SendInput` still looked stepped and delayed.
+  Added a UI Automation `ScrollPattern` path for `explorer.exe`
+  (`crates/smoothscroll-platform/src/shell_scroll.rs`) that applies engine
+  output via `SetScrollPercent` with row/multi-column geometry and
+  `SPI_GETWHEELSCROLLLINES` line scaling, caches target resolution for
+  consecutive wheel events, and falls back to normal wheel emission for zoom,
+  non-scrollable panes, or unavailable UIA. `WheelJob` now carries the cursor
+  screen position for target resolution.
+
 ## [2.1.5] - 2027-01-01
 
 Post-audit hardening and live Windows 11 acceptance fixes. Workspace/crates

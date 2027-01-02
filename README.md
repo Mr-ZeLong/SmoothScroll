@@ -15,6 +15,10 @@ portable `.exe` with zero telemetry.
   on all 174 golden vectors, including per-step traces.
 - **Per-app control** — per-app, per-device and per-monitor profiles; excluded
   apps; Game Mode; modifier passthrough; A/B simulator.
+- **Explorer-aware smoothing** — File Explorer classic folder views scroll via
+  UI Automation `ScrollPattern.SetScrollPercent`, avoiding the shell's
+  whole-notch wheel accumulation; other panes and apps keep the normal wheel
+  path.
 - **Lightweight runtime** — Win32 low-level mouse hook + Raw Input, idle-gated
   compositor/timer pacing, tray-only working set ~12 MB (private ~2.3 MB).
   Settings and the tray panel run in an on-demand `egui` child process that
@@ -40,12 +44,13 @@ portable `.exe` with zero telemetry.
 desktop (Chinese UI; onboarding shown in English). They are illustrative:
 v2.1.5 includes UI fixes (high-contrast palette, responsive dialogs/rows,
 keyboard focus rings, toast accessibility, localized runtime-profile label),
-so the current build can differ in detail from these captures.*
+and v2.1.6 changes File Explorer scrolling only, so the current build can
+differ in detail from these captures.*
 
 ## Install
 
 Download the single portable `smoothscroll-native.exe` from
-[GitHub Releases](https://github.com/Mr-ZeLong/SmoothScroll/releases/tag/v2.1.5).
+[GitHub Releases](https://github.com/Mr-ZeLong/SmoothScroll/releases/tag/v2.1.6).
 Windows 10/11 x64 only; download and run it with standard user rights.
 
 1. Run the exe — it starts in the tray. Open settings/tray panel from the tray
@@ -93,7 +98,7 @@ source scripts/windows-env.sh
 scripts/build-windows.sh   # -> target/.../smoothscroll-app.exe + dist/smoothscroll-native.exe (SHA-256 printed)
 
 env -u CARGO_BUILD_TARGET cargo test -p smoothscroll-core --locked   # 154 tests + 174 oracle vectors + 5 property tests
-cargo test -p smoothscroll-platform --lib --locked                  # 81 tests (14 host-pure too)
+cargo test -p smoothscroll-platform --lib --locked                  # 86 tests (19 host-pure too)
 cargo test -p smoothscroll-probe --locked                           # 11 probe tests (+1 ignored live helper)
 cargo test -p smoothscroll-app --locked                             # 291 unit + 16 build-support tests
 python3 scripts/check-font-coverage.py                              # 1,500 codepoints / 0 missing
@@ -101,10 +106,9 @@ python3 scripts/gen-app-ico.py --check                              # app.ico ma
 cargo build --release -p smoothscroll-probe                         # platform_probe: 63 self-checks
 ```
 
-`v2.1.5` is the current release (see `CHANGELOG.md`): the post-audit hardening,
-probe/runtime/UI fixes and live Windows 11 acceptance fixes are included in
-`dist/smoothscroll-native.exe`, the GitHub release asset and the installed
-build.
+`v2.1.6` is the current release (see `CHANGELOG.md`): the File Explorer UI
+Automation smooth-scrolling fix is included in `dist/smoothscroll-native.exe`,
+the GitHub release asset and the installed build.
 
 Builds and releases are produced locally. `scripts/verify.sh` runs the
 full local gate: `cargo fmt --check`, core + workspace `clippy -D warnings`,
@@ -117,7 +121,7 @@ The tree is `cargo fmt`-clean and the workspace passes `clippy -D warnings`.
 Declared MSRV is 1.95 (the effective floor from eframe/egui 0.38.1). It was
 verified with rustc/cargo 1.95.0 on the 2.1.3 tree (`cargo check --workspace
 --all-targets --target x86_64-pc-windows-gnu` and a release build of
-`smoothscroll-app`) and has not been re-run for 2.1.5; regular builds use the
+`smoothscroll-app`) and has not been re-run for 2.1.6; regular builds use the
 pinned 1.100.1 toolchain. The bootstrap pins rustup-init 1.29.4 and the six
 MinGW `.deb` SHA-256s in `scripts/toolchain.lock`; changed upstream artefacts
 fail loudly instead of silently installing different binaries. Rebuilds are
@@ -142,9 +146,9 @@ archiving/sharing the workspace and prints the currently kept directories
   default feel is `144 px / 260 ms / Physics / Fine / accel 4`.
 - [docs/evidence/platform-probe.log](docs/evidence/platform-probe.log) —
   platform self-test output (63/63 full run on an unlocked desktop with the
-  production runtime stopped, v2.1.5; redacted) and
+  production runtime stopped, v2.1.6; redacted) and
   [pacer-gate-probe.log](docs/evidence/pacer-gate-probe.log) (`--pacer-only`
-  8/8 on v2.1.5, live-safe). The probe's `--redact` option produces such
+  8/8 on v2.1.6, live-safe). The probe's `--redact` option produces such
   privacy-safe logs directly (exe paths, foreground/under-cursor/running apps,
   input devices, monitor geometry/DPI, cursor positions and tray rects).
 

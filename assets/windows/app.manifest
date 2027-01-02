@@ -9,7 +9,7 @@
     in sync so the tracked manifest stays readable.
   -->
   <assemblyIdentity
-    version="2.1.5.0"
+    version="2.1.6.0"
     processorArchitecture="*"
     name="SmoothScroll.Native"
     type="win32"/>

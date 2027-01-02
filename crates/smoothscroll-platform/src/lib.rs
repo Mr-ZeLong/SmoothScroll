@@ -44,6 +44,7 @@
 // Always-compiled pure helpers (no Win32 dependency).
 mod classify;
 mod device_key;
+mod shell_scroll;
 mod text;
 
 #[cfg(windows)]
@@ -67,6 +68,7 @@ mod wake;
 
 #[cfg(windows)]
 pub use pacer::PacerWake;
+pub use shell_scroll::{is_shell_scroll_process, ShellScroll};
 #[cfg(windows)]
 pub use wake::{open_wake, set_main_wake, signal_main_wake, WakeEvent, WakeOpen};
 

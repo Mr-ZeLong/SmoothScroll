@@ -171,6 +171,8 @@ fn hook_callback(
             at_ms: event.time_ms as f64,
             raw_delta: event.delta,
             source,
+            x: event.x,
+            y: event.y,
         }))
         .is_ok()
 }

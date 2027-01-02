@@ -1,20 +1,20 @@
-platform_probe start: 2027-01-01 (pid 38004)
+platform_probe start: 2027-01-02 (pid 12920)
 
 == pacer ==
-pacer: DwmFlush sample avg=6.0ms compositor_throttled=false compositor_available=true (an active desktop composes at 1 frame; a locked/idle desktop throttles DwmFlush to hundreds of ms; a sampling timeout means composition is blocked)
-[PASS] pacer timer mode (60 Hz) — hz=60 ticks=119 expected≈120 |diff|=1 elapsed=2000ms rate=59.5Hz ratio=0.992 gate=[0.97,1.03] stop=0ms
-[PASS] pacer timer mode (120 Hz) — hz=120 ticks=239 expected≈240 |diff|=1 elapsed=2000ms rate=119.5Hz ratio=0.996 gate=[0.97,1.03] stop=0ms
-[PASS] pacer timer mode (160 Hz) — hz=160 ticks=319 expected≈320 |diff|=1 elapsed=2000ms rate=159.5Hz ratio=0.997 gate=[0.97,1.03] stop=0ms
-[PASS] pacer timer mode (240 Hz) — hz=240 ticks=479 expected≈480 |diff|=1 elapsed=2000ms rate=239.5Hz ratio=0.998 gate=[0.97,1.03] stop=0ms
-[PASS] pacer compositor mode (160 Hz) — hz=160 ticks=320 expected≈320 |diff|=0 elapsed=2001ms rate=160.0Hz ratio=1.000 gate=[0.97,1.03] compositor_active=true/true stop=3ms
+pacer: DwmFlush sample avg=6.1ms compositor_throttled=false compositor_available=true (an active desktop composes at 1 frame; a locked/idle desktop throttles DwmFlush to hundreds of ms; a sampling timeout means composition is blocked)
+[PASS] pacer timer mode (60 Hz) — hz=60 ticks=120 expected≈120 |diff|=0 elapsed=2000ms rate=60.0Hz ratio=1.000 gate=[0.97,1.03] stop=0ms
+[PASS] pacer timer mode (120 Hz) — hz=120 ticks=240 expected≈240 |diff|=0 elapsed=2000ms rate=120.0Hz ratio=1.000 gate=[0.97,1.03] stop=0ms
+[PASS] pacer timer mode (160 Hz) — hz=160 ticks=320 expected≈320 |diff|=0 elapsed=2000ms rate=160.0Hz ratio=1.000 gate=[0.97,1.03] stop=0ms
+[PASS] pacer timer mode (240 Hz) — hz=240 ticks=479 expected≈480 |diff|=1 elapsed=2000ms rate=239.4Hz ratio=0.998 gate=[0.97,1.03] stop=0ms
+[PASS] pacer compositor mode (160 Hz) — hz=160 ticks=320 expected≈320 |diff|=0 elapsed=2000ms rate=160.0Hz ratio=1.000 gate=[0.97,1.03] compositor_active=true/true stop=0ms
 
 == pacer idle gate ==
-pacer gate: DwmFlush sample avg=5.9ms compositor_throttled=false compositor_available=true
+pacer gate: DwmFlush sample avg=6.2ms compositor_throttled=false compositor_available=true
 [PASS] pacer gate compositor: idle quiet, wake runs, stops quiet — hz=160 started=true idle_ticks=0 active_ticks=56 (min 3, active_wait=350ms) after_stop=56 late=56 stop=0ms (limit 100ms) compositor_active=true/true/true
-[PASS] pacer gate timer: idle quiet, wake runs, stops quiet — hz=60 started=true idle_ticks=0 active_ticks=20 (min 3, active_wait=350ms) after_stop=21 late=21 stop=0ms (limit 100ms) compositor_active=true/true/true
+[PASS] pacer gate timer: idle quiet, wake runs, stops quiet — hz=60 started=true idle_ticks=0 active_ticks=21 (min 3, active_wait=350ms) after_stop=22 late=22 stop=0ms (limit 100ms) compositor_active=true/true/true
 
 == pacer compositor fallback retry ==
-[PASS] pacer compositor fallback -> timer -> retry returns to compositor (idle-gated) — hz=160 started=true forced_fail_ms=1200 idle_ticks=0 idle_compositor=true/true fallback_ticks=77 (min 40) in_fallback=true after_retry_ticks=509 back_in_compositor=true after_idle=509 late=509 stop=0ms
+[PASS] pacer compositor fallback -> timer -> retry returns to compositor (idle-gated) — hz=160 started=true forced_fail_ms=1200 idle_ticks=0 idle_compositor=true/true fallback_ticks=77 (min 40) in_fallback=true after_retry_ticks=510 back_in_compositor=true after_idle=510 late=510 stop=0ms
 
 == summary ==
 checks: 8 passed, 0 failed, 0 skipped
